@@ -79,6 +79,28 @@ Consequences for model choice:
 - RDNA1/2 must avoid the Flash and MemEff SDP backends (`TORCH_BACKENDS_CUDA_*`
   overrides in the launcher) and uses `--use-quad-cross-attention`.
 
+## Verified: image generation on 8GB
+
+First working image path on this card, with no download needed. Z-Image Turbo is the
+only family whose weights are all on disk, and its fp8 UNET (5.8GB) fits where the
+default 12GB bf16 does not:
+
+```bash
+export GUAARDVARK_ZIMAGE_USE_COMFYUI=1
+export GUAARDVARK_ZIMAGE_UNET=z_image_turbo_fp8_e4m3fn.safetensors
+```
+
+The offline Diffusers pipeline is the default for Z-Image (`stills_pipeline
+.zimage_via_comfyui_enabled()`), so without the first variable the backend never asks
+ComfyUI at all. The second replaces the 12GB bf16 default.
+
+Measured: 768x768, 8 steps, cfg 1.0 -> 651,683-byte PNG in **156.2s**, no OOM, no
+`--disable-smart-memory` needed. Note that SDXL looks like the natural 8GB choice (it
+is the only family rated <=8000MB) but its branch in `comfyui_image_generator.py`
+loads through `DiffusersLoader` against `models/diffusers/sdxl-base-1.0`, which is
+empty on this install — the five SDXL `.safetensors` checkpoints in `checkpoints/` are
+not reachable from that path.
+
 ## Cross-boundary paths
 
 ComfyUI writes images and clips into the **Windows** `output/` directory, while
