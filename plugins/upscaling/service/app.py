@@ -733,6 +733,21 @@ def upscale_image_endpoint(req: ImageUpscaleRequest, request: Request):
     img = cv2.imread(req.input_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise HTTPException(400, f"Could not read image: {req.input_path}")
+
+    # A reachable ComfyUI (the Windows GPU host when Guaardvark runs in WSL)
+    # renders this in seconds, while the local torch engine would tile it on a
+    # CPU. Tried before the local-model check so the GPU path does not depend on
+    # this host having the .pth installed.
+    try:
+        from service.comfyui_backend import upscale_via_comfyui
+
+        engine = upscale_via_comfyui(req.input_path, req.output_path, req.scale)
+        if engine:
+            logger.info("upscaled %s via %s", req.input_path, engine)
+            return {"status": "completed", "output_path": req.output_path, "engine": engine}
+    except Exception as e:  # noqa: BLE001 - fall back to the local engine
+        logger.warning("ComfyUI upscale unavailable (%s); using local engine", e)
+
     _require_installed(req.model)
 
     # Serialise model swap + upscale together — see `_image_upscale_lock`
@@ -781,6 +796,46 @@ async def upscale_image_upload(
     img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise HTTPException(400, "Could not decode image")
+
+    # Same ComfyUI-first path as /upscale/image — and this handler is the one
+    # /api/upscaling/upscale/image actually calls, so it needs its own hook.
+    # ComfyUI reads its own filesystem, so the uploaded bytes go to a temp file
+    # here and are pushed to it over HTTP.
+    try:
+        import tempfile as _tempfile
+
+        from service.comfyui_backend import upscale_via_comfyui
+
+        src = _tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        src.write(contents)
+        src.close()
+        dst = _tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        dst.close()
+        engine = upscale_via_comfyui(src.name, dst.name, scale)
+        if engine:
+            logger.info("uploaded image upscaled via %s", engine)
+
+            def _reap():
+                for path in (dst.name, src.name):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+
+            return FileResponse(
+                dst.name,
+                media_type="image/png",
+                filename=f"upscaled_{file.filename}",
+                background=BackgroundTask(_reap),
+            )
+        for path in (dst.name, src.name):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception as e:  # noqa: BLE001 - fall back to the local engine
+        logger.warning("ComfyUI upscale unavailable (%s); using local engine", e)
+
     _require_installed(model)
 
     # See `_image_upscale_lock` comment — same race as /upscale/image.

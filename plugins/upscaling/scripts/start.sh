@@ -30,8 +30,13 @@ if lsof -Pi :$SERVICE_PORT -sTCP:LISTEN -t >/dev/null 2>&1; then
     exit 1
 fi
 
-# Activate venv
-source "$PROJECT_ROOT/backend/venv/bin/activate"
+# Activate venv — this venv (conda-created) has no bin/activate, so put the
+# interpreter on PATH instead of sourcing a file that may not exist.
+if [ -f "$PROJECT_ROOT/backend/venv/bin/activate" ]; then
+    source "$PROJECT_ROOT/backend/venv/bin/activate"
+else
+    export PATH="$PROJECT_ROOT/backend/venv/bin:$PATH"
+fi
 
 # Install plugin deps into the shared backend venv.
 # Filter torch*/xformers/flash/pynvml/numpy: core owns those (install_pytorch.sh +

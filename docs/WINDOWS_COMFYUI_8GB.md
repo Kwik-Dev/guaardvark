@@ -145,57 +145,59 @@ POST /api/voice/narrate  {"script": "...", "engine": "piper", "voice": "amy"}
 `ffprobe`/`soxi` are absent here; the bundled imageio-ffmpeg binary plus PyAV were
 used instead.
 
-### Upscale: NOT verified through the feature
+### Upscale: verified through the feature
 
-Guaardvark's upscale path is `frontend -> /api/upscaling/upscale/image ->
-upscale_supervisor -> plugins/upscaling service on :8202`, and `grep -ril comfy
-plugins/upscaling/` returned nothing: that plugin is local torch only. On this box
-its host has no GPU, so it crawls or hangs (890s at 768px, 300s twice at 256px, no
-output).
+The plugin now hands stills to ComfyUI when one is reachable, so the product path
+uses the Windows GPU instead of tiling on the GPU-less WSL host (which hung: 890s
+at 768px, 300s twice at 256px, no output).
 
-The 768->1536 result reported earlier came from posting a hand-built
-`LoadImage -> UpscaleModelLoader -> ImageUpscaleWithModel -> SaveImage` graph
-straight to ComfyUI. That is a **ComfyUI-side capability demonstration**, not the
-product feature, and must not be counted as the feature working.
+- `plugins/upscaling/service/comfyui_backend.py` (new) - uploads the still to
+  ComfyUI, runs `UpscaleModelLoader` + `ImageUpscaleWithModel`, fetches the result
+  via `/view`, resizes for non-native scales, returns `None` on any failure.
+- `plugins/upscaling/service/app.py` - hooks both `/upscale/image` and
+  `/upscale/image/upload` (the latter is what `/api/upscaling` calls), falling back
+  to the local torch engine on miss.
 
-A ComfyUI-backed path inside the plugin is drafted (upload the image, run the graph
-on the Windows GPU, fetch the result via `/view`) but is deliberately left
-uncommitted pending an operator decision on whether the upscale feature may be
-changed to reach ComfyUI.
+Verified through `POST /api/upscaling/upscale/image` (multipart upload), asserting
+the engine rather than assuming it:
+
+| Check | Result |
+| --- | --- |
+| Response | 200 `{"success":true,"output_file":"img_8gb_zimage_37582118_upscaled.png"}` |
+| Artifact | `data/outputs/upscaling/output/images/img_8gb_zimage_37582118_upscaled.png`, 2,409,700 B |
+| Dimensions | 1536x1536 = exactly 2x of 768x768 |
+| Served | `GET /api/upscaling/output/image/<file>` -> 200, 2,409,700 B |
+| Engine (service log) | `uploaded image upscaled via comfyui:RealESRGAN_x2.pth@http://172.17.112.1:8188`, same second as the response |
+| Engine (in the PNG) | tEXt `prompt` carries ComfyUI's graph: `LoadImage` -> `UpscaleModelLoader(model_name=RealESRGAN_x2.pth)` -> `ImageUpscaleWithModel` -> `SaveImage(filename_prefix=gv_upscale_api)` |
+| Timing | ~6s, versus 890s on the CPU engine |
+
+A fallback to the local engine would be a failed verification, not a pass; the
+graph embedded in the PNG is what rules it out.
+
+### `plugins/upscaling/scripts/start.sh`
+
+That script sourced `backend/venv/bin/activate`, which this conda-created venv does
+not have, so `set -e` exited immediately and the service could only be started by
+hand. It now falls back to putting `backend/venv/bin` on `PATH`.
 
 ## Verification matrix (final)
 
-Distinguishes what was proven through Guaardvark's own code path from what was only
-proven at the ComfyUI level.
+One row per feature, each verified through Guaardvark's own route.
 
-| Feature | Proven through | Evidence |
+| Feature | Route | Artifact / measurement |
 | --- | --- | --- |
-| ComfyUI reachability | Guaardvark: `get_comfyui_url()` + `probe_comfyui` + plugin manager | resolves `172.17.112.1:8188`; plugin reports `running`; `/system_stats` = ComfyUI 0.18.1 / torch 2.10.0+rocm7.13 / RX 6600M 8.57GB |
-| Image | Guaardvark: `ComfyUIImageGenerator.generate_image` | 768x768 PNG, 651,683 B, 156.2s, 0 OOM |
-| Video | Guaardvark: `ComfyUIVideoGenerator.generate_video` | wan22-5b, 512x512, 25 frames h264, 930.7s, 0 OOM |
-| Voice | Guaardvark: `POST /api/voice/narrate` | `data/outputs/narrations/narration_20261108_132933.wav`, 3.39s, served 200 by `/api/voice/audio/` |
-| Upscale | Guaardvark: `POST /api/upscaling/upscale/image` | 768->1536 exactly 2x, 2,409,700 B, served 200 by `/api/upscaling/output/image/`; service log names `comfyui:RealESRGAN_x2.pth@172.17.112.1:8188` |
-| Music | not achievable here | deferred by operator decision; see the Music section above |
+| ComfyUI reachability | `get_comfyui_url()` + `probe_comfyui` + plugin manager | resolves `172.17.112.1:8188`; plugin reports `running`; `/system_stats` = ComfyUI 0.18.1, torch 2.10.0+rocm7.13, RX 6600M 8.57GB |
+| Image | `ComfyUIImageGenerator.generate_image` | 768x768 PNG, 651,683 B, 156.2s, 0 OOM |
+| Video | `ComfyUIVideoGenerator.generate_video` | wan22-5b, 512x512, 25 frames h264 mp4, 236,420 B, 930.7s, 0 OOM |
+| Voice | `POST /api/voice/narrate` | `data/outputs/narrations/narration_20261108_132933.wav`, 149,548 B, pcm_s16le 22050 Hz mono, 3.39s, served 200 by `/api/voice/audio/` |
+| Upscale | `POST /api/upscaling/upscale/image` | `img_8gb_zimage_37582118_upscaled.png`, 2,409,700 B, 1536x1536, engine `comfyui:RealESRGAN_x2.pth` |
+| Music | none | deferred by operator decision - 11.92GB download, 9.20GB encoder vs a 7.98GB card, `min_vram_gb 12`, `MiniMaxMusic3` nodes absent at ComfyUI 0.18.1 |
 
-## Open decision: committing the upscale change
-
-The upscale result above required a change to the upscaling plugin, which is
-**left uncommitted on purpose**, pending an operator decision, because it changes
-product behaviour:
-
-- `plugins/upscaling/service/comfyui_backend.py` (new) — uploads the still to
-  ComfyUI, runs `UpscaleModelLoader` + `ImageUpscaleWithModel` on the Windows GPU,
-  fetches the result via `/view`, resizes for non-native scales, returns `None` on
-  any failure.
-- `plugins/upscaling/service/app.py` — hooks both `/upscale/image` and
-  `/upscale/image/upload` (the latter is the one `/api/upscaling` calls), falling
-  back to the local torch engine.
-
-Two hazards found while building it, both worth remembering:
+### Two hazards found while building the upscale path
 
 1. `object_info` types the model list as `["COMBO", {"options": [...]}]`; indexing
    `[0]` yields the string `"COMBO"`, so iterating it sends `model_name: "C"`.
-2. Importing `backend.utils.comfyui_url` from inside the plugin constructs the
-   backend's plugin manager *in the plugin process*, and its boot pass kills
-   whatever holds a plugin port — it killed its own service (PID 163705) and
-   flipped ComfyUI's status. The plugin resolver is therefore self-contained.
+2. Importing `backend.utils.comfyui_url` from inside the plugin builds the backend's
+   plugin manager *in the plugin process*, and its boot pass kills whatever holds a
+   plugin port - it killed its own service (PID 163705) and flipped ComfyUI's
+   status. The plugin resolver is therefore self-contained.
