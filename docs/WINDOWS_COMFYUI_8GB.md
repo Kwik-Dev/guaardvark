@@ -107,3 +107,20 @@ ComfyUI writes images and clips into the **Windows** `output/` directory, while
 Guaardvark reads `COMFYUI_OUTPUT_DIR` from the WSL side. Either point Guaardvark at
 the `/mnt/c/...` path of the Windows output directory, or configure a shared
 directory. Inputs have the mirror-image problem for `input/`.
+
+## Verified: voice generation (CPU, no GPU needed)
+
+Both engines available here synthesize on the CPU, independently of the Windows GPU:
+
+| engine | how | artifact | measured |
+| --- | --- | --- | --- |
+| Piper 1.7.0 (Guaardvark `voice_api.py`'s own engine, voice `amy`) | `python -m piper --model en_US-amy-medium.onnx` | `/tmp/voice_test.wav` | pcm_s16le, 22050 Hz, mono, 75,264 samples = **3.41s**, 150,572 bytes |
+| Kokoro 0.9.4 (`hexgrad/Kokoro-82M`, voice `af_heart`) | `KPipeline(lang_code='a')` | `/tmp/voice_kokoro.wav` | pcm_s16le, 24000 Hz, mono, 79,200 samples = **3.30s**, 158,444 bytes |
+
+`ffprobe` and `soxi` are not installed on this box, so validation used PyAV for the
+container/codec/sample-rate and soundfile for the sample count (audio *frames* are not
+samples — counting frames gives a meaningless duration).
+
+Voice model files belong in `backend/tools/voice/piper-models/` (that path is what
+`.gitignore` covers at lines 200-201); `voice_api.py`'s relative `tools/voice/...`
+string resolves under the backend directory, not the repo root.
