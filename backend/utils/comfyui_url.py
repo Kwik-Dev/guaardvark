@@ -114,9 +114,9 @@ def comfyui_port() -> int:
     return DEFAULT_COMFYUI_PORT
 
 
-def get_comfyui_url() -> str:
+def get_comfyui_url(port: int | None = None) -> str:
     explicit = (os.environ.get("GUAARDVARK_COMFYUI_URL") or "").strip()
     if explicit:
         return explicit.rstrip("/")
-    port = comfyui_port()
-    return f"http://{comfyui_host(port)}:{port}"
+    p = port or comfyui_port()
+    return f"http://{comfyui_host(p)}:{p}"

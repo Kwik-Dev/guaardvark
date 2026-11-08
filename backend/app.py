@@ -576,8 +576,12 @@ def _initialize_app_components(app):
             def _comfyui_is_down() -> bool:
                 from backend.utils.comfyui_liveness import DOWN, probe_comfyui
                 try:
-                    from backend.config import COMFYUI_URL
-                    failed = probe_comfyui(COMFYUI_URL) == DOWN
+                    # Resolve per probe: under WSL a ComfyUI on the Windows host
+                    # is not on localhost, and the gateway can change between
+                    # WSL sessions.
+                    from backend.utils.comfyui_url import get_comfyui_url
+
+                    failed = probe_comfyui(get_comfyui_url()) == DOWN
                 except Exception:
                     failed = True
                 if not failed:

@@ -488,6 +488,17 @@ class PluginManager:
 
     @staticmethod
     def _service_url(metadata: PluginMetadata) -> Optional[str]:
+        # Resolve ComfyUI through the shared resolver: it honours
+        # GUAARDVARK_COMFYUI_URL and, under WSL, finds a ComfyUI running on the
+        # Windows host, which the manifest's 127.0.0.1 never reaches. The port is
+        # passed in so this cannot re-enter the plugin manager.
+        if getattr(metadata, 'id', None) == 'comfyui':
+            try:
+                from backend.utils.comfyui_url import get_comfyui_url
+
+                return get_comfyui_url(metadata.port or None)
+            except Exception as e:  # noqa: BLE001 - fall back to the manifest
+                logger.debug("comfyui url resolution failed, using manifest: %s", e)
         service_url = metadata.config.service_url
         if not service_url and metadata.port:
             service_url = f"http://localhost:{metadata.port}"
