@@ -75,3 +75,25 @@ Total added: ~18GB, inside the ~50GB allowance.
 | LTX 2.3 / 2.5 22B distilled | single transformer file far larger than the card; `vram_mb` 14000 with no smaller variant in the registry |
 | CogVideoX-5b | 16000MB |
 | z_image_turbo fp8 | already present (5.8G) but rated 11000MB |
+
+## Music: deferred on this hardware (operator decision)
+
+Music is out of scope for this box. Measured, not assumed:
+
+| Fact | Value |
+| --- | --- |
+| Card VRAM (`/system_stats`) | 7.98 GB total, 7.64 GB free |
+| `MiniMax-Music-3` download (HF API) | `dit_int8_convrot` 2.50 GB + `text_encoder_pruned_int8_convrot` 9.20 GB + `dav` 0.22 GB = **11.92 GB** |
+| Largest single file | the pruned int8 text encoder, **9.20 GB = 1.15x the entire card** |
+| Graph placement | `CLIPLoader` uses `"device": "default"` (`comfyui_music_generator.py:42`), so the 9.20 GB encoder goes on the GPU, then the 2.50 GB DiT on top |
+| Guaardvark's own gate | `video_model_registry.py:1479` declares `"min_vram_gb": 12`, `"vram_mb": 10000`; `preflight_video_model` blocks on `8171 + 512 = 8683 < 12288`, and `gpu_session(..., require_fit=True)` refuses as well |
+| Node support | host ComfyUI 0.18.1 exposes 1045 nodes but **neither** `MiniMaxMusic3TextEncode` **nor** `EmptyMiniMaxMusic3LatentAudio`; the registry entry requires ComfyUI >= 0.33 |
+| Lighter drop-in | none — no registry entry declares `min_vram_gb <= 8`, and `minimax-music3-int8` is the only ComfyUI-side audio model |
+
+The other engines (`ace-step`, `ace-step-1.5`, `stable-audio-open`) live in the Audio
+Foundry plugin venv on the WSL side, where there is no GPU, so they would be
+multi-GB downloads running CPU inference. The WSL CPU services are not a usable
+route either: the upscaling service on :8202 hung for 890s at 768px and twice for
+300s at 256px with no output.
+
+Voice, by contrast, is unaffected: it runs on Piper, which needs no GPU.
