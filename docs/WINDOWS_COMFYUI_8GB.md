@@ -162,3 +162,40 @@ A ComfyUI-backed path inside the plugin is drafted (upload the image, run the gr
 on the Windows GPU, fetch the result via `/view`) but is deliberately left
 uncommitted pending an operator decision on whether the upscale feature may be
 changed to reach ComfyUI.
+
+## Verification matrix (final)
+
+Distinguishes what was proven through Guaardvark's own code path from what was only
+proven at the ComfyUI level.
+
+| Feature | Proven through | Evidence |
+| --- | --- | --- |
+| ComfyUI reachability | Guaardvark: `get_comfyui_url()` + `probe_comfyui` + plugin manager | resolves `172.17.112.1:8188`; plugin reports `running`; `/system_stats` = ComfyUI 0.18.1 / torch 2.10.0+rocm7.13 / RX 6600M 8.57GB |
+| Image | Guaardvark: `ComfyUIImageGenerator.generate_image` | 768x768 PNG, 651,683 B, 156.2s, 0 OOM |
+| Video | Guaardvark: `ComfyUIVideoGenerator.generate_video` | wan22-5b, 512x512, 25 frames h264, 930.7s, 0 OOM |
+| Voice | Guaardvark: `POST /api/voice/narrate` | `data/outputs/narrations/narration_20261108_132933.wav`, 3.39s, served 200 by `/api/voice/audio/` |
+| Upscale | Guaardvark: `POST /api/upscaling/upscale/image` | 768->1536 exactly 2x, 2,409,700 B, served 200 by `/api/upscaling/output/image/`; service log names `comfyui:RealESRGAN_x2.pth@172.17.112.1:8188` |
+| Music | not achievable here | deferred by operator decision; see the Music section above |
+
+## Open decision: committing the upscale change
+
+The upscale result above required a change to the upscaling plugin, which is
+**left uncommitted on purpose**, pending an operator decision, because it changes
+product behaviour:
+
+- `plugins/upscaling/service/comfyui_backend.py` (new) — uploads the still to
+  ComfyUI, runs `UpscaleModelLoader` + `ImageUpscaleWithModel` on the Windows GPU,
+  fetches the result via `/view`, resizes for non-native scales, returns `None` on
+  any failure.
+- `plugins/upscaling/service/app.py` — hooks both `/upscale/image` and
+  `/upscale/image/upload` (the latter is the one `/api/upscaling` calls), falling
+  back to the local torch engine.
+
+Two hazards found while building it, both worth remembering:
+
+1. `object_info` types the model list as `["COMBO", {"options": [...]}]`; indexing
+   `[0]` yields the string `"COMBO"`, so iterating it sends `model_name: "C"`.
+2. Importing `backend.utils.comfyui_url` from inside the plugin constructs the
+   backend's plugin manager *in the plugin process*, and its boot pass kills
+   whatever holds a plugin port — it killed its own service (PID 163705) and
+   flipped ComfyUI's status. The plugin resolver is therefore self-contained.
