@@ -124,3 +124,41 @@ samples — counting frames gives a meaningless duration).
 Voice model files belong in `backend/tools/voice/piper-models/` (that path is what
 `.gitignore` covers at lines 200-201); `voice_api.py`'s relative `tools/voice/...`
 string resolves under the backend directory, not the repo root.
+
+### Voice: verified through the product route
+
+The table above shows the engines in isolation. The route that actually matters is
+Guaardvark's own, and it was exercised end to end:
+
+```
+POST /api/voice/narrate  {"script": "...", "engine": "piper", "voice": "amy"}
+-> 200 {"engine":"piper-tts","filename":"narration_20261108_132933.wav",
+        "duration_seconds":3.39,"sections":1}
+```
+
+- artifact: `data/outputs/narrations/narration_20261108_132933.wav`, 149,548 bytes
+- `ffmpeg -i`: `Duration 00:00:03.39`, `pcm_s16le, 22050 Hz, mono`
+- `GET /api/voice/audio/narration_20261108_132933.wav` -> 200, 149,548 bytes
+- Piper model resolved by `voice_api._installed_piper_voice` at
+  `backend/tools/voice/piper-models/en_US-amy-medium.onnx`
+
+`ffprobe`/`soxi` are absent here; the bundled imageio-ffmpeg binary plus PyAV were
+used instead.
+
+### Upscale: NOT verified through the feature
+
+Guaardvark's upscale path is `frontend -> /api/upscaling/upscale/image ->
+upscale_supervisor -> plugins/upscaling service on :8202`, and `grep -ril comfy
+plugins/upscaling/` returned nothing: that plugin is local torch only. On this box
+its host has no GPU, so it crawls or hangs (890s at 768px, 300s twice at 256px, no
+output).
+
+The 768->1536 result reported earlier came from posting a hand-built
+`LoadImage -> UpscaleModelLoader -> ImageUpscaleWithModel -> SaveImage` graph
+straight to ComfyUI. That is a **ComfyUI-side capability demonstration**, not the
+product feature, and must not be counted as the feature working.
+
+A ComfyUI-backed path inside the plugin is drafted (upload the image, run the graph
+on the Windows GPU, fetch the result via `/view`) but is deliberately left
+uncommitted pending an operator decision on whether the upscale feature may be
+changed to reach ComfyUI.
