@@ -1,0 +1,127 @@
+{
+  "page": "/tmp/journey_page.png",
+  "html": "docs/journey-report.html",
+  "out": "docs/journey.mp4",
+  "content_end": 24704,
+  "lang": "en",
+  "intro": {
+    "title": "cloud-plus-win",
+    "sub": [
+      "A Guaardvark backend in WSL, driving a ComfyUI that owns the only GPU,",
+      "on a card with 8.6 GB of VRAM. Two hours, one auditor rejection,",
+      "and four features proven end to end."
+    ],
+    "rule": true,
+    "meta": [
+      "2026-11-08 11:02 → 13:49 JST",
+      "9/9 tasks",
+      "11 commits",
+      "audited twice"
+    ],
+    "tag": "goal mw78iaiq-s4ktp1 · sources: goal ledger, session transcript, service logs, artifacts on disk"
+  },
+  "outro": {
+    "heading": "What actually works now",
+    "rows": [
+      [
+        "IMAGE",
+        "768×768 in 156.2 s through ComfyUIImageGenerator, no OOM."
+      ],
+      [
+        "VIDEO",
+        "25 frames in 930.7 s through ComfyUIVideoGenerator — valid clip, smeared at 6 steps."
+      ],
+      [
+        "VOICE",
+        "3.39 s through POST /api/voice/narrate, 22,050 Hz mono, served back by the API."
+      ],
+      [
+        "UPSCALE",
+        "2× in 6.11 s through /api/upscaling — 890 s to 6.11 s by moving it to the GPU."
+      ]
+    ],
+    "tag": "Deferred: music — a 9.20 GB encoder against a 7.98 GB card. Recorded, not retried."
+  },
+  "beats": [
+    {
+      "index": 0,
+      "caption": "It started with someone else's shell script:\nCRLF, invisible, and fatal to a URL."
+    },
+    {
+      "index": 1,
+      "caption": "GitButler was already installed — on the Windows side,\nwhere SQLite cannot lock the WSL repo."
+    },
+    {
+      "index": 3,
+      "caption": "The installer was read before it was run:\ndomain-pinned, signature-verified, no root needed."
+    },
+    {
+      "index": 4,
+      "caption": "cloud-plus-win lands on the real base,\nwith a first commit that earns its place."
+    },
+    {
+      "index": 5,
+      "caption": "The backend needed Python 3.12. The machine had 3.9\nand no sudo — conda closed the gap."
+    },
+    {
+      "index": 7,
+      "caption": "127.0.0.1 was never going to reach Windows.\nThe gateway at 172.17.112.1 did."
+    },
+    {
+      "index": 8,
+      "caption": "Z-Image Turbo fp8 instead: 768×768 in 156 seconds,\nopened and checked, not just hashed."
+    },
+    {
+      "index": 11,
+      "caption": "SDXL is the only model rated for 8 GB — and its loader\ndirectory is empty. Dead end found by trying it."
+    },
+    {
+      "index": 12,
+      "caption": "The registry says almost nothing fits: every video\nmodel is rated 11 GB or more."
+    },
+    {
+      "index": 13,
+      "caption": "ComfyUI could not save a video at all.\nNone of the seven pinned nodes were installed."
+    },
+    {
+      "index": 15,
+      "caption": "18 GB of weights onto a disk that was 93% full,\nstopping well above the 20 GB floor."
+    },
+    {
+      "index": 16,
+      "caption": "Then a gate refused: no NVIDIA GPU. True, and\nirrelevant — the sampling happens on Windows."
+    },
+    {
+      "index": 17,
+      "caption": "25 frames in 931 seconds. A valid clip — and an\nhonest look at what 6 steps actually costs."
+    },
+    {
+      "index": 18,
+      "caption": "The upscale \"proof\" was a graph, not the product.\nThe real path hung: 890 s, no output."
+    },
+    {
+      "index": 19,
+      "caption": "An independent auditor rejected the first completion,\nand was right on every count."
+    },
+    {
+      "index": 21,
+      "caption": "Voice, through the route that matters:\n3.39 s written where the product writes it."
+    },
+    {
+      "index": 22,
+      "caption": "My own import killed the service it was added to.\nThe resolver no longer drags the plugin manager in."
+    },
+    {
+      "index": 24,
+      "caption": "6.11 s through the feature — engine proven by the log\nand by the graph embedded in the PNG."
+    },
+    {
+      "index": 26,
+      "caption": "Music is not a setting. One file outweighs\nthe card by 1.15×, so it was dropped deliberately."
+    },
+    {
+      "index": 27,
+      "caption": "Second audit: approved — after the fixes it asked for,\nincluding two of my own sentences."
+    }
+  ]
+}
