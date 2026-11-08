@@ -365,3 +365,6 @@ docs/GUAARDVARK_GUIDE_SCREENSHOTS_jp-preview.html
 *.mp4
 CASE_STUDY_AI_AGENT_BRANCH_MERGE*
 *.mov
+
+# pi agent runtime metadata (goal state, ledgers, event logs) — not source
+.pi/
