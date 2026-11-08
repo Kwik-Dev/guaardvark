@@ -340,14 +340,30 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         with cls._queued_prompts_lock:
             return list(cls._queued_prompts)
 
+    def _comfyui_is_remote(self) -> bool:
+        """True when ComfyUI runs on another machine, so this host needs no GPU."""
+        try:
+            from urllib.parse import urlsplit
+
+            host = (urlsplit(self.comfy_url).hostname or "").lower()
+        except Exception:  # noqa: BLE001 - an unparseable URL is treated as local
+            return False
+        return host not in ("", "localhost", "127.0.0.1", "::1", "0.0.0.0")
+
     def __init__(self):
         project_root = Path(__file__).parent.parent.parent
 
-        self.comfy_url = COMFYUI_URL if config_available else os.environ.get("GUAARDVARK_COMFYUI_URL", "http://127.0.0.1:8188")
+        # Resolved per instance, not the config constant: under WSL a ComfyUI on the
+        # Windows host is not on localhost, and the gateway changes between sessions.
+        if config_available:
+            from backend.utils.comfyui_url import get_comfyui_url
+
+            self.comfy_url = get_comfyui_url()
+        else:
+            self.comfy_url = os.environ.get("GUAARDVARK_COMFYUI_URL", "http://127.0.0.1:8188")
 
         self.templates_dir = project_root / "data" / "templates"
         self.templates_dir.mkdir(parents=True, exist_ok=True)
-
         self.cache_dir = Path(CACHE_DIR) / "generated_videos"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1161,6 +1177,16 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                 except Exception:
                     mps_ok = False
                 if not mps_ok:
+                    # ComfyUI doing the render elsewhere (a Windows host reached
+                    # from WSL, a Comfy Desktop on another box) means this
+                    # process needs no GPU at all: the weights and the sampler
+                    # live on that machine, not on the backend host.
+                    if self._comfyui_is_remote():
+                        logger.info(
+                            "VRAM preflight: ComfyUI is remote (%s); the backend host needs no GPU",
+                            self.comfy_url,
+                        )
+                        return None
                     return "GPU required for video generation: no NVIDIA GPU detected on this host."
                 # Fall through and let the MPS path run.
             else:
