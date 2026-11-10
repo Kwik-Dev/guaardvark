@@ -859,11 +859,45 @@ class ComfyUIImageGenerator:
         resp.raise_for_status()
         return resp.json().get("prompt_id")
 
-    def _wait(self, prompt_id: str, timeout: int = 300, should_stop=None) -> Optional[dict]:
+    def _queue_state(self, prompt_id: str) -> Optional[str]:
+        """Return "pending", "running", "gone", or None when /queue is unreadable.
+
+        ComfyUI is shared, so this asks about one prompt id rather than assuming
+        the queue is ours. Each queue entry is [number, prompt_id, prompt, …]."""
+        try:
+            resp = requests.get(f"{self.comfy_url}/queue", timeout=5)
+            resp.raise_for_status()
+            queue = resp.json()
+        except Exception as e:  # noqa: BLE001 — any failure means "state unknown"
+            logger.warning("ComfyUI queue poll error: %s", e)
+            return None
+        for state in ("queue_running", "queue_pending"):
+            for entry in queue.get(state) or []:
+                if isinstance(entry, (list, tuple)) and len(entry) > 1 and entry[1] == prompt_id:
+                    return "running" if state == "queue_running" else "pending"
+        return "gone"
+
+    def _wait(self, prompt_id: str, timeout: int | None = None, should_stop=None) -> Optional[dict]:
         """Poll for the prompt's outputs; None on timeout. When ``should_stop``
-        answers True the prompt is cancelled and RenderStopped is raised."""
+        answers True the prompt is cancelled and RenderStopped is raised.
+
+        ``timeout`` is a *render* budget, not a queue budget. ComfyUI is shared and
+        this backend queues several stills behind each other, so a prompt can spend
+        far longer than one render waiting its turn — timing that out discarded
+        renders that were still coming. The budget therefore only runs while our
+        prompt is the one being sampled; a queued prompt keeps its place, a prompt
+        that has vanished from both /queue and /history is a real failure, and a
+        render that overruns its budget is cancelled so the GPU stops working on a
+        result nobody will collect. Overridable via GUAARDVARK_COMFY_RENDER_TIMEOUT.
+        """
+        if timeout is None:
+            timeout = int(os.environ.get("GUAARDVARK_COMFY_RENDER_TIMEOUT", "900"))
         start = time.time()
-        while time.time() - start < timeout:
+        running_since: Optional[float] = None
+        gone_polls = 0
+        # Absolute ceiling, so a wedged queue cannot hang a request forever.
+        ceiling = max(timeout * 12, 3600)
+        while True:
             if should_stop is not None and should_stop():
                 self._cancel(prompt_id)
                 from backend.services.gpu_resource_policy import RenderStopped
@@ -883,8 +917,39 @@ class ComfyUIImageGenerator:
                     return hist[prompt_id].get("outputs", {})
             except requests.exceptions.RequestException as e:
                 logger.warning("ComfyUI history poll error: %s", e)
+
+            state = self._queue_state(prompt_id)
+            now = time.time()
+            if state == "running":
+                gone_polls = 0
+                if running_since is None:
+                    running_since = now
+                elif now - running_since > timeout:
+                    logger.warning(
+                        "ComfyUI prompt %s ran %.0fs (budget %ss) — cancelling it",
+                        prompt_id, now - running_since, timeout,
+                    )
+                    self._cancel(prompt_id)
+                    return None
+            elif state in ("pending", "gone"):
+                # Not sampling our prompt right now: the render budget is on hold.
+                running_since = None
+                if state == "gone":
+                    # Between queueing and ComfyUI picking it up the id can be in
+                    # neither place for a poll or two, so only a run of "gone"
+                    # observations means it really disappeared.
+                    gone_polls += 1
+                    if gone_polls >= 3:
+                        logger.warning("ComfyUI prompt %s vanished from queue and history", prompt_id)
+                        return None
+                else:
+                    gone_polls = 0
+
+            if now - start > ceiling:
+                logger.warning("ComfyUI prompt %s still queued after %.0fs — giving up", prompt_id, now - start)
+                self._cancel(prompt_id)
+                return None
             time.sleep(2)
-        return None
 
     def _cancel(self, prompt_id: str) -> None:
         """Drop one prompt from ComfyUI, pending or running, and nothing else.
@@ -1496,7 +1561,11 @@ class ComfyUIImageGenerator:
 
         if admit_vram_mb:
             result = self._run_edit_graph(
-                workflow, output_path, job="stills_comfy", vram_mb=int(admit_vram_mb), timeout=300,
+                workflow, output_path, job="stills_comfy", vram_mb=int(admit_vram_mb),
+                # 300 s was too short for z-image-turbo at 1536x1024 on the 8 GB
+                # ROCm card (374 s at 4 steps): the image finished and was thrown
+                # away. Overridable so a slower box can raise it without a patch.
+                timeout=int(os.environ.get("GUAARDVARK_COMFY_RENDER_TIMEOUT", "900")),
                 should_stop=should_stop,
             )
         else:
