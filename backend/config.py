@@ -77,8 +77,8 @@ def _comfyui_default_url() -> str:
     return "http://localhost:8188"
 
 COMFYUI_URL = os.environ.get("GUAARDVARK_COMFYUI_URL") or _comfyui_default_url()
-# expanduser: docs/MACOS.md, docs/GUAARDVARK_GUIDE.md, docs/GENERATION_DIAGRAM.md and
-# docs/MUSIC_VIDEO_GUIDE.md all document this as ~/ComfyUI-Shared, and a literal
+# expanduser: docs/MACOS.md, docs/guides/GUAARDVARK_GUIDE.md, docs/dev/GENERATION_DIAGRAM.md and
+# docs/guides/MUSIC_VIDEO_GUIDE.md all document this as ~/ComfyUI-Shared, and a literal
 # "~" that never resolves silently falls back to the plugin tree — which reads as
 # "the models are missing" when they are sitting in the shared home. Absolute
 # paths are unaffected.

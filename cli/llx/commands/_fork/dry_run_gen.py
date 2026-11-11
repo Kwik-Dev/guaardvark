@@ -2,7 +2,7 @@
 
 Every generation command should be able to show the request it would send, with the
 resolved inputs and settings, before anything is spent. The upstream command files are
-upstream-owned (`docs/CLI_SPEC.md` §11), so each command is re-registered here on its own
+upstream-owned (`docs/dev/CLI_SPEC.md` §11), so each command is re-registered here on its own
 upstream Typer app -- `llx/main.py` imports `_fork.registry` after the upstream modules,
 so these registrations win. Real runs delegate straight back to the upstream function:
 only the dry-run path goes through `dry_run.preview`, and it runs the *real* function with

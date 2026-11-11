@@ -101,7 +101,7 @@ def _model_dirs(plugin_dir: Path, subdirs, environ) -> list:
     routes are added as well:
 
       * ``GUAARDVARK_COMFYUI_DIR`` — the "shared model home" of
-        ``docs/MACOS.md`` / ``docs/GUAARDVARK_GUIDE.md``. The weights then live
+        ``docs/MACOS.md`` / ``docs/guides/GUAARDVARK_GUIDE.md``. The weights then live
         in ``$GUAARDVARK_COMFYUI_DIR/models``, which is also the root the
         backend's model registry reads, so downloads land where ComfyUI reads.
       * every ``base_path`` in ``ComfyUI/extra_model_paths.yaml`` — the bridge

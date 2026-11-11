@@ -151,3 +151,54 @@ edit the visuals against.
 
 > **video clips (visuals) + one master song (drive the cuts) → Plan (Art Director
 > builds the arrangement) → Render (.mlt + .mp4) → refine in Shotcut if needed.**
+
+---
+
+## 10. Captions (.srt) — where they live, export, import, edit
+
+The **Plan** pipeline generates an AI caption for every arranged clip. Captions can be
+exported to a human-editable **.srt** subtitle file, edited in the **Code Editor** (or any
+text editor) and re-imported.
+
+![Captions in the arrangement preview](../img/2026-09-01-10-08-17.png)
+
+**Where captions live**
+
+- **Arrangement Preview** — each clip that has a caption shows a **“Caption: ‘…’”**
+  toggle. Expand it to edit per-clip caption **text**, **position** (9 presets:
+  top/bottom/left/right/center), **size** (px), **text color** and **background color**.
+- **Caption defaults** (**OptionsPanel**, right side) — a single **Default text**
+  (overrides the AI auto-captions), **Text color**, **Background** and **Size** applied to
+  **every** clip when you hit **Plan**. The fast way to give the whole video one
+  consistent caption style (brand color, transparent background, etc.).
+
+**Export captions → .srt**
+
+1. Run **Plan** so the arrangement has captions.
+2. Use the **Caption filename** field — it auto-fills to **`<projectName>_captions`**, so
+   naming your project `Kwiksher` exports `Kwiksher_captions.srt`. You can type a custom
+   name instead.
+3. Click **Export captions**. The file is saved to **Files → Captions** as an SRT
+   Document (`.srt` appended automatically).
+
+**Import captions**
+
+Click **Import captions** and enter a caption **file path** (or document id) of an
+existing **SRT** file. Its captions are applied to the arrangement clips, matched by
+timecode overlap — useful after you have hand-edited captions and re-imported them.
+
+**Editing captions in the Code Editor**
+
+The exported `.srt` is a normal text file, so you can edit it in the **Code Editor**
+(page `/code-editor`):
+
+- **Easy way** — right after **Export captions**, click the green **“Edit captions”**
+  button; it opens the exported `.srt` directly in the Code Editor.
+- **From Files** (`/documents`, Files → Captions) — **double-click** the `.srt` to open
+  the built-in editor, then use its **“Open in Code Editor”** button; or **right-click**
+  the file → **“Open in Code Editor”**.
+
+> Captions are stored in **SRT** format (numbered blocks with `HH:MM:SS,mmm -->`
+> timecodes). A `.srt` is deliberately plain text so you can edit timecodes and wording
+> in any editor and re-import the result; it opens with plain-text highlighting in the
+> Code Editor.

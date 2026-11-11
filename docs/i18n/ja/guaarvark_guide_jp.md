@@ -127,7 +127,7 @@ Flask backend  (create_app() singleton, ~90 blueprints auto-discovered)
 - **DB スキーマ同期** — `scripts/schema_sync.py` が `models.py` と実 DB の差分を比較（従来型 migration replay ではない）。
 - **非同期処理** — Celery worker + beat（動画、学習、自己改善、アウトリーチ、RAG 自動調査）。
 
-システムの正式仕様は [`ARCHITECTURE.md`](ARCHITECTURE.md) を参照してください。
+システムの正式仕様は [`ARCHITECTURE.md`](../../ARCHITECTURE.md) を参照してください。
 
 ---
 

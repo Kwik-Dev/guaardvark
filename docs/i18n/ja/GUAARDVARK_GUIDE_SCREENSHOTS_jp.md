@@ -330,4 +330,4 @@ style: |
 
 ---
 
-*機能ガイド終了。完全なテキストリファレンスは[GUAARDVARK_GUIDE.md](GUAARDVARK_GUIDE.md)、システム設計は[ARCHITECTURE.md](ARCHITECTURE.md)を参照してください。*
+*機能ガイド終了。完全なテキストリファレンスは[GUAARDVARK_GUIDE.md](../../guides/GUAARDVARK_GUIDE.md)、システム設計は[ARCHITECTURE.md](../../ARCHITECTURE.md)を参照してください。*

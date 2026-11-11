@@ -1,4 +1,4 @@
-"""Build every figure for docs/journey-report.html.
+"""Build every figure for docs/journey/report.html.
 
 Numbers are measured here, not typed in: sizes and dimensions are read from the
 artifacts, so a caption and its figure cannot disagree. Re-run to re-derive.

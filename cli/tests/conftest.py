@@ -144,7 +144,7 @@ class FakeBackend:
 # `inprocess_backend` boots the actual Flask app and routes the CLI's HTTP client
 # into Flask's test client, so a smoke test exercises the real routes without a
 # socket, a subprocess, or a port to leak. The tier's CI home is a job that already
-# has the backend stack installed (see docs/CLI_PLAN.md sections 4.5 and 5).
+# has the backend stack installed (see docs/dev/CLI_PLAN.md sections 4.5 and 5).
 
 
 class InProcessBackend:

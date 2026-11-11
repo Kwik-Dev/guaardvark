@@ -31,7 +31,7 @@ Adding a command
 
 2. Declare the backend API area(s) it drives in `api_coverage.EXPOSED`. The
    spec-parity test (`cli/tests/test_spec_parity.py`) fails until you do, which is
-   the point: the coverage table in `docs/CLI_SPEC.md` must not drift from the code.
+   the point: the coverage table in `docs/dev/CLI_SPEC.md` must not drift from the code.
 
 3. Add a `--json` branch, and cover the command with a fixture-based test (see
    `cli/tests/test_fixture_smoke.py` for the pattern; the shared `fake_backend`,
@@ -57,7 +57,7 @@ registers commands on the upstream app) declares `EXTENDS = {group_name: upstrea
 too — still without a hand-kept list of group names.
 
 Adding a fork group therefore still means adding one file — it reaches the shell and
-the REPL with no further edit. See `docs/CLI_SPEC.md` section 11.
+the REPL with no further edit. See `docs/dev/CLI_SPEC.md` section 11.
 """
 from __future__ import annotations
 

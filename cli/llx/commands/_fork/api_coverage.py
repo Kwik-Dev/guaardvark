@@ -4,14 +4,14 @@
 area appears in exactly one of the three maps below:
 
 ``EXPOSED``      a CLI command drives it today
-``PLANNED``      a command is planned; value names the phase in docs/CLI_PLAN.md
+``PLANNED``      a command is planned; value names the phase in docs/dev/CLI_PLAN.md
 ``NOT_EXPOSED``  deliberately has no CLI command; value says why
 
 Keys are backend API module stems (`backend/api/<key>_api.py`). Keying on the module
 rather than the URL prefix matters: `inbound_guard_api.py` serves
 `/api/settings/inbound_guard`, so a prefix-derived key would collide with `settings`.
 
-This is the file that stops the coverage table in `docs/CLI_SPEC.md` from drifting
+This is the file that stops the coverage table in `docs/dev/CLI_SPEC.md` from drifting
 from the code. When upstream adds a backend API area, the test fails and names it —
 either write the command, or declare it here with a reason.
 
@@ -84,7 +84,7 @@ EXPOSED: dict[str, str] = {
 # --- planned ---------------------------------------------------------------
 # Empty: every backend API area is either exposed by a command or declared below with a
 # reason. Phase 4 was the last planned group. Keep this map for future work — the phase
-# table in docs/CLI_PLAN.md is what fills it, and the spec-parity test is what notices when
+# table in docs/dev/CLI_PLAN.md is what fills it, and the spec-parity test is what notices when
 # a new backend area appears without a decision.
 PLANNED: dict[str, str] = {}
 

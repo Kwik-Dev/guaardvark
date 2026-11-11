@@ -5,7 +5,7 @@ This guide walks through creating and rendering a **Music Video** in Guaardvark,
 estimates measured on an Apple-Silicon (MPS) machine.
 
 
-![](img/2026-08-30-17-37-48.png)
+![](../img/2026-08-30-17-37-48.png)
 
 ---
 

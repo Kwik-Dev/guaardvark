@@ -7,7 +7,7 @@
 
   > [made by a solo developer](https://github.com/guaardvark#support-the-project)
 
-This guide is written as an introduction to Guaardvark — what it is, how it's architected, every feature area, and realistic use cases. It complements the official [`ARCHITECTURE.md`](ARCHITECTURE.md) (system design), [`CAPABILITIES.md`](../CAPABILITIES.md) (feature enumeration), and the [`README`](../README.md) (marquee overview). See the root [`VERSION`](../VERSION) file for the current release.
+This guide is written as an introduction to Guaardvark — what it is, how it's architected, every feature area, and realistic use cases. It complements the official [`ARCHITECTURE.md`](../ARCHITECTURE.md) (system design), [`CAPABILITIES.md`](../../CAPABILITIES.md) (feature enumeration), and the [`README`](../README.md) (marquee overview). See the root [`VERSION`](../../VERSION) file for the current release.
 
 ---
 
@@ -131,7 +131,7 @@ Key points:
 - **DB schema sync** — `scripts/schema_sync.py` diffs `models.py` against the live DB (not classic migration replay).
 - **Async** — Celery workers + beat for video, training, self-improvement, outreach, RAG autoresearch.
 
-The definitive system reference is [`ARCHITECTURE.md`](ARCHITECTURE.md).
+The definitive system reference is [`ARCHITECTURE.md`](../ARCHITECTURE.md).
 
 ---
 
@@ -470,11 +470,11 @@ Covered in Section 5 — a compact summary:
 
 ## 17. Where to learn more
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — authoritative system design, DB, config, safety-critical systems
-- [`CAPABILITIES.md`](../CAPABILITIES.md) — exhaustive enumerated features / tools / models / plugins
+- [`ARCHITECTURE.md`](../ARCHITECTURE.md) — authoritative system design, DB, config, safety-critical systems
+- [`CAPABILITIES.md`](../../CAPABILITIES.md) — exhaustive enumerated features / tools / models / plugins
 - [`README`](../README.md) — marquee overview and quick start
-- [`INSTALL.md`](../INSTALL.md) — install details
-- [`CONTRIBUTING.md`](../CONTRIBUTING.md) — contributing / development
+- [`INSTALL.md`](../../INSTALL.md) — install details
+- [`CONTRIBUTING.md`](../../CONTRIBUTING.md) — contributing / development
 - `docs/skills/guaardvark/SKILL.md` — the Guaardvark CLI skill (for AI coding agents)
 
 

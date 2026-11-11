@@ -9,7 +9,7 @@ Audio generation is provided by the **AudioFoundry plugin**
 (`plugins/audio_foundry`, port **8206**). Its runtime config lives in
 `plugins/audio_foundry/config.yaml`. For a visual map of how Audio Foundry
 sits alongside ComfyUI, Ollama, and whisper/Piper in the generation stack
-(and where models + outputs live), see [`GENERATION_DIAGRAM.md`](GENERATION_DIAGRAM.md).
+(and where models + outputs live), see [`GENERATION_DIAGRAM.md`](../dev/GENERATION_DIAGRAM.md).
 
 ### Audio models
 

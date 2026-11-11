@@ -1,6 +1,6 @@
 """The command surface must match the backend API surface.
 
-`docs/CLI_SPEC.md` documents which Studio features the CLI can reach, and which it
+`docs/dev/CLI_SPEC.md` documents which Studio features the CLI can reach, and which it
 cannot. That table drifted silently for a year because nothing connected the two
 surfaces: backend areas appeared, the CLI never grew a command, and no test noticed.
 
@@ -8,7 +8,7 @@ This test closes that loop. It walks `backend/api/*_api.py` and fails unless eve
 area is declared in `cli/llx/commands/_fork/api_coverage.py` as one of:
 
 * ``EXPOSED``      — a command drives it today
-* ``PLANNED``      — a command is planned (names the phase in docs/CLI_PLAN.md)
+* ``PLANNED``      — a command is planned (names the phase in docs/dev/CLI_PLAN.md)
 * ``NOT_EXPOSED``  — deliberately none, with the reason
 
 When upstream adds a backend API area this fails and names it. That is the point:
@@ -48,7 +48,7 @@ def test_every_backend_area_is_exposed_or_declared():
         + "\n\nAdd a command, or declare each in "
         "cli/llx/commands/_fork/api_coverage.py "
         "(EXPOSED / PLANNED / NOT_EXPOSED with a reason). "
-        "Keep docs/CLI_SPEC.md section 9 in step."
+        "Keep docs/dev/CLI_SPEC.md section 9 in step."
     )
 
 

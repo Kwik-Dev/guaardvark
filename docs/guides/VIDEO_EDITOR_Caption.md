@@ -182,3 +182,66 @@ The Video Generator turns stills into clips (Image-to-Video) or text into clips
 
 ---
 
+
+---
+
+# Brand prompt presets — audio + matching visuals
+
+Four ready-made pairings for a children's picture-book promo: a music prompt and a
+matching visual style, so the soundtrack and the pictures tell the same story. Pick one
+pairing and keep it for the whole piece.
+
+## Option 1 — Playful & whimsical (best fit, used in Step 2 above)
+
+**Genre:** `Pop` · **Mood:** `Playful`, `Uplifting`, `Whimsical` · **Instruments:** `Piano`, `Strings`, `Bells`
+**Additional details:** the “whimsical and playful, like a storybook come to life…”
+prompt in **Step 2 — Generate the music track**.
+
+**Visual style / prompt:**
+> `"whimsical storybook animation, soft watercolor and crayon textures, warm pastel palette with deep blue #003388 and orange #ffa902 accents, gentle hand-drawn characters, floating sparkles and twinkling stars, magical and joyful, like a children's picture book come to life"`
+
+**Visual Treatment / Short Story:**
+> `"A blank page opens like a book. A little fox character drawn in crayon steps out and begins to color the world around it — trees, a castle, a river. Each page turn brings a new scene to life with a gentle bounce. The fox waves as the Kwiksher logo appears, and the tagline 'Change how you experience stories' fades in."`
+
+## Option 2 — Bright & bouncy (energetic, kid-friendly)
+
+**Genre:** `Pop` · **Mood:** `Energetic`, `Happy`, `Playful` · **Instruments:** `Synth`, `Drums`, `Bells`
+**Additional details:**
+> `"bright and bouncy, cheerful cartoon energy, bouncy synth melody, light percussion, sparkly bells, upbeat and fun, like a happy animated short for kids, warm and inviting"`
+
+**Visual style / prompt:**
+> `"bright cartoon animation, bold clean shapes, cheerful saturated colors with blue #003388 and orange #ffa902, bouncy character motion, confetti and sparkles, energetic and fun, like a happy animated kids' app"`
+
+**Visual Treatment / Short Story:**
+> `"A cheerful robot taps a tablet and a storybook springs open. Pages flip fast with a bouncy rhythm, each one a colorful scene — a rocket launch, a dancing dinosaur, a rainbow. The robot gives a thumbs up as the logo pops in with a bounce."`
+
+## Option 3 — Magical adventure (storybook feel)
+
+**Genre:** `Cinematic` · **Mood:** `Magical`, `Uplifting`, `Whimsical` · **Instruments:** `Strings`, `Piano`, `Bells`
+**Additional details:**
+> `"magical and adventurous, like a storybook journey, sweeping strings, gentle piano, sparkling chimes, wonder and delight, soft and dreamy with a joyful lift, perfect for an animated children's tale"`
+
+**Visual style / prompt:**
+> `"magical storybook animation, dreamy soft lighting, glowing lanterns and fireflies, rich deep blues with warm orange highlights, sweeping cinematic camera, wonder and delight, like an animated fairy tale"`
+
+**Visual Treatment / Short Story:**
+> `"A child blows on a dandelion and the seeds drift into a glowing storybook. The camera sweeps through a magical forest as pages turn — a dragon, a hidden castle, a starry sky. The seeds gather into the Kwiksher logo as the story gently closes."`
+
+## Option 4 — Short & punchy (a snappy 15–20 s promo)
+
+**Genre:** `Pop` · **Mood:** `Playful`, `Energetic` · **Instruments:** `Synth`, `Bells`, `Drums`
+**Additional details:**
+> `"short, punchy, and fun, playful cartoon jingle, bouncy and bright, sparkly bells and light drums, cheerful and memorable, like a kids' app intro"`
+
+**Visual style / prompt:**
+> `"punchy cartoon motion graphics, bold flat shapes, playful squash-and-stretch, bright blue #003388 and orange #ffa902, quick snappy cuts, sparkles and stars, fun and memorable, like a kids' app intro"`
+
+**Visual Treatment / Short Story:**
+> `"Quick montage: a crayon draws a line, a page flips, a character pops up and waves, a rocket blasts off. Fast snappy cuts synced to the beat, ending on the Kwiksher logo with a star burst."`
+
+## Settings that match all four
+
+- **Duration** 30 s, **Instrumental only** ON, **Polish with AI** ON.
+- On `/music-video`: **Director planning mode** → `Narrative continuity` (keeps the
+  character consistent across cuts); **Use Director for distinct per-cut prompts** ON;
+  **I2V / Animation Model** → `Wan 2.2 5B TI2V` (MPS-friendly default).

@@ -1,6 +1,6 @@
 {
   "lang": "en",
-  "out": "docs/journey-report.html",
+  "out": "docs/journey/report.html",
   "imageDir": "/home/ymmtny/GitHub/guaardvark/docs/journey",
   "kicker": "Goal journey · Guaardvark on an 8 GB card",
   "title": "cloud-plus-win: making Guaardvark run against a ComfyUI that owns the GPU",

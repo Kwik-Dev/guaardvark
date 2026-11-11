@@ -223,7 +223,7 @@ def test_every_declaration_carries_a_value():
 
 def test_planned_entries_name_a_phase_and_a_command():
     for area, plan in api_coverage.PLANNED.items():
-        assert "CLI_PLAN" in plan, f"{area}: {plan!r} does not reference docs/CLI_PLAN.md"
+        assert "CLI_PLAN" in plan, f"{area}: {plan!r} does not reference docs/dev/CLI_PLAN.md"
         assert "Phase" in plan, f"{area}: {plan!r} names no phase"
 
 
