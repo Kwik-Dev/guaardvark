@@ -20,12 +20,15 @@ from typing import Dict, List, Any, Optional, Callable
 logger = logging.getLogger(__name__)
 
 from backend.utils.display_paths import display_params
+from backend.services import chat_media_followup, run_taint
 # Shared with AgentExecutor, which refuses these calls instead of showing a card.
 from backend.services.agent_tools import (
+    call_refusal_reason,
     consent_reference as _consent_reference,
     tool_needs_approval_card as _tool_needs_approval_card,
 )
 from backend.utils.text_cut import cut_on_whitespace
+from backend.utils.tool_markup import brackets_to_xml, strip_tool_markup
 from backend.utils.request_phrases import (
     HOW_TO_QUESTION_RE, VIDEO_SOFTWARE_PATTERN, asks_for_rewrite, asks_for_writing,
     declines_media, normalise_message, whole_message_pattern,
@@ -48,6 +51,13 @@ from backend.config import CACHE_DIR
 # frame per token.
 _REASONING_FLUSH_CHARS = 150
 _REASONING_FLUSH_SECS = 0.25
+
+# The most tool calls one model reply may make; the stream is stopped past
+# it. Of 328 replies logged 2026-10-23..26, none of the working ones made
+# more than four. A gemma4:12b reply stuck repeating calls made 196 (42
+# distinct) and took four minutes to write; the duplicate guard blocked most
+# of them, but only after the whole reply had been generated.
+MAX_TOOL_CALLS_PER_REPLY = 8
 
 # Appended as a system message when a thinking model spends its whole turn on
 # reasoning and returns no answer; the call is repeated once with thinking off.
@@ -147,12 +157,58 @@ _UNSEARCHED_GAP_NUDGE = (
     "it finds nothing say the documents do not cover it."
 )
 
+# A current-information question (see _wants_live_data). The default chat model
+# answered "What is the current temperature in Youngstown, Ohio?" from a
+# months-old document excerpt without calling web_search (gemma4:12b, chat
+# page, 2026-12-03), so the turn says which source is current before it answers.
+_LIVE_SEARCH_NOTE = (
+    "If this message asks for current information (weather, news, prices, scores, "
+    "anything that changes), call web_search before you answer. Passages from the "
+    "person's documents and what you remember are not current."
+)
+_LIVE_SEARCH_NUDGE = (
+    "This reply called no tool, and web search is available. If the user's message asks "
+    "for current information, call web_search now with a short query for what they asked; "
+    "do not answer that from documents or memory. If it asks for something else, give "
+    "your answer again."
+)
+# With web search unavailable the model says so itself; ``reason`` is
+# web_access_block_reason's sentence, which names the setting to change.
+_WEB_OFF_NOTE = (
+    "{reason} You cannot look anything up on the web in this reply, so do not call "
+    "web_search. If this message asks for current information, tell the person that in "
+    "one sentence, including where to turn it on, then give what you can and say it may "
+    "be out of date."
+)
+# A reply that already says web search is unavailable.
+_WEB_OFF_SAID_RE = re.compile(
+    r"\bnetwork access\b|\bweb (?:search|access)\b[^.!?\n]{0,40}\b(?:off|disabled|unavailable|turned off|not (?:on|enabled|available))\b",
+    re.IGNORECASE,
+)
+
 # A reply that opens with a tool signature the way the TOOLS prompt block prints
 # one: optional bracket or dash, a tool name, then "(param:type" ...
 _TOOL_SIGNATURE_RE = re.compile(r"^[\[\-\s]*([A-Za-z_]\w*)\(\s*[A-Za-z_]\w*\s*:\s*\w+\??")
 
 
 _TOOL_MARKERS = ("[tool_call]", "[tool]", "<tool_call>", "<tool>")
+
+
+def _chat_model_resident(model_name: Optional[str]) -> Optional[bool]:
+    """Whether Ollama has ``model_name`` loaded (its /api/ps), None when unknown.
+
+    Asked once before a turn's first LLM call so a cold load reads as
+    "Loading <model> into memory..." instead of a long "Calling LLM...". The
+    short timeout and the None on any failure keep the check from ever
+    holding up the chat."""
+    if not model_name:
+        return None
+    try:
+        from backend.services.chat_keep_ready import _loaded_entry
+        return _loaded_entry(model_name, timeout=1.0) is not None
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Chat model residency check skipped: %s", e)
+        return None
 
 
 def _split_pending_tool_marker(buf: str):
@@ -238,10 +294,48 @@ _task_tool_grants: Dict[str, set] = {}
 _approval_batch_meta: Dict[str, Dict[str, Any]] = {}
 
 
+# Plans running on a session (plan_executor), and how the person approved
+# them: "allow_plan_tools" grants the tools the plan named for the whole run,
+# whatever each step's turn clears; "ask" shows a card for every call that
+# changes something, even one that would not ask on its own.
+_plan_runs: Dict[str, Dict[str, Any]] = {}
+
+
+def begin_plan_run(session_id: str, mode: str, tools) -> None:
+    with _approval_lock:
+        _plan_runs[session_id] = {"mode": mode, "tools": set(tools or ())}
+
+
+def end_plan_run(session_id: str) -> None:
+    with _approval_lock:
+        _plan_runs.pop(session_id, None)
+
+
+def _needs_card(session_id: str, tool, tool_name: str, params, preapproved: set) -> bool:
+    """tool_needs_approval_card, with an approved plan's "ask before each action"
+    and the run's taint: once the turn has read outside content, a call that
+    changes something asks whatever was approved ahead of time (run_taint)."""
+    if tool is not None and run_taint.approval_reason(session_id, tool):
+        return True
+    with _approval_lock:
+        run = dict(_plan_runs.get(session_id) or {})
+    if (run.get("mode") == "ask" and tool is not None and tool_name not in preapproved
+            and getattr(tool, "read_only", None) is not True):
+        return True
+    return _tool_needs_approval_card(tool, tool_name, params, preapproved)
+
+
 def clear_task_scoped_tool_grants(session_id: str) -> None:
-    """Clear per-user-message tool grants (call at start of each new chat turn)."""
+    """Clear per-user-message tool grants (call at start of each new chat turn).
+
+    What the last turn read from outside is forgotten with them, except while
+    a plan runs: its steps are separate turns of one run.
+    """
     with _approval_lock:
         _task_tool_grants.pop(session_id, None)
+        in_plan = session_id in _plan_runs
+    if not in_plan:
+        run_taint.clear(session_id)
 
 
 def _preapproved_tool_names(session_id: str) -> set:
@@ -254,6 +348,13 @@ def _preapproved_tool_names(session_id: str) -> set:
     with _approval_lock:
         s |= _session_tool_grants.get(session_id, set())
         s |= _task_tool_grants.get(session_id, set())
+        run = _plan_runs.get(session_id)
+        if run and run.get("mode") == "allow_plan_tools":
+            try:
+                from backend.services.tool_approval_prefs import consent_gated
+                s |= {t for t in run["tools"] if not consent_gated(t)}
+            except Exception:
+                logger.debug("plan grants skipped; consent check unavailable", exc_info=True)
         return s
 
 
@@ -296,7 +397,7 @@ def set_approval_response(
         if approval_id is None and request_id is not None and request_id != pending.get("request_id"):
             logger.warning("approval answer for %s ignored: it answers another request", session_id)
             return False
-        if approval_id is None and request_id is None:
+        if (approval_id is None and request_id is None) or pending.get("once_only"):
             sc = "once"
         asked = list(pending.get("tools") or [])
         if tools:
@@ -342,6 +443,38 @@ def set_approval_response(
 # decline. Tests shorten it.
 APPROVAL_TIMEOUT_S = 300
 
+
+def pending_approval_cards(session_id: str) -> List[Dict[str, Any]]:
+    """The chat:tool_approval_request payload still waiting in this session, if any.
+
+    The socket sends a card once, so a client that was away reads it here and
+    answers with chat:tool_approval_response as usual. Only the asking session's
+    card: a card carries the tool's arguments and the id that approves it.
+    """
+    with _approval_lock:
+        meta = _approval_batch_meta.get(session_id) or {}
+        return [dict(meta["card"])] if meta.get("pending") and meta.get("card") else []
+
+
+# What a tool result says when its approval card closed without a yes. The card
+# can close three ways, and the person reading the result (or a plan card's
+# failed step) should see which one happened.
+_NOT_APPROVED_TEXT = {
+    "declined": "USER REJECTED: This action was not approved by the user.",
+    "timed_out": ("NOT APPROVED: Nobody answered the approval card within {wait}, "
+                  "so this action did not run."),
+    "stopped": "STOPPED: The turn was stopped before this action was approved.",
+}
+# The same three cases, as the note the model reads in place of the results.
+_NOT_APPROVED_MODEL_NOTE = {
+    "declined": ("[USER REJECTED: The user did not approve these actions. "
+                 "Please explain why they were needed or suggest an alternative that doesn't "
+                 "require these permissions.]"),
+    "timed_out": ("[NOT APPROVED: Nobody answered the approval card in time, so these "
+                  "actions did not run. Say so, and that the user can ask again.]"),
+    "stopped": "[STOPPED: The user stopped this turn, so these actions did not run.]",
+}
+
 # Chat templates that accept a system message only as the first message (the
 # Qwen3.5 Jinja template raises this). The engine adds system lines later in a
 # turn (code-search nudge, retries), so such a model is learned from its first
@@ -376,14 +509,25 @@ def _served_output_url(path: Optional[str]) -> Optional[str]:
     return f"/api/outputs/{m.group(1)}/{m.group(2)}" if m else None
 
 
-def _approval_detail(tool, tool_name: str, params: Dict[str, Any], reasoning: str = "") -> Dict[str, Any]:
+def _approval_detail(tool, tool_name: str, params: Dict[str, Any], reasoning: str = "",
+                     session_id: Optional[str] = None) -> Dict[str, Any]:
     """One entry of ``tool_details`` in ``chat:tool_approval_request``.
 
     Consent-gated tools add ``consent: True``, ``approval_prompt`` and
     ``reference_image`` so the UI renders the consent wording instead of the
-    generic approve card.
+    generic approve card. A call that asks because of what the run read adds
+    ``taint: True`` and says why in ``warning``.
     """
     detail: Dict[str, Any] = {"tool": tool_name, "params": params, "reasoning": reasoning or ""}
+    from backend.services.agent_tools import always_ask_reason
+    warning = always_ask_reason(tool, params) if tool is not None else None
+    tainted = run_taint.approval_reason(session_id, tool) if session_id and tool is not None else None
+    if tainted:
+        detail["taint"] = True
+        warning = f"{warning} {tainted}" if warning else tainted
+    if warning:
+        detail["warning"] = warning
+        detail["reasoning"] = f"{warning}\n\n{detail['reasoning']}".strip()
     if getattr(tool, "consent_gate", False):
         detail["consent"] = True
         detail["approval_prompt"] = getattr(tool, "approval_prompt", "") or ""
@@ -406,10 +550,27 @@ def _record_approved_consent(tool, params: Dict[str, Any], session_id: str) -> N
         logger.warning("consent record not written for %s: %s", ref, exc)
 
 
+def _decline_waiting_approval(session_id: str) -> None:
+    """Answer a waiting approval card with no, so a stopped turn ends now
+    instead of holding its thread for APPROVAL_TIMEOUT_S."""
+    with _approval_lock:
+        event = _approval_events.get(session_id)
+        if event is None:
+            return
+        meta = _approval_batch_meta.get(session_id)
+        if meta and meta.get("pending"):
+            meta["pending"] = False
+            meta["approved"] = False
+            meta["stopped"] = True
+        _approval_responses[session_id] = False
+        event.set()
+
+
 def set_abort_flag(session_id: str):
     """Stop every turn running on a session. Turns begun afterwards run normally."""
     with _abort_lock:
         _stop_counts[session_id] = _stop_counts.get(session_id, 0) + 1
+    _decline_waiting_approval(session_id)
 
 
 def begin_new_turn(session_id: str) -> int:
@@ -422,7 +583,8 @@ def begin_new_turn(session_id: str) -> int:
         mark = _stop_counts.get(session_id, 0) + 1
         _stop_counts[session_id] = mark
         _newest_turn_marks[session_id] = mark
-        return mark
+    _decline_waiting_approval(session_id)
+    return mark
 
 
 def _turn_stack() -> list:
@@ -455,6 +617,19 @@ def end_turn(session_id: str) -> None:
         if stack[i][0] == session_id:
             del stack[i]
             return
+
+
+def _last_approval_outcome() -> str:
+    """How the last approval card this thread waited on closed: approved,
+    declined, timed_out or stopped."""
+    return getattr(_turn_local, "approval_outcome", "declined")
+
+
+def _not_approved_text(outcome: str) -> str:
+    """The tool-result error for a card that closed without a yes."""
+    minutes = APPROVAL_TIMEOUT_S / 60
+    wait = f"{minutes:g} minutes" if minutes >= 2 else f"{APPROVAL_TIMEOUT_S:g} seconds"
+    return _NOT_APPROVED_TEXT.get(outcome, _NOT_APPROVED_TEXT["declined"]).format(wait=wait)
 
 
 def is_aborted(session_id: str) -> bool:
@@ -500,6 +675,53 @@ def is_conversational(message: str) -> bool:
 
 
 # Tool categories for smart selection
+def _library_follow_up(params: dict, result) -> str:
+    """What the library folders hold under the words a knowledge search just
+    missed, as text for the model; empty when the search did find the words or
+    there are no library folders.
+
+    A knowledge search always returns its nearest passages, and a small model
+    answers from them even when told they may be about something else. Looking
+    in the person's folders in the same step puts the right files, or the fact
+    that there are none, next to those passages.
+    """
+    try:
+        if ((result.metadata or {}).get("retrieval") or {}).get("exact_words") != 0:
+            return ""
+        query = str((params or {}).get("query") or "").strip()
+        from backend.services import library_service
+        if len(query) < 3 or not library_service.folder_roots():
+            return ""
+        home = os.path.expanduser("~")
+
+        def short(path: str) -> str:
+            return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+        named = library_service.find(query, "any", 5)
+        inside = library_service.search_content(query, limit=5, budget_seconds=3.0)
+        lines = []
+        if named["matches"]:
+            lines.append(f"Named like \"{query}\":")
+            lines += [f"  - {short(m[0])}{' (folder)' if m[1] else ''}" for m in named["matches"]]
+        if inside["hits"]:
+            lines.append(f"Containing the words \"{query}\":")
+            for hit in inside["hits"]:
+                lines.append(f"  - {short(hit['path'])}")
+                lines += [f"      {line[:160]}" for line in hit["lines"][:1]]
+        if lines:
+            return ("<library_folders>\nThe knowledge base has no passage with these words, but the "
+                    "person's library folders do. These files are what was asked about; read the most "
+                    "relevant with read_file and answer from it, not from the passages above.\n"
+                    + "\n".join(lines) + "\n</library_folders>\n")
+        return ("<library_folders>\nNothing in the person's library folders is named like "
+                f"\"{query}\", and no file read so far contains those words. Do not describe the "
+                "passages above as it. Say you found nothing under that name, and ask where it is "
+                "or what else it is called.\n</library_folders>\n")
+    except Exception:
+        logger.debug("library follow-up skipped", exc_info=True)
+        return ""
+
+
 # Tools the agent always has on its belt. Memory tools live here so long-term
 # recall is always one tool call away instead of quietly unreachable.
 CORE_TOOLS = [
@@ -514,6 +736,8 @@ CORE_TOOLS = [
     "list_documents",  # registered in tool_registry_init but unreachable: system-map finding a21f45035732cf31
     "find_records",  # projects, clients, documents and the other records the pages show
     "find_files",  # files on disk by name
+    "search_files",  # files in the library folders by the words inside them
+    "read_file",  # a text file where it is
 ]
 BROWSER_TOOLS = ["browser_navigate", "browser_click", "browser_fill", "browser_screenshot",
                  "browser_extract", "browser_wait", "browser_execute_js", "browser_get_html"]
@@ -526,9 +750,6 @@ DESKTOP_TOOLS = ["app_launch", "app_list", "app_focus", "gui_click", "gui_type",
                  "gui_hotkey", "gui_screenshot", "notification_send",
                  "clipboard_get", "clipboard_set", "gui_locate_image"]
 WEB_TOOLS = ["analyze_website", "fetch_url"]
-# A successful call to one of these means the reply already read the web, so it
-# carries no offer to search.
-_WEB_LOOKUP_TOOLS = frozenset({"web_search", *WEB_TOOLS})
 MEDIA_TOOLS = ["media_play", "media_control", "media_volume", "media_status"]
 # A question about the user's own player, as the whole message: "what's
 # playing?", "what's this song called", "now playing". "What's playing at the
@@ -546,10 +767,26 @@ IMAGE_TOOLS = ["generate_image", "generate_animation", "generate_video"]
 _IMAGE_ATTACHMENT_TOOLS = (
     "edit_image", "remove_background", "inpaint_image", "outpaint_image", "generate_identity",
 )
+# Tools handed the attached picture when called without one. The 3D tool takes
+# it but is not pinned on every picture turn the way the photo tools are.
+_IMAGE_INPUT_TOOLS = _IMAGE_ATTACHMENT_TOOLS + ("generate_3d_model",)
 _IMAGE_RESULT_TOOLS = frozenset({
     "generate_image", "generate_animation", "edit_image",
     "remove_background", "inpaint_image", "outpaint_image", "generate_identity",
 })
+
+
+def _image_ref_usable(ref) -> bool:
+    """True when a photo tool could open ``ref``: inline image data, or a URL or
+    path the shared media rules resolve to a file (what the tools themselves do)."""
+    text = str(ref or "").strip()
+    if text.startswith("data:") or (len(text) > 256 and "/" not in text[:64] and " " not in text[:64]):
+        return True
+    from backend.utils.media_inputs import resolve_media_ref
+    try:
+        return bool(resolve_media_ref(text, mcp=False, label="image").path)
+    except Exception:  # noqa: BLE001 — an unreadable reference is simply not usable
+        return False
 
 # Narrow create-intent phrases for image/video generation — excludes descriptive
 # "image of X on the website" references that falsely triggered direct generate_image.
@@ -637,9 +874,32 @@ _IMAGE_GEN_NEGATIVE_PATTERNS = (
 _HOW_TO_QUESTION_RE = HOW_TO_QUESTION_RE
 # Image requests only: a how-to question or front-end work ("how do I animate a
 # CSS button", "make an image responsive") is a question for the chat model.
+# "Create an image upload endpoint", "make a video queue service": the picture
+# word names a piece of software, and a match on these gates starts a render
+# with no model in the loop. The word after it (one other word allowed between,
+# not a preposition: "an image of a gallery" is a picture) decides.
+_MEDIA_SOFTWARE_NOUNS = (
+    "endpoints?|routes?|apis?|components?|services?|uploads?|uploaders?|carousels?|sliders?|viewers?|"
+    "players?|queues?|pipelines?|handlers?|modules?|class(?:es)?|functions?|fields?|columns?|tables?|"
+    "forms?|widgets?|tags?|elements?|loaders?|caches?|parsers?|schemas?|databases?|librar(?:y|ies)|"
+    "plugins?|features?|scripts?|pages?|galler(?:y|ies)|pickers?|previews?|thumbnails?|converters?|"
+    "optimi[sz]ers?|compress(?:or|ion)|processing|editors?|downloaders?|scrapers?|classifiers?"
+)
+_MEDIA_AS_SOFTWARE_PATTERN = (
+    r"\b(?:image|picture|photo|video|gif)s?[\s-]+"
+    r"(?:(?!(?:of|with|for|in|on|at|a|an|the|that|where|showing|about|from)\b)[a-z0-9-]+[\s-]+)?"
+    rf"(?:{_MEDIA_SOFTWARE_NOUNS})\b"
+)
+# Says where in a codebase the work goes: a source path, or a part of an app.
+_CODE_LOCATION_PATTERN = (
+    r"(?:\b[\w./-]+\.(?:py|jsx?|tsx?|css|html|json|ya?ml|sh)\b|\b(?:backend|frontend|src)/|"
+    r"\b(?:endpoint|codebase|repo(?:sitory)?|pull request|unit tests?)\b)"
+)
 _IMAGE_REQUEST_NEGATIVE_PATTERNS = _IMAGE_GEN_NEGATIVE_PATTERNS + (
     _HOW_TO_QUESTION_RE.pattern,
     r"\b(?:css|html|javascript|jsx?|tsx|react|svg|keyframes?|hover|tailwind|stylesheet)\b",
+    _MEDIA_AS_SOFTWARE_PATTERN,
+    _CODE_LOCATION_PATTERN,
 )
 
 # Edit verbs for a picture already on screen ("add a scarf", "make it bigger").
@@ -678,12 +938,14 @@ MCP_TOOLS = ["mcp_connect", "mcp_disconnect", "mcp_execute", "mcp_get_state",
 # Bulk and event-driven file ops. Distinct from generate_file (which is in CORE)
 # because these touch many files at once or watch for changes — heavier intent.
 FILE_TOOLS = ["file_bulk_operation", "file_watch"]
-# Social outreach tools — surfaced when the user mentions outreach/posting/drafts.
-# Cadence + kill switch + supervised mode all still gate the actual posting
-# downstream; these tools are just chat-side handles on the same surfaces the
-# OutreachPage uses.
+# Social outreach tools: chat-side handles on the same surfaces the
+# OutreachPage uses. They are offered only on a message that starts with
+# OUTREACH_COMMAND (_gate_outreach_tools), so talk about Reddit or YouTube in
+# an ordinary chat never reaches them. Cadence, the posting stop and the
+# person's approval still gate every post downstream.
+OUTREACH_COMMAND = "/outreach"
 OUTREACH_TOOLS = ["outreach_status", "outreach_list_queue", "outreach_draft_post",
-                  "outreach_approve_draft", "outreach_reject_draft", "outreach_run_pass",
+                  "outreach_approve_draft", "outreach_reject_draft", "outreach_post_draft",
                   "outreach_execute_intent"]
 # Publishing to the user's own connections. The tool only queues; the Approvals
 # page holds every chat request until a person approves it.
@@ -705,8 +967,9 @@ REPO_INTEL_TOOLS = ["get_repository_map", "get_dependency_graph", "read_ast_node
 # "which function does Y", "callers of Z". The semantic selector offered only
 # search_knowledge_base for six of eight such questions in the 2026-09-08 trial,
 # so the model answered from documents or said it was unsure. Pinned alongside
-# read_code so the model can open what the search found.
-CODE_SEARCH_TOOLS = ["search_codebase", "read_code"]
+# read_code so the model can open what the search found, and system_map_query,
+# which answers "what calls", "what depends on" and "where is" from the map.
+CODE_SEARCH_TOOLS = ["search_codebase", "system_map_query", "read_code"]
 CODE_SEARCH_KEYWORDS = [
     "in the code", "in the codebase", "in the source", "source code", "the backend",
     "the frontend", "which file", "which files", "which function", "which module",
@@ -720,12 +983,13 @@ CODE_SEARCH_KEYWORDS = [
     # consumes", "where are ... declared", "where is the ... decision made".
     "which code", "which worker", "where are", "where is the", "declared",
     "decision made", "the caller", "implementation", "the module",
+    "what calls", "call graph", "imported by", "what imports", "which subsystem",
 ]
 # Knowledge-base navigation. search_knowledge_base is a CORE tool and always present,
 # which makes the selector treat "what documents do you have" as already served and
 # drop the tools that actually answer it. Same deterministic pin as the repo trio.
 WORKSTATION_TOOLS = [
-    "map_codebase", "dispatch_map_finding",
+    "map_codebase", "system_map_query", "dispatch_map_finding",
     "inspect_gpu", "read_logs",
     "swarm_status", "launch_swarm",
     "self_improvement_status", "submit_improvement",
@@ -816,6 +1080,10 @@ TOOL_CONTEXT_KEYWORDS = {
     "image": (IMAGE_GEN_INTENT_KEYWORDS, IMAGE_TOOLS),
     "music_video": (["music video", "music-video"], ["generate_music_video"]),
     "film_crew": (["film crew", "film-crew", "film this script"], ["start_film_crew"]),
+    "varkvid": (["varkvid", "explainer video", "narrated video", "script to video", "script-to-video"],
+                ["generate_varkvid", "render_varkvid", "revise_varkvid"]),
+    # Offered on any GIF mention; the model picks it or generate_animation from their descriptions.
+    "gif": (["gif", "gifs", "video to gif"], ["make_gif"]),
     "agent_control": (["virtual screen", "virtual display", "virtual computer", "virtual browser",
                        "virtual machine", "agent screen", "agent mode", "agent vision",
                        "on the virtual", "from the virtual", "using the virtual",
@@ -835,24 +1103,7 @@ TOOL_CONTEXT_KEYWORDS = {
              "external service", "remote tool", "claude desktop"], MCP_TOOLS),
     "workstation": (WORKSTATION_KEYWORDS, WORKSTATION_TOOLS),
     "knowledge": (KNOWLEDGE_NAV_KEYWORDS, KNOWLEDGE_NAV_TOOLS_PINNED),
-    "outreach": (["outreach", "social outreach", "reddit post", "reddit comment",
-                  "draft a comment", "draft a post", "draft a reply",
-                  "draft a reddit", "draft a discord", "draft a tweet",
-                  "draft post", "queue a post", "queue a draft", "queued drafts",
-                  "pending drafts", "approve draft", "reject draft", "kill draft",
-                  "post on reddit", "post to reddit", "share on reddit",
-                  "self-share", "self share", "outreach pass", "run outreach",
-                  "outreach status", "is outreach", "outreach queue",
-                  "scout subreddit", "scout reddit", "recon pass",
-                  "subreddit", "youtube", "youtube comment", "comment on youtube",
-                  "comment on some youtube", "youtube videos", "comfyui",
-                  "offline ai", "local llm", "local ai", "video comment",
-                  "scout youtube",
-                  # Marketing phrasings operators (and chat) actually say
-                  "market", "market on youtube", "market on reddit",
-                  "promote", "advertise", "share the github",
-                  "guaardvark on youtube", "guaardvark on reddit",
-                  "post comments on youtube", "github on youtube"], OUTREACH_TOOLS),
+    "outreach": ([OUTREACH_COMMAND], OUTREACH_TOOLS),
     "publish": (["publish", "post to discord", "post on discord", "post to bluesky",
                  "post on bluesky", "post to mastodon", "post on mastodon",
                  "post to telegram", "send to telegram", "announce"], PUBLISH_TOOLS),
@@ -889,12 +1140,16 @@ def _is_new_image_request(msg_lower: str, draw_anywhere: bool = False) -> bool:
 def _image_generation_gate(message: str, draw_anywhere: bool) -> bool:
     if not message or not message.strip():
         return False
+    from backend.tools.gif_tools import is_video_to_gif_request
     from backend.tools.video_pipeline_tools import is_music_video_request, is_film_crew_request
     if is_music_video_request(message) or is_film_crew_request(message):
         return False
     msg_lower = message.lower()
     if _SLASH_IMAGE_RE.match(msg_lower):
         return True
+    # "A GIF of this clip" converts a video that exists; the chat model gets make_gif.
+    if is_video_to_gif_request(message):
+        return False
     if _media_requires_explicit_command() or declines_media(message):
         return False
     if (not draw_anywhere and _VIDEO_INTENT_RE.search(msg_lower)
@@ -925,7 +1180,8 @@ def _wants_image_tools(message: str) -> bool:
 
 # Tools that create new media. A turn that turns them down, or asks for writing
 # without asking for a render, neither offers nor runs them.
-_MEDIA_CREATE_TOOLS = frozenset(IMAGE_TOOLS) | {"generate_music_video", "start_film_crew"}
+_MEDIA_CREATE_TOOLS = frozenset(IMAGE_TOOLS) | {"generate_music_video", "start_film_crew", "generate_varkvid",
+                                                 "make_gif", "render_varkvid", "revise_varkvid"}
 # "Write a prompt for Z-Image and render it": the render is asked for without
 # an image noun. "Make it" is left out, as in "make it 300 words".
 _RENDER_IT_RE = re.compile(r"\b(?:generate|render)\s+(?:it|that|this|one|them)\b", re.IGNORECASE)
@@ -956,6 +1212,66 @@ _MEDIA_CALL_AS_TEXT_RE = re.compile(
     r"[\"'“](.+)[\"'”]\s*(?:,[^()]*)?\)\s*`*\s*$",
     re.DOTALL,
 )
+
+
+def _cut_observation(session_id, tool_name: str, params, result, formatted: str, budget: int):
+    """An observation longer than its budget: the head the model reads, and
+    the id the whole output is kept under (None when it could not be kept).
+
+    The output is kept in full for the chat (research_workspace) and the
+    footer says how much was shown and the read_result call that reads on.
+    When keeping fails the old cut stands, with the sizes said plainly.
+    """
+    from backend.utils.agent_output_parser import observation_parts
+    prefix, out_text = observation_parts(tool_name, result)
+    if out_text and len(prefix) < budget // 2:
+        try:
+            from backend.services import research_workspace
+            text, kept_id = research_workspace.cut_with_handle(
+                session_id, tool_name, params, out_text, prefix, budget)
+            return text + "\n</observation>", kept_id
+        except Exception as exc:  # noqa: BLE001 - a full disk must not end the turn
+            logger.warning("Could not keep the %s result: %s", tool_name, exc)
+    head = cut_on_whitespace(formatted, budget)
+    return f"{head}\n[Cut: shown {len(head):,} of {len(formatted):,} characters.]", None
+
+
+def _log_tool_read(session_id, tool_name: str, params, metadata) -> None:
+    """Add what a reading tool covered to the chat's reading log."""
+    try:
+        from backend.services import research_workspace
+        research_workspace.log_tool_read(session_id, tool_name, params, metadata)
+    except Exception as exc:  # noqa: BLE001 - the log is a help, never a failure
+        logger.debug("reading log: %s", exc)
+
+
+def _log_whole_read(session_id, tool_name: str, params, out: str) -> None:
+    """A shell read of one file that fit in the window was read whole."""
+    if tool_name != "system_command" or not out:
+        return
+    try:
+        from backend.services import research_workspace
+        source = research_workspace._source_of({"params": params or {}})
+        if source:
+            lines = out.count("\n") + (0 if out.endswith("\n") else 1)
+            research_workspace.log_read(session_id, source, 1, lines, lines)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("reading log: %s", exc)
+
+
+def _request_line(message: str, limit: int = 600) -> str:
+    """The user's message on one line, cut to ``limit`` characters."""
+    text = " ".join(str(message or "").split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _research_block(session_id) -> str:
+    try:
+        from backend.services import research_workspace
+        return research_workspace.research_block(session_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("research block: %s", exc)
+        return ""
 
 
 def _assistant_turn_text(llm_response: str, tool_calls) -> str:
@@ -1111,12 +1427,43 @@ _VIDEO_CHROME_RE = re.compile(
     re.IGNORECASE,
 )
 
+# What is left of "make a video from this image?" once the chrome is gone: a
+# pointer at the picture, which describes neither the scene nor its motion.
+_BACK_REFERENCE_ONLY_RE = re.compile(
+    r"^(?:[\s?.!,]|\b(?:from|of|with|using|based|on|out|for|this|that|the|it|my|same|last|"
+    r"previous|above|image|picture|photo|pic|still|one|please|thanks?|now)\b)*$",
+    re.IGNORECASE,
+)
+# The prompt for a picture someone attached and only pointed at.
+_ANIMATE_AS_IS_PROMPT = "The scene comes to life with natural, gentle motion; the camera holds steady."
+
 # Image, animation, edit, and cinema-clip tools all need the resident chat
 # model off the card before they run.
 GPU_HEAVY_TOOLS = frozenset({
     "generate_image", "generate_animation", "edit_image", "generate_video",
     "inpaint_image", "outpaint_image", "generate_identity",
 })
+
+
+# Asks to hear words spoken: "say good morning out loud", "read this aloud",
+# "text to speech", "narrate this". Chat offers generate_speech only then; the
+# semantic selector would otherwise put it on any turn that reads like dialogue.
+_SPEECH_REQUEST_RE = re.compile(
+    r"\b(?:out\s+loud|aloud|text[\s-]+to[\s-]+speech|tts|voice[\s-]?over|narrat(?:e|ion)"
+    r"|speak\s+(?:this|it|that|these|the\s+following|the\s+words?))\b",
+    re.IGNORECASE,
+)
+
+
+# "Laughing out loud", "thinking out loud": the words, not a request.
+_OUT_LOUD_IDIOM_RE = re.compile(r"\b(?:laugh|think|wonder)\w*\s+(?:out\s+loud|aloud)\b", re.IGNORECASE)
+
+
+def user_wants_speech(message: str) -> bool:
+    """True when the message asks for words to be spoken aloud, not how to do it."""
+    if not message or _HOW_TO_QUESTION_RE.search(message):
+        return False
+    return bool(_SPEECH_REQUEST_RE.search(_OUT_LOUD_IDIOM_RE.sub(" ", message)))
 
 
 def user_wants_video_generation(message: str) -> bool:
@@ -1293,6 +1640,30 @@ def select_tools_for_context(message: str, all_tool_names: List[str], max_tools:
     return list(selected)[:max_tools]
 
 
+def _gate_outreach_tools(
+    message: str,
+    selected: List[str],
+    all_tool_names: List[str],
+    step_tools=(),
+) -> List[str]:
+    """Offer the outreach tools on a message that starts with /outreach, and
+    on no other.
+
+    Every selector upstream (keywords, embeddings, the router) is overruled
+    here in both directions: the command puts all of them in, and without it
+    none stays, however much the message talks about Reddit or YouTube. A plan
+    step keeps the outreach tools its plan named for it (``step_tools``).
+    """
+    words = (message or "").lstrip().lower()
+    commanded = words == OUTREACH_COMMAND or words.startswith(OUTREACH_COMMAND + " ")
+    if commanded:
+        available = set(all_tool_names)
+        pinned = [t for t in OUTREACH_TOOLS if t in available and t not in selected]
+        return pinned + list(selected)
+    kept = set(step_tools or ())
+    return [t for t in selected if t not in OUTREACH_TOOLS or t in kept]
+
+
 def _pin_repo_intel_tools(message: str, selected: List[str], all_tool_names: List[str]) -> List[str]:
     """Guarantee the repo-intelligence trio survives selection on repo queries.
 
@@ -1315,11 +1686,31 @@ def _pin_repo_intel_tools(message: str, selected: List[str], all_tool_names: Lis
 # ask for a folder path before indexing, and in the 2026-09-08 trial it obeyed
 # that for source questions too: search_codebase sat in the prompt for seven of
 # eight questions and it asked the user for a path instead of calling it.
-_CODE_SEARCH_NUDGE = (
-    "This project's source code is already indexed. For questions about the code, "
-    "call search_codebase first; never ask the user for a path, a file, or to load "
-    "the project, and never say the code is unavailable before searching it."
+_CODE_SEARCH_NUDGE_INDEXED = (
+    "This project's source code is indexed for search by meaning (search_codebase) and "
+    "mapped (system_map_query: where, module, symbol, route, tool, subsystem, impact). For "
+    "questions about the code, call one of them first; never ask the user for a path, a file, "
+    "or to load the project, and never say the code is unavailable before searching it."
 )
+_CODE_SEARCH_NUDGE_LITERAL = (
+    "This project's source code is mapped (system_map_query: where, module, symbol, route, "
+    "tool, subsystem, impact) and searchable by its words and names (search_codebase; search "
+    "by meaning is not set up on this machine). For questions about the code, call one of them "
+    "first; never ask the user for a path, a file, or to load the project, and never say the "
+    "code is unavailable before searching it."
+)
+
+
+def _code_search_nudge() -> str:
+    """The system line for a code question. It says "indexed" only when the
+    checkout has a code search index (<root>/.zvec-grep, built by the zvec_grep
+    plugin); otherwise it says the search is literal."""
+    try:
+        from backend.config import GUAARDVARK_ROOT
+        indexed = (Path(GUAARDVARK_ROOT) / ".zvec-grep").is_dir()
+    except Exception:
+        indexed = False
+    return _CODE_SEARCH_NUDGE_INDEXED if indexed else _CODE_SEARCH_NUDGE_LITERAL
 
 # With document RAG on, the 2026-09-08 trial answered code questions from the
 # indexed docs and made no search_codebase calls (with RAG off: 8/8 calls,
@@ -1343,10 +1734,11 @@ def _web_search_succeeded(steps: List[Dict[str, Any]]) -> bool:
 
 
 def _held_rag_ready(step_info: Dict[str, Any]) -> bool:
-    """True once this iteration ran search_codebase, with hits or without."""
+    """True once this iteration ran a code search (search_codebase or
+    system_map_query), with hits or without."""
     return any(
         (tc.get("tool_name") if isinstance(tc, dict) else getattr(tc, "tool_name", None))
-        == "search_codebase"
+        in ("search_codebase", "system_map_query")
         for tc in (step_info.get("tool_calls") or [])
     )
 
@@ -1420,7 +1812,7 @@ _WORKSTATION_DIRECT = (
 # was a dict dump with machine paths in it (observed 2026-09-05). The raw
 # result still rides the tool card.
 _WORKSTATION_PROSE_TOOLS = frozenset(
-    {"map_codebase", "inspect_gpu", "read_logs", "swarm_status", "self_improvement_status"})
+    {"inspect_gpu", "read_logs", "swarm_status", "self_improvement_status"})
 
 _TOOL_PROSE_SYSTEM = (
     "You are Guaardvark's assistant. Answer the user's message from the tool "
@@ -1429,9 +1821,9 @@ _TOOL_PROSE_SYSTEM = (
     "identifiers or lists of records; the raw result is already shown to the user."
 )
 
-# A direct web_search (/websearch, and the offer chip, which sends one) answers
-# in sentences with the pages it used as links; the raw results stay on the
-# tool card. The results are text from web pages, so the prompt keeps them data.
+# A direct web_search (/websearch) answers in sentences with the pages it used
+# as links; the raw results stay on the tool card. The results are text from
+# web pages, so the prompt keeps them data.
 _WEB_SEARCH_PROSE_SYSTEM = (
     "You are Guaardvark's assistant. Answer the user's question in two to four plain "
     "sentences using only the web search results below. Then list the pages you used, "
@@ -1483,6 +1875,12 @@ def _pin_workstation_tools(message: str, selected: List[str], all_tool_names: Li
     available = set(all_tool_names)
     pinned = [t for t in WORKSTATION_TOOLS if t in available and t not in selected]
     return pinned + list(selected) if pinned else selected
+
+
+# Scheduling tools. Chat reaches them through the /schedule command
+# (_try_schedule_direct) and a plan step that names one; they are not offered
+# to the model on an ordinary message.
+SCHEDULE_TOOLS = ["schedule_job", "scheduled_jobs"]
 
 
 def attached_images_for_turn(image_data, options) -> List[str]:
@@ -1673,6 +2071,36 @@ _IDENTITY_PLACE_RE = re.compile(
 )
 
 
+# A new picture of the person in an attached photo: "make an image of this man
+# driving". "draw me a cat" is not one, so "me" counts only after "of".
+_PHOTO_PERSON_WORDS = r"man|woman|person|guy|girl|boy|lady|gentleman|kid|child"
+_PHOTO_PERSON_RE = re.compile(
+    rf"\b(?:this|that)\s+(?:{_PHOTO_PERSON_WORDS})\b(?!['\u2019]s)"
+    r"|\bof\s+(?:me|myself|him|her|them)\b"
+    r"|\b(?:draw|paint|render|sketch)\s+(?:him|her|them)\b",
+    re.IGNORECASE,
+)
+
+
+def asks_for_person_in_photo(message: str) -> bool:
+    """True when a picture request points at the person in an attached photo."""
+    text = message or ""
+    if _EDIT_ON_PERSON_RE.search(text) or not _PHOTO_PERSON_RE.search(text):
+        return False
+    return user_wants_image_generation(text)
+
+
+def photo_person_prompt(message: str) -> str:
+    """The scene for a request that points at the photo. The pointing word becomes a
+    subject ("a man driving"), since identity comes from the photo and FLUX needs a
+    person in the prompt for the face to land on."""
+    from backend.services.image_prompt_sanitize import sanitize_image_prompt
+
+    text = sanitize_image_prompt(message) or (message or "").strip()
+    text = re.sub(rf"\b(?:this|that)\s+({_PHOTO_PERSON_WORDS})\b", r"a \1", text, flags=re.IGNORECASE)
+    return re.sub(r"^(?:of\s+)?(?:me|myself|him|her|them)\b", "a person", text, flags=re.IGNORECASE)
+
+
 def identity_prompt_from_message(message: str) -> str:
     """The scene prompt for generate_identity.
 
@@ -1775,7 +2203,11 @@ def inject_chat_image_model(
     params: Dict[str, Any],
     options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Ensure generate_image / edit_image receive the persisted chat model (force the selected /imagemodel for chat calls, even if LLM provides 'auto' or other)."""
+    """Fill in the /imagemodel setting where a chat image call leaves the model on 'auto'.
+
+    generate_image takes the setting as it is. edit_image and inpaint_image do
+    too, except MOSS-Image; see below.
+    """
     if tool_name not in ("generate_image", "edit_image", "inpaint_image"):
         return params
     out = dict(params or {})
@@ -1786,7 +2218,15 @@ def inject_chat_image_model(
         chat_selected = None
     current = (out.get("model") or "").strip()
     if not current or current.lower() == "auto":
-        out["model"] = chat_selected or resolve_chat_image_model(out, options)
+        chosen = chat_selected or resolve_chat_image_model(out, options)
+        if tool_name != "generate_image":
+            # MOSS-Image set as the generation model is not a choice of MOSS-Image
+            # Edit as the edit engine, which 'auto' never picks, so the edit stays
+            # on 'auto'. 'moss-image-edit' in the setting or the call still names it.
+            from backend.tools.image_tools import is_moss_generation_model
+            if is_moss_generation_model(chosen):
+                chosen = "auto"
+        out["model"] = chosen
     # else keep what was provided (LLM specified a specific one)
     return out
 
@@ -1873,21 +2313,84 @@ def _tool_results_note(extra_data) -> str:
             "do not reproduce this block:\n" + "\n".join(parts))
 
 
+# The chat tool list gives a tool this many characters of description when it
+# sets no chat_summary: whole sentences, never a cut word.
+_TOOL_LINE_CHARS = 160
+# A parameter's choices are listed in place of its type when they are this few
+# and this short; a longer list stays in the tool's own error message.
+# 12 and 100 admit schedule_job's eleven features: with only "string" shown,
+# gemma4:12b sent feature=generate_image on both tries; with the list, image.
+_TOOL_LINE_MAX_CHOICES = 12
+_TOOL_LINE_CHOICES_CHARS = 100
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Za-z'\"<(])")
+_ABBREVIATIONS = ("e.g.", "i.e.", "etc.")
+# Where an over-long opening sentence may end early, best first.
+_CLAUSE_BREAKS = (": ", "; ", " (", ", ")
+_CLAUSE_MIN_CHARS = 30
+
+
+def _closed(text: str) -> bool:
+    """True when ``text`` leaves no bracket or quoted example open. An
+    apostrophe inside a word (Guaardvark's) is not a quote."""
+    if text.count("(") != text.count(")") or text.count("{") != text.count("}"):
+        return False
+    return len(re.findall(r"(?<![A-Za-z0-9])'", text)) == len(re.findall(r"'(?![A-Za-z0-9])", text))
+
+
+def _tool_line_description(tool) -> str:
+    """What the chat model reads about a tool: its chat_summary, or the opening
+    sentences of its description that fit in ``_TOOL_LINE_CHARS``."""
+    summary = getattr(tool, "chat_summary", "")
+    if summary:
+        return summary
+    text = " ".join((tool.description or "").split())
+    if len(text) <= _TOOL_LINE_CHARS:
+        return text
+    kept = ""
+    for sentence in _SENTENCE_END_RE.split(text):
+        candidate = f"{kept} {sentence}".strip()
+        if len(candidate) > _TOOL_LINE_CHARS:
+            break
+        kept = candidate
+    while kept.endswith(_ABBREVIATIONS):  # the split fell inside a sentence
+        kept = kept.rsplit(" ", 1)[0].rstrip(" (,;:") if " " in kept else ""
+        if kept and not kept.endswith((".", "!", "?")):
+            kept = ""
+    if kept:
+        return kept
+    # The opening sentence alone is too long: end it at a clause, else on a word.
+    head = text[:_TOOL_LINE_CHARS]
+    for mark in _CLAUSE_BREAKS:
+        cut = head.find(mark, _CLAUSE_MIN_CHARS) if mark != ", " else head.rfind(mark)
+        clause = head[:cut].rstrip() if cut >= _CLAUSE_MIN_CHARS else ""
+        # Not inside a bracket or a quoted example.
+        if clause and _closed(clause):
+            return clause + "."
+    return head.rsplit(" ", 1)[0].rstrip(",;:(") + "…"
+
+
+def _tool_line_param(pname: str, param) -> str:
+    """``name:type`` for the tool list, ``?`` when optional. A short set of
+    allowed values stands in for the type (``action:play|pause|stop``), since
+    a model that cannot see the choices invents one."""
+    kind = param.type
+    choices = [str(value) for value in (getattr(param, "enum", None) or [])]
+    if (choices and len(choices) <= _TOOL_LINE_MAX_CHOICES
+            and len("|".join(choices)) <= _TOOL_LINE_CHOICES_CHARS
+            and all(re.fullmatch(r"[\w.\-]+", value) for value in choices)):
+        kind = "|".join(choices)
+    return f"{pname}:{kind}{'' if param.required else '?'}"
+
+
 def build_concise_tool_list(registry, tool_names: List[str]) -> str:
-    """Build a concise tool description list for the system prompt (~20 tokens per tool)."""
+    """Build a concise tool description list for the system prompt."""
     lines = []
     for name in tool_names:
         tool = registry.get_tool(name)
         if not tool:
             continue
-        # Build param signature
-        params = []
-        for pname, param in tool.parameters.items():
-            req = "" if param.required else "?"
-            params.append(f"{pname}:{param.type}{req}")
-        param_str = ", ".join(params)
-        desc = getattr(tool, "chat_summary", "") or (tool.description[:80] if tool.description else "")
-        lines.append(f"- {name}({param_str}) - {desc}")
+        param_str = ", ".join(_tool_line_param(pname, param) for pname, param in tool.parameters.items())
+        lines.append(f"- {name}({param_str}) - {_tool_line_description(tool)}")
     return "\n".join(lines)
 
 
@@ -1964,6 +2467,8 @@ class SemanticToolSelector:
         "agent_status",
         "find_records",
         "find_files",
+        "search_files",
+        "read_file",
     }
 
     # Embedding model used for semantic tool ranking. Override via env var for
@@ -2406,6 +2911,57 @@ _ARTIFACT_INLINE_MAX_BYTES = 64 * 1024
 _ARTIFACT_PATH_KEYS = ("output_path", "file_path")
 
 
+def _self_edit_summary(res) -> Optional[Dict[str, Any]]:
+    """What the chat shows of a change Guaardvark made to its own code: which
+    change and group (for Revert), its files, checks and whether it waits for
+    a restart."""
+    record = (getattr(res, "metadata", None) or {}).get("self_edit")
+    if not isinstance(record, dict):
+        return None
+    return {
+        "id": record.get("id"),
+        "group": record.get("group"),
+        "status": record.get("status"),
+        "files": [f.get("path") for f in record.get("files") or []],
+        "restart_needed": bool(record.get("restart_needed")),
+        "reload_needed": bool(record.get("reload_needed")),
+        "checks": record.get("checks") or [],
+        "error": record.get("error"),
+    }
+
+
+def _card_summary(res) -> Dict[str, Any]:
+    """``{"card": {...}}`` when a tool asks the chat to show a card of its own
+    for the call (``metadata.card``, with a ``kind`` the frontend knows, e.g. a
+    VarkVid plan to render), else {}. Kept on the saved step too, so the card
+    is there after a reload."""
+    card = (getattr(res, "metadata", None) or {}).get("card")
+    if not getattr(res, "success", False) or not isinstance(card, dict) or not card.get("kind"):
+        return {}
+    return {"card": card}
+
+
+def _safety_summary(res) -> Dict[str, Any]:
+    """What the chat shows of a call's outcome check and its undo copy:
+    ``verification`` (ok, summary) and ``undo`` (id, files, undoable, reason),
+    each present only when the registry attached one."""
+    from backend.utils.display_paths import display_path
+    meta = getattr(res, "metadata", None) or {}
+    shown: Dict[str, Any] = {}
+    verification = meta.get("verification")
+    if isinstance(verification, dict) and verification.get("summary"):
+        shown["verification"] = {"ok": verification.get("ok"), "summary": verification["summary"]}
+    undo = meta.get("undo")
+    if isinstance(undo, dict) and undo.get("id"):
+        shown["undo"] = {
+            "id": undo["id"],
+            "files": [display_path(f) for f in undo.get("files") or []][:20],
+            "undoable": bool(undo.get("undoable")),
+            "reason": undo.get("reason"),
+        }
+    return shown
+
+
 def _artifact_for_result(res) -> Optional[Dict[str, Any]]:
     """Describe the file a tool wrote, or None when it wrote nothing.
 
@@ -2521,8 +3077,16 @@ class UnifiedChatEngine:
         self._request_id = request_id
         self._emit_fn = emit_fn
         self._prov = {"request_id": request_id, "tier": int((options or {}).get("tier", 2) or 2)}
+        self._turn_t0 = time.perf_counter()
+        self._turn_first_chunk = False
+        from backend.services.chat_decisions import finish_turn, turn_context, turn_ended, turn_started
+        _model = getattr(getattr(self, "llm", None), "model", None)
+        self._decide_ctx = (options or {}).get("_decide_ctx") or turn_context(request_id, _model)
+        if isinstance(self._decide_ctx, dict) and not self._decide_ctx.get("model"):
+            self._decide_ctx["model"] = _model
 
         begin_turn(session_id)
+        turn_started()
         try:
             # Store app reference for thread-safe DB access in helper methods
             self.app = app
@@ -2549,10 +3113,14 @@ class UnifiedChatEngine:
                 return self._run_chat(session_id, message, options, emit_fn, request_id, steps)
         except Exception as e:
             logger.error(f"UnifiedChatEngine error: {e}", exc_info=True)
-            emit_fn("chat:error", {"error": str(e), "session_id": session_id})
-            return {"success": False, "error": str(e), "request_id": request_id}
+            from backend.utils.ollama_resource_manager import missing_model_user_message
+            error_text = missing_model_user_message(str(e)) or str(e)
+            emit_fn("chat:error", {"error": error_text, "session_id": session_id})
+            return {"success": False, "error": error_text, "request_id": request_id}
         finally:
             end_turn(session_id)
+            turn_ended()
+            finish_turn(getattr(self, "_decide_ctx", None))
 
     def _format_interface_context(self, options: Dict[str, Any]) -> str:
         """Return caller-supplied context for injection into the active turn.
@@ -2579,9 +3147,15 @@ class UnifiedChatEngine:
         # makes GUAARDVARK.md work in both CLI and GUI chats.
         project_root = options.get("project_root") or options.get("projectRoot")
         if project_root:
+            parts.append(
+                f"This chat works in the folder {project_root}. list_code_files, search_code and "
+                "read_code look there, with paths relative to it; read files there rather than guess."
+            )
             try:
                 root = Path(project_root).expanduser().resolve()
-                for md_name in ("GUAARDVARK.md", ".guaardvark.md"):
+                # GUAARDVARK.md first; a repository that only carries the common
+                # agent instruction files still gets its instructions.
+                for md_name in ("GUAARDVARK.md", ".guaardvark.md", "AGENTS.md", "CLAUDE.md"):
                     md_path = root / md_name
                     if md_path.exists() and md_path.is_file():
                         content = md_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -2590,7 +3164,7 @@ class UnifiedChatEngine:
                             if len(content) > 8000:
                                 content = content[:7997] + "..."
                             parts.append(header + content)
-                            break  # prefer GUAARDVARK.md
+                            break
             except Exception as e:
                 logger.debug(f"Could not load GUAARDVARK.md from {project_root}: {e}")
 
@@ -2622,9 +3196,15 @@ class UnifiedChatEngine:
 
     def _inject_attached_image(self, tool_name: str, params: dict) -> dict:
         """Forward the user's most-recently-attached chat image into photo tools when
-        the LLM called them without an explicit `image` (the common case: the user
-        attaches a picture and says 'put a cowboy hat on this character')."""
-        if tool_name not in _IMAGE_ATTACHMENT_TOOLS or params.get("image"):
+        the LLM called them without a usable `image` (the common case: the user
+        attaches a picture and says 'put a cowboy hat on this character'). A small
+        model sometimes names the attachment itself ("input_file_0.png"); a name that
+        resolves to no file is replaced by the attachment, while a URL or path that
+        does resolve (an earlier result) is kept."""
+        if tool_name not in _IMAGE_INPUT_TOOLS:
+            return params
+        given = params.get("image")
+        if given and _image_ref_usable(given):
             return params
         path = self._materialize_attached_image()
         if path:
@@ -2677,10 +3257,19 @@ class UnifiedChatEngine:
                   emit_fn: Callable, request_id: str, steps: List) -> Dict[str, Any]:
         """Internal chat execution with app context assumed."""
         from backend.utils.agent_output_parser import parse_tool_calls_xml, format_tool_result_for_llm, failure_text
+        _t = getattr(self, "_turn_t0", None) or time.perf_counter()
 
         # A host that supplies its own routing (options["skip_direct_intercepts"])
-        # bypasses the pattern-matched shortcuts and lets the model choose.
-        if not options.get("skip_direct_intercepts"):
+        # bypasses the pattern-matched shortcuts and lets the model choose. So
+        # does a question about Guaardvark's own code: "where is /imagine
+        # handled?" is not a request for a picture.
+        _asks_about_self = False
+        try:
+            from backend.services.self_analysis import asks_about_self
+            _asks_about_self = asks_about_self(message, options)
+        except Exception:
+            logger.debug("self-question check skipped", exc_info=True)
+        if not options.get("skip_direct_intercepts") and not _asks_about_self:
             # 0. Slash / explicit direct-tool intercept — bypass LLM (e.g. /imagine → generate_image)
             if isinstance(options, dict) and not options.get("direct_tool"):
                 ws_hit = match_workstation_direct(message)
@@ -2700,6 +3289,11 @@ class UnifiedChatEngine:
             edit_retry = self._try_image_edit_retry(message, session_id, options, emit_fn, request_id)
             if edit_retry is not None:
                 return edit_retry
+
+            # /schedule: save a job for later, or show the schedule.
+            schedule_result = self._try_schedule_direct(message, session_id, emit_fn, request_id, options)
+            if schedule_result is not None:
+                return schedule_result
 
             # 0c. Direct media command intercept — bypass LLM for simple media actions
             media_result = self._try_media_direct(message, session_id, emit_fn, request_id)
@@ -2769,7 +3363,9 @@ class UnifiedChatEngine:
                 self._think = bool(_s and (_s.value or "").strip().lower() in ("true", "1", "yes"))
         except Exception:
             self._think = bool(options.get("think", False))
+        self._use_render_time_model(emit_fn)
 
+        _t = self._stage_done("intercepts", _t)
         # 1. Load conversation history
         from backend.config import AGENTIC_HISTORY_LIMIT
         if isinstance(options.get("history"), list):
@@ -2779,6 +3375,7 @@ class UnifiedChatEngine:
             ]
         else:
             history = self._load_history(session_id, limit=AGENTIC_HISTORY_LIMIT)
+        _t = self._stage_done("history", _t)
 
         # 2. RAG context (optional, skipped for action-oriented, conversational, and image messages)
         self._local_facts_this_turn = False
@@ -2786,8 +3383,10 @@ class UnifiedChatEngine:
         self._rag_error = None
         conversational = is_conversational(message)
         has_image = bool(self._image_data)
-        if options.get("use_rag", True) and not conversational and not has_image and not self._should_skip_rag(message):
-            rag_context = self._retrieve_rag_context(message)
+        rag_context = self._rag_for_turn(message, history, options, conversational, has_image)
+        _t = self._stage_done("retrieval", _t)
+        if rag_context:
+            run_taint.note_source(session_id, "your indexed documents")
 
         # 3. Route-aware tool selection (skipped for social / skip_tools path)
         # A "yes" to the assistant's own offer is selected for by what was
@@ -2837,6 +3436,13 @@ class UnifiedChatEngine:
             selected_tools = _pin_image_generation_tools(
                 selection_text, selected_tools, self.registry.list_tools(), session_id=session_id,
             )
+            _research_kind = options.get("research_mode") if isinstance(options, dict) else None
+            if _research_kind and not _skip_tools:
+                from backend.services import research_mode
+                _available = set(self.registry.list_tools())
+                _pinned = [t for t in research_mode.tools_for(_research_kind)
+                           if t in _available and t not in selected_tools]
+                selected_tools = _pinned + list(selected_tools)
 
             # Semantic selector can return CORE-only when embeddings are cold; keyword
             # router still knows which category matched — merge so action tools survive.
@@ -2858,6 +3464,13 @@ class UnifiedChatEngine:
             except Exception as exc:
                 logger.debug(f"MCP tool selection skipped: {exc}")
 
+            selected_tools = _gate_outreach_tools(
+                selection_text, selected_tools, self.registry.list_tools(),
+                step_tools=(options.get("step_tools") or ()) if isinstance(options, dict) else (),
+            )
+            _step_tools = (options.get("step_tools") or ()) if isinstance(options, dict) else ()
+            selected_tools = [t for t in selected_tools if t not in SCHEDULE_TOOLS or t in _step_tools]
+
             _screen_active = bool(options and options.get("agent_screen_active", False))
             if not _screen_active:
                 _SCREEN_ONLY_TOOLS = set(DESKTOP_TOOLS) | set(AGENT_CONTROL_TOOLS)
@@ -2868,6 +3481,14 @@ class UnifiedChatEngine:
                         f"[UNIFIED_ENGINE] Screen inactive — dropped "
                         f"{filtered_before - len(selected_tools)} screen-only tool(s)"
                     )
+
+            # generate_speech only when the message asks to hear words, or a plan
+            # step names the tool (its action is not always worded that way).
+            if user_wants_speech(selection_text) or "generate_speech" in (options.get("step_tools") or ()):
+                if "generate_speech" in self.registry.list_tools() and "generate_speech" not in selected_tools:
+                    selected_tools = ["generate_speech"] + selected_tools
+            else:
+                selected_tools = [t for t in selected_tools if t != "generate_speech"]
 
             allowed_tools = options.get("tool_names")
             if allowed_tools is not None:
@@ -2888,6 +3509,7 @@ class UnifiedChatEngine:
             if mcp_section:
                 tool_list = tool_list + "\n" + mcp_section
 
+        _t = self._stage_done("tool_selection", _t)
         brain_state = getattr(self, "_brain_state", None)
         if (
             brain_state is not None
@@ -2923,7 +3545,12 @@ class UnifiedChatEngine:
                 options=options,
             )
 
+        _t = self._stage_done("system_prompt", _t)
         # ── Native tool-calling gate (feature-flagged, default OFF) ──────────
+        # Measured 2026-12 on gemma4:12b, 20 tools, 24 requests x 2 seeds: text
+        # calls with the tool list picked the right tool and arguments 45/48
+        # times in 2,296 prompt tokens; native calls 42/48 in 12,977, because
+        # the native schema carries every full description. It stays off.
         # GUAARDVARK_NATIVE_TOOLCALLS toggles passing Ollama's native tools=[...]
         # schema in the Tier 2 streaming call and reading structured
         # message.tool_calls instead of XML-in-content. Defaults OFF so the
@@ -2972,13 +3599,15 @@ class UnifiedChatEngine:
         )
 
         # 4. Compact history if approaching context window limit
+        _t = self._stage_done("other", _t)
         history = self._compact_history(history, context_window=self._compaction_window())
+        _t = self._stage_done("compaction", _t)
 
         # 5. Build Ollama messages array — static content first for prefix cache
         ollama_messages = [{"role": "system", "content": system_prompt}]
         hold_rag_for_code = False
         if "search_codebase" in (selected_tools or []) and _asks_about_code(message):
-            ollama_messages.append({"role": "system", "content": _CODE_SEARCH_NUDGE})
+            ollama_messages.append({"role": "system", "content": _code_search_nudge()})
             hold_rag_for_code = bool(rag_context)
         # Held back for a code question's first prompt; attached after a code
         # search has run (see _KB_SECONDARY_LABEL).
@@ -3014,6 +3643,41 @@ class UnifiedChatEngine:
         self._local_facts_this_turn = any(name != PAGE_PROVIDER_NAME for name, _ in _entries)
         if provider_context:
             context_parts.append(f"Current context:\n{provider_context}")
+        if _opts.get("plan_mode_research"):
+            from backend.services.plan_mode import web_access_on
+            from backend.services.plan_mode_data import research_note
+            # The research registry hides the action tools; the note names
+            # what they can do from the full registry behind it.
+            _full = getattr(self.registry, "full", self.registry)
+            context_parts.append(research_note(_full.list_tools(), web=web_access_on()))
+        # A question about Guaardvark's own code starts from the System
+        # Mapper's notes on where the answer is; the reply's references are
+        # checked against the checkout afterwards.
+        self._self_focus = None
+        if not _skip_tools:
+            try:
+                from backend.services import self_analysis
+                if self_analysis.about_self(message, _opts):
+                    if _opts.get("research_mode"):
+                        # Research reads the code itself; the dossier only points
+                        # the way, and the window needs the room for the reads.
+                        from backend.services.research_mode import DOSSIER_CHARS
+                        _dossier, self._self_focus = self_analysis.dossier(message, budget=DOSSIER_CHARS)
+                    else:
+                        _dossier, self._self_focus = self_analysis.dossier(message)
+                    if _dossier:
+                        context_parts.append(_dossier)
+            except Exception:
+                logger.debug("self-analysis dossier skipped", exc_info=True)
+        # What earlier turns of this chat read and noted, so a follow-up
+        # ("suggest improvements") starts from it instead of from nothing.
+        if not _skip_tools:
+            _earlier = _research_block(session_id)
+            if _earlier:
+                context_parts.append(f"From earlier in this chat. {_earlier}")
+            if _opts.get("research_mode"):
+                from backend.services import research_mode
+                context_parts.append(research_mode.method_note(_opts["research_mode"]))
         _accepted = str(_opts.get("accepted_offer") or "").strip()
         if _accepted:
             context_parts.append(
@@ -3026,6 +3690,11 @@ class UnifiedChatEngine:
         _rag_failed = self._rag_failure_note()
         if _rag_failed:
             context_parts.append(_rag_failed)
+        if not _skip_tools:
+            from backend.services.library_service import pre_turn_note
+            _library_note = pre_turn_note(message)
+            if _library_note:
+                context_parts.append(_library_note)
         # Vision pipeline context (if active). Ask the plugin manager first so
         # we skip a 2-second HTTP probe on every chat when the plugin is off.
         try:
@@ -3036,14 +3705,28 @@ class UnifiedChatEngine:
             )
         except Exception:
             _vp_running = False
+        _scene_text_added = False
         if _vp_running:
             try:
                 from backend.utils.vision_context_utils import get_vision_context, format_vision_context
                 vision_ctx = get_vision_context()
                 if vision_ctx:
                     context_parts.append(format_vision_context(vision_ctx))
+                    _scene_text_added = True
             except Exception:
                 pass  # Vision pipeline probe failed — no impact on chat
+        # A current-information question is told, last and nearest the message,
+        # whether the web can be searched: the model searches, or says it is off.
+        _live_question = (not _opts.get("skip_nudges") and not self._local_facts_this_turn
+                          and self._wants_live_data(message))
+        _live_turn = _live_question and not _skip_tools and "web_search" in (selected_tools or [])
+        _live_web_block = None
+        if _live_turn:
+            from backend.utils.settings_utils import web_access_block_reason
+            _live_web_block = web_access_block_reason("look up current information")
+            context_parts.append(
+                _WEB_OFF_NOTE.format(reason=_live_web_block) if _live_web_block else _LIVE_SEARCH_NOTE
+            )
         if context_parts:
             user_content = "\n\n".join(context_parts) + f"\n\nUser message: {message}"
 
@@ -3071,14 +3754,22 @@ class UnifiedChatEngine:
                     # Last-ditch: attach raw images (multimodal) if the guide dog failed.
                     user_msg["images"] = attached
         elif options.get("camera_frame"):
-            # The live camera frame is context for a model that can see. It is
-            # not self._image_data, so RAG still runs and no edit intercept
-            # takes it; a text-only model has the scene text added above.
+            # The live camera frame is context, not self._image_data, so RAG
+            # still runs and no edit intercept takes it. A model that can see
+            # gets the frame; a text-only one gets the plugin's scene text
+            # (added above) or, without it, a guide-dog description.
             from backend.utils.chat_utils import is_vision_model
+            from backend.utils.vision_context_utils import CAMERA_FRAME_NOTE, camera_description_note
             if is_vision_model(model_name):
-                from backend.utils.vision_context_utils import CAMERA_FRAME_NOTE
                 user_msg["content"] = f"{CAMERA_FRAME_NOTE}\n\n{user_msg['content']}"
                 user_msg["images"] = [options["camera_frame"]]
+            elif not _scene_text_added:
+                note = camera_description_note(
+                    self._analyze_pasted_image(options["camera_frame"], message))
+                if note:
+                    user_msg["content"] = f"{note}\n\n{user_msg['content']}"
+            if options.get("camera_frame_age_s") is not None:
+                self._prov["camera_frame_age_s"] = options["camera_frame_age_s"]
         ollama_messages.append(user_msg)
 
         # 5. Save user message to DB (with image metadata if present)
@@ -3093,8 +3784,10 @@ class UnifiedChatEngine:
             if isinstance(image_urls, list) and len(image_urls) > 1:
                 extra["imageUrls"] = list(image_urls)
         persist = options.get("persist", True)
+        _t = self._stage_done("context", _t)
         if persist:
             self._save_message(session_id, "user", message, extra_data=extra)
+        _t = self._stage_done("save_question", _t)
         if persist and not options.get("skip_memory_capture"):
             try:
                 from backend.services.memory_capture import capture_from_message
@@ -3105,6 +3798,7 @@ class UnifiedChatEngine:
                 )
             except Exception:
                 logger.exception("Chat memory auto-capture failed")
+        _t = self._stage_done("memory_capture", _t)
 
         # 6. ReACT loop
         accumulated_response = ""
@@ -3114,11 +3808,15 @@ class UnifiedChatEngine:
         tools_called = False  # Track if any tools were successfully called
         tool_output_snippets: List[str] = []  # Track tool outputs for grounding check
         generated_images: List[Dict[str, str]] = []  # Track generated image URLs for persistence
+        pending_media: List[Dict[str, str]] = []  # Clips still rendering; chat_media_followup adds them
         # Thought continuity: compact per-iteration progress notes that are
         # prepended to each subsequent iteration's user message so the LLM has
         # an explicit working-memory summary instead of having to re-derive its
         # progress from the raw XML message history.
         iteration_thoughts: list = []   # [(iteration_num, note_str), ...]
+        # Ids of results cut short this turn and kept whole (research_workspace).
+        kept_this_turn: list = []
+        depth_nudged = False   # research mode: one "read more first" per turn
         # Token budget tracking — accumulated across all ReACT iterations.
         token_usage: Dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
 
@@ -3133,6 +3831,8 @@ class UnifiedChatEngine:
         wrap_up_nudge_pushed = False
         tool_list_echo_retried = False
         claimed_search_retried = False
+        self._stage_done("other", _t)
+        self._stage_done("before_first_call", getattr(self, "_turn_t0", None) or _t)
         for iteration in range(1, self.max_iterations + 1):
             if is_aborted(session_id):
                 emit_fn("chat:complete", {
@@ -3151,7 +3851,8 @@ class UnifiedChatEngine:
             # data is available. Pushed once at iteration 3 so the LLM still
             # has plenty of room (max=8) but a clear cue to stop spinning.
             if (
-                iteration == 3 and tools_called and not wrap_up_nudge_pushed
+                iteration == (max(3, self.max_iterations - 2) if options.get("research_mode") else 3)
+                and tools_called and not wrap_up_nudge_pushed
                 and not options.get("skip_nudges")
             ):
                 ollama_messages.append({
@@ -3167,7 +3868,19 @@ class UnifiedChatEngine:
                 wrap_up_nudge_pushed = True
 
             # 6a. Emit thinking
-            emit_fn("chat:thinking", {"iteration": iteration, "status": "Calling LLM..."})
+            _render_time = getattr(self, "_render_time", None)
+            if _render_time:
+                _status = _render_time.status
+            else:
+                _status = "Calling LLM..."
+                if iteration == 1:
+                    _chat_model = getattr(self.llm, "model", None)
+                    if _chat_model_resident(_chat_model) is False:
+                        _status = f"Loading {_chat_model} into memory..."
+            emit_fn("chat:thinking", {
+                "iteration": iteration,
+                "status": _status,
+            })
 
             # 6b. Call LLM with streaming
 
@@ -3208,7 +3921,10 @@ class UnifiedChatEngine:
                 elif "connection" in error_str.lower() or "refused" in error_str.lower():
                     friendly_error = "Cannot connect to Ollama. Is the Ollama service running?"
                 else:
-                    friendly_error = f"LLM error: {error_str}"
+                    from backend.utils.ollama_resource_manager import missing_model_user_message
+                    friendly_error = (
+                        missing_model_user_message(error_str) or f"LLM error: {error_str}"
+                    )
 
                 # Smart escalation: the local LLM failed. If smart mode is on and an
                 # escalation provider is configured, answer via the provider instead.
@@ -3263,17 +3979,8 @@ class UnifiedChatEngine:
                 # because we sanitize the system prompt. Convert back to XML for the parser.
                 parse_input = llm_response
                 if "[tool_call]" in llm_response or "[tool]" in llm_response:
-                    parse_input = (llm_response
-                        .replace("[tool_call]", "<tool_call>")
-                        .replace("[/tool_call]", "</tool_call>")
-                        .replace("[tool]", "<tool>")
-                        .replace("[/tool]", "</tool>"))
-                    # Convert [param_name]value[/param_name] back to XML. Models also
-                    # mix the two forms ("[name>albenze</name>"); left alone, that
-                    # parameter was dropped and the call ran with none.
-                    parse_input = re.sub(r'\[/(\w+)[\]>]', r'</\1>', parse_input)
-                    parse_input = re.sub(r'\[(\w+)[\]>]', r'<\1>', parse_input)
-                    parse_input = re.sub(r'<(/?\w+)\]', r'<\1>', parse_input)
+                    # Tags only: code in a parameter's value keeps its brackets.
+                    parse_input = brackets_to_xml(llm_response)
                 parsed = parse_tool_calls_xml(parse_input)
 
             # 6d. No tool calls -> final answer
@@ -3316,12 +4023,32 @@ class UnifiedChatEngine:
                 _unsearched_gap = (not steps and not _skip_tools
                                    and "search_knowledge_base" in (selected_tools or [])
                                    and bool(_UNSEARCHED_GAP_RE.search(final_text)))
-                if not options.get("skip_nudges") and (_claims or _unlooked or _unsearched_gap):
+                _unread = not steps and not _skip_tools and bool(options.get("research_mode"))
+                _unsearched_live = not steps and _live_turn and not _live_web_block
+                _shallow = (not _unread and not depth_nudged and not _skip_tools
+                            and not options.get("skip_nudges")
+                            and options.get("research_mode") == "code" and not is_aborted(session_id))
+                if _shallow:
+                    from backend.services import research_mode
+                    _depth_nudge = research_mode.depth_nudge(
+                        steps, getattr(self, "_self_focus", None) or [], session_id)
+                    if _depth_nudge:
+                        depth_nudged = True
+                        logger.info(f"[UNIFIED_ENGINE] iter={iteration} research answer after too little reading; asking to read on")
+                        emit_fn("chat:token", {"content": "", "reset": True, "session_id": session_id})
+                        ollama_messages.append({"role": "assistant", "content": final_text[:800]})
+                        ollama_messages.append({"role": "system", "content": _depth_nudge})
+                        continue
+                if not options.get("skip_nudges") and (
+                        _claims or _unlooked or _unsearched_gap or _unread or _unsearched_live):
                     if not claimed_search_retried and not _skip_tools and not is_aborted(session_id):
                         claimed_search_retried = True
+                        from backend.services.research_mode import RESEARCH_NUDGE
                         reason, nudge = (
                             ("claimed search", _CLAIMED_SEARCH_NUDGE) if _claims
+                            else ("current-information question", _LIVE_SEARCH_NUDGE) if _unsearched_live
                             else ("lookup request", _LOOKUP_REQUEST_NUDGE) if _unlooked
+                            else ("research question", RESEARCH_NUDGE) if _unread
                             else ("unsearched gap", _UNSEARCHED_GAP_NUDGE)
                         )
                         logger.info(
@@ -3337,26 +4064,25 @@ class UnifiedChatEngine:
                         final_text = f"{final_text.rstrip()}\n\n{_CLAIMED_SEARCH_NOTE}"
                         emit_fn("chat:token", {"content": f"\n\n{_CLAIMED_SEARCH_NOTE}", "session_id": session_id})
                 logger.info(f"[UNIFIED_ENGINE] iter={iteration} NO tool calls, returning final answer")
-                final_text = re.sub(r'\u003c/?(?:tool_call|tool|observation)[^\u003e]*\u003e', '', final_text).strip()
+                final_text = strip_tool_markup(final_text, params=False).strip()
 
                 log_decision("unified_chat", "FINAL_ANSWER", {
                     "iteration": iteration, "session_id": session_id,
                     "has_tools_called": tools_called,
                 })
 
-                # Anti-hallucination: for real-time queries, if web_search was never
-                # successfully called, prepend a disclaimer instead of letting the
-                # LLM answer from memory.
-                if (
-                    not options.get("skip_nudges")
-                    and self._is_realtime_query(message)
-                    and not tools_called
-                    and not getattr(self, "_local_facts_this_turn", False)
-                ):
-                    final_text = (
-                        "Note: I was unable to verify this through a web search. "
-                        + final_text
-                    )
+                # A current-information answer no tool backed says so up front:
+                # that web search is off and where to turn it on, or that the
+                # answer was not checked against the web.
+                if _live_question and not tools_called:
+                    if _live_web_block:
+                        if not _WEB_OFF_SAID_RE.search(final_text):
+                            final_text = f"{_live_web_block}\n\n{final_text}"
+                    else:
+                        final_text = (
+                            "Note: I was unable to verify this through a web search. "
+                            + final_text
+                        )
 
                 # Ensure final_text is not empty
                 if not final_text:
@@ -3399,7 +4125,9 @@ class UnifiedChatEngine:
                  self._inject_attached_image(
                      tc.tool_name,
                      self._normalize_parameters(tc.parameters, tool_name=tc.tool_name)))
-                for tc in parsed.tool_calls
+                # A reply stopped for making too many calls ends partway
+                # through one more; the calls before the limit are kept.
+                for tc in parsed.tool_calls[:MAX_TOOL_CALLS_PER_REPLY]
             ]
 
             # Log parsed tool calls
@@ -3422,7 +4150,29 @@ class UnifiedChatEngine:
                     )
                 else:
                     allowed, block_reason = guard.check_call(tool_name, params)
-                if allowed:
+                refusal = call_refusal_reason(self.registry.get_tool(tool_name), params) if allowed else None
+                if refusal:
+                    # The tool already knows this call does nothing: answer
+                    # with why, before anyone is asked to approve it.
+                    guard.record_result(tool_name, params, False, refusal, iteration)
+                    log_tool_result("unified_chat", tool_name, False, refusal, iteration=iteration)
+                    blocked_observations.append(
+                        f"<observation>\n<tool>{tool_name}</tool>\n"
+                        f"<result>NOT RUN: {refusal}</result>\n</observation>"
+                    )
+                    emit_fn("chat:tool_result", {
+                        "tool": tool_name,
+                        "result": {"success": False, "error": refusal},
+                        "duration_ms": 0,
+                    })
+                    step_info["tool_calls"].append({
+                        "tool_name": tool_name,
+                        "params": display_params(params),
+                        "success": False,
+                        "duration_ms": 0,
+                        "output_preview": refusal[:1200],
+                    })
+                elif allowed:
                     allowed_jobs.append((tc, tool_name, params))
                 else:
                     log_guard_event("unified_chat", "BLOCKED", tool_name, details=block_reason)
@@ -3455,9 +4205,10 @@ class UnifiedChatEngine:
             approval_pending = []
             for tc, tool_name, params in tool_jobs:
                 tool = self.registry.get_tool(tool_name)
-                if _tool_needs_approval_card(tool, tool_name, params, _pre):
+                if _needs_card(session_id, tool, tool_name, params, _pre):
                     approval_jobs.append(tool_name)
-                    approval_details.append(_approval_detail(tool, tool_name, params, tc.reasoning))
+                    approval_details.append(
+                        _approval_detail(tool, tool_name, params, tc.reasoning, session_id=session_id))
                     approval_pending.append((tool, params))
 
             # Names a person said yes to this iteration, on the card or as a
@@ -3476,46 +4227,53 @@ class UnifiedChatEngine:
                 if not approved:
                     # Synthetic rejection results for all approval-required tools
                     rejected_observations = []
+                    outcome = _last_approval_outcome()
+                    refusal = _not_approved_text(outcome)
+                    refusal_label = refusal.split(":", 1)[0]
                     for tc, tool_name, params in tool_jobs:
                         tool = self.registry.get_tool(tool_name)
-                        if _tool_needs_approval_card(tool, tool_name, params, _pre):
+                        if _needs_card(session_id, tool, tool_name, params, _pre):
                             emit_fn("chat:tool_result", {
                                 "tool": tool_name,
-                                "result": {"success": False, "error": "USER REJECTED: This action was not approved by the user."},
+                                "result": {"success": False, "error": refusal},
                                 "duration_ms": 0,
                             })
                             # Record result with guard
-                            guard.record_result(tool_name, params, False, "USER REJECTED", iteration)
+                            guard.record_result(tool_name, params, False, refusal_label, iteration)
                             
                             # Add to steps
                             step_info["tool_calls"].append({
                                 "tool_name": tool_name,
-                                "params": params,
+                                "params": display_params(params),
                                 "success": False,
                                 "duration_ms": 0,
-                                "output_preview": "USER REJECTED",
+                                "output_preview": refusal_label,
                             })
                     
                     # Remove rejected jobs from tool_jobs so they aren't executed
                     tool_jobs = [
                         (tc, tn, p) for tc, tn, p in tool_jobs
-                        if not _tool_needs_approval_card(self.registry.get_tool(tn), tn, p, _pre)
+                        if not _needs_card(session_id, self.registry.get_tool(tn), tn, p, _pre)
                     ]
                     
                     if not tool_jobs:
                         # All tools in this iteration were rejected
                         steps.append(step_info)
+                        if isinstance(options, dict) and options.get("plan_step"):
+                            # A plan step's action was not approved: the step
+                            # ends and the plan pauses there for the person to
+                            # choose. Left to continue, the model reaches for
+                            # another tool to do what was just turned down.
+                            accumulated_response = f"{refusal} This step stopped there."
+                            break
                         ollama_messages.append({
                             "role": "assistant",
                             "content": _assistant_turn_text(llm_response, parsed.tool_calls),
                         })
                         ollama_messages.append({
                             "role": "user",
-                            "content": (
-                                "Tool results:\n[USER REJECTED: The user did not approve these actions. "
-                                "Please explain why they were needed or suggest an alternative that doesn't "
-                                "require these permissions.]"
-                            )
+                            "content": "Tool results:\n" + _NOT_APPROVED_MODEL_NOTE.get(
+                                outcome, _NOT_APPROVED_MODEL_NOTE["declined"]),
                         })
                         continue # Next ReACT iteration
 
@@ -3557,6 +4315,14 @@ class UnifiedChatEngine:
                 artifact = _artifact_for_result(res) if res.success else None
                 if artifact:
                     result_payload["artifact"] = artifact
+                self_edit = _self_edit_summary(res)
+                if self_edit:
+                    result_payload["self_edit"] = self_edit
+                refused_by = (res.metadata or {}).get("network_access") if not res.success else None
+                if refused_by:
+                    result_payload["network_access"] = refused_by
+                result_payload.update(_safety_summary(res))
+                result_payload.update(_card_summary(res))
                 with _emit_lock:
                     if artifact:
                         artifacts_by_index[job_i] = artifact
@@ -3601,6 +4367,24 @@ class UnifiedChatEngine:
                             "video_url": vid_info["url"],
                             "alt": vid_info["alt"],
                             "caption": vid_info["caption"],
+                            "session_id": session_id,
+                        })
+                    queued_clip = chat_media_followup.pending_entry(t_name, res.metadata) if res.success else None
+                    if queued_clip:
+                        pending_media.append(queued_clip)
+                    if res.metadata and res.metadata.get("audio_url"):
+                        spoken = str((t_params or {}).get("text") or "")
+                        aud_info = {
+                            "url": res.metadata["audio_url"],
+                            "alt": f"Spoken: {spoken[:50]}",
+                            "caption": spoken[:200],
+                            "type": "audio",
+                        }
+                        generated_images.append(aud_info)
+                        emit_fn("chat:audio", {
+                            "audio_url": aud_info["url"],
+                            "alt": aud_info["alt"],
+                            "caption": aud_info["caption"],
                             "session_id": session_id,
                         })
                 try:
@@ -3683,6 +4467,7 @@ class UnifiedChatEngine:
                             on_output=on_output,
                             agent_context={
                                 "transport": "chat",
+                                "model_call": True,
                                 # save_memory keeps what it stores in this
                                 # chat's project. No session id: what the model
                                 # saves is for later chats too, like a
@@ -3695,6 +4480,11 @@ class UnifiedChatEngine:
                                     if isinstance(options, dict) else None
                                 ),
                                 "pending_image_prompt": _SESSION_PENDING_IMAGE_PROMPT.get(session_id),
+                                # The turn and plan step a call belongs to: edits to
+                                # Guaardvark's own code are grouped (and reverted) by them.
+                                "request_id": request_id,
+                                "plan_step": options.get("plan_step") if isinstance(options, dict) else None,
+                                "chat_session_id": session_id,
                                 "direct_tool_params": (
                                     options.get("direct_tool_params")
                                     if isinstance(options, dict) else None
@@ -3765,6 +4555,7 @@ class UnifiedChatEngine:
 
                 # Record result with guard for circuit breaker tracking
                 guard.record_result(tool_name, params, result.success, result.error, iteration)
+                run_taint.note_tool_result(session_id, self.registry.get_tool(tool_name))
                 log_tool_result("unified_chat", tool_name, result.success,
                                 out if result.success else failure_text(result), iteration=iteration)
 
@@ -3780,16 +4571,38 @@ class UnifiedChatEngine:
                 preview_limit = 1200 if tool_name == "edit_code" else (2000 if _declared > 500 else 200)
                 step_call = {
                     "tool_name": tool_name,
-                    "params": params,
+                    "params": display_params(params),
                     "success": result.success,
                     "duration_ms": duration_ms,
                     "output_preview": out[:preview_limit] if result.success else failure_text(result)[:preview_limit],
                 }
                 if job_i in artifacts_by_index:
                     step_call["artifact"] = artifacts_by_index[job_i]
+                if _self_edit_summary(result):
+                    step_call["self_edit"] = _self_edit_summary(result)
+                step_call.update(_safety_summary(result))
+                step_call.update(_card_summary(result))
                 step_info["tool_calls"].append(step_call)
 
                 formatted = format_tool_result_for_llm(tool_name, result, format='xml')
+                # The model reads each result through the tool's own window
+                # (BaseTool.observation_chars): a search tool's result is the
+                # answer material, 500 chars of it left the model with a header
+                # and no code in the 2026-09-08 trial. A longer result is kept
+                # whole under an id, and the model is told how much it saw and
+                # how to read on, instead of losing the rest.
+                _tool_obj = self.registry.get_tool(tool_name)
+                _budget = int(getattr(_tool_obj, "observation_chars", 500) or 500)
+                if len(formatted) > _budget:
+                    formatted, kept_id = _cut_observation(
+                        session_id, tool_name, params, result, formatted, _budget)
+                    if kept_id:
+                        step_call["result_id"] = kept_id
+                        kept_this_turn.append(kept_id)
+                elif result.success:
+                    _log_whole_read(session_id, tool_name, params, out)
+                if result.success:
+                    _log_tool_read(session_id, tool_name, params, result.metadata)
                 if not result.success:
                     fallback = guard.suggest_fallback(tool_name)
                     fallback_msg = f" Alternative: {fallback}" if fallback else ""
@@ -3797,15 +4610,9 @@ class UnifiedChatEngine:
                         f"\n[TOOL ERROR: {tool_name} failed: {failure_text(result)[:300]}. "
                         f"Do NOT retry with the same parameters.{fallback_msg}]"
                     )
-                # Cap tool result text to reduce context bloat between iterations.
-                # The budget is the tool's own (BaseTool.observation_chars): a
-                # search tool's result is the answer material, 500 chars of it
-                # left the model with a header and no code in the 2026-09-08 trial.
-                _tool_obj = self.registry.get_tool(tool_name)
-                _budget = int(getattr(_tool_obj, "observation_chars", 500) or 500)
-                if len(formatted) > _budget:
-                    formatted = cut_on_whitespace(formatted, _budget) + "... [truncated]"
                 observation_text += formatted + "\n"
+                if tool_name == "search_knowledge_base" and result.success:
+                    observation_text += _library_follow_up(params, result)
 
             # Append any blocked-call observations
             if blocked_observations:
@@ -3840,6 +4647,11 @@ class UnifiedChatEngine:
                 )
             else:
                 continuity_block = ""
+            # What has been read and noted stays in view after the results
+            # themselves are pruned to fit the window.
+            research_now = _research_block(session_id)
+            if research_now:
+                continuity_block += f"{research_now}\n\n"
 
             # Append assistant response (truncated to limit context growth)
             ollama_messages.append({
@@ -3854,12 +4666,7 @@ class UnifiedChatEngine:
 
             # For real-time queries: force web_search if not yet called
             realtime_nudge = ""
-            if (
-                iteration == 1
-                and not options.get("skip_nudges")
-                and self._is_realtime_query(message)
-                and not getattr(self, "_local_facts_this_turn", False)
-            ):
+            if iteration == 1 and _live_turn and not _live_web_block:
                 if not _web_search_succeeded(steps):
                     log_decision("unified_chat", "REALTIME_NUDGE", {
                         "iteration": iteration, "session_id": session_id,
@@ -3879,6 +4686,15 @@ class UnifiedChatEngine:
                 and (tc.get("success") if isinstance(tc, dict) else True)
                 for s in steps[-1:] for tc in (s.get("tool_calls") or [])
             )
+            # A 3D model ends the turn the same way (its preview is shown inline);
+            # the reply is the tool's own lines, which carry the model's links.
+            _model_3d = next((
+                tc for s in steps[-1:] for tc in (s.get("tool_calls") or [])
+                if isinstance(tc, dict) and tc.get("tool_name") == "generate_3d_model" and tc.get("success")
+            ), None)
+            if _model_3d is not None:
+                accumulated_response = _model_3d.get("output_preview") or "Here's the 3D model."
+                break
             if last_tool_was_image_success:
                 # Use the tool output or simple message as final; image is displayed inline.
                 accumulated_response = "Here's the generated image."
@@ -3906,9 +4722,16 @@ class UnifiedChatEngine:
                     f"{continuity_block}"
                     f"Latest tool results:\n{observation_text}\n\n"
                     f"{kb_block}"
+                    # The message that asked is the first to go when the window
+                    # is pruned; without it the model answered a question nobody
+                    # asked (2026-11-05 research yardstick).
+                    f"The user's request: {_request_line(message)}\n"
                     "Continue reasoning toward the user's goal using all findings above. "
                     "If you have sufficient information, give your final answer directly. "
-                    "Otherwise, call another tool. Do not repeat tool calls that already ran."
+                    "Otherwise, call another tool. Do not repeat a call with the same arguments; "
+                    "reading the next part of a result or file is a new call."
+                    + (f" Results cut short are kept whole ({', '.join(kept_this_turn[-6:])}); "
+                       "read_result reads on in them." if kept_this_turn else "")
                 )
             })
 
@@ -3985,7 +4808,11 @@ class UnifiedChatEngine:
             try:
                 from backend.services.claude_advisor_service import get_claude_advisor
                 advisor = get_claude_advisor()
-                if advisor.is_available():
+                refused = advisor.network_refusal() if advisor.is_available() else None
+                if refused is not None:
+                    # The local answer stands; Network Access keeps the turn on this machine.
+                    logger.info("[UNIFIED_ENGINE] Escalation mode=always skipped: %s", refused.message)
+                elif advisor.is_available():
                     claude_result = advisor.escalate(message, history)
                     if claude_result.get("available") and claude_result.get("response"):
                         accumulated_response = claude_result["response"]
@@ -4012,7 +4839,23 @@ class UnifiedChatEngine:
             except Exception:
                 logger.exception("[UNIFIED_ENGINE] finalize_fn failed; keeping the model's draft")
 
-        web_search_offer = self._web_search_offer(message, steps, session_id, reply=accumulated_response)
+        # A host's additions to the reply (plan mode's plan card), filled in by
+        # its finalize_fn; they ride on chat:complete and the saved row.
+        complete_extra = options.get("complete_extra")
+        complete_extra = dict(complete_extra) if isinstance(complete_extra, dict) else {}
+        if getattr(self, "_self_focus", None) is not None and accumulated_response.strip():
+            try:
+                from backend.services import self_analysis
+                report = self_analysis.check_citations(accumulated_response)
+                if report["invalid"]:
+                    accumulated_response = accumulated_response.rstrip() + "\n\n" + self_analysis.invalid_note(report)
+                elif persist and not complete_extra.get("plan"):
+                    from backend.services import research_workspace
+                    self_analysis.remember(message, accumulated_response, report,
+                                           read=research_workspace.read_sources(session_id))
+                complete_extra["self_analysis"] = {"focus": self._self_focus[:6], **report}
+            except Exception:
+                logger.debug("self-analysis reference check skipped", exc_info=True)
 
         # 7. Emit complete
         emit_fn("chat:complete", {
@@ -4023,36 +4866,30 @@ class UnifiedChatEngine:
             "request_id": request_id,
             "token_usage": token_usage,
             "generated_images": generated_images,
+            "pending_media": pending_media,
             "thinking": final_thinking,
             "truncated": final_truncated,
             "synthesized": synthesized,
-            "web_search_offer": web_search_offer,
+            **{k: v for k, v in complete_extra.items() if k in ("plan", "findings", "plan_kind", "self_analysis")},
         })
 
         # 8. Save assistant message (only if we have actual content)
         #    Strip any residual XML tool-call artifacts so they don't pollute
         #    conversation history and confuse future LLM context windows.
         if accumulated_response.strip() and persist:
-            clean_response = re.sub(
-                r'</?(?:tool_call|tool|observation|result|reasoning|query|url|'
-                r'param_name|parameter|value|full_page|selector|format|max_results|'
-                r'analysis_type|include_metadata)[^>]*>',
-                '', accumulated_response
-            ).strip()
-            # The bracket form thinking models are prompted with, so a leaked
-            # [tool_call] never re-enters the model's context as history.
-            clean_response = re.sub(
-                r'\[/?(?:tool_call|tool|observation)[^\]]*\]', '', clean_response
-            ).strip()
+            # Leaked call tags in either form never re-enter the model's context
+            # as history; code in the reply is saved as it was written.
+            clean_response = strip_tool_markup(accumulated_response).strip()
             # Collapse runs of whitespace left by tag removal
             clean_response = re.sub(r'\n{3,}', '\n\n', clean_response)
             extra_data = {"steps": steps, "iterations": iteration} if steps else {}
             if generated_images:
                 extra_data["generatedImages"] = generated_images
+            if pending_media:
+                extra_data["pendingMedia"] = pending_media
             if final_thinking:
                 extra_data["thinking"] = final_thinking
-            if web_search_offer:
-                extra_data["web_search_offer"] = web_search_offer
+            extra_data.update(complete_extra)
             # Pull agent-loop thinking steps emitted during this turn so they
             # survive hard refresh. Empty list if no agent task ran. Drains the
             # service's accumulator so the next turn starts fresh.
@@ -4071,7 +4908,9 @@ class UnifiedChatEngine:
                     extra_data["agentThinkingSteps"] = agent_thinking_steps
             except Exception as e:
                 logger.warning(f"[THINKING-PERSIST] drain failed: {e}", exc_info=True)
-            self._save_message(session_id, "assistant", clean_response, extra_data=extra_data or None)
+            saved_id = self._save_message(session_id, "assistant", clean_response, extra_data=extra_data or None)
+            for clip in pending_media:
+                chat_media_followup.follow(self.app, session_id, saved_id, clip["batch_id"])
             self._maybe_summarize_session(session_id)
 
         return {
@@ -4083,26 +4922,7 @@ class UnifiedChatEngine:
             "session_id": session_id,
             "token_usage": token_usage,
             "synthesized": synthesized,
-            "web_search_offer": web_search_offer,
         }
-
-    def _web_search_offer(self, message: str, steps: List[Dict[str, Any]],
-                          session_id: str, reply: Optional[str] = None) -> Optional[Dict[str, str]]:
-        """The reply's offer to search the web for ``message`` (offer_web_search),
-        or None. Nothing is offered once a web tool has answered this turn, for
-        facts a host supplied for the turn, or for a stopped turn."""
-        if is_aborted(session_id) or getattr(self, "_local_facts_this_turn", False):
-            return None
-        for step in steps:
-            for call in step.get("tool_calls") or []:
-                if call.get("tool_name") in _WEB_LOOKUP_TOOLS and call.get("success"):
-                    return None
-        try:
-            from backend.utils.intent_classifier import offer_web_search
-            return offer_web_search(message, reply=reply)
-        except Exception as e:
-            logger.debug(f"Web search offer skipped: {e}")
-            return None
 
     # ── Media command direct intercept ─────────────────────────────────────
     # Patterns and their media tool + param extraction. Bypasses the LLM loop.
@@ -4264,10 +5084,13 @@ class UnifiedChatEngine:
         event). The wait slot is armed before the card is emitted so an answer
         that arrives at once is not discarded. Silence for
         ``APPROVAL_TIMEOUT_S`` counts as a decline. Shared by the tool loop and
-        the direct (no-model) path.
+        the direct (no-model) path. How the card closed is kept for this
+        thread in ``_last_approval_outcome()``.
         """
         approval_jobs = [d["tool"] for d in approval_details]
         consent = any(d.get("consent") for d in approval_details)
+        # A card shown because of what the run read answers for this call only.
+        once_only = any(d.get("taint") for d in approval_details)
         logger.info(f"Session {session_id} waiting for approval of: {approval_jobs}")
         emit_fn("chat:thinking", {
             "iteration": iteration,
@@ -4287,6 +5110,7 @@ class UnifiedChatEngine:
                 "pending": True,
                 "approved": None,
                 "scope": None,
+                "once_only": once_only,
             }
             _approval_events[session_id] = event
             _approval_responses.pop(session_id, None)
@@ -4294,27 +5118,42 @@ class UnifiedChatEngine:
             "tools": approval_jobs,
             "tool_details": display_params(approval_details),
             "iteration": iteration,
-            "available_scopes": ["once", "session", "task", "always"],
+            "available_scopes": ["once"] if once_only else ["once", "session", "task", "always"],
             "session_id": session_id,
             "request_id": request_id,
             "approval_id": approval_id,
         }
         if consent:
             payload["consent"] = True
+        with _approval_lock:
+            meta = _approval_batch_meta.get(session_id)
+            if meta and meta.get("approval_id") == approval_id:
+                meta["card"] = payload
         emit_fn("chat:tool_approval_request", payload)
 
-        event.wait(timeout=APPROVAL_TIMEOUT_S)
+        answered = event.wait(timeout=APPROVAL_TIMEOUT_S)
 
         with _approval_lock:
             # The card is closed either way: a late answer must not grant anything.
             meta = _approval_batch_meta.get(session_id)
-            if meta and meta.get("approval_id") == approval_id:
+            ours = bool(meta) and meta.get("approval_id") == approval_id
+            if ours:
                 meta["pending"] = False
+            stopped = ours and bool(meta.get("stopped"))
             if _approval_events.get(session_id) is event:
                 _approval_events.pop(session_id, None)
             approved = bool(_approval_responses.pop(session_id, False))
+        if approved:
+            outcome = "approved"
+        elif stopped:
+            outcome = "stopped"
+        elif not answered:
+            outcome = "timed_out"
+        else:
+            outcome = "declined"
+        _turn_local.approval_outcome = outcome
         if not approved:
-            logger.warning(f"Session {session_id} tool approval REJECTED or TIMED OUT")
+            logger.warning(f"Session {session_id} tool approval not given: {outcome}")
         return approved
 
     def _direct_tool_declined(
@@ -4333,7 +5172,7 @@ class UnifiedChatEngine:
                 "Only your own photo, or a Cast subject you uploaded, can be used."
             )
         else:
-            error = "USER REJECTED: This action was not approved by the user."
+            error = _not_approved_text(_last_approval_outcome())
         result_payload: Dict[str, Any] = {"success": False, "output": None, "error": error}
         if detail.get("consent"):
             result_payload["needs_consent"] = True
@@ -4348,7 +5187,7 @@ class UnifiedChatEngine:
             "thoughts": "",
             "tool_calls": [{
                 "tool_name": tool_name,
-                "params": params,
+                "params": display_params(params),
                 "success": False,
                 "duration_ms": 0,
                 "output_preview": error[:2000],
@@ -4373,7 +5212,7 @@ class UnifiedChatEngine:
         params = inject_chat_image_model(tool_name, params, options)
         params = self._inject_attached_image(tool_name, params)
         if (
-            tool_name in _IMAGE_ATTACHMENT_TOOLS
+            tool_name in _IMAGE_INPUT_TOOLS
             and not params.get("image")
         ):
             last = _SESSION_LAST_EDIT.get(session_id)
@@ -4399,10 +5238,10 @@ class UnifiedChatEngine:
         # grant, so a tool that refuses without a human answer may run.
         human_approved = tool_name in _pre
         if (
-            _tool_needs_approval_card(_tool_obj, tool_name, params, _pre)
+            _needs_card(session_id, _tool_obj, tool_name, params, _pre)
             and not is_aborted(session_id)
         ):
-            detail = _approval_detail(_tool_obj, tool_name, params)
+            detail = _approval_detail(_tool_obj, tool_name, params, session_id=session_id)
             if self._await_tool_approval(session_id, emit_fn, request_id, 1, [detail]):
                 _record_approved_consent(_tool_obj, params, session_id)
                 human_approved = True
@@ -4422,7 +5261,8 @@ class UnifiedChatEngine:
             with approval_mark:
                 result = self.registry.execute_tool(
                     tool_name,
-                    agent_context={"transport": "chat", "project_id": getattr(self, "_project_id", None)},
+                    agent_context={"transport": "chat", "project_id": getattr(self, "_project_id", None),
+                                   "request_id": request_id, "chat_session_id": session_id},
                     **params,
                 )
         except Exception as exc:
@@ -4445,7 +5285,7 @@ class UnifiedChatEngine:
                 "thoughts": "",
                 "tool_calls": [{
                     "tool_name": tool_name,
-                    "params": params,
+                    "params": display_params(params),
                     "success": False,
                     "duration_ms": _dur_ms,
                     "output_preview": str(exc)[:2000],
@@ -4469,12 +5309,18 @@ class UnifiedChatEngine:
         if not result.success and (result.metadata or {}).get("needs_consent"):
             _direct_result["needs_consent"] = True
             _direct_result["reference_image"] = (result.metadata or {}).get("reference_image")
+        if not result.success and (result.metadata or {}).get("network_access"):
+            _direct_result["network_access"] = result.metadata["network_access"]
         _direct_artifact = _artifact_for_result(result) if result.success else None
         if _direct_artifact:
             _direct_result["artifact"] = _direct_artifact
+        _direct_result.update(_safety_summary(result))
+        _direct_result.update(_card_summary(result))
         emit_fn("chat:tool_result", {"tool": tool_name, "result": _direct_result})
 
         generated_images = []
+        queued_clip = chat_media_followup.pending_entry(tool_name, result.metadata) if result.success else None
+        pending_media = [queued_clip] if queued_clip else []
         video_url = (result.metadata or {}).get("video_url") if result.success else None
         if video_url:
             caption = (result.metadata or {}).get("prompt") or params.get("prompt") or ""
@@ -4489,6 +5335,17 @@ class UnifiedChatEngine:
                 "type": "video",
                 "alt": "Generated video",
             })
+        audio_url = (result.metadata or {}).get("audio_url") if result.success else None
+        if audio_url:
+            spoken = str(params.get("text") or "")
+            emit_fn("chat:audio", {
+                "audio_url": audio_url,
+                "alt": f"Spoken: {spoken[:50]}",
+                "caption": spoken[:200],
+                "session_id": session_id,
+            })
+            generated_images.append({"url": audio_url, "type": "audio", "alt": f"Spoken: {spoken[:50]}",
+                                     "caption": spoken[:200]})
         image_url = (result.metadata or {}).get("image_url") if result.success else None
         if image_url:
             caption = (result.metadata or {}).get("prompt") or params.get("prompt") or ""
@@ -4544,6 +5401,9 @@ class UnifiedChatEngine:
 
         if result.success and video_url:
             response = "Here's the generated video."
+        elif queued_clip:
+            response = ("Making the video now. It will play here when it's done, and the bar at the "
+                        "bottom shows how far along it is.")
         elif result.success and image_url:
             response = "Here's the generated image." if tool_name == "generate_image" else str(result.output)
         elif result.success and tool_name in _WORKSTATION_PROSE_TOOLS:
@@ -4565,6 +5425,8 @@ class UnifiedChatEngine:
         }
         if generated_images:
             complete_payload["generated_images"] = generated_images
+        if pending_media:
+            complete_payload["pending_media"] = pending_media
         if tool_name == "generate_image" and not result.success and session_id in _SESSION_PENDING_IMAGE_PROMPT:
             complete_payload["gpu_busy"] = True
             complete_payload["pending_image_prompt"] = _SESSION_PENDING_IMAGE_PROMPT[session_id]
@@ -4575,6 +5437,8 @@ class UnifiedChatEngine:
         emit_fn("chat:complete", complete_payload)
         _dur_ms = int((time.time() - _t0) * 1000)
         extra_data = {"generatedImages": generated_images} if generated_images else None
+        if pending_media:
+            extra_data = {**(extra_data or {}), "pendingMedia": pending_media}
         # Persist the tool-call step (params + result) so the ToolCallCard "thinking
         # step" survives a hard refresh. The /history endpoint maps extra_data["steps"]
         # → toolCalls + isUnifiedChat=True, exactly like the main ReACT loop. Without
@@ -4583,7 +5447,7 @@ class UnifiedChatEngine:
         # chat:tool_result payload ([:2000]) so persisted == live.
         _direct_call = {
             "tool_name": tool_name,
-            "params": params,
+            "params": display_params(params),
             "success": bool(result.success),
             "duration_ms": _dur_ms,
             "output_preview": (
@@ -4593,6 +5457,8 @@ class UnifiedChatEngine:
         }
         if _direct_artifact:
             _direct_call["artifact"] = _direct_artifact
+        _direct_call.update(_safety_summary(result))
+        _direct_call.update(_card_summary(result))
         _direct_step = {"iteration": 1, "thoughts": "", "tool_calls": [_direct_call]}
         if extra_data is None:
             extra_data = {}
@@ -4606,7 +5472,9 @@ class UnifiedChatEngine:
                 extra_data["agentThinkingSteps"] = agent_steps
         except Exception:
             pass
-        self._save_message(session_id, "assistant", response, extra_data=extra_data)
+        saved_id = self._save_message(session_id, "assistant", response, extra_data=extra_data)
+        for clip in pending_media:
+            chat_media_followup.follow(self.app, session_id, saved_id, clip["batch_id"])
         # The CLI calls this over HTTP with no socket to receive chat:image on,
         # so the reply carries the files too.
         return {
@@ -4617,6 +5485,7 @@ class UnifiedChatEngine:
             "request_id": request_id,
             "session_id": session_id,
             "generated_images": generated_images,
+            "pending_media": pending_media,
         }
 
     def _try_media_direct(self, message: str, session_id: str,
@@ -4660,7 +5529,7 @@ class UnifiedChatEngine:
                     "thoughts": "",
                     "tool_calls": [{
                         "tool_name": tool_name,
-                        "params": params,
+                        "params": display_params(params),
                         "success": False,
                         "duration_ms": int((time.time() - _t0) * 1000),
                         "output_preview": str(e)[:2000],
@@ -4700,7 +5569,7 @@ class UnifiedChatEngine:
                 "thoughts": "",
                 "tool_calls": [{
                     "tool_name": tool_name,
-                    "params": params,
+                    "params": display_params(params),
                     "success": bool(result.success),
                     "duration_ms": int((time.time() - _t0) * 1000),
                     "output_preview": (
@@ -4739,8 +5608,14 @@ class UnifiedChatEngine:
         if not img_path:
             return None
 
-        if user_wants_identity_generate(message) and self.registry.get_tool("generate_identity"):
-            prompt = identity_prompt_from_message(message)
+        named_identity = user_wants_identity_generate(message)
+        points_at_photo = (
+            not named_identity
+            and bool(getattr(self, "_image_data", None))
+            and asks_for_person_in_photo(message)
+        )
+        if (named_identity or points_at_photo) and self.registry.get_tool("generate_identity"):
+            prompt = photo_person_prompt(message) if points_at_photo else identity_prompt_from_message(message)
             logger.info("Identity direct: generate_identity(prompt=%r)", prompt[:80])
             return self._run_direct_tool_execution(
                 "generate_identity",
@@ -4784,11 +5659,16 @@ class UnifiedChatEngine:
         if last and not os.path.exists(last):
             last = None
         focus = session_id in _SESSION_IMAGE_FOCUS
-        if not user_wants_image_edit(
+        wants_edit = user_wants_image_edit(
             message,
             has_recent_image=attached or bool(last and focus),
             has_stale_image=bool(last and not focus),
-        ):
+        )
+        decided = self._image_intent(message, has_image=self._session_picture(session_id), rule_edit=wants_edit,
+                                     rule_new=user_wants_image_generation(message))
+        if decided is not None:
+            wants_edit = decided == "edit_image" and bool(attached or last)
+        if not wants_edit:
             return None
         if not self.registry.get_tool("edit_image"):
             return None
@@ -4927,6 +5807,21 @@ class UnifiedChatEngine:
         """
         if not message or not message.strip():
             return None
+        wants_new = user_wants_image_generation(message)
+        if getattr(self, "_decide_ctx", None) is not None:
+            _attached = bool(getattr(self, "_image_data", None))
+            _last = None if _attached else _SESSION_LAST_EDIT.get(session_id)
+            _focus = session_id in _SESSION_IMAGE_FOCUS
+            _rule_edit = user_wants_image_edit(
+                message, has_recent_image=_attached or bool(_last and _focus),
+                has_stale_image=bool(_last and not _focus),
+            ) if (_attached or (_last and os.path.exists(_last))) else False
+            decided = self._image_intent(message, has_image=self._session_picture(session_id),
+                                         rule_edit=_rule_edit, rule_new=wants_new)
+            if decided is not None:
+                wants_new = decided == "new_image"
+        if not wants_new:
+            return None
         if not self.registry.get_tool("generate_image"):
             return None
 
@@ -4988,6 +5883,27 @@ class UnifiedChatEngine:
             "generate_image", params, session_id, emit_fn, request_id, message, options
         )
 
+    def _try_schedule_direct(self, message: str, session_id: str,
+                             emit_fn: Callable, request_id: str,
+                             options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """``/schedule <what> <when>`` saves a job for later, ``/schedule list``
+        shows the schedule: the scheduling tools, without the model. A message
+        the command cannot read gets its usage text. Scheduling is by command
+        only; the same words without it are an ordinary request to make the
+        thing now."""
+        from backend.services import schedulable
+        command = schedulable.read_command(message)
+        if command is None:
+            return None
+        if command.get("usage") or not self.registry.get_tool(command["tool"]):
+            return self._pipeline_usage_notice(
+                session_id, emit_fn, request_id, message, command.get("usage") or schedulable.COMMAND_USAGE)
+        logger.info("Schedule command: %s %s", command["tool"],
+                    {k: str(v)[:60] for k, v in command["params"].items()})
+        return self._run_direct_tool_execution(
+            command["tool"], command["params"], session_id, emit_fn, request_id, message, options
+        )
+
     def _try_video_generate_direct(self, message: str, session_id: str,
                                    emit_fn: Callable, request_id: str,
                                    options: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
@@ -5010,6 +5926,11 @@ class UnifiedChatEngine:
         first_frame = self._video_first_frame(message, session_id)
         if first_frame:
             params["first_image"] = first_frame
+            if _BACK_REFERENCE_ONLY_RE.match(prompt):
+                # The picture made earlier in this chat is described by its own
+                # prompt; an attached one by a plain motion line.
+                made_here = None if getattr(self, "_image_data", None) else _SESSION_LAST_IMAGE_PROMPT.get(session_id)
+                params["prompt"] = made_here or _ANIMATE_AS_IS_PROMPT
         logger.info("Video-gen direct (natural lang): generate_video(prompt=%r, first_image=%s)",
                     prompt[:80], bool(first_frame))
         return self._run_direct_tool_execution(
@@ -5238,26 +6159,60 @@ class UnifiedChatEngine:
             from backend.utils.llm_service import local_chat_model_name
             model_name = local_chat_model_name(self.llm)
 
+        # A turn answered by the chat model while rendering: every request of
+        # the turn carries its placement (one without it could reload the
+        # model onto the GPU), and it books no VRAM (the booking evicts other
+        # models).
+        render_time = getattr(self, "_render_time", None)
+        job_on_gpu = False
+        if render_time is None:
+            # A job that took the GPU after the turn started: the rest of the
+            # turn is answered as one that started now would be.
+            from backend.utils.ollama_resource_manager import gpu_job_running
+            job_on_gpu = gpu_job_running()
+            if job_on_gpu:
+                self._use_render_time_model(emit_fn)
+                render_time = getattr(self, "_render_time", None)
+                model_name = getattr(self.llm, "model", model_name)
+        placement = render_time.options if render_time else {}
+        from backend.config import get_chat_keep_alive
+        keep_alive = render_time.keep_alive if render_time else get_chat_keep_alive()
+
         # Prioritize LLM load via orchestrator. This helps prevent image/video
         # jobs from evicting the chat model mid-analysis (the cause of the
         # "Ollama EOF (runner dropped)" errors the user saw when analyzing
         # external project folders like dat4.net).
-        try:
-            from backend.services.gpu_memory_orchestrator import get_orchestrator, ModelType
-            orch = get_orchestrator()
-            orch.request_model(
-                slot_id=f"ollama:{model_name}",
-                vram_estimate_mb=8192,
-                priority=90,
-                model_type=ModelType.OLLAMA_LLM,
-            )
-        except Exception as _oerr:
-            logger.debug(f"Orchestrator pre-load for LLM skipped: {_oerr}")
-        try:
-            from backend.utils.ollama_resource_manager import reload_onto_gpu_if_room
-            reload_onto_gpu_if_room(model_name)
-        except Exception as _perr:
-            logger.debug(f"GPU placement check skipped: {_perr}")
+        # None of it while a job holds the GPU: the model answers from where
+        # it is, since booking evicts other models and a release or reload
+        # loads it whole into memory the job has not taken yet.
+        if render_time is None and not job_on_gpu:
+            try:
+                # A copy an earlier render-time turn left on the CPU would
+                # answer from there; unloaded here, it loads onto the GPU.
+                from backend.utils.ollama_resource_manager import release_cpu_placement
+                release_cpu_placement(model_name)
+            except Exception as _rerr:
+                logger.debug(f"CPU placement release skipped: {_rerr}")
+            try:
+                from backend.services.gpu_memory_orchestrator import get_orchestrator, ModelType
+                from backend.utils.ollama_resource_manager import chat_booking_mb
+                orch = get_orchestrator()
+                orch.request_model(
+                    slot_id=f"ollama:{model_name}",
+                    vram_estimate_mb=chat_booking_mb(model_name, self._chat_context_window()),
+                    priority=90,
+                    model_type=ModelType.OLLAMA_LLM,
+                )
+            except Exception as _oerr:
+                logger.debug(f"Orchestrator pre-load for LLM skipped: {_oerr}")
+            try:
+                from backend.utils.ollama_resource_manager import reload_onto_gpu_if_room
+                reload_onto_gpu_if_room(model_name)
+            except Exception as _perr:
+                logger.debug(f"GPU placement check skipped: {_perr}")
+        elif render_time is not None and render_time.on_cpu:
+            from backend.utils.ollama_resource_manager import note_cpu_placement
+            note_cpu_placement(model_name)
 
         accumulated = []
         accumulated_thinking = []
@@ -5377,7 +6332,7 @@ class UnifiedChatEngine:
                 sampling_profiles.DEFAULT_PROFILE,
                 num_ctx=ctx_window,
                 num_predict=num_predict,
-                extra={"num_keep": -1},
+                extra={"num_keep": -1, **placement},
             )
 
             # For thinking models: strip literal XML tags from messages to
@@ -5417,13 +6372,12 @@ class UnifiedChatEngine:
                         options=opts,
                     )
             else:
-                from backend.config import get_chat_keep_alive
                 _chat_kwargs = dict(
                     model=model_name,
                     messages=call_messages,
                     stream=True,
                     options=opts,
-                    keep_alive=get_chat_keep_alive(),  # don't re-pin the model 24h on every chat burst (VRAM squat)
+                    keep_alive=keep_alive,  # don't re-pin the model 24h on every chat burst (VRAM squat)
                 )
                 if _native_active and _native_schema:
                     _chat_kwargs["tools"] = _native_schema
@@ -5443,6 +6397,21 @@ class UnifiedChatEngine:
             # visible content tokens normally (no XML suppression).
             xml_detected = False
             _native_tool_calls_acc = []  # collected message.tool_calls (native path)
+            calls_checked_at = 0
+
+            def _too_many_calls() -> bool:
+                """More than MAX_TOOL_CALLS_PER_REPLY calls so far in this reply.
+                The text is recounted every 16 chunks rather than every token."""
+                nonlocal calls_checked_at
+                if len(_native_tool_calls_acc) > MAX_TOOL_CALLS_PER_REPLY:
+                    return True
+                if len(accumulated) < calls_checked_at:
+                    calls_checked_at = 0  # a retry cleared the reply
+                if len(accumulated) - calls_checked_at < 16:
+                    return False
+                calls_checked_at = len(accumulated)
+                text = "".join(accumulated)
+                return text.count("[tool_call") + text.count("<tool_call") > MAX_TOOL_CALLS_PER_REPLY
 
             def _route_inline_reasoning(events) -> List[str]:
                 """Send inline reasoning to the reasoning channel; return the visible pieces."""
@@ -5469,7 +6438,17 @@ class UnifiedChatEngine:
                 nonlocal xml_detected, think_buffer
                 nonlocal input_tokens, output_tokens, done_reason
                 for chunk in chunks:
+                    if not getattr(self, "_turn_first_chunk", True):
+                        self._turn_first_chunk = True
+                        self._stage_done("first_chunk", getattr(self, "_turn_t0", None) or time.perf_counter())
                     if is_aborted(session_id):
+                        break
+                    if _too_many_calls():
+                        logger.warning(
+                            f"Reply passed {MAX_TOOL_CALLS_PER_REPLY} tool calls (model: {model_name}); "
+                            "stopped it there")
+                        # Closing the stream ends the request, so Ollama stops writing.
+                        getattr(chunks, "close", lambda: None)()
                         break
                     msg = chunk.get("message", {})
                     token = msg.get("content", "")
@@ -5567,7 +6546,7 @@ class UnifiedChatEngine:
                     sampling_profiles.DEFAULT_PROFILE,
                     num_ctx=ctx_window,
                     num_predict=num_predict if reasons_anyway else max_tokens,
-                    extra={"num_keep": -1},
+                    extra={"num_keep": -1, **placement},
                 )
                 accumulated.clear()
                 xml_detected = False
@@ -5700,15 +6679,15 @@ class UnifiedChatEngine:
                         import time as _time
                         try:
                             import requests
-                            from backend.config import OLLAMA_BASE_URL, get_chat_keep_alive
+                            from backend.config import OLLAMA_BASE_URL
                             requests.post(
                                 f"{OLLAMA_BASE_URL}/api/generate",
                                 json={
                                     "model": model_name,
                                     "prompt": " ",
                                     "stream": False,
-                                    "options": {"num_predict": 1, "num_ctx": ctx_window},
-                                    "keep_alive": get_chat_keep_alive(),
+                                    "options": {"num_predict": 1, "num_ctx": ctx_window, **placement},
+                                    "keep_alive": keep_alive,
                                 },
                                 timeout=(8.0, 90.0),
                             )
@@ -5749,19 +6728,25 @@ class UnifiedChatEngine:
                 model = getattr(self.llm, "model", None)
                 if not model:
                     return
+                render_time = getattr(self, "_render_time", None)
                 # Small delay to let the just-finished gpu_session fully release VRAM
                 time.sleep(1.5)
-                # Same window the chat will ask for, or the runner loads at the
-                # Modelfile's size here and reloads seconds later for the answer.
-                from backend.utils.ollama_resource_manager import refresh_context_window, request_options
+                from backend.utils.ollama_resource_manager import gpu_job_running
+                if render_time is None and gpu_job_running():
+                    # Another job has the GPU; the next model call decides where chat runs.
+                    return
+                # Same window and placement the chat will ask for, or the runner
+                # loads at the Modelfile's size here and reloads seconds later
+                # for the answer.
                 requests.post(
                     f"{OLLAMA_BASE_URL}/api/generate",
                     json={
                         "model": model,
                         "prompt": " ",
                         "stream": False,
-                        "options": request_options(model, num_predict=1, num_ctx=refresh_context_window(self.llm) or None),
-                        "keep_alive": get_chat_keep_alive(),
+                        "options": {"num_predict": 1, "num_ctx": self._chat_context_window(),
+                                    **(render_time.options if render_time else {})},
+                        "keep_alive": render_time.keep_alive if render_time else get_chat_keep_alive(),
                     },
                     timeout=(8.0, 90.0),
                 )
@@ -5796,6 +6781,11 @@ class UnifiedChatEngine:
             import ollama as ollama_client
             from backend.utils.ollama_resource_manager import request_options
             summary_model = getattr(self.llm, "model", "llama3.1:latest")
+            render_time = getattr(self, "_render_time", None)
+            summary_kwargs = {}
+            if render_time:
+                from backend.utils.ollama_resource_manager import think_payload
+                summary_kwargs = {"keep_alive": render_time.keep_alive, **think_payload(summary_model)}
             summary_response = ollama_client.chat(
                 model=summary_model,
                 messages=[{
@@ -5804,7 +6794,9 @@ class UnifiedChatEngine:
                 }],
                 # The window this history is being compacted for; without it the
                 # summary itself ran at the Modelfile default and saw the tail only.
-                options=request_options(summary_model, num_predict=512, temperature=0.3, num_ctx=context_window),
+                options=request_options(summary_model, num_predict=512, temperature=0.3, num_ctx=context_window,
+                                        **(render_time.options if render_time else {})),
+                **summary_kwargs,
             )
             summary = summary_response["message"]["content"]
             compacted = [{"role": "system", "content": f"Conversation summary: {summary}"}]
@@ -5994,6 +6986,14 @@ class UnifiedChatEngine:
         same source-labelled shape, so the model can cite either corpus.
         """
         self._rag_error = None
+        return self._format_passages(self._find_passages(query))
+
+    def _find_passages(self, query: str) -> Dict[str, Any]:
+        """The knowledge-base search for ``query``, with no effect on the turn,
+        so it can run on another thread: {"passages": [{"label", "source",
+        "text", "score"}], "notes": {provenance key: value}, "error": reason
+        the search could not run or None, "failed": True when it raised}."""
+        found: Dict[str, Any] = {"passages": [], "notes": {}, "error": None, "failed": False}
         try:
             from backend.services.indexing_service import search_with_llamaindex
             project_id = getattr(self, '_project_id', None)
@@ -6005,33 +7005,91 @@ class UnifiedChatEngine:
             # A search that could not run returns no results like one that
             # found nothing; the trace tells them apart.
             if trace.get("error"):
-                self._note_rag_failure(str(trace["error"]))
+                found["error"] = str(trace["error"])
             elif trace.get("degraded"):
-                self._prov_note("rag_degraded", str(trace.get("degraded_reason") or "")[:200])
+                found["notes"]["rag_degraded"] = str(trace.get("degraded_reason") or "")[:200]
             from backend.utils.reranker import drop_unrelated
             results, dropped = drop_unrelated(results or [])
             if dropped:
-                self._prov_note("rag_dropped_unrelated", dropped)
+                found["notes"]["rag_dropped_unrelated"] = dropped
             from backend.services.chat_prompt_blocks import CHAT_KB_EXCERPT_CHARS
-            chunks = []
-            sources = []
             for r in results:
                 source = r.get("metadata", {}).get("source_filename", "Unknown")
-                text = cut_on_whitespace(r.get("text", ""), CHAT_KB_EXCERPT_CHARS)
-                chunks.append(f"[Source: {source}]\n{text}")
-                sources.append(str(source))
+                found["passages"].append({
+                    "label": source, "source": str(source), "score": r.get("rerank_score"),
+                    "text": cut_on_whitespace(r.get("text", ""), CHAT_KB_EXCERPT_CHARS),
+                })
             try:
                 from backend.services.knowledge_sources import retrieve_from_sources
                 for hit in retrieve_from_sources(query):
-                    chunks.append(f"[Source: {hit['title']}]\n{cut_on_whitespace(hit['snippet'], CHAT_KB_EXCERPT_CHARS)}")
-                    sources.append("ks:" + str(hit.get("title", "")))
+                    found["passages"].append({
+                        "label": hit['title'], "source": "ks:" + str(hit.get("title", "")), "score": None,
+                        "text": cut_on_whitespace(hit['snippet'], CHAT_KB_EXCERPT_CHARS),
+                    })
             except Exception as e:
                 logger.debug(f"Knowledge source retrieval skipped: {e}")
-            self._prov_note("rag_sources", list(dict.fromkeys(sources))[:10])
-            return "\n\n".join(chunks)
         except Exception as e:
-            self._note_rag_failure(f"{e.__class__.__name__}: {e}")
+            found.update(error=f"{e.__class__.__name__}: {e}", failed=True, passages=[])
+        return found
+
+    def _format_passages(self, found: Dict[str, Any]) -> str:
+        """The prompt block for what _find_passages found; records the search
+        in the turn's provenance."""
+        if found.get("error"):
+            self._note_rag_failure(found["error"])
+        if found.get("failed"):
             return ""
+        for key, value in (found.get("notes") or {}).items():
+            self._prov_note(key, value)
+        chunks = [f"[Source: {p['label']}]\n{p['text']}" for p in found.get("passages") or []]
+        sources = [p["source"] for p in found.get("passages") or []]
+        self._prov_note("rag_sources", list(dict.fromkeys(sources))[:10])
+        scores = [round(p["score"], 3) for p in found.get("passages") or [] if isinstance(p.get("score"), (int, float))]
+        if scores:
+            self._prov_note("rag_scores", scores[:10])
+        return "\n\n".join(chunks)
+
+    def _rag_for_turn(self, message: str, history: List[Dict[str, str]], options: Dict[str, Any],
+                      conversational: bool, has_image: bool) -> str:
+        """The knowledge-base block for this turn's prompt, "" for none.
+
+        Today's rule searches unless the message is small talk, carries a
+        picture, or starts with an action word (_should_skip_rag). With the
+        skip_rag or context_answers decision not off, the loaded chat model is
+        also asked whether the user's documents could help (beside the search)
+        and whether each passage found answers the message (chat_decisions).
+        """
+        if not options.get("use_rag", True) or conversational or has_image:
+            return ""
+        by_rule = not self._should_skip_rag(message)
+        from backend.services import chat_decisions
+        if not chat_decisions.any_active(("skip_rag", "context_answers")):
+            return self._retrieve_rag_context(message) if by_rule else ""
+        self._rag_error = None
+        previous = next((m.get("content") or "" for m in reversed(history or [])
+                         if m.get("role") == "user"), "")
+        app = getattr(self, "app", None)
+        if app is None:
+            try:
+                from flask import current_app, has_app_context
+                app = current_app._get_current_object() if has_app_context() else None
+            except Exception:
+                app = None
+        ctx = getattr(self, "_decide_ctx", None)
+        try:
+            found, gate = chat_decisions.search(self._find_passages, message, previous_message=previous,
+                                                by_rule=by_rule, ctx=ctx, app=app)
+        except Exception as e:
+            logger.warning("search with the skip_rag question failed: %s", e)
+            found, gate = (self._find_passages(message) if by_rule else None), None
+        if gate:
+            self._prov_note("rag_gate", gate)
+        if found is None:
+            return ""
+        found, left_out = chat_decisions.check_passages(found, message, ctx=ctx)
+        if left_out:
+            self._prov_note("rag_judged_unrelated", left_out)
+        return self._format_passages(found)
 
     def _note_rag_failure(self, reason: str) -> None:
         """Retrieval failed this turn: log it where an operator looks and keep
@@ -6188,6 +7246,65 @@ class UnifiedChatEngine:
             return False
         return bool(UnifiedChatEngine._REALTIME_KEYWORD_RE.search(msg_lower))
 
+    # Words that may mean live data where _REALTIME_KEYWORD_RE has no match;
+    # with needs_live_data not off, a message with one is put to the model.
+    _LIVE_CANDIDATE_RE = re.compile(
+        r"\b(?:today|tonight|tomorrow|yesterday|latest|newest|current(?:ly)?|now|this (?:week|weekend|month|year)"
+        r"|prices?|costs?|stocks?|scores?|news|weather|forecast|who won|released?|release date|open(?:ing)? hours"
+        r"|standings|results)\b", re.IGNORECASE,
+    )
+
+    def _wants_live_data(self, message: str) -> bool:
+        """Whether this message needs live web information (the web-search
+        nudge and the could-not-verify note). Today's rule is
+        _is_realtime_query; with needs_live_data not off, a message the rule
+        or _LIVE_CANDIDATE_RE matches is put to the chat model."""
+        rule = self._is_realtime_query(message)
+        from backend.services import chat_decisions
+        if chat_decisions.mode("needs_live_data") == "off":
+            return rule
+        if not message or len(message) > 600 or not (rule or self._LIVE_CANDIDATE_RE.search(message)):
+            return rule
+        result = chat_decisions.ask("needs_live_data", {"message": message}, fallback=rule,
+                                    ctx=getattr(self, "_decide_ctx", None))
+        self._prov_note("live_data_decision", {"answer": result.answer, "source": result.source,
+                                               "reason": result.reason})
+        return bool(result.answer)
+
+    # Words that may mean a picture where the image rules have no match; with
+    # image_intent not off, a message with one (or with a picture at hand)
+    # is put to the model.
+    _IMAGE_CANDIDATE_RE = re.compile(
+        r"\b(?:images?|pictures?|photos?|pics?|draw(?:ing)?|paint(?:ing)?|sketch|render|illustrat\w*|logo"
+        r"|wallpaper|portrait|artwork|poster|selfie)\b", re.IGNORECASE,
+    )
+
+    def _image_intent(self, message: str, *, has_image: bool, rule_edit: bool,
+                      rule_new: bool) -> Optional[str]:
+        """new_image, edit_image or neither from the chat model when the
+        image_intent decision is not off and the message may be about a
+        picture; None leaves the image rules to decide. ``has_image``: a
+        picture is attached or this chat made one."""
+        from backend.services import chat_decisions
+        if chat_decisions.mode("image_intent") == "off" or not message or len(message) > 600:
+            return None
+        if not (rule_edit or rule_new or self._IMAGE_CANDIDATE_RE.search(message)
+                or (has_image and _IMAGE_EDIT_VERB_RE.search(message))):
+            return None
+        fallback = "edit_image" if rule_edit else "new_image" if rule_new else "neither"
+        result = chat_decisions.ask("image_intent", {"message": message, "has_recent_image": bool(has_image)},
+                                    fallback=fallback, ctx=getattr(self, "_decide_ctx", None))
+        self._prov_note("image_intent_decision", {"answer": result.answer, "source": result.source,
+                                                  "reason": result.reason})
+        return result.answer
+
+    def _session_picture(self, session_id: str) -> bool:
+        """A picture is attached to this turn, or this chat edited or made one."""
+        if getattr(self, "_image_data", None):
+            return True
+        last = _SESSION_LAST_EDIT.get(session_id)
+        return bool(last and os.path.exists(last))
+
     def _load_rules(self, model_name: str) -> str:
         """The persona and active rules block for the system prompt.
 
@@ -6222,7 +7339,9 @@ class UnifiedChatEngine:
                 if text:
                     logger.info(f"Loaded rule ID {rule_id} for unified chat")
                 persona = text or default_prompt
-                rules_block = rule_utils.get_chat_rules_block(model_name)
+                rules_block = rule_utils.get_chat_rules_block(
+                    model_name, project_id=getattr(self, "_project_id", None)
+                )
                 if rules_block:
                     return f"{persona}\n\n{rules_block.strip()}"
                 return persona
@@ -6359,6 +7478,40 @@ You are a private, local AI assistant running on the user's own hardware. There 
             sanitized.append({**msg, "content": content})
         return sanitized
 
+    def _use_render_time_model(self, emit_fn: Callable) -> None:
+        """Answer this turn with the chat model while rendering when a render
+        or training job holds the GPU (render_time_chat); otherwise leave the
+        turn as it is. An engine that runs several turns goes back to its own
+        model at the start of each.
+        """
+        self._render_time = None
+        own_llm = getattr(self, "_own_llm", None)
+        if own_llm is not None:
+            self.llm, self._own_llm = own_llm, None
+        try:
+            from backend.services import render_time_chat
+            from backend.utils.ollama_resource_manager import build_ollama, follow_loaded_window
+            turn = render_time_chat.for_turn(getattr(self.llm, "model", "") or "")
+            if turn is None:
+                return
+            llm = build_ollama(turn.model, context_window=turn.num_ctx) if turn.num_ctx \
+                else build_ollama(turn.model)
+            if not turn.num_ctx:
+                follow_loaded_window(llm)
+        except Exception as e:  # noqa: BLE001 - the turn is then answered as usual
+            logger.warning(f"Chat model while rendering not used: {e}")
+            return
+        self._prov_note("chat_model", getattr(self.llm, "model", None))
+        self._prov_note("render_time", turn.status)
+        self._own_llm, self.llm = self.llm, llm
+        self._render_time = turn
+        # Reasoning at CPU speed is the wait the small model is there to avoid.
+        self._think = False
+        try:
+            emit_fn("chat:thinking", {"status": turn.status})
+        except Exception as e:  # noqa: BLE001 - a status line must not fail the turn
+            logger.debug(f"render-time status line not sent: {e}")
+
     # ── Context-window helpers ────────────────────────────────────────────────
 
     def _chat_context_window(self) -> int:
@@ -6367,18 +7520,8 @@ You are a private, local AI assistant running on the user's own hardware. There 
         The model's resolved window (refresh_context_window re-resolves a boot
         placeholder), else the resource manager's computed size, else 8192.
         """
-        try:
-            from backend.utils.ollama_resource_manager import refresh_context_window
-            ctx_window = refresh_context_window(self.llm)
-        except Exception:
-            ctx_window = getattr(self.llm, "context_window", None)
-        if not ctx_window or ctx_window <= 0:
-            try:
-                from backend.utils.ollama_resource_manager import compute_optimal_num_ctx
-                ctx_window = compute_optimal_num_ctx(getattr(self.llm, "model", "gemma4:e4b"))
-            except Exception:
-                ctx_window = 8192
-        return ctx_window
+        from backend.utils.ollama_resource_manager import chat_num_ctx
+        return chat_num_ctx(self.llm)
 
     @staticmethod
     def _compact_to_model_window() -> bool:
@@ -6479,6 +7622,18 @@ You are a private, local AI assistant running on the user's own hardware. There 
             )
 
         result = [m for j, m in enumerate(messages) if j not in pruned]
+        dropped_results = [j for j in pruned if _tier(j) == 0]
+        if dropped_results:
+            # Say what left the window and how to get it back; silently missing
+            # results read to a small model as results it never had.
+            kept = sorted({r for j in dropped_results
+                           for r in re.findall(r"kept as (R\d+)", messages[j].get("content", ""))},
+                          key=lambda r: int(r[1:]))
+            notice = (f"{len(dropped_results)} older tool result message(s) were dropped to fit the "
+                      "context window. Your notes and the reading log still hold what was found")
+            notice += (f"; the whole results {', '.join(kept)} can be reopened with read_result."
+                       if kept else ".")
+            result.insert(1, {"role": "system", "content": notice})
         if pruned:
             logger.info(
                 f"Context pruning: {n} → {len(result)} messages "
@@ -6521,6 +7676,17 @@ You are a private, local AI assistant running on the user's own hardware. There 
         text = re.sub(r"!\[[^\]]*\]\(\s*https?://[^)]+\)", "[remote image removed — offline]", text)
         text = re.sub(r"https?://[^\s)\]<>\"']*oaiusercontent[^\s)\]<>\"']*", "[remote image removed]", text)
         return text
+
+    def _stage_done(self, stage: str, since: float) -> float:
+        """Add the milliseconds since ``since`` to this turn's ``stage`` in the
+        provenance block ``timings_ms``; returns now, where the next stage starts."""
+        now = time.perf_counter()
+        try:
+            timings = self._prov.setdefault("timings_ms", {})
+            timings[stage] = timings.get(stage, 0) + round((now - since) * 1000)
+        except Exception:
+            pass
+        return now
 
     def _prov_note(self, key: str, value) -> None:
         """Record one fact about how the current reply is being produced."""

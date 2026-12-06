@@ -6,14 +6,26 @@ Methods are unchanged — ComfyUIVideoGenerator inherits ComfyUIVideoWorkflowMix
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 from typing import Optional
 
-from backend.services.video_render_limits import UNKNOWN_PROFILE
+from backend.services.video_render_limits import UNKNOWN_PROFILE, vae_decode_whole_clip
 
 logger = logging.getLogger(__name__)
+
+
+# One Wan 2.2 S2V pass covers this many frames of the voice track, whatever
+# frame count it is asked for (four per latent frame).
+S2V_PASS_AUDIO_FRAMES = 80
+
+
+def s2v_take_frames(pass_frames: int, chunks: int) -> int:
+    """Frames a chained S2V take decodes to after its lead-in is dropped."""
+    latents = ((int(pass_frames) - 1) // 4 + 1) * int(chunks)
+    return latents * 4 - 2
 
 
 def _next_node_id(workflow: dict) -> int:
@@ -656,7 +668,7 @@ class ComfyUIVideoWorkflowMixin:
 
             # ── Decode + Output ────────────────────────────────────────────
             # Node 12: VAE Decode — tiled for HD+ so your GPU doesn't rage-quit
-            "12": self._build_vae_decode_node("11", "4", width, height),
+            "12": self._build_vae_decode_node("11", "4", width, height, model_key=model_key, num_frames=num_frames),
             # Node 13: Create video from frames
             "13": {
                 "class_type": "VHS_VideoCombine",
@@ -720,6 +732,38 @@ class ComfyUIVideoWorkflowMixin:
         return workflow
 
 
+    @staticmethod
+    def _pin_wan_frames(workflow: dict, pinned_frames: list) -> None:
+        """Swap the start/end-frame conditioning (node 7) for pictures pinned
+        at any frames: [{"image": <uploaded name>, "frame": <index>}].
+        plugins/comfyui/guaardvark_nodes/guaardvark_wan_keyframes.py."""
+        frames = [{"image": str(p["image"]), "frame": int(p["frame"])} for p in pinned_frames]
+        inputs = {k: v for k, v in workflow["7"]["inputs"].items() if k not in ("start_image", "end_image")}
+        inputs["frames"] = json.dumps(frames)
+        workflow["7"] = {"class_type": "GuaardvarkWanKeyframesToVideo", "inputs": inputs}
+        workflow.pop("14", None)
+        workflow.pop("15", None)
+
+    @staticmethod
+    def _wan_context_window_node(model_ref: list, window: dict) -> dict:
+        """ComfyUI's Wan context windows: a clip longer than the model's window
+        is sampled as overlapping windows fused at every step."""
+        return {
+            "class_type": "WanContextWindowsManual",
+            "inputs": {
+                "model": model_ref,
+                "context_length": int(window.get("length", 81)),
+                "context_overlap": int(window.get("overlap", 44)),
+                "context_schedule": str(window.get("schedule", "standard_static")),
+                "context_stride": int(window.get("stride", 1)),
+                "closed_loop": False,
+                "fuse_method": str(window.get("fuse", "pyramid")),
+                "freenoise": bool(window.get("freenoise", True)),
+                "retain_first_frame": False,
+                "split_conds_to_windows": False,
+            },
+        }
+
     def _create_wan22_i2v_workflow(
         self,
         image_filename: str,
@@ -743,6 +787,8 @@ class ComfyUIVideoWorkflowMixin:
         text_encoder: Optional[str] = None,
         speed_profile: Optional[str] = UNKNOWN_PROFILE,
         end_image_filename: Optional[str] = None,
+        pinned_frames: Optional[list] = None,
+        context_window: Optional[dict] = None,
     ) -> dict:
         # Same MoE two-pass dance as Wan T2V, but the empty latent gets swapped
         # for WanImageToVideo — that node bakes the start frame into the
@@ -855,7 +901,7 @@ class ComfyUIVideoWorkflowMixin:
                     "return_with_leftover_noise": "disable",
                 },
             },
-            "12": self._build_vae_decode_node("11", "4", width, height),
+            "12": self._build_vae_decode_node("11", "4", width, height, model_key=model_key, num_frames=num_frames),
             "13": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -901,6 +947,16 @@ class ComfyUIVideoWorkflowMixin:
         )
         workflow["8"]["inputs"]["model"] = high_ref
         workflow["9"]["inputs"]["model"] = low_ref
+
+        if pinned_frames:
+            self._pin_wan_frames(workflow, pinned_frames)
+        if context_window:
+            next_id = max(int(k) for k in workflow if k.isdigit()) + 1
+            for sampling_node in ("8", "9"):
+                workflow[str(next_id)] = self._wan_context_window_node(
+                    workflow[sampling_node]["inputs"]["model"], context_window)
+                workflow[sampling_node]["inputs"]["model"] = [str(next_id), 0]
+                next_id += 1
 
         if interpolation_multiplier > 1:
             self._add_rife_interpolation(
@@ -999,7 +1055,7 @@ class ComfyUIVideoWorkflowMixin:
                     "denoise": 1.0,
                 },
             },
-            "12": self._build_vae_decode_node("10", "4", width, height),
+            "12": self._build_vae_decode_node("10", "4", width, height, model_key=model_key, num_frames=num_frames),
             "13": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -1038,6 +1094,193 @@ class ComfyUIVideoWorkflowMixin:
         self._pin_model_attention(workflow, model_key, speed_profile)
         return workflow
 
+
+    def _create_pan2_workflow(
+        self,
+        caption: str,
+        negative_caption: str,
+        model_key: str = "pan2-int8",
+        image_filename: Optional[str] = None,
+        num_frames: int = 121,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 2.5,
+        width: int = 1248,
+        height: int = 704,
+        seed: Optional[int] = None,
+        fps: int = 24,
+        interpolation_multiplier: int = 1,
+        speed_profile: Optional[str] = UNKNOWN_PROFILE,
+    ) -> dict:
+        """PAN 2, text or image to video, as the reference workflows build it:
+        UNETLoader + CLIPLoader(pan2) + Wan 2.2 VAE -> CLIPTextEncode x2 on the
+        JSON captions -> Wan22ImageToVideoLatent (start_image when given) ->
+        KSampler (euler/simple) -> decode -> VHS_VideoCombine."""
+        if seed is None:
+            seed = int(time.time() * 1000) % (2**31)
+        from backend.services.video_model_registry import pan2_comfyui_map
+        files = pan2_comfyui_map().get(model_key) or {}
+        workflow = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": files.get("unet"), "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {
+                "clip_name": files.get("clip"), "type": "pan2", "device": self._text_encoder_device(model_key)}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": files.get("vae")}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": caption}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": negative_caption}},
+            "6": {"class_type": "Wan22ImageToVideoLatent", "inputs": {
+                "vae": ["3", 0], "width": width, "height": height, "length": num_frames, "batch_size": 1}},
+            "7": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["1", 0],
+                    "positive": ["4", 0],
+                    "negative": ["5", 0],
+                    "latent_image": ["6", 0],
+                    "seed": seed,
+                    "steps": num_inference_steps,
+                    "cfg": guidance_scale,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "denoise": 1.0,
+                },
+            },
+            "8": self._build_vae_decode_node("7", "3", width, height, model_key=model_key, num_frames=num_frames),
+            "9": {
+                "class_type": "VHS_VideoCombine",
+                "inputs": {
+                    "images": ["8", 0],
+                    "frame_rate": fps,
+                    "loop_count": 0,
+                    "filename_prefix": "pan2",
+                    "format": "video/h264-mp4",
+                    "pix_fmt": "yuv420p",
+                    "crf": 17,
+                    "save_metadata": True,
+                    "pingpong": False,
+                    "save_output": True,
+                    "videopreview": {"hidden": False, "paused": False, "params": {}},
+                },
+            },
+        }
+        if image_filename:
+            workflow["10"] = {"class_type": "LoadImage", "inputs": {"image": image_filename}}
+            workflow["6"]["inputs"]["start_image"] = ["10", 0]
+        if interpolation_multiplier > 1:
+            self._add_rife_interpolation(
+                workflow, source_node_id="8", video_combine_node_id="9",
+                base_fps=fps, multiplier=interpolation_multiplier,
+            )
+        self._pin_model_attention(workflow, model_key, speed_profile)
+        return workflow
+
+    def _create_wan22_s2v_workflow(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        image_filename: str,
+        audio_filename: str,
+        model_key: str = "wan22-s2v-14b",
+        num_frames: int = 77,
+        num_inference_steps: int = 20,
+        guidance_scale: float = 6.0,
+        width: int = 832,
+        height: int = 480,
+        seed: Optional[int] = None,
+        fps: int = 16,
+        interpolation_multiplier: int = 2,
+        shift: float = 8.0,
+        filename_prefix: str = "wan_s2v",
+        lora_file: Optional[str] = None,
+        lora_strength: float = 1.0,
+        speed_profile: Optional[str] = None,
+        chunks: int = 1,
+    ) -> dict:
+        """Wan 2.2 S2V: a still sings the voice track. The graph the music-video
+        singing cuts were rendered and approved with: UnetLoaderGGUF ->
+        ModelSamplingSD3(8) ; umt5 + Wan 2.1 VAE ; wav2vec2 encoder on the voice
+        slice ; WanSoundImageToVideo(ref_image, audio) -> KSampler(uni_pc/simple)
+        -> VAEDecode -> RIFE -> VHS_VideoCombine. The voice slice is the whole
+        audio input, so its first sample is frame 0. ``lora_file`` (a speed
+        profile's LoRA) sits between the loader and ModelSamplingSD3.
+
+        ``chunks`` above 1 renders one continuous take: each further pass is a
+        WanSoundImageToVideoExtend conditioned on the frames already made and
+        on the next stretch of the voice, as ComfyUI's video_wan2_2_14B_s2v
+        template chains them. ``num_frames`` is then the length of one pass and
+        the take is ``chunks`` passes long (see ``s2v_take_frames``)."""
+        if seed is None:
+            seed = int(time.time() * 1000) % (2**31)
+        from backend.services.video_model_registry import s2v_comfyui_map
+        files = s2v_comfyui_map().get(model_key) or {}
+        workflow = {
+            "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": files.get("unet")}},
+            "2": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": float(shift)}},
+            "3": {"class_type": "CLIPLoader", "inputs": {
+                "clip_name": files.get("clip"), "type": "wan", "device": "default"}},
+            "4": {"class_type": "VAELoader", "inputs": {"vae_name": files.get("vae")}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": prompt}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": negative_prompt}},
+            "7": {"class_type": "AudioEncoderLoader", "inputs": {"audio_encoder_name": files.get("audio_encoder")}},
+            "8": {"class_type": "LoadAudio", "inputs": {"audio": audio_filename}},
+            "9": {"class_type": "AudioEncoderEncode", "inputs": {"audio_encoder": ["7", 0], "audio": ["8", 0]}},
+            "10": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+            "11": {"class_type": "WanSoundImageToVideo", "inputs": {
+                "positive": ["5", 0], "negative": ["6", 0], "vae": ["4", 0], "width": width, "height": height,
+                "length": num_frames, "batch_size": 1, "audio_encoder_output": ["9", 0], "ref_image": ["10", 0]}},
+            "12": {"class_type": "KSampler", "inputs": {
+                "model": ["2", 0], "positive": ["11", 0], "negative": ["11", 1], "latent_image": ["11", 2],
+                "seed": seed, "steps": num_inference_steps, "cfg": guidance_scale,
+                "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0}},
+            # Plain VAEDecode, as rendered at 832x480 on a 16 GB card; the
+            # tiled decode _build_vae_decode_node picks from 720 px up was never
+            # run on this model.
+            "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
+            "14": {"class_type": "VHS_VideoCombine", "inputs": {
+                "images": ["13", 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": filename_prefix,
+                "format": "video/h264-mp4", "pix_fmt": "yuv420p", "crf": 17, "save_metadata": False,
+                "pingpong": False, "save_output": True}},
+        }
+        if lora_file:
+            model_ref, _ = self._chain_model_only_loras(
+                workflow, ["1", 0], [{"filename": lora_file, "strength": lora_strength}], _next_node_id(workflow))
+            workflow["2"]["inputs"]["model"] = model_ref
+        frames_node = "13"
+        if chunks > 1:
+            take = ["12", 0]
+            for i in range(1, int(chunks)):
+                nid = _next_node_id(workflow)
+                ext, sampler, joined = str(nid), str(nid + 1), str(nid + 2)
+                workflow[ext] = {"class_type": "WanSoundImageToVideoExtend", "inputs": {
+                    "positive": ["5", 0], "negative": ["6", 0], "vae": ["4", 0], "length": num_frames,
+                    "video_latent": take, "audio_encoder_output": ["9", 0], "ref_image": ["10", 0]}}
+                workflow[sampler] = {"class_type": "KSampler", "inputs": {
+                    **workflow["12"]["inputs"], "positive": [ext, 0], "negative": [ext, 1],
+                    "latent_image": [ext, 2], "seed": seed + i}}
+                workflow[joined] = {"class_type": "LatentConcat", "inputs": {
+                    "samples1": take, "samples2": [sampler, 0], "dim": "t"}}
+                take = [joined, 0]
+            # The template's ending: the first latent is repeated ahead of the
+            # take and the three frames that adds are dropped after the decode,
+            # which keeps picture and voice in step from the first frame.
+            nid = _next_node_id(workflow)
+            first, lead, kept = str(nid), str(nid + 1), str(nid + 2)
+            workflow[first] = {"class_type": "LatentCut", "inputs": {
+                "samples": take, "dim": "t", "index": 0, "amount": 1}}
+            workflow[lead] = {"class_type": "LatentConcat", "inputs": {
+                "samples1": [first, 0], "samples2": take, "dim": "t"}}
+            workflow["13"] = self._build_vae_decode_node(
+                lead, "4", width, height, model_key=model_key, num_frames=s2v_take_frames(num_frames, chunks))
+            workflow[kept] = {"class_type": "ImageFromBatch", "inputs": {
+                "image": ["13", 0], "batch_index": 3, "length": 4096}}
+            workflow["14"]["inputs"]["images"] = [kept, 0]
+            frames_node = kept
+        if interpolation_multiplier > 1:
+            self._add_rife_interpolation(
+                workflow, source_node_id=frames_node, video_combine_node_id="14",
+                base_fps=fps, multiplier=interpolation_multiplier,
+            )
+        # ModelSamplingSD3 reads the loader (or its LoRA) directly, so a pin lands between them.
+        self._pin_model_attention(workflow, model_key, speed_profile)
+        return workflow
 
     def _create_ltx23_t2v_workflow(
         self,
@@ -1164,7 +1407,7 @@ class ComfyUIVideoWorkflowMixin:
                 "class_type": "LTXVSeparateAVLatent",
                 "inputs": {"av_latent": ["12", 0]},
             },
-            "14": self._build_vae_decode_node("13", "3", width, height),
+            "14": self._build_vae_decode_node("13", "3", width, height, model_key=model_key, num_frames=length),
             "15": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -1325,7 +1568,7 @@ class ComfyUIVideoWorkflowMixin:
                 "class_type": "LTXVSeparateAVLatent",
                 "inputs": {"av_latent": ["14", 0]},
             },
-            "16": self._build_vae_decode_node("15", "3", width, height),
+            "16": self._build_vae_decode_node("15", "3", width, height, model_key=model_key, num_frames=length),
             "17": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -1553,7 +1796,7 @@ class ComfyUIVideoWorkflowMixin:
                 "class_type": "LTXVSeparateAVLatent",
                 "inputs": {"av_latent": ["21", 0]},
             },
-            "23": self._build_vae_decode_node("22", "3", width, height),
+            "23": self._build_vae_decode_node("22", "3", width, height, model_key=model_key, num_frames=length),
             "24": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -1762,7 +2005,7 @@ class ComfyUIVideoWorkflowMixin:
                 "class_type": "LTXVSeparateAVLatent",
                 "inputs": {"av_latent": ["23", 0]},
             },
-            "25": self._build_vae_decode_node("24", "3", width, height),
+            "25": self._build_vae_decode_node("24", "3", width, height, model_key=model_key, num_frames=length),
             "26": {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
@@ -2431,11 +2674,27 @@ class ComfyUIVideoWorkflowMixin:
         self._pin_model_attention(workflow, model_key, speed_profile)
         return workflow
 
-    def _build_vae_decode_node(self, samples_node: str, vae_node: str, width: int, height: int) -> dict:
+    # VAEDecodeTiled's temporal_size input (frames per piece): min, max, step.
+    _VAE_TEMPORAL_SIZE_LIMITS = (8, 4096, 4)
+
+    def _vae_temporal_size(self, model_key: Optional[str], num_frames: Optional[int]) -> int:
+        """Frames per temporal piece: the whole clip for a model that declares
+        vae_decode_whole_clip, else 64."""
+        if not model_key or not vae_decode_whole_clip(model_key, self._model_family(model_key)):
+            return 64
+        low, high, step = self._VAE_TEMPORAL_SIZE_LIMITS
+        if not num_frames:
+            return high
+        return min(high, max(low, -(-int(num_frames) // step) * step))
+
+    def _build_vae_decode_node(self, samples_node: str, vae_node: str, width: int, height: int,
+                               *, model_key: Optional[str] = None, num_frames: Optional[int] = None) -> dict:
         """Pick the right VAE decode strategy based on resolution.
 
         Standard VAEDecode works fine for tiny tests. Above that, tiled decoding
         saves your VRAM from a very bad day. Lowered threshold to 720 for video.
+        The tiles are spatial and, unless the model's VAE needs the whole clip in
+        one piece, also temporal (64 frames).
         """
         use_tiled = width >= 720 or height >= 720
         if use_tiled:
@@ -2446,7 +2705,7 @@ class ComfyUIVideoWorkflowMixin:
                     "vae": [vae_node, 0],
                     "tile_size": 480,
                     "overlap": 64,
-                    "temporal_size": 64,
+                    "temporal_size": self._vae_temporal_size(model_key, num_frames),
                     "temporal_overlap": 8,
                 }
             }

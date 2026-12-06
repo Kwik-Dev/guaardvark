@@ -9,6 +9,7 @@ import {
   Chip,
   Box
 } from '@mui/material';
+import { useUiTranslation, translate, uiLocale } from '../../i18n';
 
 const getStatusColor = (status, stage) => {
   if (status === 'complete' || stage === 'complete') return 'success';
@@ -19,19 +20,20 @@ const getStatusColor = (status, stage) => {
   return 'info';
 };
 
+const sentenceCase = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
 const chipLabel = (p) => {
   if (p.status?.startsWith('failed')) {
-    return `failed: ${(p.current_stage || '').replace(/_/g, ' ')}`;
+    return sentenceCase(translate('filmCrew.list.failedAt', { stage: (p.current_stage || '').replace(/_/g, ' ') }));
   }
-  return (p.current_stage || p.status || '').replace(/_/g, ' ');
+  if (p.gpu_wait) return translate('filmCrew.list.waitingForGpu');
+  return sentenceCase((p.current_stage || p.status || '').replace(/_/g, ' '));
 };
 
 const ProductionList = ({ productions, selectedId, onSelect }) => {
+  const { t } = useUiTranslation();
   return (
     <Paper sx={{ height: '100%', overflowY: 'auto', borderRight: 1, borderColor: 'divider' }}>
-      <Box sx={{ p: 2, borderBottom: 1, borderColor: 'divider' }}>
-        <Typography variant="h6">Productions</Typography>
-      </Box>
       <List>
         {productions.map((p) => (
           <ListItem key={p.id} disablePadding>
@@ -41,7 +43,6 @@ const ProductionList = ({ productions, selectedId, onSelect }) => {
             >
               <ListItemText
                 primary={p.name}
-                secondaryTypographyProps={{ component: 'div' }}
                 secondary={
                   <Box component="div" sx={{ display: 'flex', alignItems: 'center', mt: 0.5 }}>
                     <Chip
@@ -51,18 +52,21 @@ const ProductionList = ({ productions, selectedId, onSelect }) => {
                       sx={{ height: 20, fontSize: '0.65rem' }}
                     />
                     <Typography component="span" variant="caption" sx={{ ml: 1 }}>
-                      {new Date(p.created_at).toLocaleDateString()}
+                      {new Date(p.created_at).toLocaleDateString(uiLocale())}
                     </Typography>
                   </Box>
                 }
+                slotProps={{
+                  secondary: { component: 'div' }
+                }}
               />
             </ListItemButton>
           </ListItem>
         ))}
         {productions.length === 0 && (
           <Box sx={{ p: 3, textAlign: 'center' }}>
-            <Typography variant="body2" color="text.secondary">
-              No productions yet. Create one to get started!
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t('filmCrew.list.empty')}
             </Typography>
           </Box>
         )}

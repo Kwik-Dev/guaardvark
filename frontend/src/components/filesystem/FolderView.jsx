@@ -27,6 +27,7 @@ import {
 } from "@mui/icons-material";
 import FolderIconComponent from "./FolderIcon";
 import { getFileTypeInfo, formatTimestamp } from "../../utils/fileTypeUtils";
+import { useUiTranslation } from "../../i18n";
 
 const FolderView = ({ 
   _folderName, 
@@ -35,6 +36,7 @@ const FolderView = ({
   onItemContextMenu,
   _loading = false 
 }) => {
+  const { t } = useUiTranslation();
   const [viewMode, setViewMode] = useState("grid"); // "grid" or "list"
 
   const handleViewChange = (event, newView) => {
@@ -75,7 +77,7 @@ const FolderView = ({
       return (
         <Chip
           icon={<CheckCircleIcon />}
-          label="Indexed"
+          label={t("files.folderView.indexed")}
           size="small"
           color="success"
           variant="outlined"
@@ -85,7 +87,7 @@ const FolderView = ({
       return (
         <Chip
           icon={<ScheduleIcon />}
-          label="Indexing"
+          label={t("files.folderView.indexing")}
           size="small"
           color="warning"
           variant="outlined"
@@ -95,7 +97,7 @@ const FolderView = ({
       return (
         <Chip
           icon={<ErrorIcon />}
-          label="Failed"
+          label={t("files.folderView.failed")}
           size="small"
           color="error"
           variant="outlined"
@@ -105,7 +107,7 @@ const FolderView = ({
     
     return (
       <Chip
-        label="Not Indexed"
+        label={t("files.folderView.notIndexed")}
         size="small"
         variant="outlined"
         sx={{ opacity: 0.7 }}
@@ -141,8 +143,8 @@ const FolderView = ({
             borderColor: "divider",
           }}
         >
-          <Typography variant="body2" color="text.secondary">
-            {items.length} items
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("files.itemCount", { count: items.length })}
           </Typography>
           <ToggleButtonGroup
             value={viewMode}
@@ -151,12 +153,12 @@ const FolderView = ({
             size="small"
           >
             <ToggleButton value="grid">
-              <Tooltip title="Grid View">
+              <Tooltip title={t("files.view.grid")}>
                 <GridViewIcon fontSize="small" />
               </Tooltip>
             </ToggleButton>
             <ToggleButton value="list">
-              <Tooltip title="List View">
+              <Tooltip title={t("files.view.list")}>
                 <ListViewIcon fontSize="small" />
               </Tooltip>
             </ToggleButton>
@@ -174,14 +176,14 @@ const FolderView = ({
                 height: "100%",
               }}
             >
-              <Typography variant="body2" color="text.secondary" fontStyle="italic">
-                This folder is empty
+              <Typography variant="body2" sx={{ color: "text.secondary", fontStyle: "italic" }}>
+                {t("files.folderView.empty")}
               </Typography>
             </Box>
           ) : (
             <Grid container spacing={2}>
               {items.map((item) => (
-                <Grid item xs={6} sm={4} md={3} lg={2} key={item.id || item.path}>
+                <Grid key={item.id || item.path} size={{ xs: 6, sm: 4, md: 3, lg: 2 }}>
                   <Paper
                     elevation={0}
                     sx={{
@@ -222,7 +224,7 @@ const FolderView = ({
                       </Box>
                     )}
                     {item.type === "file" && item.size && (
-                      <Typography variant="caption" color="text.secondary" display="block">
+                      <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
                         {(item.size / 1024).toFixed(1)} KB
                       </Typography>
                     )}
@@ -250,8 +252,8 @@ const FolderView = ({
           borderColor: "divider",
         }}
       >
-        <Typography variant="body2" color="text.secondary">
-          {items.length} items
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>
+          {t("files.itemCount", { count: items.length })}
         </Typography>
         <ToggleButtonGroup
           value={viewMode}
@@ -260,12 +262,12 @@ const FolderView = ({
           size="small"
         >
           <ToggleButton value="grid">
-            <Tooltip title="Grid View">
+            <Tooltip title={t("files.view.grid")}>
               <GridViewIcon fontSize="small" />
             </Tooltip>
           </ToggleButton>
           <ToggleButton value="list">
-            <Tooltip title="List View">
+            <Tooltip title={t("files.view.list")}>
               <ListViewIcon fontSize="small" />
             </Tooltip>
           </ToggleButton>
@@ -284,8 +286,8 @@ const FolderView = ({
               p: 4,
             }}
           >
-            <Typography variant="body2" color="text.secondary" fontStyle="italic">
-              This folder is empty
+            <Typography variant="body2" sx={{ color: "text.secondary", fontStyle: "italic" }}>
+              {t("files.folderView.empty")}
             </Typography>
           </Box>
         ) : (
@@ -310,7 +312,7 @@ const FolderView = ({
                   </ListItemIcon>
                   <ListItemText
                     primary={
-                      <Typography variant="body2" fontWeight={500}>
+                      <Typography variant="body2" sx={{ fontWeight: 500 }}>
                         {item.name}
                       </Typography>
                     }
@@ -318,12 +320,12 @@ const FolderView = ({
                       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mt: 0.5 }}>
                         {item.type === "file" && getIndexingStatus(item)}
                         {item.type === "file" && item.size && (
-                          <Typography variant="caption" color="text.secondary">
+                          <Typography variant="caption" sx={{ color: "text.secondary" }}>
                             {(item.size / 1024).toFixed(1)} KB
                           </Typography>
                         )}
                         {item.type === "file" && item.uploaded_at && (
-                          <Typography variant="caption" color="text.secondary">
+                          <Typography variant="caption" sx={{ color: "text.secondary" }}>
                             {formatTimestamp(item.uploaded_at)}
                           </Typography>
                         )}

@@ -13,6 +13,7 @@ import {
 } from "@mui/icons-material";
 import BinClipTile from "./BinClipTile";
 import { useExternalDrop } from "./useExternalDrop";
+import { useUiTranslation } from "../../i18n";
 
 const BinPanel = ({
   binClips,
@@ -26,6 +27,7 @@ const BinPanel = ({
   warningsByClipId = {},  // {clipId: warning text}
   planDecorationsByClipId = {},
 }) => {
+  const { t } = useUiTranslation();
   // Ref (not state) holds the drag source id so dragging never re-renders the
   // source tile (which would cancel the HTML5 drag before the drop fires).
   const draggingIdRef = useRef(null);
@@ -72,9 +74,13 @@ const BinPanel = ({
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 1, py: 0.75, borderBottom: 1, borderColor: "divider" }}>
+      <Stack
+        direction="row"
+        spacing={1}
+        sx={{ alignItems: "center", px: 1, py: 0.75, borderBottom: 1, borderColor: "divider" }}
+      >
         <VideoIcon fontSize="small" />
-        <Typography variant="subtitle2" sx={{ flexGrow: 1 }}>Project Bin</Typography>
+        <Typography variant="subtitle2" sx={{ flexGrow: 1 }}>{t("videoEditor.bin.title")}</Typography>
         <Tooltip title="Move selected clip up">
           <span>
             <IconButton
@@ -97,7 +103,7 @@ const BinPanel = ({
             </IconButton>
           </span>
         </Tooltip>
-        <Typography variant="caption" color="text.secondary">{binClips.length} clip{binClips.length !== 1 ? "s" : ""}</Typography>
+        <Typography variant="caption" sx={{ color: "text.secondary" }}>{t("videoEditor.bin.clipCount", { count: binClips.length })}</Typography>
       </Stack>
 
       <Box
@@ -116,15 +122,15 @@ const BinPanel = ({
       >
         {uploading && (
           <Box sx={{ mb: 1 }}>
-            <Typography variant="caption">Uploading...</Typography>
+            <Typography variant="caption">{t("videoEditor.bin.uploading")}</Typography>
             <LinearProgress variant="determinate" value={progress} />
           </Box>
         )}
         {error && <CollapsibleAlert severity="error" sx={{ mb: 1 }}>{error}</CollapsibleAlert>}
         {binClips.length === 0 ? (
-          <Stack alignItems="center" justifyContent="center" sx={{ height: "100%", color: "text.secondary" }}>
+          <Stack sx={{ alignItems: "center", justifyContent: "center", height: "100%", color: "text.secondary" }}>
             <OpenFolderIcon sx={{ fontSize: 40, opacity: 0.4 }} />
-            <Typography variant="caption">Drag clips from the Library or your file browser</Typography>
+            <Typography variant="caption">{t("videoEditor.bin.empty")}</Typography>
           </Stack>
         ) : (
           <Stack spacing={1}>

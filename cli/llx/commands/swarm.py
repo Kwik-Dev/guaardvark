@@ -1,5 +1,7 @@
 """Swarm orchestrator — list, run, status, logs."""
 
+import time
+
 import typer
 
 from llx import output
@@ -19,10 +21,32 @@ def _unwrap(data):
     return data.get("data", data) if isinstance(data, dict) else data
 
 
+def _when(epoch) -> str:
+    """A stored epoch time as local date and minute; other values as they are."""
+    if isinstance(epoch, (int, float)) and epoch > 0:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+    return str(epoch) if epoch else "—"
+
+
+def _swarm_state(swarm: dict) -> str:
+    """A run carries no status field of its own: it is finished once it has
+    an end time, and running until then."""
+    return swarm.get("status") or ("finished" if swarm.get("completed_at") else "running")
+
+
+def _swarm_rows(swarms: list) -> list[dict]:
+    return [{
+        "id": s.get("swarm_id", s.get("id", "")),
+        "status": _swarm_state(s),
+        "tasks": s.get("task_count", len(s.get("tasks") or []) or ""),
+        "started": _when(s.get("started_at")),
+    } for s in swarms if isinstance(s, dict)]
+
+
 @swarm_app.command("list")
 def swarm_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List swarm history / active runs."""
     json_out = json_out or get_global_json()
@@ -36,20 +60,9 @@ def swarm_list(
         if not items:
             console.print("[llx.dim]No swarm runs.[/llx.dim]")
             return
-        rows = []
-        for s in items if isinstance(items, list) else []:
-            rows.append({
-                "id": s.get("id", s.get("swarm_id", "")),
-                "status": s.get("status", ""),
-                "tasks": s.get("task_count", s.get("tasks", "")),
-            })
-        output.print_table(rows, title="Swarm")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+        output.print_table(_swarm_rows(items if isinstance(items, list) else []), title="Swarm runs")
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @swarm_app.command("run")
@@ -59,8 +72,8 @@ def swarm_run(
     max_agents: int = typer.Option(None, "--max-agents", "-n", help="Agents working at once"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Parse and plan, start no agents"),
     allow_dirty: bool = typer.Option(False, "--allow-dirty", help="Start even with uncommitted changes in Guaardvark's own checkout"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Launch a swarm: each task gets its own agent in its own git worktree.
 
@@ -102,8 +115,7 @@ def swarm_run(
         if swarm_id:
             console.print(f"[llx.dim]id: {swarm_id}  →  guaardvark swarm status {swarm_id}[/llx.dim]")
     except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
     except LlxError as e:
         if e.status_code == 409:
             output.print_error(
@@ -119,8 +131,8 @@ def swarm_run(
 
 @swarm_app.command("templates")
 def swarm_templates(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List the plan templates a swarm can start from."""
     json_out = json_out or get_global_json()
@@ -135,18 +147,14 @@ def swarm_templates(
                  "tasks": t.get("task_count", t.get("tasks", ""))} if isinstance(t, dict)
                 else {"template": str(t), "title": "", "tasks": ""} for t in items]
         output.print_table(rows, title="Swarm templates")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 @swarm_app.command("status")
 def swarm_status(
     swarm_id: str = typer.Argument(None, help="Swarm id (omit for overall status)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show swarm status."""
     json_out = json_out or get_global_json()
@@ -157,24 +165,45 @@ def swarm_status(
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": data})
             return
-        if isinstance(data, dict):
-            output.print_kv({k: v for k, v in data.items() if not isinstance(v, (dict, list))}, title=swarm_id or "Swarm")
-        else:
+        if not isinstance(data, dict):
             console.print(data)
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+            return
+        if not swarm_id:
+            running = data.get("swarms") or []
+            service = "running" if data.get("service_online", True) else "stopped"
+            console.print(f"Swarm plugin: {service}")
+            if running:
+                output.print_table(_swarm_rows(running), title=f"Active swarms ({len(running)})")
+            else:
+                console.print("[llx.dim]No swarm is running. Past runs: guaardvark swarm list[/llx.dim]")
+            return
+        pairs = {"Status": _swarm_state(data), "Started": _when(data.get("started_at"))}
+        if data.get("completed_at"):
+            pairs["Finished"] = _when(data["completed_at"])
+        if data.get("plan_path"):
+            pairs["Plan"] = data["plan_path"]
+        if data.get("summary"):
+            pairs["Summary"] = str(data["summary"]).splitlines()[0]
+        output.print_kv(pairs, title=swarm_id)
+        tasks = data.get("tasks") or []
+        if isinstance(tasks, list) and tasks:
+            output.print_table([{
+                "task": t.get("id", ""),
+                "status": t.get("status", ""),
+                "time": t.get("elapsed") or "",
+                "title": t.get("title", ""),
+            } for t in tasks if isinstance(t, dict)], title=f"Tasks ({len(tasks)})")
+            output.print_hint(f"One task's log: guaardvark swarm logs {swarm_id} <task>")
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @swarm_app.command("logs")
 def swarm_logs(
     swarm_id: str = typer.Argument(..., help="Swarm id"),
     task_id: str = typer.Argument(..., help="Task id"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Fetch logs for one swarm task."""
     json_out = json_out or get_global_json()
@@ -186,9 +215,5 @@ def swarm_logs(
             return
         logs = data.get("logs", data) if isinstance(data, dict) else data
         console.print(logs)
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

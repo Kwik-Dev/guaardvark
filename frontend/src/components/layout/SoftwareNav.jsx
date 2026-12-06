@@ -1,3 +1,5 @@
+import { useUiTranslation } from "../../i18n";
+import { navigationLabel } from "../../i18n/navigation";
 import React, { useEffect, useMemo, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
@@ -8,6 +10,10 @@ import {
   Typography,
   useTheme,
 } from "@mui/material";
+import FullscreenIcon from "@mui/icons-material/Fullscreen";
+import FullscreenExitIcon from "@mui/icons-material/FullscreenExit";
+import PowerSettingsNewIcon from "@mui/icons-material/PowerSettingsNew";
+import PowerMenu from "../power/PowerMenu";
 import { useAppStore } from "../../stores/useAppStore";
 import { useFloatingChatStore } from "../../stores/useFloatingChatStore";
 import { isFloatingChatHiddenRoute } from "../../config/floatingChat";
@@ -69,6 +75,7 @@ const pinButtonSx = (active, activeColor) => ({
 });
 
 const SoftwareNav = () => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
   const location = useLocation();
   const navigate = useNavigate();
@@ -77,6 +84,7 @@ const SoftwareNav = () => {
   const systemLogo = useAppStore((state) => state.systemLogo);
   const agentScreenOpen = useAppStore((state) => state.agentScreenOpen);
   const setAgentScreenOpen = useAppStore((state) => state.setAgentScreenOpen);
+  const toggleAgentScreen = useAppStore((state) => state.toggleAgentScreen);
   const [metricsModalOpen, setMetricsModalOpen] = useState(false);
   const { count: pendingApprovals } = usePendingApprovals();
   // Core keys first; a distribution's navBadges.js adds its own.
@@ -105,6 +113,21 @@ const SoftwareNav = () => {
   const voiceAction = byId("voice-mic");
   const pins = pinnedItems(catalog);
 
+  // Full screen is the browser's; Esc or F11 can leave it too, so the button follows the document.
+  const [isFullScreen, setIsFullScreen] = useState(() => Boolean(document.fullscreenElement));
+  useEffect(() => {
+    const sync = () => setIsFullScreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", sync);
+    return () => document.removeEventListener("fullscreenchange", sync);
+  }, []);
+  const toggleFullScreen = () => {
+    const change = document.fullscreenElement
+      ? document.exitFullscreen?.()
+      : document.documentElement.requestFullscreen?.();
+    // A browser may refuse (no user gesture, embedded frame); the button then stays as it was.
+    change?.catch?.(() => {});
+  };
+
   const chatOpen = useFloatingChatStore((state) => state.isOpen);
   const toggleChat = useFloatingChatStore((state) => state.toggleOpen);
   const setBarChatEntry = useFloatingChatStore((state) => state.setBarChatEntry);
@@ -127,7 +150,7 @@ const SoftwareNav = () => {
     <>
       <Box
         component="nav"
-        aria-label="Workspace"
+        aria-label={t("navigation.workspace")}
         sx={{
           flexShrink: 0,
           borderBottom: "1px solid",
@@ -212,7 +235,7 @@ const SoftwareNav = () => {
                   aria-current={active ? "page" : undefined}
                   sx={barButtonSx(theme, { active, accent: theme.palette.primary.main })}
                 >
-                  {workspace.label}
+                  {navigationLabel(workspace.label)}
                   {count > 0 && <NavCount count={count} />}
                 </ButtonBase>
               );
@@ -222,10 +245,10 @@ const SoftwareNav = () => {
 
           <Box sx={{ display: "flex", alignItems: "center", flexShrink: 0, ml: 0.5 }}>
             {metricsAction && (
-              <Tooltip title={metricsAction.label}>
+              <Tooltip title={navigationLabel(metricsAction.label, metricsAction)}>
                 <ButtonBase
                   onClick={() => setMetricsModalOpen((open) => !open)}
-                  aria-label={metricsAction.label}
+                  aria-label={navigationLabel(metricsAction.label, metricsAction)}
                   sx={pinButtonSx(metricsModalOpen, "primary.main")}
                 >
                   {metricsAction.icon}
@@ -233,10 +256,10 @@ const SoftwareNav = () => {
               </Tooltip>
             )}
             {agentScreenAction && (
-              <Tooltip title={agentScreenAction.label}>
+              <Tooltip title={navigationLabel(agentScreenAction.label, agentScreenAction)}>
                 <ButtonBase
-                  onClick={() => setAgentScreenOpen(!agentScreenOpen)}
-                  aria-label={agentScreenAction.label}
+                  onClick={toggleAgentScreen}
+                  aria-label={navigationLabel(agentScreenAction.label, agentScreenAction)}
                   sx={pinButtonSx(agentScreenOpen, "success.main")}
                 >
                   {agentScreenAction.icon}
@@ -247,11 +270,11 @@ const SoftwareNav = () => {
               const active = pathIsActive(item.path, location.pathname);
               const count = item.badge ? badgeCounts[item.badge] || 0 : 0;
               return (
-                <Tooltip key={item.id} title={item.label}>
+                <Tooltip key={item.id} title={navigationLabel(item.label, item)}>
                   <ButtonBase
                     component={NavLink}
                     to={hrefForItem(item)}
-                    aria-label={item.label}
+                    aria-label={navigationLabel(item.label, item)}
                     sx={pinButtonSx(active, "primary.main")}
                   >
                     {count > 0 ? (
@@ -270,14 +293,14 @@ const SoftwareNav = () => {
                 </Tooltip>
               );
             })}
-            {voiceAction && <GlobalMicButton variant="bar" label={voiceAction.label} primary />}
+            {voiceAction && <GlobalMicButton variant="bar" label={navigationLabel(voiceAction.label, voiceAction)} primary />}
             {chatAction && (
-              <Tooltip title={chatUnavailable ? "This page has its own chat" : chatAction.label}>
+              <Tooltip title={chatUnavailable ? t("navigation.thisPageHasItsOwnChat") : navigationLabel(chatAction.label, chatAction)}>
                 <span>
                   <ButtonBase
                     onClick={toggleChat}
                     disabled={chatUnavailable}
-                    aria-label={chatAction.label}
+                    aria-label={navigationLabel(chatAction.label, chatAction)}
                     aria-pressed={chatOpen}
                     sx={{
                       ...pinButtonSx(chatOpen, "primary.main"),
@@ -289,13 +312,37 @@ const SoftwareNav = () => {
                 </span>
               </Tooltip>
             )}
+            <Tooltip title={isFullScreen ? t("layout.board.exitFullScreen") : t("layout.board.fullScreen")}>
+              <ButtonBase
+                onClick={toggleFullScreen}
+                aria-label={isFullScreen ? t("layout.board.exitFullScreen") : t("layout.board.fullScreen")}
+                aria-pressed={isFullScreen}
+                sx={pinButtonSx(isFullScreen, "primary.main")}
+              >
+                {isFullScreen ? <FullscreenExitIcon /> : <FullscreenIcon />}
+              </ButtonBase>
+            </Tooltip>
+            <PowerMenu
+              renderButton={({ onClick, label, open }) => (
+                <Tooltip title={label}>
+                  <ButtonBase
+                    onClick={onClick}
+                    aria-label={label}
+                    aria-haspopup="menu"
+                    sx={pinButtonSx(open, "primary.main")}
+                  >
+                    <PowerSettingsNewIcon />
+                  </ButtonBase>
+                </Tooltip>
+              )}
+            />
           </Box>
         </Box>
 
         {showStrip && (
           <Box
             role="tablist"
-            aria-label="Workspace tools"
+            aria-label={t("navigation.workspaceTools")}
             sx={{
               display: "flex",
               alignItems: "center",
@@ -331,7 +378,7 @@ const SoftwareNav = () => {
                   }}
                 >
                   {item.icon}
-                  {item.label}
+                  {navigationLabel(item.label, item)}
                   {count > 0 && <NavCount count={count} />}
                 </ButtonBase>
               );

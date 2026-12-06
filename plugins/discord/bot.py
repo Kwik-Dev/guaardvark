@@ -15,6 +15,7 @@ import yaml
 import json
 from pathlib import Path
 
+from core import public_mode
 from core.api_client import GuaardvarkClient
 
 # Setup logging — configure only our logger, prevent propagation to root to avoid duplicates
@@ -92,6 +93,10 @@ COG_MODULES = [
 ]
 
 
+# How often the bot checks Guaardvark's Network Access (see _follow_network_access).
+NETWORK_ACCESS_POLL_SECONDS = 10
+
+
 class GuaardvarkBot(commands.Bot):
     def __init__(self, config: dict):
         intents = discord.Intents.default()
@@ -136,20 +141,27 @@ class GuaardvarkBot(commands.Bot):
 
     async def setup_hook(self):
         await self.api_client.setup()
+        asyncio.create_task(self._follow_network_access())
         try:
             await self.api_client.health_check()
             logger.info("Guaardvark backend is reachable at %s", self.config["api"]["base_url"])
         except Exception as e:
             logger.warning("Backend health check failed: %s (bot will start anyway)", e)
 
-        for module in COG_MODULES:
+        public = public_mode.enabled(self.config)
+        for module in public_mode.COGS if public else COG_MODULES:
             try:
                 await self.load_extension(module)
                 logger.info("Loaded cog: %s", module)
             except Exception as e:
                 logger.error("Failed to load cog %s: %s", module, e)
 
-        if self.config.get("voice", {}).get("enabled", False):
+        if public:
+            for command in list(self.tree.get_commands()):
+                if command.name not in public_mode.COMMANDS:
+                    self.tree.remove_command(command.name)
+            logger.info("Public mode: offering %s", sorted(c.name for c in self.tree.get_commands()))
+        elif self.config.get("voice", {}).get("enabled", False):
             try:
                 await self.load_extension("commands.voice")
                 logger.info("Loaded cog: commands.voice")
@@ -180,6 +192,11 @@ class GuaardvarkBot(commands.Bot):
         logger.info("Connected to %d guilds", len(self.guilds))
 
         guild_id = self.config.get("bot", {}).get("guild_id")
+        try:
+            guild_id = int(guild_id) if guild_id else None
+        except (TypeError, ValueError):
+            logger.warning("DISCORD_GUILD_ID is not a server id: %r; syncing to joined servers instead", guild_id)
+            guild_id = None
         if guild_id:
             try:
                 guild = discord.Object(id=guild_id)
@@ -264,6 +281,24 @@ class GuaardvarkBot(commands.Bot):
                 greeted_file.write_text(json.dumps({"greeted": list(greeted)}))
             except Exception as e:
                 logger.warning("Failed to save VIP greeted state: %s", e)
+
+    async def _follow_network_access(self):
+        """Stop the bot when Guaardvark's Network Access drops below Internet.
+
+        The bot is its own process with its own connection to Discord, so the
+        backend's switch cannot cut it; this checks the switch every
+        NETWORK_ACCESS_POLL_SECONDS and closes the bot (the process then exits).
+        A backend that cannot be read changes nothing.
+        """
+        while not self.is_closed():
+            mode = await self.api_client.network_access_mode()
+            if mode in ("off", "local"):
+                setting = "off" if mode == "off" else "set to Local network"
+                logger.warning("Network Access is %s, so the Discord bot is stopping. "
+                               "Set Network Access to Internet in Settings to use it.", setting)
+                await self.close()
+                return
+            await asyncio.sleep(NETWORK_ACCESS_POLL_SECONDS)
 
     async def _start_health_server(self):
         """Start a lightweight HTTP health server on port 8200.

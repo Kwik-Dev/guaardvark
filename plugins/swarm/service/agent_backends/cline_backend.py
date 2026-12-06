@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import AgentStatus, SwarmTask
-from .base_backend import AgentProcess, BaseBackend
+from .base_backend import AgentProcess, BaseBackend, agent_env, pid_running
 
 logger = logging.getLogger("swarm.backend.cline")
 
@@ -88,6 +88,10 @@ def resolve_cli_command(config: dict[str, Any]) -> str | None:
 WRAPPER_SCRIPT = """#!/bin/bash
 cd "{worktree_path}"
 
+# A status left by an earlier attempt in this worktree would be read as this
+# run's result before it has started.
+rm -f .swarm-status
+
 # the actual cline invocation — stdout/stderr go to the log file
 {cline_command} >> "{log_file}" 2>&1
 EXIT_CODE=$?
@@ -148,6 +152,13 @@ class ClineBackend(BaseBackend):
         wt = Path(worktree_path)
         log_file = wt / LOG_FILE
 
+        # A retry reuses the worktree; the previous attempt's status file would
+        # be read as this attempt's result on the next poll.
+        try:
+            (wt / DONE_MARKER).unlink()
+        except FileNotFoundError:
+            pass
+
         model = config.get("model", "ollama/gemma4:e4b")
 
         prompt = self._build_prompt(task)
@@ -174,6 +185,7 @@ class ClineBackend(BaseBackend):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            env=agent_env(),
         )
 
         logger.info(f"Launched Cline agent for '{task.id}' (model={model}, pid={proc.pid})")
@@ -201,15 +213,18 @@ class ClineBackend(BaseBackend):
                 process.status = AgentStatus.CRASHED
                 return AgentStatus.CRASHED
 
-        # check if the process is still alive
-        if process.pid:
-            try:
-                os.kill(process.pid, 0)
-            except ProcessLookupError:
-                process.status = AgentStatus.CRASHED
-                return AgentStatus.CRASHED
-            except PermissionError:
-                pass
+        # Popen.poll() collects an exited wrapper; without the handle, ask by pid
+        popen = process.metadata.get("popen") if isinstance(process.metadata, dict) else None
+        if popen is not None:
+            if popen.poll() is None:
+                process.status = AgentStatus.RUNNING
+                return AgentStatus.RUNNING
+            process.status = AgentStatus.CRASHED
+            return AgentStatus.CRASHED
+
+        if process.pid and not pid_running(process.pid):
+            process.status = AgentStatus.CRASHED
+            return AgentStatus.CRASHED
 
         process.status = AgentStatus.RUNNING
         return AgentStatus.RUNNING

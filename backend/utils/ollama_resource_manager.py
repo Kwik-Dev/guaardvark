@@ -13,7 +13,8 @@ import re
 import threading
 import time
 import weakref
-from typing import Dict, NamedTuple, Optional, Tuple
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import requests
 
@@ -29,10 +30,18 @@ from backend.services.model_capability_data import (  # noqa: E402
 
 # Memory reserves (MB)
 GPU_RESERVE_MB = 2048   # 2GB for embedding model + display + system
-RAM_RESERVE_MB = 10240  # 10GB for system + other processes
+# RAM kept back for the system and other processes: a quarter of the machine,
+# at least RAM_RESERVE_MIN_MB, at most RAM_RESERVE_MB (see ram_reserve_mb). A
+# flat 10 GB left nothing on an 8 GB machine, so chat always got the floor.
+RAM_RESERVE_MB = 10240
+RAM_RESERVE_MIN_MB = 1536
+RAM_RESERVE_SHARE = 0.25
 
 # Context window limits
-MIN_NUM_CTX = 2048
+# The web UI's chat prompt (system prompt and tool list before the question)
+# measured 2,131-2,431 tokens with qwen3.5:4b on 3.4.2 (2026-11-08); at 2,048
+# every reply was cut to one token. 4,096 costs that model 69 MB more than 2,048.
+MIN_NUM_CTX = 4096
 MAX_NUM_CTX = 32768
 DEFAULT_TEXT_NUM_CTX = 8192
 DEFAULT_VISION_NUM_CTX = 4096
@@ -56,12 +65,24 @@ _unreachable_ttl = 15  # seconds
 _provisional_llms: "weakref.WeakValueDictionary[int, object]" = weakref.WeakValueDictionary()
 _provisional_lock = threading.Lock()
 
+# Windows of model loads still under way in this process (full model name -> num_ctx list).
+_loads_in_flight: Dict[str, List[int]] = {}
+_loads_lock = threading.Lock()
+
 
 class OverheadProfile(NamedTuple):
-    """Per-architecture memory model: ``fixed_mb_per_b`` + ``mb_per_b_per_ctx * num_ctx``, both scaled by billions of params."""
+    """Per-architecture memory model: ``fixed_mb_per_b`` + ``mb_per_b_per_ctx * num_ctx``, both scaled by billions of params.
+
+    ``min_mb_per_ctx`` is a floor on the per-token cost, for families whose
+    small sizes keep a cache that does not shrink with the parameter count.
+    """
 
     mb_per_b_per_ctx: float
     fixed_mb_per_b: float
+    min_mb_per_ctx: float = 0.0
+
+    def mb_per_ctx_token(self, params_b: float) -> float:
+        return max(params_b * self.mb_per_b_per_ctx, self.min_mb_per_ctx)
 
 
 # gemma4: measured on a 16 GiB card with Ollama's f16 KV cache and flash
@@ -76,13 +97,27 @@ class OverheadProfile(NamedTuple):
 #     estimate overshoots real use ~2x for e2b/e4b; that errs towards less
 #     context, never towards OOM. At 32768 e4b sat at 6826 MiB of 16376.
 # Sliding-window attention on most layers keeps the slope ~50x below the fallback.
+#
+# qwen35 (Qwen 3.5): full attention on every fourth layer, linear attention on
+# the rest. Measured 2026-11-08 on Ollama 0.40.15 with an f16 KV cache, memory
+# growth per context token between num_ctx 2,048 and 32,768:
+#   * 16 GiB NVIDIA card, flash attention on, nvidia-smi above idle:
+#     0.8b 0.0186 MB/token, 2b 0.0154, 4b 0.0357, 9b 0.0367.
+#   * CPU only (i5-7400, 7.7 GiB, flash attention off), Ollama's own size:
+#     4b 3,004 MB @2048, 3,210 @8192, 3,528 @16384, i.e. 0.0366 MB/token.
+# The slope is 4b's per billion params (the highest among 2b, 4b and 9b); the
+# floor covers 0.8b and 2b, whose cache does not shrink with their size. The
+# /api/tags file size charged as weights covered every CPU total; on the card
+# the ~0.6 GB above it is the runner's CUDA context, inside GPU_RESERVE_MB.
 OVERHEAD_PROFILES: Dict[str, OverheadProfile] = {
     "gemma4": OverheadProfile(mb_per_b_per_ctx=0.0015, fixed_mb_per_b=110.0),
+    "qwen35": OverheadProfile(mb_per_b_per_ctx=0.0087, fixed_mb_per_b=0.0, min_mb_per_ctx=0.019),
 }
 
 # Name patterns for families whose /api/show "family" may be missing or generic.
 _FAMILY_NAME_PATTERNS = {
     "gemma4": r"gemma[\-_]?4",
+    "qwen35": r"qwen[\-_]?3[\.\-_]?5(?!\d)",
 }
 
 # Unmeasured families: 0.08 MB per billion params per context token, the top of
@@ -109,6 +144,27 @@ def get_ollama_base_url() -> str:
         return OLLAMA_BASE_URL
     except ImportError:
         return "http://127.0.0.1:11434"
+
+
+_MISSING_MODEL_RE = re.compile(r"model ['\"]([^'\"]+)['\"] not found")
+
+
+def missing_model_user_message(error_str: str) -> Optional[str]:
+    """Plain-language reply when Ollama says a model is not installed, else None.
+
+    Ollama answers a request for an absent model with
+    "model 'NAME' not found (status code: 404)". Passed through as is, that
+    reads like a crash, and nothing says how to get the model.
+    """
+    match = _MISSING_MODEL_RE.search(error_str or "")
+    if not match:
+        return None
+    name = match.group(1)
+    if os.environ.get("GUAARDVARK_DOCKER") == "1":
+        how = f"Run: docker compose exec ollama ollama pull {name}"
+    else:
+        how = f"Run ./start.sh again to download the models this machine needs, or run: ollama pull {name}"
+    return f"The model {name} is not installed in Ollama yet, so this can't be answered. {how}"
 
 
 def is_vision_model(model_name: str) -> bool:
@@ -223,6 +279,17 @@ _placement_reloaded: Dict[str, float] = {}
 _placement_lock = threading.Lock()
 
 
+def gpu_job_running() -> bool:
+    """Whether a render or training job holds the GPU now (gpu_reserved_reason).
+    False when the probe fails, as gpu_reserved_reason's own probes do."""
+    try:
+        from backend.utils.gpu_check import gpu_reserved_reason
+        return gpu_reserved_reason() is not None
+    except Exception as e:  # noqa: BLE001
+        logger.debug("GPU hold probe failed: %s", e)
+        return False
+
+
 def reload_onto_gpu_if_room(model_name: str) -> bool:
     """Unload a model that sits partly on the CPU when the GPU now has room for
     all of it, so the next request loads it whole onto the GPU.
@@ -232,6 +299,10 @@ def reload_onto_gpu_if_room(model_name: str) -> bool:
     Ollama made under pressure (wholly on the CPU: Ollama is not using the
     GPU); that is logged and the check backs off for half an hour instead of
     reloading on every chat. True when the model was unloaded.
+
+    Never while a render or training job holds the GPU: the free memory read
+    here is what the job has not taken yet, and a reload loads the whole model
+    into it. The first call after the job ends checks at once.
     """
     if not model_name:
         return False
@@ -240,6 +311,10 @@ def reload_onto_gpu_if_room(model_name: str) -> bool:
         if now - _placement_checked.get(model_name, 0.0) < _PLACEMENT_CHECK_EVERY_S:
             return False
         _placement_checked[model_name] = now
+    if gpu_job_running():
+        with _placement_lock:
+            _placement_checked.pop(model_name, None)
+        return False
     base = get_ollama_base_url()
     try:
         models = requests.get(f"{base}/api/ps", timeout=3).json().get("models") or []
@@ -285,6 +360,52 @@ def reload_onto_gpu_if_room(model_name: str) -> bool:
         "the next request loads it onto the GPU",
         model_name, share, on_cpu_mb, free_mb,
     )
+    return True
+
+
+# Models this process asked Ollama to load on the CPU because a render or
+# training job held the GPU (full model name -> when). Ollama keeps a runner
+# where it loaded it, so the first chat turn after the job unloads such a model
+# and it loads again under Ollama's own placement.
+_cpu_placed: Dict[str, float] = {}
+
+
+def note_cpu_placement(model_name: str) -> None:
+    """Record that ``model_name`` was requested with ``num_gpu: 0`` for a job on the GPU."""
+    name = _full_model_name(model_name)
+    if not name:
+        return
+    with _placement_lock:
+        _cpu_placed[name] = time.time()
+        # On the CPU by request, not by Ollama's choice: the next reload onto
+        # the GPU must not be read as one that failed.
+        _placement_reloaded.pop(model_name, None)
+        _placement_checked.pop(model_name, None)
+
+
+def release_cpu_placement(model_name: str) -> bool:
+    """Unload ``model_name`` when it still sits wholly on the CPU from
+    :func:`note_cpu_placement`, so the request that follows loads it where
+    Ollama would have put it. True when it was unloaded. Costs nothing for a
+    model that was never placed there.
+    """
+    name = _full_model_name(model_name)
+    with _placement_lock:
+        if name not in _cpu_placed:
+            return False
+        _cpu_placed.pop(name, None)
+    entry = loaded_entry(model_name)
+    if entry is None or int(entry.get("size_vram") or 0) > 0:
+        return False
+    try:
+        requests.post(f"{get_ollama_base_url()}/api/generate",
+                      json={"model": model_name, "keep_alive": 0}, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not unload %s from the CPU after the GPU job: %s", model_name, e)
+        return False
+    with _resident_lock:
+        _resident_cache.update(at=0.0, models=[])
+    logger.info("%s was on the CPU for a GPU job that has ended; unloaded so it loads onto the GPU", model_name)
     return True
 
 
@@ -373,11 +494,16 @@ def get_model_info(model_name: str) -> Optional[dict]:
         native_context = 0
         loose_context = 0
         embedding_length = 0
+        embedding_out = 0
         for key, value in model_info_raw.items():
             # "<arch>.embedding_length" only: multimodal models also report
             # "<arch>.vision.embedding_length" and "<arch>.audio.embedding_length".
             if key.endswith(".embedding_length") and key.count(".") == 1:
                 embedding_length = int(value)
+            # Some embedders project the hidden state to a wider vector
+            # (gemma-embedding2: embedding_length 512, embedding_length_out 768).
+            if key.endswith(".embedding_length_out") and key.count(".") == 1:
+                embedding_out = int(value)
             if key.endswith(".context_length"):
                 native_context = int(value)
             elif "context_length" in key:
@@ -424,7 +550,7 @@ def get_model_info(model_name: str) -> Optional[dict]:
             "size_mb": size_bytes / (1024 * 1024) if size_bytes else 0,
             "parameter_count": parameter_count,
             "native_context": native_context,
-            "embedding_length": embedding_length,
+            "embedding_length": embedding_out or embedding_length,
             "architecture": details.get("family", "unknown"),
             "families": details.get("families", []),
             "quantization": details.get("quantization_level", "unknown"),
@@ -515,6 +641,78 @@ def model_digests(model_name: str, tags: Optional[list] = None) -> frozenset:
         found.add(alias.group(1)[:DIGEST_PREFIX_LEN])
     found.discard("")
     return frozenset(found)
+
+
+def installed_name_for(model_name: str, tags: Optional[list] = None) -> Optional[str]:
+    """The name /api/tags lists for ``model_name``, or None when it is not installed.
+
+    The same name wins; a name without a tag matches ``:latest``. A
+    ``llamacpp:<digest>`` alias resolves to the listed name of that build:
+    Ollama 0.40 listed such aliases and a saved chat model can still be one,
+    but later versions answer to the alias without listing it, so a lookup by
+    name alone calls the model missing. ``tags`` is an /api/tags "models" list
+    the caller already has.
+    """
+    full = _full_model_name(model_name)
+    if not full:
+        return None
+    if tags is None:
+        tags = _ollama_tags()
+    names = [str(entry.get("name") or "") for entry in tags if entry.get("name")]
+    for name in names:
+        if _full_model_name(name) == full:
+            return name
+    alias = _LLAMACPP_ALIAS.match(full)
+    if not alias:
+        return None
+    prefix = alias.group(1)[:DIGEST_PREFIX_LEN]
+    same_build = sorted(
+        str(entry.get("name") or "")
+        for entry in tags
+        if entry.get("name") and _short_digest(entry.get("digest")) == prefix
+    )
+    return same_build[0] if same_build else None
+
+
+def model_installed(model_name: str) -> bool:
+    """Whether Ollama lists ``model_name`` now.
+
+    A listed model can be described, so a recent "no model info" answer for
+    it is dropped: sizing right after a pull then uses the real model.
+    """
+    if not installed_name_for(model_name):
+        return False
+    _unreachable_at.pop(model_name, None)
+    return True
+
+
+def is_llamacpp_alias(model_name: str) -> bool:
+    """Whether ``model_name`` is a ``llamacpp:<digest>`` build alias."""
+    return bool(_LLAMACPP_ALIAS.match((model_name or "").strip().lower()))
+
+
+def listed_name_for_alias(model_name: str, tags: Optional[list] = None) -> str:
+    """``model_name``, or for a ``llamacpp:<digest>`` alias the plain name Ollama
+    lists for the same build, when it lists one.
+
+    Ollama 0.40.1 listed these aliases in /api/tags beside the plain name, so a
+    model picker could offer and save one. Chat under the alias works, but every
+    reader that matches by name (Keep ready, the GPU orchestrator, the startup
+    check) misses it. Only an alias costs a /api/tags call.
+    """
+    alias = _LLAMACPP_ALIAS.match((model_name or "").strip().lower())
+    if not alias:
+        return model_name
+    if tags is None:
+        tags = _ollama_tags()
+    prefix = alias.group(1)[:DIGEST_PREFIX_LEN]
+    plain = sorted(
+        str(entry.get("name") or "")
+        for entry in tags
+        if entry.get("name") and not is_llamacpp_alias(str(entry.get("name")))
+        and _short_digest(entry.get("digest")) == prefix
+    )
+    return plain[0] if plain else model_name
 
 
 def model_families(model_name: str, tags: Optional[list] = None) -> frozenset:
@@ -610,36 +808,43 @@ def _expires_in_s(entry: dict) -> Optional[float]:
     return (when - datetime.now(timezone.utc)).total_seconds()
 
 
-def resident_entry(model_name: str, tags: Optional[list] = None) -> Optional[dict]:
-    """The /api/ps entry for ``model_name`` when it is loaded and staying loaded, else None.
+def loaded_entry(model_name: str, tags: Optional[list] = None) -> Optional[dict]:
+    """The /api/ps entry for ``model_name`` when Ollama has it loaded anywhere
+    (GPU, CPU or split), else None.
 
-    Loaded means: on the GPU (``size_vram`` > 0) and not dropped within
-    RESIDENT_EXPIRY_MARGIN_S. Ollama 0.40 can list a loaded alias under a name
-    nobody asked for (``sha256-<digest>:latest`` for a ``llamacpp:<digest>``
-    model), so an entry matches when its name is the same name, or when
-    ``model_name`` resolves to exactly one manifest digest and the entry is
-    that build. A name listed under two builds (gemma4:e2b on 0.40) matches
-    only by name: a request by that name may load the other build. Another
-    size or tag of the same family never matches (gemma4:e2b is not
-    gemma4:12b). ``tags`` is an /api/tags list the caller already has.
+    Ollama 0.40 can list a loaded alias under a name nobody asked for
+    (``sha256-<digest>:latest`` for a ``llamacpp:<digest>`` model), so an entry
+    matches when its name is the same name, or when ``model_name`` resolves to
+    exactly one manifest digest and the entry is that build. A name listed
+    under two builds (gemma4:e2b on 0.40) matches only by name: a request by
+    that name may load the other build. Another size or tag of the same family
+    never matches (gemma4:e2b is not gemma4:12b). ``tags`` is an /api/tags list
+    the caller already has.
     """
     name = _full_model_name(model_name)
     if not name:
         return None
     running = resident_models()
-    match = None
     for entry in running:
         names = {_full_model_name(str(entry.get(k) or "")) for k in ("name", "model")}
         if name in names:
-            match = entry
-            break
-    if match is None and running:
+            return dict(entry)
+    if running:
         digests = model_digests(name, tags)
         if len(digests) == 1:
             for entry in running:
                 if _short_digest(entry.get("digest")) in digests:
-                    match = entry
-                    break
+                    return dict(entry)
+    return None
+
+
+def resident_entry(model_name: str, tags: Optional[list] = None) -> Optional[dict]:
+    """The /api/ps entry for ``model_name`` when it is loaded and staying loaded, else None.
+
+    Loaded means: matched by :func:`loaded_entry`, on the GPU (``size_vram`` > 0)
+    and not dropped within RESIDENT_EXPIRY_MARGIN_S.
+    """
+    match = loaded_entry(model_name, tags)
     if match is None:
         return None
     try:
@@ -650,7 +855,7 @@ def resident_entry(model_name: str, tags: Optional[list] = None) -> Optional[dic
     remaining = _expires_in_s(match)
     if remaining is not None and remaining <= RESIDENT_EXPIRY_MARGIN_S:
         return None
-    return dict(match)
+    return match
 
 
 def model_supports_tools(model_name: str) -> bool:
@@ -740,7 +945,31 @@ def _estimate_total_overhead_mb(
         parameter_count = 7_000_000_000
 
     params_b = parameter_count / 1e9
-    return params_b * (profile.fixed_mb_per_b + num_ctx * profile.mb_per_b_per_ctx)
+    return params_b * profile.fixed_mb_per_b + num_ctx * profile.mb_per_ctx_token(params_b)
+
+
+# The most a chat turn books for its model before Ollama loads it. Larger
+# models book this much and Ollama places the rest.
+CHAT_BOOKING_CEILING_MB = 8192
+
+
+def chat_booking_mb(model_name: str, num_ctx: int) -> int:
+    """VRAM (MB) to book for a chat model that is about to load: its weights
+    plus the overhead at ``num_ctx``, never above ``CHAT_BOOKING_CEILING_MB``.
+
+    The ceiling alone when Ollama cannot describe the model. A flat booking
+    larger than the card makes every load of a small model clear the card
+    and then be refused.
+    """
+    info = get_model_info(model_name)
+    weights_mb = float((info or {}).get("size_mb") or 0)
+    if weights_mb <= 0:
+        return CHAT_BOOKING_CEILING_MB
+    overhead_mb = _estimate_total_overhead_mb(
+        int(info.get("parameter_count") or 0), int(num_ctx or FALLBACK_NUM_CTX),
+        overhead_profile(model_name, info),
+    )
+    return int(min(CHAT_BOOKING_CEILING_MB, weights_mb + overhead_mb))
 
 
 def _fallback_num_ctx(model_name: str) -> int:
@@ -774,6 +1003,44 @@ def compute_optimal_num_ctx(model_name: str) -> int:
     return decide_num_ctx(model_name).num_ctx
 
 
+@contextmanager
+def load_in_flight(model_name: str, num_ctx: Optional[int]) -> Iterator[None]:
+    """Mark a request that may load ``model_name`` at ``num_ctx`` for as long as it runs.
+
+    Mid-load a model already holds most of its memory but is not yet in
+    /api/ps, so sizing it then counts that memory as someone else's: gemma4:12b
+    on a 16 GB card was sized 8,192 while a warm-up loaded it at 32,768. A
+    request with the other window makes Ollama reload the model, and a
+    keep_alive -1 pin on the loaded copy cancels that unload, so the request
+    waits until its client gives up (Ollama 0.40.16, Keep ready on: every chat
+    timed out; 2026-11-13). While a load is marked here, sizing that model
+    returns the window being loaded.
+    """
+    key = _full_model_name(model_name) if model_name else ""
+    if not key or not num_ctx or int(num_ctx) <= 0:
+        yield
+        return
+    with _loads_lock:
+        _loads_in_flight.setdefault(key, []).append(int(num_ctx))
+    try:
+        yield
+    finally:
+        with _loads_lock:
+            windows = _loads_in_flight.get(key, [])
+            if int(num_ctx) in windows:
+                windows.remove(int(num_ctx))
+            if not windows:
+                _loads_in_flight.pop(key, None)
+
+
+def _window_in_flight(model_name: str) -> int:
+    """The window of a load of ``model_name`` this process has under way, else 0."""
+    key = _full_model_name(model_name) if model_name else ""
+    with _loads_lock:
+        windows = _loads_in_flight.get(key)
+        return windows[0] if windows else 0
+
+
 def decide_num_ctx(model_name: str) -> NumCtxDecision:
     """
     Compute the optimal num_ctx for a model based on available system resources.
@@ -786,42 +1053,207 @@ def decide_num_ctx(model_name: str) -> NumCtxDecision:
 
     Without model info the result is a placeholder (``resolved=False``); see
     :func:`refresh_context_window` for picking up the real value later.
+
+    A size set for the model in GUAARDVARK_NUM_CTX replaces all of this.
     """
+    override = num_ctx_override(model_name)
+    if override:
+        logger.info("Context for '%s': num_ctx=%d from %s, not sized", model_name, override, NUM_CTX_ENV)
+        return NumCtxDecision(override, resolved=True)
+
     model_info = get_model_info(model_name)
     if not model_info:
         default = _fallback_num_ctx(model_name)
         logger.info("No model info for '%s', using default num_ctx=%d", model_name, default)
         return NumCtxDecision(default, resolved=False)
 
+    loading_at = _window_in_flight(model_name)
+    if loading_at:
+        logger.info("Adaptive context for '%s': num_ctx=%d, the window it is being loaded with", model_name, loading_at)
+        return NumCtxDecision(loading_at, resolved=True)
+
+    entry = loaded_entry(model_name)
+    own_ram_mb = _own_ram_mb(entry)
+    resources = _sizing_resources(model_name)
+    num_ctx = _size_num_ctx(model_name, model_info, resources, log=own_ram_mb <= 0)
+    if own_ram_mb > 0:
+        # A loaded model's RAM share is its own, not "used": a machine without
+        # a GPU keeps the chat model loaded, and sized against what was left
+        # beside it, qwen3.5:4b on 7.7 GiB got the floor. Counted back, it only
+        # keeps the model at the window it is loaded with: Linux still reports
+        # most of a loaded model's memory as available, so growing on it would
+        # disagree with the size picked before the model loaded, and every
+        # change of size reloads the model (qwen3.5:4b on 8 GB: 7,168 unloaded,
+        # 8,192 loaded; a reload there costs 30-45 s; measured 2026-11-08).
+        with_own = _size_num_ctx(
+            model_name, model_info,
+            dict(resources, ram_free_mb=resources["ram_free_mb"] + own_ram_mb), log=False,
+        )
+        kept = min(int(entry.get("context_length") or 0), with_own)
+        logger.info(
+            "Adaptive context for loaded '%s': num_ctx=%d (loaded at %s, %d without its "
+            "own %.0fMB, %d with it)",
+            model_name, max(num_ctx, kept), entry.get("context_length"), num_ctx, own_ram_mb, with_own,
+        )
+        num_ctx = max(num_ctx, kept)
+    on_gpu = _gpu_loaded_window(entry, model_info)
+    if on_gpu > num_ctx:
+        logger.info(
+            "Adaptive context for '%s': num_ctx=%d, the window it is loaded with on the GPU "
+            "(%d sized against the memory left beside it)",
+            model_name, on_gpu, num_ctx,
+        )
+        num_ctx = on_gpu
+    return NumCtxDecision(num_ctx, resolved=True)
+
+
+def _gpu_loaded_window(entry: Optional[dict], model_info: dict) -> int:
+    """The window a model loaded entirely on the GPU runs at, capped at
+    MAX_NUM_CTX and its native window; 0 when it is not loaded that way.
+
+    Free GPU memory read while the model is loaded counts its own share as
+    used, so the same model sized before and after its load got two windows
+    (gemma4:12b on a 16 GB card: 32,768 on the empty card, 8,192 once loaded),
+    and the request with the second one reloaded it. That it is loaded on the
+    GPU at this window is the proof it fits. Its share cannot be added back
+    from /api/ps instead: Ollama 0.40's llamacpp runner reports 1.4 GB for a
+    gemma4:12b that holds 7.8 GiB.
+    """
+    if not entry:
+        return 0
+    try:
+        size = int(entry.get("size") or 0)
+        size_vram = int(entry.get("size_vram") or 0)
+        loaded_ctx = int(entry.get("context_length") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if size <= 0 or size_vram < size or loaded_ctx <= 0:
+        return 0
+    native_ctx = model_info.get("native_context", 0)
+    ceiling = min(native_ctx, MAX_NUM_CTX) if native_ctx > 0 else MAX_NUM_CTX
+    return min(loaded_ctx, ceiling)
+
+
+def _own_ram_mb(entry: Optional[dict]) -> float:
+    """RAM (MB) a loaded model holds outside the GPU, from its /api/ps entry."""
+    if not entry:
+        return 0.0
+    try:
+        size_mb = int(entry.get("size") or 0) / (1024 * 1024)
+        vram_mb = int(entry.get("size_vram") or 0) / (1024 * 1024)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, size_mb - vram_mb)
+
+
+def _sizing_resources(model_name: str, own_ram_mb: float = 0.0) -> Dict[str, float]:
+    """:func:`get_system_resources` with ``own_ram_mb`` added to free RAM, and
+    the model's VRAM when the resident hook is on."""
     resources = get_system_resources()
-    return NumCtxDecision(_size_num_ctx(model_name, model_info, resources), resolved=True)
+    if own_ram_mb > 0:
+        resources = dict(resources, ram_free_mb=resources["ram_free_mb"] + own_ram_mb)
+    if _count_resident_model():
+        entry = resident_entry(model_name)
+        if entry:
+            # The model's own weights and cache are part of "used": sized
+            # against what was left, a loaded gemma4:12b looked like it needed
+            # CPU offload and got 8,192. On a 16 GB card it takes 7.80 GiB at
+            # 8,192 and 7.84 GiB at 32,768, all on the GPU (measured 2026-11-05).
+            resources = dict(resources, gpu_free_mb=resources["gpu_free_mb"]
+                             + int(entry.get("size_vram") or 0) / (1024 * 1024))
+    return resources
 
 
-def _size_num_ctx(model_name: str, model_info: dict, resources: Dict[str, float]) -> int:
+def _count_resident_model() -> bool:
+    """Hook, off by default: size a loaded model counting its VRAM as free
+    too (GUAARDVARK_CTX_COUNT_RESIDENT=1). Its RAM share always keeps it at
+    its loaded window (see decide_num_ctx). Off, a model on the GPU is sized
+    against what is left beside it."""
+    return os.environ.get("GUAARDVARK_CTX_COUNT_RESIDENT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Hook, off by default: a fixed num_ctx for the models named in
+# GUAARDVARK_NUM_CTX, as comma-separated name=size pairs:
+#   GUAARDVARK_NUM_CTX=qwen3.8:27b=32768,gemma4:12b=65536
+# A name without a tag means :latest. The size is sent as given, above
+# MAX_NUM_CTX too: sizing estimates from a per-family profile, and on a card
+# with room to spare the estimate sets the limit, not the memory.
+NUM_CTX_ENV = "GUAARDVARK_NUM_CTX"
+_num_ctx_overrides_parsed: Dict[str, Dict[str, int]] = {}
+
+
+def _num_ctx_overrides() -> Dict[str, int]:
+    raw = os.environ.get(NUM_CTX_ENV, "").strip()
+    if not raw:
+        return {}
+    parsed = _num_ctx_overrides_parsed.get(raw)
+    if parsed is not None:
+        return parsed
+    parsed = {}
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        name, sep, value = item.rpartition("=")
+        try:
+            size = int(value.strip())
+        except ValueError:
+            size = 0
+        if not sep or not name.strip() or size <= 0:
+            logger.warning("%s: ignoring %r, expected name=size such as qwen3.5:9b=16384", NUM_CTX_ENV, item)
+            continue
+        parsed[_full_model_name(name)] = size
+    _num_ctx_overrides_parsed[raw] = parsed
+    return parsed
+
+
+def num_ctx_override(model_name: str) -> Optional[int]:
+    """The num_ctx GUAARDVARK_NUM_CTX sets for ``model_name``, or None."""
+    overrides = _num_ctx_overrides()
+    return overrides.get(_full_model_name(model_name)) if overrides else None
+
+
+def ram_reserve_mb(ram_total_mb: float) -> float:
+    """RAM to keep back for the system and other processes on a machine with
+    ``ram_total_mb``; the full RAM_RESERVE_MB when the total is unknown."""
+    if not ram_total_mb or ram_total_mb <= 0:
+        return float(RAM_RESERVE_MB)
+    return min(float(RAM_RESERVE_MB), max(float(RAM_RESERVE_MIN_MB), RAM_RESERVE_SHARE * ram_total_mb))
+
+
+def _min_num_ctx(model_info: dict) -> int:
+    """MIN_NUM_CTX, or the model's own window when it was trained on a shorter one."""
+    native_ctx = model_info.get("native_context", 0)
+    return min(MIN_NUM_CTX, native_ctx) if native_ctx > 0 else MIN_NUM_CTX
+
+
+def _size_num_ctx(model_name: str, model_info: dict, resources: Dict[str, float], log: bool = True) -> int:
     gpu_free_mb = resources["gpu_free_mb"]
     gpu_budget_mb = max(0, gpu_free_mb - GPU_RESERVE_MB)
-    ram_budget_mb = max(0, resources["ram_free_mb"] - RAM_RESERVE_MB)
+    ram_reserve = ram_reserve_mb(resources.get("ram_total_mb", 0.0))
+    ram_budget_mb = max(0, resources["ram_free_mb"] - ram_reserve)
     total_budget_mb = gpu_budget_mb + ram_budget_mb
 
+    native_ctx = model_info.get("native_context", 0)
+    floor = _min_num_ctx(model_info)
+
     if total_budget_mb <= 0:
-        logger.warning(
-            "Very low available memory (GPU free: %.0fMB, RAM free: %.0fMB). Using minimum context.",
-            gpu_free_mb, resources["ram_free_mb"],
-        )
-        return MIN_NUM_CTX
+        if log:
+            logger.warning(
+                "Very low available memory (GPU free: %.0fMB, RAM free: %.0fMB). Using minimum context.",
+                gpu_free_mb, resources["ram_free_mb"],
+            )
+        return floor
 
     model_weight_mb = model_info["size_mb"]
     param_count = model_info["parameter_count"]
-    native_ctx = model_info.get("native_context", 0)
     params_b = param_count / 1e9 if param_count > 0 else 7.0
     profile = overhead_profile(model_name, model_info)
 
     if model_weight_mb > total_budget_mb:
-        logger.warning(
-            "Model '%s' weights (%.0fMB) exceed available budget (%.0fMB). Using minimum context.",
-            model_name, model_weight_mb, total_budget_mb,
-        )
-        return MIN_NUM_CTX
+        if log:
+            logger.warning(
+                "Model '%s' weights (%.0fMB) exceed available budget (%.0fMB). Using minimum context.",
+                model_name, model_weight_mb, total_budget_mb,
+            )
+        return floor
 
     # Strategy: check if model + KV cache at DEFAULT context (8192) fits entirely
     # in GPU. If yes, allow up to MAX_NUM_CTX (GPU-fast inference). If not, the
@@ -852,7 +1284,7 @@ def _size_num_ctx(model_name: str, model_info: dict, resources: Dict[str, float]
 
     # Also verify total fits in combined GPU+RAM budget
     remaining_mb = total_budget_mb - model_weight_mb - params_b * profile.fixed_mb_per_b
-    mb_per_ctx_token = params_b * profile.mb_per_b_per_ctx
+    mb_per_ctx_token = profile.mb_per_ctx_token(params_b)
     if mb_per_ctx_token > 0:
         max_ctx_by_memory = int(remaining_mb / mb_per_ctx_token)
     else:
@@ -860,17 +1292,20 @@ def _size_num_ctx(model_name: str, model_info: dict, resources: Dict[str, float]
 
     # Apply floor, ceiling, memory limit, and round to nearest 1024
     optimal = min(max_ctx_by_memory, ceiling)
-    optimal = max(optimal, MIN_NUM_CTX)
+    optimal = max(optimal, floor)
     optimal = (optimal // 1024) * 1024
-    optimal = max(optimal, MIN_NUM_CTX)
+    optimal = max(optimal, floor)
 
+    if not log:
+        return optimal
     est_total = _total_at_ctx(optimal)
     logger.info(
         "Adaptive context for '%s': num_ctx=%d (native=%d, ceiling=%d, "
-        "model=%.0fMB, est_total=%.0fMB, gpu_only=%s, gpu_free=%.0fMB, ram_free=%.0fMB)",
+        "model=%.0fMB, est_total=%.0fMB, gpu_only=%s, gpu_free=%.0fMB, ram_free=%.0fMB, "
+        "ram_reserve=%.0fMB)",
         model_name, optimal, native_ctx, ceiling,
         model_weight_mb, est_total, fits_in_gpu,
-        gpu_free_mb, resources["ram_free_mb"],
+        gpu_free_mb, resources["ram_free_mb"], ram_reserve,
     )
 
     return optimal
@@ -882,16 +1317,31 @@ def validate_model_before_load(model_name: str) -> Tuple[bool, str, int]:
 
     Returns:
         (safe_to_load, reason, recommended_num_ctx)
+
+    A size set in GUAARDVARK_NUM_CTX is the recommendation in every case;
+    ``safe_to_load`` and ``reason`` still report the memory check.
     """
+    override = num_ctx_override(model_name)
     model_info = get_model_info(model_name)
     if not model_info:
-        return True, "Model info unavailable — proceeding with defaults", _fallback_num_ctx(model_name)
+        return True, "Model info unavailable — proceeding with defaults", override or _fallback_num_ctx(model_name)
 
-    resources = get_system_resources()
+    loading_at = _window_in_flight(model_name)
+    if loading_at:
+        return True, f"OK — being loaded, num_ctx={loading_at}", loading_at
+
+    entry = loaded_entry(model_name)
+    if _gpu_loaded_window(entry, model_info):
+        # Already on the GPU: the memory checks below would count it against itself.
+        recommended_ctx = compute_optimal_num_ctx(model_name)
+        return True, f"OK — loaded on the GPU, recommended num_ctx={recommended_ctx}", recommended_ctx
+
+    resources = _sizing_resources(model_name, _own_ram_mb(entry))
     total_available_mb = (
         max(0, resources["gpu_free_mb"] - GPU_RESERVE_MB) +
-        max(0, resources["ram_free_mb"] - RAM_RESERVE_MB)
+        max(0, resources["ram_free_mb"] - ram_reserve_mb(resources.get("ram_total_mb", 0.0)))
     )
+    floor = _min_num_ctx(model_info)
 
     model_weight_mb = model_info["size_mb"]
 
@@ -902,21 +1352,21 @@ def validate_model_before_load(model_name: str) -> Tuple[bool, str, int]:
             f"Model weights ({model_weight_mb:.0f}MB) exceed available memory "
             f"({total_available_mb:.0f}MB = {resources['gpu_free_mb']:.0f}MB GPU + "
             f"{resources['ram_free_mb']:.0f}MB RAM - reserves)",
-            MIN_NUM_CTX,
+            override or floor,
         )
 
     recommended_ctx = compute_optimal_num_ctx(model_name)
 
     # Check if we can give at least minimum context
     overhead_at_min = _estimate_total_overhead_mb(
-        model_info["parameter_count"], MIN_NUM_CTX, overhead_profile(model_name, model_info),
+        model_info["parameter_count"], floor, overhead_profile(model_name, model_info),
     )
     if model_weight_mb + overhead_at_min > total_available_mb:
         return (
             False,
             f"Model '{model_name}' needs {model_weight_mb + overhead_at_min:.0f}MB even at "
-            f"minimum context ({MIN_NUM_CTX}), but only {total_available_mb:.0f}MB available",
-            MIN_NUM_CTX,
+            f"minimum context ({floor}), but only {total_available_mb:.0f}MB available",
+            override or floor,
         )
 
     return True, f"OK — recommended num_ctx={recommended_ctx}", recommended_ctx
@@ -1016,6 +1466,90 @@ def refresh_context_window(llm) -> int:
         getattr(llm, "model", ""), decision.num_ctx, current,
     )
     return decision.num_ctx
+
+
+def chat_num_ctx(llm) -> int:
+    """The ``num_ctx`` a chat call through ``llm`` sends.
+
+    Ollama reloads a loaded model when a request asks for another window, so
+    the chat engine and every request that loads the model ahead of a chat
+    (startup warm-up, model switch, Keep ready) take the window from here.
+    """
+    try:
+        window = refresh_context_window(llm)
+    except Exception:
+        window = getattr(llm, "context_window", None)
+    if not window or window <= 0:
+        try:
+            window = compute_optimal_num_ctx(getattr(llm, "model", "gemma4:e4b"))
+        except Exception:
+            window = FALLBACK_NUM_CTX
+    return int(window)
+
+
+def warm_chat_model(llm, keep_alive, timeout=(10.0, 900.0)) -> dict:
+    """Load ``llm``'s model at the window its first chat asks for; returns Ollama's reply.
+
+    One generated token through /api/generate, so the load and the first
+    generation are both paid here. The read timeout covers a cold load on a
+    CPU-only machine with a spinning disk. Raises when the request fails.
+    """
+    model = llm.model
+    num_ctx = chat_num_ctx(llm)
+    with load_in_flight(model, num_ctx):
+        resp = requests.post(
+            f"{get_ollama_base_url()}/api/generate",
+            json={
+                "model": model,
+                "prompt": "ok",
+                "stream": False,
+                "options": {"num_predict": 1, "num_ctx": num_ctx},
+                "keep_alive": keep_alive,
+            },
+            timeout=timeout,
+        )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def follow_loaded_window(llm) -> int:
+    """Set ``llm`` to the window its model is loaded with on the GPU; returns the window in force.
+
+    For a long-lived instance in a process that does not own the chat model's
+    load (the Celery worker's startup LLM). Loads under way are known per
+    process, so an instance built while another process loads the model is
+    sized against a card that looks half full, and that size sticks: the
+    worker got 8,192 beside a 32,768 load. Its next request then reloads the
+    model, and with Keep ready pinning the loaded copy the request never runs
+    (see :func:`load_in_flight`). Following the loaded copy costs one cached
+    /api/ps read per request. Not loaded on the GPU, or sized by
+    GUAARDVARK_NUM_CTX: the instance keeps its own window.
+    """
+    current = int(getattr(llm, "context_window", 0) or 0)
+    model = getattr(llm, "model", "") or ""
+    if not model:
+        return current
+    try:
+        if num_ctx_override(model):
+            return current
+        entry = loaded_entry(model)
+        if not entry:
+            return current
+        model_info = get_model_info(model)
+        loaded = _gpu_loaded_window(entry, model_info) if model_info else 0
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Could not read the loaded window of '%s': %s", model, e)
+        return current
+    if not loaded or loaded == current:
+        return current
+    llm.context_window = loaded
+    extra = getattr(llm, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        extra["num_ctx"] = loaded
+    with _provisional_lock:
+        _provisional_llms.pop(id(llm), None)
+    logger.info("num_ctx for '%s': %d, the window it is loaded with (was %d)", model, loaded, current)
+    return loaded
 
 
 def _refresh_provisional_instances(model_name: str) -> None:

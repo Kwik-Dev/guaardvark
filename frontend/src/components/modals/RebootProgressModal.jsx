@@ -7,9 +7,12 @@ import {
   Button,
   Typography,
   Box,
+
   Paper,
   LinearProgress,
+  CircularProgress,
 } from '@mui/material';
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { useTheme } from '@mui/material/styles';
 import {
   RestartAlt as RestartIcon,
@@ -21,14 +24,24 @@ import { BASE_URL } from '../../api/apiClient';
 import { announceRefusal, authRefusalCode, describeAuthRefusal } from '../../api/apiAuth';
 import { getBackendHealth } from '../../api/devtoolsService';
 import { ApiKeyRefusalAlert } from '../common/ApiKeyRefusalNotice';
-import CollapsibleAlert from "../common/CollapsibleAlert";
+import { useUiTranslation } from '../../i18n';
 
 // Strip ANSI escape codes from terminal output
 // eslint-disable-next-line no-control-regex -- intentional: ANSI escape sequences are control chars by definition
 const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07/g;
 const stripAnsi = (s) => s.replace(ANSI_RE, '');
 
-const RebootProgressModal = ({ open, onClose }) => {
+// One missed poll is a reconnect, not the end of the feed. Quiet is how long
+// a reachable log may sit still, after the API is healthy, before the reboot
+// counts as finished. The cap is the old five-minute poll budget.
+const POLL_MS = 1000;
+const QUIET_MS = 15000;
+const MAX_POLL_MS = 5 * 60 * 1000;
+const BOOT_DONE_RE = /GPU stack: (?:healthy\.|DEGRADED\b)/;
+
+// mode "fast" restarts with start.sh --fast; anything else is a full restart.
+const RebootProgressModal = ({ open, onClose, mode = 'restart' }) => {
+  const { t } = useUiTranslation();
   const _theme = useTheme();
   const [output, setOutput] = useState([]);
   const [status, setStatus] = useState('idle'); // idle | running | complete | error
@@ -42,6 +55,10 @@ const RebootProgressModal = ({ open, onClose }) => {
   const logOffsetRef = useRef(0);
   const pollingRef = useRef(null);
   const mountedRef = useRef(true);
+  const reconnectingShownRef = useRef(false);
+  const bootDoneRef = useRef(false);
+  const pollingStartedRef = useRef(false);
+  const finishedRef = useRef(false);
 
   // Auto-scroll on new output
   useEffect(() => {
@@ -71,6 +88,10 @@ const RebootProgressModal = ({ open, onClose }) => {
       setRefusal(null);
       logOffsetRef.current = 0;
       logServerUrlRef.current = null;
+      reconnectingShownRef.current = false;
+      bootDoneRef.current = false;
+      pollingStartedRef.current = false;
+      finishedRef.current = false;
       if (pollingRef.current) { clearTimeout(pollingRef.current); pollingRef.current = null; }
       startReboot();
     } else {
@@ -96,13 +117,14 @@ const RebootProgressModal = ({ open, onClose }) => {
 
   const startReboot = async () => {
     setStatus('running');
-    addLine('status', 'Initiating reboot...');
+    addLine('status', t('backups.reboot.initiating'));
 
     try {
       abortRef.current = new AbortController();
       const response = await fetch(`${BASE_URL}/reboot/stream`, {
         method: 'POST',
-        headers: { Accept: 'text/event-stream' },
+        headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: mode === 'fast' ? 'fast' : 'restart' }),
         signal: abortRef.current.signal,
       });
 
@@ -144,7 +166,9 @@ const RebootProgressModal = ({ open, onClose }) => {
             if (data.type === 'log_server') {
               logServerUrlRef.current = data.url;
             } else if (data.type === 'output') {
-              addLine('output', stripAnsi(data.line));
+              const text = stripAnsi(data.line);
+              if (BOOT_DONE_RE.test(text)) bootDoneRef.current = true;
+              addLine('output', text);
             } else if (data.type === 'status') {
               addLine('status', data.message);
             } else if (data.type === 'warning') {
@@ -155,7 +179,7 @@ const RebootProgressModal = ({ open, onClose }) => {
               addLine('error', data.message);
             } else if (data.type === 'complete' && data.polling) {
               if (data.logServerUrl) logServerUrlRef.current = data.logServerUrl;
-              addLine('status', 'Switching to live log polling...');
+              addLine('status', t('backups.reboot.switchingToPolling'));
               startLogServerPolling();
               return; // exit SSE loop
             }
@@ -164,83 +188,108 @@ const RebootProgressModal = ({ open, onClose }) => {
           }
         }
       }
+      // The socket closed cleanly before the "switch to polling" event, which
+      // is what happens when stop.sh kills Flask mid-stream.
+      if (logServerUrlRef.current) startLogServerPolling();
     } catch (err) {
       if (err.name === 'AbortError') return;
 
-      // Network error or stream error = Flask died (expected during reboot)
-      if (err.message?.includes('fetch') || err.message?.includes('network') || err.message?.includes('Network') || err.message?.includes('input stream') || err.message?.includes('stream')) {
-        addLine('status', 'Server connection lost — services stopping...');
+      // Flask dying drops the socket. Any error after the log-server URL
+      // arrived is that handoff, whatever the browser calls it.
+      if (logServerUrlRef.current) {
+        noteReconnecting();
         startLogServerPolling();
         return;
       }
+      const message = err.message || '';
+      if (err.name === 'TypeError' || /fetch|network|stream/i.test(message)) {
+        addLine('status', t('backups.reboot.waitingForOnline'));
+        startHealthCheckPolling();
+        return;
+      }
 
-      setErrorMessage(err.message || 'Failed to start reboot');
+      setErrorMessage(message || t('backups.reboot.startFailed'));
       setStatus('error');
-      addLine('error', err.message || 'Failed to start reboot');
+      addLine('error', message || t('backups.reboot.startFailed'));
     }
+  };
+
+  // One line for the gap. A retry must not stack another copy.
+  const noteReconnecting = () => {
+    if (reconnectingShownRef.current) return;
+    reconnectingShownRef.current = true;
+    addLine('status', t('backups.reboot.reconnecting'));
   };
 
   // ---- Phase 2: Poll the standalone log server ----
 
   const startLogServerPolling = () => {
+    if (pollingStartedRef.current) return;
     const url = logServerUrlRef.current;
     if (!url) {
       // No log server — skip straight to health-check polling
-      addLine('status', 'Waiting for system to come back online...');
+      addLine('status', t('backups.reboot.waitingForOnline'));
       startHealthCheckPolling();
       return;
     }
+    pollingStartedRef.current = true;
 
-    let attempts = 0;
-    const MAX_ATTEMPTS = 150; // 5 min at 2s
-    let noUpdateCount = 0;
-    let logServerDead = false;
+    const started = Date.now();
+    let lastGrowth = Date.now();
+    let failSince = 0;
+
+    const readyToFinish = (lastPollOk) => {
+      if (bootDoneRef.current) return true;
+      if (lastPollOk && Date.now() - lastGrowth >= QUIET_MS) return true;
+      // The log server itself is gone. Keep trying through the outage; once
+      // it has been unreachable for a quiet window, the API health check is
+      // allowed to end the reboot. A server that is still answering is not.
+      return !lastPollOk && failSince !== 0 && Date.now() - failSince >= QUIET_MS;
+    };
 
     const poll = async () => {
-      if (!mountedRef.current) return;
-      if (attempts >= MAX_ATTEMPTS) {
-        addLine('status', 'Max polling time reached — checking health...');
+      if (!mountedRef.current || finishedRef.current) return;
+      if (Date.now() - started >= MAX_POLL_MS) {
+        addLine('status', t('backups.reboot.maxPollingReached'));
         startHealthCheckPolling();
         return;
       }
-      attempts++;
 
-      // --- Try reading from log server ---
-      if (!logServerDead) {
-        try {
-          const resp = await fetch(`${url}/log?offset=${logOffsetRef.current}`);
-          const data = await resp.json();
-
-          if (data.success && data.content_lines?.length > 0) {
-            noUpdateCount = 0;
-            data.content_lines.forEach(ln => addLine('output', ln));
-            if (data.offset !== undefined) logOffsetRef.current = data.offset;
-          } else {
-            noUpdateCount++;
-          }
-        } catch {
-          // Log server died (maybe start.sh ended & it timed out, or port reused)
-          logServerDead = true;
-          noUpdateCount++;
+      let lastPollOk = false;
+      try {
+        const resp = await fetch(`${url}/log?offset=${logOffsetRef.current}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        lastPollOk = true;
+        failSince = 0;
+        if (data.success && data.content_lines?.length > 0) {
+          lastGrowth = Date.now();
+          data.content_lines.forEach((ln) => {
+            if (BOOT_DONE_RE.test(ln)) bootDoneRef.current = true;
+            addLine('output', ln);
+          });
+          if (data.offset !== undefined) logOffsetRef.current = data.offset;
         }
+      } catch {
+        lastPollOk = false;
+        if (failSince === 0) failSince = Date.now();
+        noteReconnecting();
       }
 
-      // --- Periodically try health check to see if Flask is back ---
-      if (noUpdateCount >= 5 || logServerDead) {
+      if (readyToFinish(lastPollOk)) {
         try {
           const health = await getBackendHealth();
           if (health?.status === 'ok') {
-            // Grab any final log lines from the new Flask instance
             await fetchFinalLog();
             finishReboot();
             return;
           }
         } catch {
-          // Flask not up yet — keep polling
+          // Flask not up yet — keep polling the log
         }
       }
 
-      pollingRef.current = setTimeout(poll, 2000);
+      pollingRef.current = setTimeout(poll, POLL_MS);
     };
 
     poll();
@@ -256,14 +305,14 @@ const RebootProgressModal = ({ open, onClose }) => {
       if (!mountedRef.current) return;
       if (attempts >= MAX) {
         setStatus('error');
-        setErrorMessage('System did not come back online within the expected time.');
-        addLine('error', 'Timeout waiting for system restart');
+        setErrorMessage(t('backups.reboot.didNotComeBack'));
+        addLine('error', t('backups.reboot.timeout'));
         return;
       }
       attempts++;
 
       if (attempts % 5 === 0) {
-        addLine('status', `Waiting for system... (${attempts}/${MAX})`);
+        addLine('status', t('backups.reboot.waitingAttempt', { attempt: attempts, max: MAX }));
       }
 
       try {
@@ -299,9 +348,14 @@ const RebootProgressModal = ({ open, onClose }) => {
   };
 
   const finishReboot = () => {
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || finishedRef.current) return;
+    finishedRef.current = true;
+    if (pollingRef.current) {
+      clearTimeout(pollingRef.current);
+      pollingRef.current = null;
+    }
     setStatus('complete');
-    addLine('status', 'System is back online!');
+    addLine('status', t('backups.reboot.backOnline'));
 
     // Shutdown the log server (best-effort)
     if (logServerUrlRef.current) {
@@ -328,7 +382,9 @@ const RebootProgressModal = ({ open, onClose }) => {
     ? <CheckCircleIcon color="success" />
     : status === 'error'
       ? <ErrorIcon color="error" />
-      : <RestartIcon color="primary" sx={status === 'running' ? { animation: 'spin 2s linear infinite', '@keyframes spin': { from: { transform: 'rotate(0deg)' }, to: { transform: 'rotate(360deg)' } } } : {}} />;
+      : status === 'running'
+        ? <CircularProgress size={22} thickness={4} aria-label={t('backups.reboot.rebooting')} data-testid="reboot-spinner" />
+        : <RestartIcon color="primary" data-testid="reboot-mark" />;
 
   return (
     <Dialog
@@ -336,11 +392,10 @@ const RebootProgressModal = ({ open, onClose }) => {
       onClose={handleClose}
       maxWidth="md"
       fullWidth
-      disableEscapeKeyDown={status === 'running'}
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
         {statusIcon}
-        System Reboot
+        {t('backups.reboot.title')}
       </DialogTitle>
 
       <DialogContent>
@@ -350,7 +405,7 @@ const RebootProgressModal = ({ open, onClose }) => {
 
         {status === 'complete' && (
           <CollapsibleAlert severity="success" sx={{ mb: 1.5 }}>
-            Reboot complete — reloading page...
+            {t('backups.reboot.complete')}
           </CollapsibleAlert>
         )}
 
@@ -383,7 +438,7 @@ const RebootProgressModal = ({ open, onClose }) => {
         >
           {output.length === 0 ? (
             <Typography variant="body2" sx={{ color: '#8b949e', fontFamily: 'inherit' }}>
-              Waiting for output...
+              {t('backups.reboot.waitingForOutput')}
             </Typography>
           ) : (
             output.map((item, idx) => {
@@ -423,7 +478,7 @@ const RebootProgressModal = ({ open, onClose }) => {
           variant="contained"
           startIcon={<CloseIcon />}
         >
-          {status === 'running' ? 'Rebooting...' : status === 'complete' ? 'Reloading...' : 'Close'}
+          {status === 'running' ? t('backups.reboot.rebooting') : status === 'complete' ? t('backups.reboot.reloading') : t('dialogs.shared.close')}
         </Button>
       </DialogActions>
     </Dialog>

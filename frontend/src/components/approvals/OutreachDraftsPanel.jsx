@@ -1,11 +1,12 @@
 // Outreach drafts waiting for a person. Every draft waits here until someone
 // approves it; approving posts nothing. An approved Reddit, YouTube or Facebook
-// draft then waits for "Post now, I'm watching": that click starts that one
+// draft then waits for "Post now, I'm watching" (a YouTube account connected
+// for comments says plain "Post now" and needs no Agent Screen): that click starts that one
 // post, which the agent drives in its browser on the Agent Screen while the
 // person watches. Approved Discord drafts are sent by the Discord bot.
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  Alert,
+
   Box,
   Button,
   Chip,
@@ -20,6 +21,7 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import {
   Cancel as CancelIcon,
   CheckCircle as CheckCircleIcon,
@@ -27,46 +29,67 @@ import {
   Visibility as VisibilityIcon,
 } from "@mui/icons-material";
 import { Link as RouterLink } from "react-router-dom";
-import { approveDraft, fetchWatchedPost, postNow, rejectDraft } from "../../api/outreachService";
+import { approveDraft, postNow, rejectDraft } from "../../api/outreachService";
+import { usePendingApprovals } from "../../hooks/usePendingApprovals";
+import OutreachDraftImage from "../outreach/OutreachDraftImage";
 import { useAppStore } from "../../stores/useAppStore";
+import { translate, uiLocale, useUiTranslation } from "../../i18n";
+import { draftWords, shareDraftText, shareParts } from "../../utils/outreachDraftText";
 
-// While this panel is open it follows the Agent Screen and a running post
-// closely enough for the button to follow the viewer being opened or closed.
-const WATCH_POLL_MS = 3000;
+// The backend counts the Agent Screen as open while it served the viewer a
+// frame within the last 10 s (agent_screen_presence.WATCH_WINDOW_S). Opening
+// it is announced on the first frame; closing it is the absence of frames,
+// so after the viewer closes here the state is read once, past that window.
+const VIEWER_GONE_AFTER_MS = 11000;
 
 const formatWhen = (iso) => {
   if (!iso) return "";
   const then = new Date(iso).getTime();
   if (Number.isNaN(then)) return "";
   const mins = Math.round((Date.now() - then) / 60000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins}m ago`;
+  if (mins < 1) return translate("approvals.when.justNow");
+  if (mins < 60) return translate("approvals.when.minutesAgo", { minutes: mins });
   const hours = Math.round(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return new Date(iso).toLocaleDateString();
+  if (hours < 24) return translate("approvals.when.hoursAgo", { hours });
+  return new Date(iso).toLocaleDateString(uiLocale());
 };
 
+// A draft's status as shown; the value from the API stays the one compared.
+const draftStatusLabel = (status) =>
+  ({
+    candidate: translate("approvals.outreach.status.candidate"),
+    drafted: translate("approvals.outreach.status.drafted"),
+    approved: translate("approvals.outreach.status.approved"),
+    rejected: translate("approvals.outreach.status.rejected"),
+    processing: translate("approvals.outreach.status.processing"),
+    submitting: translate("approvals.outreach.status.submitting"),
+    posted: translate("approvals.outreach.status.posted"),
+    aborted: translate("approvals.outreach.status.aborted"),
+    unsupported: translate("approvals.outreach.status.unsupported"),
+  })[status] ?? status;
+
 const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChanged, showMessage }) => {
+  const { t } = useUiTranslation();
   const [selectedId, setSelectedId] = useState(null);
   const [text, setText] = useState("");
+  const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const [watched, setWatched] = useState(null);
   const setAgentScreenOpen = useAppStore((s) => s.setAgentScreenOpen);
+  const agentScreenOpen = useAppStore((s) => s.agentScreenOpen);
+  // The post-now state lives in the shared approvals store, which fetches it
+  // again whenever the backend announces a post starting or ending, a draft
+  // changing or the Agent Screen opening. Until it answers, Post now stays off.
+  const { watched, refreshWatched } = usePendingApprovals();
 
-  const refreshWatched = useCallback(async () => {
-    try {
-      setWatched(await fetchWatchedPost());
-    } catch {
-      // The panel still lists drafts; Post now stays off until this answers.
-    }
-  }, []);
-
+  const viewerWasOpen = useRef(agentScreenOpen);
   useEffect(() => {
-    refreshWatched();
-    const timer = setInterval(refreshWatched, WATCH_POLL_MS);
-    return () => clearInterval(timer);
-  }, [refreshWatched]);
+    const closed = viewerWasOpen.current && !agentScreenOpen;
+    viewerWasOpen.current = agentScreenOpen;
+    if (!closed) return undefined;
+    const timer = setTimeout(refreshWatched, VIEWER_GONE_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [agentScreenOpen, refreshWatched]);
 
   const waiting = watched?.waiting || waitingFromHook || [];
   const selected =
@@ -74,23 +97,33 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
     waiting.find((d) => d.id === selectedId) ||
     null;
   const isWaiting = selected?.status === "approved";
+  // A share is edited as its title and its text, and stored back as one document.
+  const share = shareParts(selected);
 
   // Reset the editable text only when another draft is picked, not on every poll.
   useEffect(() => {
-    setText(selected?.draft_text || "");
+    setTitle(share ? share.title : "");
+    setText(share ? share.body : draftWords(selected));
     setError(null);
   }, [selectedId]);
+
+  const editedDraftText = () => {
+    if (share) {
+      return title !== share.title || text !== share.body ? shareDraftText(share, { title, body: text }) : null;
+    }
+    return text !== draftWords(selected) ? text : null;
+  };
 
   const act = async (approve) => {
     setBusy(true);
     setError(null);
     try {
       if (approve) {
-        const row = await approveDraft(selected.id, text !== selected.draft_text ? text : null);
-        showMessage?.(`Approved. ${row?.next || ""}`.trim());
+        const row = await approveDraft(selected.id, editedDraftText());
+        showMessage?.(t("approvals.outreach.approvedNext", { next: row?.next || "" }).trim());
       } else {
         await rejectDraft(selected.id);
-        showMessage?.("Rejected; it will not post");
+        showMessage?.(t("approvals.outreach.rejected"));
       }
       setSelectedId(null);
       await Promise.all([onChanged?.(), refreshWatched()]);
@@ -106,7 +139,7 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
     setError(null);
     try {
       const out = await postNow(selected.id);
-      showMessage?.(out?.message || "Posting; watch the Agent Screen");
+      showMessage?.(out?.message || t("approvals.outreach.postingStarted"));
       await refreshWatched();
     } catch (err) {
       setError(err.message);
@@ -119,21 +152,20 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
     <ListItemButton key={d.id} selected={selectedId === d.id} onClick={() => setSelectedId(d.id)}>
       <ListItemText
         primary={
-          <Stack direction="row" spacing={1} alignItems="center">
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
             <Chip label={d.platform} size="small" variant="outlined" />
             <Typography variant="body2" noWrap sx={{ minWidth: 0 }}>
               {d.action}
             </Typography>
-            {watched?.running?.event_id === d.id && <Chip label="posting" size="small" color="info" />}
+            {watched?.running?.event_id === d.id && <Chip label={t("approvals.outreach.postingChip")} size="small" color="info" />}
           </Stack>
         }
         secondary={
           <Typography
             variant="caption"
-            color="text.secondary"
-            sx={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
+            sx={{ color: "text.secondary", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
           >
-            {d.draft_text || "(no text)"} · {formatWhen(d.created_at)}
+            {draftWords(d) || t("approvals.noText")} · {formatWhen(d.created_at)}
           </Typography>
         }
       />
@@ -150,22 +182,22 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
     }
     if (!drafts?.length && !waiting.length) {
       return (
-        <Alert severity="info" sx={{ m: 2 }}>
-          No outreach drafts are waiting.
-        </Alert>
+        <CollapsibleAlert severity="info" sx={{ m: 2 }}>
+          {t("approvals.outreach.empty")}
+        </CollapsibleAlert>
       );
     }
     return (
       <List dense disablePadding sx={{ maxHeight: 520, overflowY: "auto" }}>
         {waiting.length > 0 && (
           <>
-            <ListSubheader disableSticky>Approved: ready for Post now ({waiting.length})</ListSubheader>
+            <ListSubheader disableSticky>{t("approvals.outreach.readyHeading", { count: waiting.length })}</ListSubheader>
             {waiting.map(renderItem)}
           </>
         )}
         {drafts?.length > 0 && (
           <>
-            <ListSubheader disableSticky>Waiting for approval ({drafts.length})</ListSubheader>
+            <ListSubheader disableSticky>{t("approvals.outreach.waitingHeading", { count: drafts.length })}</ListSubheader>
             {drafts.map(renderItem)}
           </>
         )}
@@ -177,61 +209,67 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
     const running = watched?.running;
     const runningThis = running?.event_id === selected.id;
     const last = watched?.last?.event_id === selected.id ? watched.last : null;
-    const watching = Boolean(watched?.watching);
+    const byApi = (watched?.api_platforms || []).includes((selected.platform || "").toLowerCase());
+    const watching = Boolean(watched?.watching) || byApi;
     return (
       <>
-        <Paper variant="outlined" sx={{ p: 2, mt: 2, whiteSpace: "pre-wrap" }}>
-          <Typography variant="body2">{selected.draft_text || "(no text)"}</Typography>
+        <Paper variant="outlined" sx={{ p: 2, mt: 2, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+          <Typography variant="body2">{draftWords(selected) || t("approvals.noText")}</Typography>
+          {share?.link && (
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 1 }}>
+              {t("social.postFields.link")}: {share.link}
+            </Typography>
+          )}
         </Paper>
-        <Alert severity="info" icon={<DesktopWindowsIcon />} sx={{ mt: 2 }}>
-          Post now drives the agent&apos;s browser on the Agent Screen: it opens the page above, types
-          this text and submits it, one post per click. Keep the Agent Screen open and watch until it
-          finishes; if the screen is closed before the submit step, nothing is posted.
-        </Alert>
+        <CollapsibleAlert severity="info" icon={<DesktopWindowsIcon />} sx={{ mt: 2 }}>
+          {byApi ? t("approvals.outreach.postNowApiNote") : t("approvals.outreach.postNowNote")}
+        </CollapsibleAlert>
         {!watching && (
-          <Alert
+          <CollapsibleAlert
             severity="warning"
             sx={{ mt: 1 }}
             action={
               <Button color="inherit" size="small" onClick={() => setAgentScreenOpen(true)}>
-                Open Agent Screen
+                {t("approvals.outreach.openAgentScreen")}
               </Button>
             }
           >
-            {watched?.watching_reason || "The Agent Screen is not open."}
-          </Alert>
+            {watched?.watching_reason || t("approvals.outreach.screenClosed")}
+          </CollapsibleAlert>
         )}
         {runningThis && (
-          <Alert severity="info" sx={{ mt: 1 }}>
-            Posting now. Watch the Agent Screen.
-          </Alert>
+          <CollapsibleAlert severity="info" sx={{ mt: 1 }}>
+            {t("approvals.outreach.postingNow")}
+          </CollapsibleAlert>
         )}
         {last && !runningThis && (
-          <Alert severity={last.posted ? "success" : "warning"} sx={{ mt: 1 }}>
+          <CollapsibleAlert severity={last.posted ? "success" : "warning"} sx={{ mt: 1 }}>
             {last.message}
-          </Alert>
+          </CollapsibleAlert>
         )}
         {error && (
-          <Alert severity="error" sx={{ mt: 2 }}>
+          <CollapsibleAlert severity="error" sx={{ mt: 2 }}>
             {error}
-          </Alert>
+          </CollapsibleAlert>
         )}
-        <Stack direction="row" spacing={1} sx={{ mt: 2 }} alignItems="center">
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 2 }}>
           <Button
             variant="contained"
-            startIcon={<VisibilityIcon />}
+            startIcon={byApi ? undefined : <VisibilityIcon />}
             disabled={busy || !watching || Boolean(running)}
             onClick={startPost}
           >
-            {busy ? "Starting…" : "Post now, I'm watching"}
+            {busy
+              ? t("approvals.outreach.starting")
+              : t(byApi ? "approvals.outreach.postNowApi" : "approvals.outreach.postNow")}
           </Button>
           <Button color="error" startIcon={<CancelIcon />} disabled={busy || runningThis} onClick={() => act(false)}>
-            Reject
+            {t("approvals.outreach.reject")}
           </Button>
           <Box sx={{ flex: 1 }} />
           {running && !runningThis && (
-            <Typography variant="caption" color="text.secondary">
-              Draft #{running.event_id} is posting; one at a time.
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
+              {t("approvals.outreach.otherPosting", { id: running.event_id })}
             </Typography>
           )}
         </Stack>
@@ -242,19 +280,19 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
   const renderDetail = () => {
     if (!selected) {
       return (
-        <Typography variant="body2" color="text.secondary" sx={{ p: 3 }}>
-          Select a draft to read and approve it.
+        <Typography variant="body2" sx={{ color: "text.secondary", p: 3 }}>
+          {t("approvals.outreach.selectPrompt")}
         </Typography>
       );
     }
     return (
       <Box sx={{ p: 3 }}>
-        <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }} flexWrap="wrap">
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", mb: 1 }}>
           <Typography variant="h6">{selected.platform}</Typography>
           <Chip label={selected.action} size="small" variant="outlined" />
-          <Chip label={selected.status} size="small" color={isWaiting ? "success" : "default"} />
+          <Chip label={draftStatusLabel(selected.status)} size="small" color={isWaiting ? "success" : "default"} />
           {selected.grade_score != null && (
-            <Chip label={`grade ${Number(selected.grade_score).toFixed(2)}`} size="small" variant="outlined" />
+            <Chip label={t("approvals.outreach.grade", { score: Number(selected.grade_score).toFixed(2) })} size="small" variant="outlined" />
           )}
         </Stack>
         {selected.target_url && (
@@ -264,38 +302,52 @@ const OutreachDraftsPanel = ({ drafts, waiting: waitingFromHook, loading, onChan
             </Link>
           </Typography>
         )}
+        <OutreachDraftImage draft={selected} sx={{ mb: 2 }} />
         {isWaiting ? (
           renderPostNow()
         ) : (
           <>
+            {share && (
+              <TextField
+                label={t("social.postFields.title")}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                fullWidth
+                sx={{ mb: 2 }}
+              />
+            )}
             <TextField
-              label="What will be posted"
+              label={share ? t("social.postFields.text") : t("approvals.outreach.textLabel")}
               value={text}
               onChange={(e) => setText(e.target.value)}
               multiline
               minRows={5}
               fullWidth
             />
-            {error && (
-              <Alert severity="error" sx={{ mt: 2 }}>
-                {error}
-              </Alert>
+            {share?.link && (
+              <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 1, wordBreak: "break-all" }}>
+                {t("social.postFields.link")}: {share.link}
+              </Typography>
             )}
-            <Stack direction="row" spacing={1} sx={{ mt: 2 }} alignItems="center">
-              <Button variant="contained" startIcon={<CheckCircleIcon />} disabled={busy || !text.trim()} onClick={() => act(true)}>
-                {busy ? "Working…" : "Approve"}
+            {error && (
+              <CollapsibleAlert severity="error" sx={{ mt: 2 }}>
+                {error}
+              </CollapsibleAlert>
+            )}
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 2 }}>
+              <Button variant="contained" startIcon={<CheckCircleIcon />} disabled={busy || !(share ? title : text).trim()} onClick={() => act(true)}>
+                {busy ? t("approvals.working") : t("approvals.outreach.approve")}
               </Button>
               <Button color="error" startIcon={<CancelIcon />} disabled={busy} onClick={() => act(false)}>
-                Reject
+                {t("approvals.outreach.reject")}
               </Button>
               <Box sx={{ flex: 1 }} />
               <Link component={RouterLink} to="/outreach" variant="body2">
-                Outreach page
+                {t("approvals.outreach.outreachPage")}
               </Link>
             </Stack>
-            <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
-              Approving posts nothing. A Reddit, YouTube or Facebook draft then waits here for Post now;
-              the Discord bot sends a Discord draft.
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 1 }}>
+              {t("approvals.outreach.approveNote")}
             </Typography>
           </>
         )}

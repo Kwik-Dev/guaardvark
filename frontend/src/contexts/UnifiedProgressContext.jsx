@@ -7,24 +7,34 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useReducer,
   useMemo,
+  useSyncExternalStore,
 } from "react";
-import { io } from "socket.io-client";
+import { openSocket } from "../api/sharedSocket";
 
 import { useTheme } from "@mui/material/styles";
-import { BASE_URL as API_BASE, SOCKET_URL } from "../api/apiClient";
+import { BASE_URL as API_BASE } from "../api/apiClient";
 import { debugLog } from "../utils/debugLog";
+import { translate, useUiTranslation } from "../i18n";
 import { UPDATE_APPLIED_EVENT } from "./HealthContext";
+import { recordWin } from "../components/common/starAskModel";
 import {
   applyPreviewFrame,
   clearAllPreviews,
   dropStalePreviews,
 } from "../utils/jobPreviewUrls";
+import { announceNetworkAccessBlocked, networkAccessBlockOf } from "../api/networkAccess";
 
 const UnifiedProgressContext = createContext();
+// The actions and the socket, which never change identity, and a store of the
+// progress state that a component can read a slice of. A component using these
+// instead of useUnifiedProgress re-renders only when its slice changes, not on
+// every progress event of every job.
+const UnifiedProgressActionsContext = createContext(null);
 
 export const useUnifiedProgress = () => {
   const context = useContext(UnifiedProgressContext);
@@ -35,6 +45,40 @@ export const useUnifiedProgress = () => {
   }
   return context;
 };
+
+export const useUnifiedProgressActions = () => {
+  const context = useContext(UnifiedProgressActionsContext);
+  if (!context) {
+    throw new Error(
+      "useUnifiedProgressActions must be used within a UnifiedProgressProvider"
+    );
+  }
+  return context;
+};
+
+/**
+ * A slice of the progress state ({ activeProcesses, unifiedJobs }). The
+ * component re-renders only when isEqual says the slice changed.
+ */
+export const useProgressSelector = (selector, isEqual = Object.is) => {
+  const { store } = useUnifiedProgressActions();
+  const lastRef = useRef(null);
+  const getSnapshot = () => {
+    const next = selector(store.get());
+    if (lastRef.current && isEqual(lastRef.current.value, next)) return lastRef.current.value;
+    lastRef.current = { value: next };
+    return next;
+  };
+  return useSyncExternalStore(store.subscribe, getSnapshot);
+};
+
+const sameItems = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
+const selectImageProcesses = (state) => Array.from(state.activeProcesses.values()).filter(
+  (p) => p.processType === 'image_generation' || p.process_type === 'image_generation'
+);
+
+/** The image-generation processes; other jobs' progress does not re-render. */
+export const useImageProcesses = () => useProgressSelector(selectImageProcesses, sameItems);
 
 // Action types for reducer
 const ACTIONS = {
@@ -51,6 +95,11 @@ const ACTIONS = {
 };
 
 // Reducer for atomic state management
+const FINISHED_STATUSES = new Set(['complete', 'completed', 'error', 'cancelled', 'canceled', 'failed', 'end']);
+// A finished job's last event is kept this long, for the screens that show how
+// a job ended, then dropped so the map does not grow over a long session.
+const FINISHED_JOB_KEEP_MS = 2 * 60 * 1000;
+
 const progressReducer = (state, action) => {
   switch (action.type) {
     case ACTIONS.ADD_PROCESS:
@@ -84,11 +133,12 @@ const progressReducer = (state, action) => {
       const now = Date.now();
 
       for (const [jobId, process] of state.activeProcesses.entries()) {
-        // Only purge ghost jobs that are:
-        // 1. In 'processing' status but missing from the server
-        // 2. AND older than 60 seconds (gives new jobs time to appear in metadata files)
+        // Purge ghost jobs: not finished here, missing from the server, and
+        // older than 60 seconds (new jobs need that long to reach the metadata
+        // files). Queued and started rows count: a lost task never moves past
+        // its first status.
         const age = now - (process.timestamp || 0);
-        if (!validJobIds.has(jobId) && process.status === 'processing' && age > 60000) {
+        if (!validJobIds.has(jobId) && !FINISHED_STATUSES.has(process.status) && age > 60000) {
           newProcesses.delete(jobId);
           changed = true;
         }
@@ -101,8 +151,14 @@ const progressReducer = (state, action) => {
       // existing entry for this id; if it's terminal, schedule a delayed
       // removal so the UI can show the final state briefly.
       const job = action.payload;
+      const now = Date.now();
       const newJobs = new Map(state.unifiedJobs || new Map());
-      newJobs.set(job.id, { ...job, _receivedAt: Date.now() });
+      newJobs.set(job.id, { ...job, _receivedAt: now });
+      for (const [id, kept] of newJobs) {
+        if (FINISHED_STATUSES.has(kept.status) && now - (kept._receivedAt || 0) > FINISHED_JOB_KEEP_MS) {
+          newJobs.delete(id);
+        }
+      }
       return { ...state, unifiedJobs: newJobs };
     }
     default:
@@ -111,6 +167,7 @@ const progressReducer = (state, action) => {
 };
 
 export const UnifiedProgressProvider = ({ children }) => {
+  const { language } = useUiTranslation();
   const theme = useTheme();
   const [state, dispatch] = useReducer(progressReducer, {
     activeProcesses: new Map(),
@@ -127,10 +184,31 @@ export const UnifiedProgressProvider = ({ children }) => {
   const listenersRef = useRef(new Map());
   const activeProcessesRef = useRef(activeProcesses);
   const [connectionState, setConnectionState] = useState('disconnected');
+  const connectionStateRef = useRef(connectionState);
   const cleanupRef = useRef(new Set()); // Track all cleanup functions
 
-  // Keep ref in sync with activeProcesses for use in async callbacks
+  // Keep refs in sync for use in async callbacks and stable actions
   activeProcessesRef.current = activeProcesses;
+  connectionStateRef.current = connectionState;
+
+  // The store useProgressSelector reads: the latest state, and who to tell.
+  const storeRef = useRef(null);
+  if (storeRef.current === null) {
+    const listeners = new Set();
+    storeRef.current = {
+      state,
+      get: () => storeRef.current.state,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      notify: () => listeners.forEach((listener) => listener()),
+    };
+  }
+  storeRef.current.state = state;
+  useLayoutEffect(() => {
+    storeRef.current.notify();
+  }, [state]);
 
   // Detect process type from message - enhanced for ALL services
   const detectProcessType = useCallback((message) => {
@@ -244,7 +322,7 @@ export const UnifiedProgressProvider = ({ children }) => {
           const processData = {
             job_id: job.job_id,
             progress: job.progress || 0,
-            message: job.message || job.description || 'Processing...',
+            message: job.message || job.description || translate('progress.status.processing'),
             status: job.status || 'processing',
             process_type: job.process_type || 'unknown',
             timestamp: job.timestamp || job.last_update || Date.now(),
@@ -276,17 +354,7 @@ export const UnifiedProgressProvider = ({ children }) => {
 
     const initializeSocket = () => {
       try {
-        const socket = io(SOCKET_URL, {
-          path: "/socket.io",
-          transports: ["polling", "websocket"],
-          reconnection: true,
-          reconnectionAttempts: Infinity,
-          reconnectionDelay: 1000,
-          reconnectionDelayMax: 10000,
-          timeout: 10000,
-          upgrade: true,
-          rememberUpgrade: true,
-        });
+        const socket = openSocket();
 
         socketRef.current = socket;
 
@@ -295,17 +363,11 @@ export const UnifiedProgressProvider = ({ children }) => {
           // console.log("UnifiedProgressContext: Connected to SocketIO");
           setConnectionState('connected');
 
-          // CRITICAL: Fetch and restore active processes from backend
-          try {
-            const _jobCount = await fetchActiveJobs();
-            // console.log(`UnifiedProgressContext: Restored ${jobCount} active jobs from server`);
-          } catch (error) {
-            console.error("UnifiedProgressContext: Failed to restore active jobs on connect:", error);
-          }
-
-          // Subscribe to global progress updates (legacy job_progress channel)
+          // Subscribe before the restore below: events sent while that request
+          // is out would otherwise be missed, and the restore keeps anything
+          // newer that has already arrived over the socket.
+          // Global progress updates (legacy job_progress channel)
           socket.emit("subscribe", { job_id: "global_progress" });
-          // console.log("UnifiedProgressContext: Subscribed to global_progress room");
 
           // Phase 4 of Tasks/Jobs unification — also subscribe to the new
           // canonical jobs:* channel. Both channels run in parallel until
@@ -313,6 +375,14 @@ export const UnifiedProgressProvider = ({ children }) => {
           // 'job:event' with a fully-adapted Job dict (kind, status normalized,
           // wire-format id 'kind:native_id', etc.).
           socket.emit("subscribe", { job_id: "jobs:all" });
+
+          // CRITICAL: Fetch and restore active processes from backend
+          try {
+            const _jobCount = await fetchActiveJobs();
+            // console.log(`UnifiedProgressContext: Restored ${jobCount} active jobs from server`);
+          } catch (error) {
+            console.error("UnifiedProgressContext: Failed to restore active jobs on connect:", error);
+          }
         });
 
         socket.on("job_progress", (data) => {
@@ -333,6 +403,11 @@ export const UnifiedProgressProvider = ({ children }) => {
             }
 
             handleJobProgressRef.current(data);
+            // A job Network Access refused (backend/utils/progress_failure.py):
+            // the notice offers to turn it on.
+            if (data.status === "error") {
+              announceNetworkAccessBlocked(networkAccessBlockOf(data));
+            }
           } catch (error) {
             console.error("UnifiedProgressContext: Error handling job progress:", error, data);
           }
@@ -520,10 +595,10 @@ export const UnifiedProgressProvider = ({ children }) => {
                 existingProcess?.progress || 0
         ),
         message: message ||
-          (status === "complete" || status === "end" ? "Complete" :
-            status === "error" ? "Error" :
-              status === "cancelled" ? "Cancelled" :
-                existingProcess?.message || "Processing..."),
+          (status === "complete" || status === "end" ? translate("progress.status.complete") :
+            status === "error" ? translate("progress.status.error") :
+              status === "cancelled" ? translate("progress.status.cancelled") :
+                existingProcess?.message || translate("progress.status.processing")),
         status: status || "processing",
         timestamp: Date.now(),
         processType: process_type || existingProcess?.processType || detectProcessType(message || ""),
@@ -534,6 +609,8 @@ export const UnifiedProgressProvider = ({ children }) => {
       if (status === "complete" || status === "end" || status === "error" || status === "cancelled") {
         // Update process first
         dispatch({ type: ACTIONS.UPDATE_PROCESS, payload: processData });
+
+        if (status === "complete" || status === "end") recordWin(processData.processType);
 
         // Clear any existing timeout to prevent race conditions
         const existingTimeout = processTimeoutRef.current.get(job_id);
@@ -573,7 +650,7 @@ export const UnifiedProgressProvider = ({ children }) => {
         });
       }
     },
-    [activeProcesses, detectProcessType, dispatch]
+    [detectProcessType, dispatch]
   );
 
   // Keep ref in sync with latest handleJobProgress (synchronous assignment, no effect delay)
@@ -623,7 +700,7 @@ export const UnifiedProgressProvider = ({ children }) => {
       if (!isTerminal || mostRecentTime === 0) {
         if (process.timestamp > mostRecentTime) {
           mostRecentTime = process.timestamp;
-          mostRecentMessage = process.message || "Processing...";
+          mostRecentMessage = process.message || translate("progress.status.processing");
         }
       }
     });
@@ -637,20 +714,21 @@ export const UnifiedProgressProvider = ({ children }) => {
       processCount: activeProcesses.size,
       activeCount,
     };
-  }, [activeProcesses]);
+  }, [activeProcesses, language]);
 
   // Auto-cleanup old processes with optimized interval
   useEffect(() => {
     const cleanupInterval = setInterval(() => {
-      // Only cleanup if we have processes
-      if (activeProcesses.size === 0) return;
+      // Read through the ref: this interval is set up once, at mount.
+      const processes = activeProcessesRef.current;
+      if (processes.size === 0) return;
 
       const now = Date.now();
       const maxAge = 5 * 60 * 1000; // 5 minutes
       let cleanedCount = 0;
 
       // Create a snapshot of processes to avoid concurrent modification issues
-      const processEntries = Array.from(activeProcesses.entries());
+      const processEntries = Array.from(processes.entries());
 
       // Clean up timeouts and listeners for old processes
       processEntries.forEach(([id, process]) => {
@@ -722,7 +800,7 @@ export const UnifiedProgressProvider = ({ children }) => {
       });
 
       // Subscribe to SocketIO updates for this process
-      if (socketRef.current && socketRef.current.connected && connectionState === 'connected') {
+      if (socketRef.current && socketRef.current.connected && connectionStateRef.current === 'connected') {
         try {
           socketRef.current.emit("subscribe", { job_id: processId });
         } catch (error) {
@@ -732,7 +810,7 @@ export const UnifiedProgressProvider = ({ children }) => {
 
       return processId;
     },
-    [handleJobProgress, connectionState]
+    [handleJobProgress]
   );
 
   const updateProcess = useCallback(
@@ -748,7 +826,7 @@ export const UnifiedProgressProvider = ({ children }) => {
   );
 
   const completeProcess = useCallback(
-    (processId, message = "Complete") => {
+    (processId, message = translate("progress.status.complete")) => {
       handleJobProgress({
         job_id: processId,
         progress: 100,
@@ -760,7 +838,7 @@ export const UnifiedProgressProvider = ({ children }) => {
   );
 
   const errorProcess = useCallback(
-    (processId, message = "Error") => {
+    (processId, message = translate("progress.status.error")) => {
       handleJobProgress({
         job_id: processId,
         progress: 0,
@@ -772,7 +850,7 @@ export const UnifiedProgressProvider = ({ children }) => {
   );
 
   const cancelProcess = useCallback(
-    (processId, message = "Cancelled") => {
+    (processId, message = translate("progress.status.cancelled")) => {
       handleJobProgress({
         job_id: processId,
         progress: 0,
@@ -799,7 +877,7 @@ export const UnifiedProgressProvider = ({ children }) => {
           socketRef.current.io.reconnect();
         }
         // Optimistically mark as attempting; the 'connect' or 'reconnect' event will flip to 'connected'.
-        if (connectionState !== 'connected') {
+        if (connectionStateRef.current !== 'connected') {
           setConnectionState('disconnected');
         }
       } catch (e) {
@@ -808,7 +886,7 @@ export const UnifiedProgressProvider = ({ children }) => {
     } else {
       console.warn("UnifiedProgressContext: No socket to reconnect; a full reload may be required.");
     }
-  }, [connectionState]);
+  }, []);
 
   // Query functions
   const getProcessesByType = useCallback(
@@ -977,10 +1055,42 @@ export const UnifiedProgressProvider = ({ children }) => {
     forceReconnect,
   ]);
 
+  const actionsValue = useMemo(() => ({
+    store: storeRef.current,
+    socketRef,
+    startProcess,
+    updateProcess,
+    completeProcess,
+    errorProcess,
+    cancelProcess,
+    addProcessListener,
+    removeProcessListener,
+    handleJobProgress,
+    getProcessTypeIcon,
+    getProcessTypeColor,
+    detectProcessType,
+    forceReconnect,
+  }), [
+    startProcess,
+    updateProcess,
+    completeProcess,
+    errorProcess,
+    cancelProcess,
+    addProcessListener,
+    removeProcessListener,
+    handleJobProgress,
+    getProcessTypeIcon,
+    getProcessTypeColor,
+    detectProcessType,
+    forceReconnect,
+  ]);
+
   return (
-    <UnifiedProgressContext.Provider value={contextValue}>
-      {children}
-    </UnifiedProgressContext.Provider>
+    <UnifiedProgressActionsContext.Provider value={actionsValue}>
+      <UnifiedProgressContext.Provider value={contextValue}>
+        {children}
+      </UnifiedProgressContext.Provider>
+    </UnifiedProgressActionsContext.Provider>
   );
 };
 

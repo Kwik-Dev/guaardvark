@@ -1,0 +1,306 @@
+"""VarkVid's plan repair, timing and project writing. No model, GPU or melt needed."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile
+
+from backend.services.varkvid import captions, design, mlt, music, plan
+from backend.services.varkvid.render import SHAPES
+from backend.services.varkvid.scene import FPS, Frame, Layer, Scene, SceneContext, format_number, parse_number
+from backend.services.varkvid.templates import BUILDERS, FIELDS, Overflow
+
+BRIEF = "Why local flour matters. Sales rose 40 percent."
+
+
+def _reply(*middle):
+    return {
+        "title": "Local flour",
+        "summary": "Why it matters.",
+        "mood": "warm",
+        "open": {"show": "Why local flour matters", "say": "Good bread starts close to home. Here is why it matters."},
+        "middle": list(middle),
+        "close": {"show": "Buy from your mill", "say": "Find the mill nearest you. Start with one bag."},
+    }
+
+
+def test_any_reply_gives_a_plan_that_opens_and_closes():
+    for reply in (None, "garbage", {}, {"shots": []}, {"shots": [{"kind": "nope"}]}):
+        result = plan.normalise(reply, BRIEF, seconds=30)
+        assert result["shots"][0]["template"] == "title"
+        assert result["shots"][-1]["template"] == "closing"
+
+
+def test_a_failed_planner_is_reported_to_the_person():
+    result = plan.normalise(None, BRIEF, seconds=30)
+    assert any(n["code"] == "planner_fallback" and n["level"] == "check" for n in result["notes"])
+
+
+def test_a_stat_the_brief_never_gave_is_removed():
+    reply = _reply({"kind": "stat", "number": "73%", "show": "of bakers agree", "say": "Most bakers agree on this."})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    assert "stat" not in [s["template"] for s in result["shots"]]
+    assert any(n["code"] == "stat_number_not_given" for n in result["notes"])
+
+
+def test_a_stat_from_the_brief_stays():
+    reply = _reply({"kind": "stat", "number": "40%", "show": "rise in sales", "say": "Sales went up by 40 percent."})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    assert [s for s in result["shots"] if s["template"] == "stat"][0]["value"] == "40%"
+
+
+def test_a_chart_of_invented_numbers_is_removed():
+    reply = _reply({"kind": "chart", "show": "Sales", "say": "Sales grew.",
+                    "bars": [{"label": "Before", "value": "100"}, {"label": "After", "value": "140"}]})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    assert "chart" not in [s["template"] for s in result["shots"]]
+
+
+def test_an_invented_number_in_narration_is_flagged_not_hidden():
+    reply = _reply({"kind": "statement", "show": "A long tradition", "say": "Bakers here have milled flour for 300 years."})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    assert any(n["code"] == "number_not_in_brief" and n["value"] == "300" for n in result["notes"])
+
+
+def test_list_items_the_voice_skips_are_read_out():
+    reply = _reply({"kind": "list", "show": "Three reasons", "items": ["Fresher taste", "Shorter trucks"],
+                    "say": "There are good reasons to change."})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    shot = [s for s in result["shots"] if s["template"] == "list"][0]
+    assert "Fresher taste" in shot["narration"]
+
+
+def test_markup_and_stage_directions_are_cleaned():
+    assert plan.clean_text("**Bold** [music swells] Narrator: hello") == "Bold  hello".replace("  ", " ")
+
+
+def test_shorten_never_cuts_a_word():
+    assert plan.shorten("one two three four", 9) == "one two"
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
+@pytest.mark.parametrize("look", list(design.LOOKS))
+def test_every_planned_shot_fits_every_look_and_shape(shape, look):
+    reply = _reply(
+        {"kind": "statement", "show": "Flour does the quiet work in every loaf", "say": "Flour matters most."},
+        {"kind": "list", "show": "Why it helps", "items": ["Fresher taste", "Shorter trucks", "A local job"], "say": "Fresher taste. Shorter trucks. A local job."},
+        {"kind": "steps", "show": "How to switch", "items": ["Find a mill", "Order a sack", "Bake a test loaf"], "say": "Find a mill. Order a sack. Bake a test loaf."},
+    )
+    result = plan.normalise(reply, BRIEF, seconds=60, shapes=(shape,), look=look)
+    for shot in result["shots"]:
+        ok, reason = plan.fits(shot, SHAPES[shape], design.get_look(look))
+        assert ok, reason
+
+
+def test_text_too_long_for_a_layout_is_refused_by_the_layout():
+    frame = Frame(1920, 1080)
+    scene = Scene(0, "statement", 0.0, 5.0)
+    ctx = plan._Dry(scene, frame, design.get_look("midnight"), Path("."), [], 0.4, 4.0)
+    with pytest.raises(Overflow):
+        BUILDERS["statement"](ctx, {"heading": " ".join(["word"] * 400)})
+
+
+def test_every_template_has_a_builder():
+    assert set(FIELDS) == set(BUILDERS)
+
+
+def test_numbers_count_up_in_their_own_format():
+    info = parse_number("$2.4M")
+    assert format_number(info, 1.25) == "$1.2M" or format_number(info, 1.25) == "$1.3M"
+    assert parse_number("no number") is None
+
+
+def test_word_times_fill_the_sentence():
+    words = captions.word_times("One two three.", 1.0, 2.0)
+    assert words[0][1] == 1.0
+    assert words[-1][2] == pytest.approx(2.0)
+
+
+def test_captions_stay_short_and_keep_no_lone_word():
+    timed = captions.word_times("Backing up your photos takes less time than you might think today.", 0.0, 5.0)
+    cues = captions.phrases(timed, captions.MAX_CHARS_TALL)
+    assert all(len(c.text) <= captions.MAX_CHARS_TALL + 12 for c in cues)
+    assert all(len(c.text.split()) > 1 for c in cues)
+
+
+def test_srt_times(tmp_path):
+    path = tmp_path / "c.srt"
+    captions.write_srt([captions.Cue("Hello there", 1.5, 2.25)], path)
+    assert "00:00:01,500 --> 00:00:02,250" in path.read_text()
+
+
+def test_the_bed_ducks_under_speech():
+    level = music.duck_level([(1.0, 3.0)], 6.0)
+    pairs = dict((int(a), float(b)) for a, b in (p.split("=") for p in level.split(";")))
+    assert pairs[0] == music.BED_OPEN_DB
+    assert pairs[mlt.frames(2.0) if mlt.frames(2.0) in pairs else mlt.frames(1.0)] == music.BED_UNDER_VOICE_DB
+
+
+def test_short_gaps_keep_the_bed_down():
+    level = music.duck_level([(1.0, 2.0), (2.5, 3.0)], 6.0)
+    assert level.count(str(int(music.BED_OPEN_DB))) <= 4
+
+
+def _tone(path: Path, seconds: float) -> None:
+    t = np.linspace(0, seconds, int(seconds * 48000), dtype=np.float32)
+    soundfile.write(str(path), np.stack([np.sin(t * 440 * 6.28)] * 2, axis=1) * 0.3, 48000)
+
+
+def test_a_track_is_fitted_to_the_exact_length(tmp_path):
+    source = tmp_path / "t.wav"
+    _tone(source, 30.0)
+    track = music.Track(path=str(source), bpm=120.0, loop_start=4.0, loop_end=26.0)
+    for seconds in (12.0, 30.0, 75.0):
+        assert music.fit(track, seconds).shape[0] == int(seconds * music.SAMPLE_RATE)
+
+
+def test_a_person_s_own_track_is_cut_and_faded(tmp_path):
+    source = tmp_path / "t.wav"
+    _tone(source, 5.0)
+    audio = music.fit(music.Track(path=str(source)), 12.0)
+    assert audio.shape[0] == int(12.0 * music.SAMPLE_RATE)
+    assert abs(float(audio[-1, 0])) < 0.01
+
+
+def test_project_uses_relative_paths_and_shotcut_marks(tmp_path):
+    picture = tmp_path / "a.png"
+    picture.write_bytes(b"x")
+    frame = Frame(1920, 1080)
+    clip = mlt.Clip(Layer(str(picture), 0, 2, "rise"), 0, 60, "element")
+    project = mlt.Project(frame, 60, [("V1", [clip])], [])
+    text = mlt.write_project(project, tmp_path / "project.mlt").read_text()
+    assert str(tmp_path) not in text
+    assert 'name="shotcut">1' in text
+    assert "qtblend" in text
+
+
+def test_text_arrives_quickly_and_then_holds_still():
+    frame = Frame(1920, 1080)
+    rect, distort = mlt.layer_rect(Layer("x", 0, 4, "rise", 0.5, "fade"), frame, 120)
+    assert not distort
+    assert rect.startswith("0q=")
+    keys = rect.split(";")
+    assert keys[1].split("=")[1] == keys[2].split("=")[1]
+
+
+def test_a_preview_is_a_picture():
+    from backend.services.varkvid import render
+    shot = {"template": "statement", "heading": "Small steps add up", "narration": "Small steps add up over a year."}
+    image = render.preview(shot, "midnight", "wide", 1, 3)
+    assert image[:2] == b"\xff\xd8"
+
+
+def test_a_percent_inside_a_line_becomes_a_counting_figure():
+    reply = _reply({"kind": "statement", "show": "Sales rose 40 percent", "say": "Sales went up by 40 percent this year."})
+    result = plan.normalise(reply, BRIEF, seconds=30)
+    shot = [s for s in result["shots"] if s["template"] == "stat"][0]
+    assert shot["value"] == "40%"
+    assert shot["label"] == "Sales rose"
+
+
+def test_field_names_typed_into_a_sentence_are_cut():
+    assert plan.clean_text("We bake every day. show: Fresh bread items: [") == "We bake every day."
+
+
+def test_every_layout_commits_the_model_to_its_fields():
+    from backend.services.varkvid import writer
+    branches = writer.schema(4)["properties"]["middle"]["items"]["anyOf"]
+    required = {b["properties"]["kind"]["enum"][0]: b["required"] for b in branches}
+    assert "items" in required["list"]
+    assert "left_items" in required["compare"]
+    assert "stat" not in required
+    assert "stat" in {b["properties"]["kind"]["enum"][0] for b in writer.schema(4, True)["properties"]["middle"]["items"]["anyOf"]}
+
+
+def test_word_times_line_up_with_punctuation_split_off():
+    from backend.services.varkvid import voice
+    tokens = [{"text": "Hello", "start": 0.0, "end": 0.4}, {"text": ",", "start": 0.4, "end": 0.4},
+              {"text": "world", "start": 0.5, "end": 0.9}, {"text": ".", "start": 0.9, "end": 0.9}]
+    assert voice.match_words("Hello, world.", tokens) == [("Hello,", 0.0, 0.4), ("world.", 0.5, 0.9)]
+    assert voice.match_words("Something else", tokens) is None
+
+
+class _FoundryReply:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+def test_a_saved_voice_is_sent_to_chatterbox_and_gets_estimated_word_times(monkeypatch, tmp_path):
+    from backend.services.varkvid import voice
+    source = tmp_path / "plugin.wav"
+    source.write_bytes(b"RIFF")
+    sent = []
+
+    def post(url, json=None, timeout=None):
+        sent.append(json)
+        return _FoundryReply(200, {"path": str(source), "meta": {"backend": "chatterbox"}})
+
+    monkeypatch.setattr(voice.requests, "post", post)
+    out = tmp_path / "line.wav"
+    assert voice.foundry_voice("Hello there.", "clone:anna.wav", out) == []
+    assert sent[0]["voice_id"] == "clone:anna.wav" and sent[0]["backend"] == "chatterbox"
+    assert out.exists()
+    # No timings from Chatterbox: the sentence is not lined up, and the render estimates.
+    assert voice.match_words("Hello there.", []) is None
+    assert [w for w, _, _ in captions.word_times("Hello there.", 0.0, 1.0)] == ["Hello", "there."]
+    # A built-in voice still goes to Kokoro.
+    voice.foundry_voice("Hello there.", "af_heart", tmp_path / "other.wav")
+    assert sent[1]["backend"] == "kokoro"
+
+
+@pytest.mark.parametrize("engine", ["auto", "kokoro", "piper"])
+def test_a_refused_saved_voice_stops_the_render_and_piper_never_reads_the_line(monkeypatch, tmp_path, engine):
+    from backend.services.varkvid import voice
+    refusal = "Consent for 'anna.wav' was withdrawn."
+    monkeypatch.setattr(voice.requests, "post",
+                        lambda url, json=None, timeout=None: _FoundryReply(403, {"detail": refusal}))
+    piper = []
+    monkeypatch.setattr(voice, "piper_voice", lambda *a: piper.append(a) or [])
+    monkeypatch.setattr(voice, "piper_models", lambda: [Path("en_US-ryan-high.onnx")])
+    with pytest.raises(voice.VoiceUnavailable) as raised:
+        voice.speak(["One line."], tmp_path / "voice", voice="clone:anna.wav", engine=engine)
+    assert refusal in str(raised.value)
+    assert piper == []
+
+
+def test_a_speakers_saved_voice_is_not_replaced_by_the_narrator(monkeypatch, tmp_path):
+    from backend.services.varkvid import voice
+    asked = []
+
+    def refuse(text, who, output):
+        asked.append(who)
+        raise voice.VoiceUnavailable("stop here")
+
+    monkeypatch.setattr(voice, "foundry_voice", refuse)
+    with pytest.raises(voice.VoiceUnavailable):
+        voice.speak(["A: Hello."], tmp_path / "voice", voice="af_heart", engine="kokoro",
+                    cast={"A": "clone:anna.wav"})
+    assert asked == ["clone:anna.wav"]
+
+
+def test_a_render_names_the_saved_voices_that_are_gone(monkeypatch):
+    from backend.services.varkvid import service
+    monkeypatch.setattr(service, "_saved_voices", lambda: [{"id": "clone:anna.wav", "label": "Anna"}])
+    planned = {"cast": {"A": "clone:anna.wav", "B": "clone:old.wav", "C": "af_heart"}}
+    assert service.missing_saved_voices(planned, "clone:gone.wav") == ["clone:gone.wav", "clone:old.wav"]
+    assert service.missing_saved_voices(planned | {"cast": {"A": "clone:anna.wav"}}, "af_heart") == []
+    assert service.missing_saved_voices({}, None) == []
+
+
+def test_a_cast_splits_narration_between_its_voices():
+    from backend.services.varkvid import voice
+    cast = {"A": "af_heart", "B": "am_michael"}
+    assert voice.parts("A: How much? B: One card. It fits. A: One.", cast) == [
+        ("How much?", "af_heart"), ("One card. It fits.", "am_michael"), ("One.", "af_heart")]
+    assert voice.parts("Before anyone is named. B: Then him.", cast) == [
+        ("Before anyone is named.", None), ("Then him.", "am_michael")]
+    # Without a cast a name and colon are ordinary words, and so is a name inside a word.
+    assert voice.parts("A: stays as written.", None) == [("A: stays as written.", None)]
+    assert voice.parts("B: Vitamin A: good.", {"B": "am_michael"}) == [("Vitamin A: good.", "am_michael")]
+    assert voice.spoken_text("A: Hello. B: Hi.", cast) == "Hello. Hi."

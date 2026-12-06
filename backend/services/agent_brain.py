@@ -27,6 +27,7 @@ from backend.services.brain_state import (
 from backend.services.step_budget import StepBudget, TierTelemetry
 from backend.utils.llm_debug_logger import log_decision
 from backend.utils.request_phrases import declines_media
+from backend.utils.tool_markup import strip_tool_markup
 from backend.services.unified_chat_engine import (
     begin_turn,
     end_turn,
@@ -52,6 +53,26 @@ def _get_telemetry_path() -> str:
         except Exception:
             _TELEMETRY_DIR = "logs"
     return os.path.join(_TELEMETRY_DIR, "tier_telemetry.jsonl")
+
+
+def _emit_with_step_budget(emit_fn: Callable, budget: StepBudget) -> Callable:
+    """Wrap ``emit_fn`` so every ``chat:complete`` payload carries the turn's
+    step budget as ``{"remaining": n, "total": n}``.
+
+    The numbers are read when the event is emitted, after the tier has run,
+    so ``remaining`` is what the turn left over. Every tier emits its own
+    ``chat:complete`` (the screen loop, the Tier 3 executor, the engine's
+    many exits), and this is the one place they all pass through. A payload
+    that already names a budget keeps it; other events are untouched.
+    """
+    def emit(event, payload):
+        if event == "chat:complete" and isinstance(payload, dict):
+            payload.setdefault("budget", {
+                "remaining": budget.remaining,
+                "total": budget.total,
+            })
+        return emit_fn(event, payload)
+    return emit
 
 
 def _log_telemetry(telemetry: TierTelemetry):
@@ -367,6 +388,10 @@ class AgentBrain:
         request_id = str((options or {}).get("request_id") or "") or str(uuid.uuid4())
         if isinstance(options, dict):
             options["request_id"] = request_id
+            # The turn's questions to the chat model (chat_decisions); the
+            # engine adopts this ctx and asks its shadow questions at the end.
+            from backend.services.chat_decisions import turn_context
+            options.setdefault("_decide_ctx", turn_context(request_id, None))
         self._decide_turn(session_id, message, options, app, image_data, force_tier,
                           is_voice_message, request_id)
         tier_used = 0
@@ -394,6 +419,17 @@ class AgentBrain:
                 budget = StepBudget(total=hw_b.total)
         except Exception:
             pass
+
+        # In agent mode the Chat page shows how many steps a message may use
+        # and how many the last one left, so the budget rides on every
+        # chat:complete of this turn. Plain chat payloads stay as they were.
+        # agent_mode is the page's sticky /agent toggle; session_mode is the
+        # persisted mode the HTTP route merges in.
+        _agent_mode = bool(options and (
+            options.get("agent_mode") or options.get("session_mode") == "agent"
+        ))
+        if _agent_mode:
+            emit_fn = _emit_with_step_budget(emit_fn, budget)
 
         # === Direct slash / direct_tool bypass (e.g. /imagine) ===
         # Must short-circuit BEFORE any LLM or tier routing. This avoids the
@@ -552,17 +588,16 @@ class AgentBrain:
                 )
 
             # -- "Yes" to the assistant's own offer: do it, with tools --
-            if AFFIRMATION_PATTERNS.fullmatch(message.strip()):
-                offer = pending_offer(_last_assistant_text(app, session_id))
-                if offer:
-                    tier_used = 2
-                    route_intent = "accepted_offer"
-                    budget.charge(1, 2, "accepted offer")
-                    return self._instinct(
-                        session_id, message, {**(options or {}), "accepted_offer": offer},
-                        emit_fn, app, project_id=project_id,
-                        is_voice_message=is_voice_message, budget=budget,
-                    )
+            offer = self._accepted_offer(session_id, message, options, app)
+            if offer:
+                tier_used = 2
+                route_intent = "accepted_offer"
+                budget.charge(1, 2, "accepted offer")
+                return self._instinct(
+                    session_id, message, {**(options or {}), "accepted_offer": offer},
+                    emit_fn, app, project_id=project_id,
+                    is_voice_message=is_voice_message, budget=budget,
+                )
 
             # -- Social / conversational (Tier 2, skip_tools, real LLM) --
             if SOCIAL_TIER2_PATTERNS.fullmatch(message.strip()):
@@ -590,7 +625,10 @@ class AgentBrain:
                 )
 
             # -- Check if Tier 3 is needed --
-            if self._needs_deliberation(message):
+            # Not inside a step of an approved plan: the plan already did the
+            # deliberating, and Tier 3 cannot show the approval cards a plan
+            # run may need.
+            if not (options or {}).get("plan_step") and self._needs_deliberation(message):
                 tier_used = 3
                 budget.charge(1, 3, "deliberation signal")
                 return self._deliberate(
@@ -628,6 +666,10 @@ class AgentBrain:
 
         finally:
             end_turn(session_id)
+            # Shadow questions of a turn the engine did not run (the engine
+            # starts its own when it ends; a second call finds none left).
+            from backend.services.chat_decisions import finish_turn
+            finish_turn((options or {}).get("_decide_ctx") if isinstance(options, dict) else None)
             # Record telemetry
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
             telemetry = TierTelemetry(
@@ -653,6 +695,40 @@ class AgentBrain:
 
     # -- Gemma4 direct path -------------------------------------------------
 
+    def _accepted_offer(self, session_id: str, message: str, options: Optional[Dict[str, Any]],
+                        app) -> Optional[str]:
+        """The offer this reply accepts, or None.
+
+        A bare yes to an offer in the assistant's last reply accepts it. With
+        the accepted_offer decision not off, a longer reply (at most 200
+        characters: "sure, but only PDFs") is put to the chat model too.
+        """
+        from backend.services import chat_decisions
+        reply = (message or "").strip()
+        bare_yes = bool(AFFIRMATION_PATTERNS.fullmatch(reply))
+        if not bare_yes and (len(reply) > 200 or chat_decisions.mode("accepted_offer") == "off"):
+            return None
+        offer = pending_offer(_last_assistant_text(app, session_id))
+        if not offer or bare_yes:
+            return offer
+        result = chat_decisions.ask("accepted_offer", {"assistant_offer": offer, "user_reply": reply},
+                                    fallback=False, ctx=(options or {}).get("_decide_ctx"))
+        return offer if result.answer is True else None
+
+    def _screen_task_by_decision(self, message: str, options: Optional[Dict[str, Any]]) -> bool:
+        """Whether a message reaching the agent screen asks for work on it.
+        Today's rule sends every message that is not small talk there; with
+        screen_or_chat not off, the chat model may keep a question in the chat.
+        An explicit screen request (VISION_PATTERNS) is not asked about."""
+        from backend.services import chat_decisions
+        if chat_decisions.mode("screen_or_chat") == "off" or VISION_PATTERNS.search(message or ""):
+            return True
+        if len(message or "") > 600:
+            return True
+        result = chat_decisions.ask("screen_or_chat", {"message": message, "screen_active": True},
+                                    fallback="screen_task", ctx=(options or {}).get("_decide_ctx"))
+        return result.answer != "chat"
+
     def _screen_direct(
         self,
         session_id: str,
@@ -677,6 +753,8 @@ class AgentBrain:
         # If it's purely conversational, let the normal instinct path handle it
         if NO_SCREEN_CONTEXT.match(message.strip()):
             return None
+        if not self._screen_task_by_decision(message, options):
+            return None
 
         try:
             from backend.services.local_screen_backend import LocalScreenBackend
@@ -688,11 +766,8 @@ class AgentBrain:
             # Load self-knowledge — the agent's own manual
             self_knowledge = ""
             try:
-                from pathlib import Path
-                from backend.config import GUAARDVARK_ROOT
-                sk_path = Path(GUAARDVARK_ROOT) / "data" / "agent" / "self_knowledge.md"
-                if sk_path.exists():
-                    self_knowledge = sk_path.read_text(encoding="utf-8").strip()
+                from backend.services import agent_knowledge
+                self_knowledge = agent_knowledge.read_text("self_knowledge.md").strip()
             except Exception:
                 pass
 
@@ -780,6 +855,9 @@ class AgentBrain:
                 f"[EMIT-HANDOFF][BRAIN_GEMMA] calling acs.execute_task DIRECT (bypasses agent_task_execute tool) "
                 f"with explicit emit_fn_id={id(emit_fn)} session={session_id}"
             )
+            # A picture sent with the task ("it looks like this") is read
+            # once and described to the loop, which otherwise never sees it.
+            attachment_note = acs.describe_attachment(image_data)
             agent_result = acs.execute_task(
                 task=message, 
                 screen=screen, 
@@ -787,6 +865,7 @@ class AgentBrain:
                 chat_context=screen_context,
                 budget=budget,
                 session_id=session_id,
+                attachment_note=attachment_note,
             )
 
             # Narrate the outcome in Guaardvark's voice
@@ -820,7 +899,7 @@ class AgentBrain:
 
             # Save assistant response (with generated images for persistence)
             if app and response:
-                clean = re.sub(r'<[^>]*>', '', response).strip()
+                clean = strip_tool_markup(response).strip()
                 extra = {}
                 if generated_images:
                     extra["generatedImages"] = generated_images
@@ -874,18 +953,50 @@ class AgentBrain:
         reason = (getattr(agent_result, "reason", "") or "").strip()
         success = bool(getattr(agent_result, "success", False))
 
-        actions_taken: List[str] = []
-        last_scene = ""
+        # What actually happened, step by step, with the person's notes and the
+        # model's own last words. Given only action-type names and a screen
+        # description from before the last step, the narration contradicted the
+        # step trail: "still loading" after the page was confirmed shown, "a
+        # series of wait checks" for a run the person had called finished.
+        trail: List[str] = []
+        notes_read: List[str] = []
+        unconfirmed_dones = 0
+        last_reasoning = ""
         try:
-            steps = getattr(agent_result, "steps", None) or []
-            for step in steps[-5:]:
-                action_type = getattr(getattr(step, "action", None), "action_type", "") or ""
-                if action_type:
-                    actions_taken.append(action_type)
-            if steps:
-                last_scene = (getattr(steps[-1], "scene_description", "") or "")[:200]
+            for step in getattr(agent_result, "steps", None) or []:
+                act = getattr(step, "action", None)
+                kind = getattr(act, "action_type", "") or ""
+                res = getattr(step, "result", None) or {}
+                for n in res.get("user_notes") or []:
+                    if n not in notes_read:
+                        notes_read.append(n)
+                if kind == "wait_until_visible":
+                    unconfirmed_dones += 1
+                    continue
+                if not kind:
+                    continue
+                what = (act.target_description or act.text or act.url
+                        or " ".join(act.keys or [])).strip()
+                if res.get("refused"):
+                    tail = f" (not sent: {res.get('refusal')})"
+                elif getattr(step, "failed", False):
+                    why = res.get("reason") or res.get("error")
+                    if not why and kind == "scroll":
+                        why = "the page did not move"
+                    elif why == "scroll_key_no_effect":
+                        why = "the key moved nothing"
+                    tail = f" (failed: {why or 'no reason given'})"
+                elif res.get("observed_effect") == "no_visible_change":
+                    tail = " (sent; nothing on screen changed)"
+                elif res.get("wheel_fallback"):
+                    tail = " (the key moved nothing; the mouse wheel moved the page instead)"
+                else:
+                    tail = ""
+                trail.append(f"{kind} {what}{tail}".strip())
+                last_reasoning = (getattr(act, "reasoning", "") or last_reasoning).strip()
         except Exception:
             pass
+        final_words = (getattr(agent_result, "final_words", "") or last_reasoning)[:400]
 
         from backend.config import GUAARDVARK_PROJECT_NAME
 
@@ -896,15 +1007,42 @@ class AgentBrain:
             + "Reply in 1-2 short sentences about what just happened on screen. "
               "Direct, no corporate filler, no exclamation marks unless something "
               "genuinely went wrong. Don't restate the user's request verbatim, "
-              "don't quote internal status codes — just say what you did, in your voice."
+              "don't quote internal status codes — just say what you did, in your voice. "
+              "Say only what the steps below show. A step marked failed, not sent or "
+              "\"nothing on screen changed\" did not work: never report it as done."
         )
-        user_prompt = (
-            f'I just asked: "{user_message}"\n'
-            f"You took these actions: {', '.join(actions_taken) or 'none recorded'}\n"
-            f"Outcome: {'success' if success else 'failure'} — internal reason code: {reason or 'unknown'}\n"
-        )
-        if last_scene:
-            user_prompt += f"Last thing visible on screen: {last_scene}\n"
+        if reason.startswith("completed (on your note"):
+            ended = "finished: you stopped because of my note"
+        elif reason.startswith("completed_with_repetition"):
+            # The loop stopped because one step kept being repeated. Stored as
+            # a success either way; only a checked screen change makes it one.
+            if getattr(agent_result, "verified", False):
+                ended = ("finished: the step worked and the screen changed, and you stopped "
+                         "after repeating it. Say how many times you did it.")
+            else:
+                ended = ("stopped, NOT confirmed: you repeated the same step and nothing "
+                         "checked that it did what I asked. Say what you tried and that you "
+                         "can't confirm it worked; do not call it complete.")
+        elif success:
+            ended = "finished"
+        else:
+            ended = ("stopped WITHOUT finishing what I asked (internal reason, do not quote "
+                     f"it: {reason or 'unknown'}). Say plainly that it did not work and what "
+                     "you tried; do not say it was done.")
+        user_prompt = f'I just asked: "{user_message}"\n'
+        if trail:
+            user_prompt += "What you did, in order:\n" + "\n".join(f"- {t}" for t in trail[-12:]) + "\n"
+        else:
+            user_prompt += "You took no screen actions.\n"
+        if notes_read:
+            user_prompt += ("Notes I sent while you worked: "
+                            + "; ".join(f'"{n}"' for n in notes_read) + "\n")
+        if unconfirmed_dones:
+            user_prompt += (f"You said it was finished {unconfirmed_dones} time(s) before the end, "
+                            "but the screen check could not confirm it.\n")
+        user_prompt += f"How it ended: {ended}\n"
+        if final_words:
+            user_prompt += f"Your own last words on it: {final_words}\n"
         user_prompt += "\nReply to me now."
 
         # Thinking is off for this call: a thinking model reasons in Ollama's
@@ -981,6 +1119,8 @@ class AgentBrain:
             "max_iterations": "I tried a few times and couldn't get there. Tell me more about what you wanted?",
             "max_failures": "I tried a few times and couldn't get there. Tell me more about what you wanted?",
             "stalled_no_progress": "I kept acting but the screen stopped changing and I had no new target, so I stopped rather than loop. Tell me what to try next?",
+            "completed_with_repetition": "I repeated the same step and stopped; I can't confirm it did what you asked.",
+            "loop_detected_no_progress": "I tried the same thing several times and the screen didn't respond, so I stopped. Tell me what to try next?",
             "killed": "Stopped that one.",
         }
         if r in mapping:
@@ -1196,8 +1336,9 @@ class AgentBrain:
             # Evict Gemma4 from VRAM so Stable Diffusion can load without OOM
             try:
                 import requests as _req
+                from backend.config import OLLAMA_BASE_URL
                 _req.post(
-                    "http://127.0.0.1:11434/api/generate",
+                    f"{OLLAMA_BASE_URL}/api/generate",
                     json={"model": self.state.active_model, "keep_alive": 0},
                     timeout=5,
                 )
@@ -1279,6 +1420,13 @@ class AgentBrain:
             if budget is None:
                 budget = StepBudget.from_total(self.TOTAL_STEP_CAP)
             iters = 1 if skip_tools else 5
+            # A question answered by reading code or documents gets more steps,
+            # its reading tools and a method (research_mode).
+            from backend.services import research_mode
+            research_kind = None if skip_tools else research_mode.kind(message, options)
+            if research_kind:
+                iters = research_mode.RESEARCH_MAX_ITERATIONS
+                options = {**(options or {}), "research_mode": research_kind}
             iters = min(iters, budget.remaining)
             budget.charge(1, 2, "tier2 instinct entry")
             engine = UnifiedChatEngine(
@@ -1457,6 +1605,12 @@ class AgentBrain:
             except Exception:
                 pass
 
+            # Stop already told the chat the turn ended; a late reply would land
+            # after the person's next message.
+            if is_aborted(session_id):
+                return {"success": False, "error": "Stopped.", "aborted": True,
+                        "iterations": result.iterations, "tier": 3}
+
             self._emit_response(
                 emit_fn, session_id, response_text, request_id or "",
                 complete_extra={"verified": verified} if verified is not None else None,
@@ -1466,7 +1620,7 @@ class AgentBrain:
             # UnifiedChatEngine which normally does the save + drain). Mirrors
             # the save block in the screen-direct path and the legacy engine.
             if app and response_text:
-                clean = re.sub(r'<[^>]*>', '', response_text).strip()
+                clean = strip_tool_markup(response_text).strip()
                 extra = {}
                 if agent_thinking_steps:
                     extra["agentThinkingSteps"] = agent_thinking_steps

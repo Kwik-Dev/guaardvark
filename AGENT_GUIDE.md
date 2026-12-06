@@ -65,8 +65,8 @@ Before the first generation in a session, establish four facts and keep them in 
 | Tier | VRAM | What this box can do |
 |---|---|---|
 | A, no NVIDIA GPU | none | chat, retrieval, voice in and out, the coding swarm, the video editor, MCP. No image, video, music or upscaling |
-| B, entry GPU | 8–12 GB | plus vector retrieval, screen agents, SD/SDXL-class images, upscaling; music at 12 GB. Video is refused below 16 GB |
-| C, design target | 16 GB | the full stack, one heavy job at a time: FLUX-class images, Wan 2.2 / LTX / CogVideoX / MiniMax H3 video, music and neural voice, Film Crew, music videos |
+| B, entry GPU | 8–12 GB | plus vector retrieval, screen agents, SD/SDXL-class images, upscaling; music at 12 GB. Video: Wan 2.2 5B from 11 GB; every other video family needs 16 GB |
+| C, design target | 16 GB | the whole studio: every image model, every video model except the two larger MiniMax H3 builds (24 GB and 48 GB), music and neural voice, LoRA training, Film Crew, music videos |
 | D, headroom | 20–24 GB+ | concurrency and quality: two resident LLMs, heavier image models by default, full-batch LoRA training |
 
 Present the envelope honestly: "this machine can do X and Y; Z needs a 16 GB card" beats a
@@ -126,7 +126,9 @@ Outreach never posts from an agent: drafts queue, the user approves in the Studi
 
 - **Queue, then poll.** Over MCP, `generate_image` and `generate_video` return a batch id in
   milliseconds; `generate_music_video` and `start_film_crew` return a project id and stop at
-  the first gate. Poll `get_generation_status(batch_id)` every few seconds; it returns
+  the first gate; `generate_varkvid` returns a `tooljob_` id and a run id and renders on the CPU without a gate
+  (`review: true` stops at the plan; `render_varkvid(run_id)` renders it and
+  `revise_varkvid(run_id, instruction)` changes it). Poll `get_generation_status(batch_id)` every few seconds; it returns
   status, counts and file URLs. Pass `wait_for_result: true` only when the user wants you to
   block, and expect minutes.
 - **A failed call carries the reason.** Read it and act on it. 503 is a plugin that is off;
@@ -135,9 +137,10 @@ Outreach never posts from an agent: drafts queue, the user approves in the Studi
 - **The GPU is exclusive.** One heavy model owns it. The orchestrator evicts the chat model
   for a render and brings it back; the first call after a switch is slow, and two renders do
   not run at once. Warn before a long batch, and check `inspect_gpu` before blaming a tool.
-- **Outputs are files.** Everything lands under `data/outputs/` in the checkout (batches under
-  `data/uploads/Images/<batch>/`), is served by the routes the skills name, appears in the
-  Studio media library, and is exposed read-only over MCP as `guaardvark://outputs/...`.
+- **Outputs are files.** Renders land under `data/outputs/` in the checkout (image batches under
+  `data/uploads/Images/<batch>/`, songs and voice under `data/uploads/Audio/`), are served by the
+  routes the skills name, appear in the Studio media library, and the `data/outputs/` folders are
+  exposed read-only over MCP as `guaardvark://outputs/...`.
   Report the URL and the path; the user decides where it goes next.
 - **Nothing leaves the machine.** No upload of the user's files, prompts, references or
   outputs anywhere, ever, unless the user names the destination.
@@ -193,6 +196,8 @@ Declared next to the models in the registry; the skills repeat them. The ones th
 | a clip, image-to-video, a clip with sound, a batch | `video` | MCP `generate_video`; REST `/api/batch-video` |
 | a music video from a song | `music-video` | MCP `generate_music_video`; REST `/api/music-video` |
 | a short film from a script or logline | `film-crew` | MCP `start_film_crew`; REST `/api/production` |
+| a narrated explainer video from a brief or script | none | MCP `generate_varkvid`; REST `/api/varkvid` |
+| an animated GIF from a video already made | none | MCP `make_gif`; REST `/api/video-gif` |
 | narration, a line, a cloned voice | `voice` | REST `/api/audio-foundry`, `/api/voice` |
 | a song, a beat, a sound effect | `music` | REST `/api/audio-foundry` |
 | a bigger or sharper image or video | `upscale` | REST `/api/upscaling` |

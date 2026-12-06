@@ -25,9 +25,11 @@ import ToolCallCard from "./ToolCallCard";
 import { applyApprovalRequest, applyToolCall } from "./approvalCards";
 import SynthesizedAnswerChip from "./SynthesizedAnswerChip";
 import ThinkingCard from "./ThinkingCard";
-import AgentThinkingTrail from "./AgentThinkingTrail";
+import AgentThinkingTrail, { withStepFollowup, withStepOutcome } from "./AgentThinkingTrail";
 import ImageLightbox from "../images/ImageLightbox";
 import { debugLog } from "../../utils/debugLog";
+import { offerNetworkAccess } from "../../api/networkAccess";
+import { useUiTranslation, uiLocale } from "../../i18n";
 
 const UPLOAD_BASE_URL = BASE_URL + "/uploads";
 
@@ -40,11 +42,11 @@ const formatTime = (timestamp) => {
     const now = new Date();
     const isToday = date.toDateString() === now.toDateString();
     
-    const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = date.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' });
     if (isToday) {
       return timeStr;
     } else {
-      const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const dateStr = date.toLocaleDateString(uiLocale(), { month: 'short', day: 'numeric' });
       return `${dateStr}, ${timeStr}`;
     }
   } catch (e) {
@@ -55,10 +57,13 @@ const formatTime = (timestamp) => {
 const joinReasoning = (segments) =>
   segments.map((seg) => seg.text).filter(Boolean).join("\n\n");
 
-const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref) => {
+const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete, onSegment }, ref) => {
+  const { t } = useUiTranslation();
   const [status, setStatus] = useState("idle"); // idle | thinking | streaming | complete | error
   const [startTime] = useState(() => new Date());
   const [thinkingText, setThinkingText] = useState("");
+  // The iteration the status line falls back to when the server sends no status.
+  const [thinkingIteration, setThinkingIteration] = useState(null);
   // agentThinkingSteps captures the agent loop's per-iteration reasoning
   // streamed via chat:thinking events from agent_control_service. Each entry:
   // {iteration, label, reasoning}. Distinct from `thinkingText` which is the
@@ -88,6 +93,7 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
   // Use refs for values that change but shouldn't trigger listener re-registration
   const sessionIdRef = useRef(sessionId);
   const onCompleteRef = useRef(onComplete);
+  const onSegmentRef = useRef(onSegment);
   const contentRef = useRef(content);
   const toolCallsRef = useRef(toolCalls);
   const thinkingTextRef = useRef("");
@@ -98,6 +104,7 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
 
   useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
   useEffect(() => { onCompleteRef.current = onComplete; }, [onComplete]);
+  useEffect(() => { onSegmentRef.current = onSegment; }, [onSegment]);
   useEffect(() => { contentRef.current = content; }, [content]);
   useEffect(() => { toolCallsRef.current = toolCalls; }, [toolCalls]);
   useEffect(() => { agentStepsRef.current = agentThinkingSteps; }, [agentThinkingSteps]);
@@ -137,6 +144,89 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
     mountedRef.current = true;
     debugLog('[StreamingMessage] MOUNTED + listeners attaching for this chatService instance; mountedRef=true');
 
+    // The message a finished turn, or a finished plan step, becomes.
+    const buildResult = (data, isTruncated, isSynthesized, finalThinking) => {
+      // Merge images from socket events with any from the complete payload
+      const socketImages = imagesRef.current || [];
+      const backendImages = (data.generated_images || []).map((img) => ({
+        url: img.url,
+        alt: img.alt || t("chat.generatedMedia.image"),
+        caption: img.caption || "",
+        ...(img.type ? { type: img.type } : {}),
+      }));
+      // Deduplicate by URL
+      const seenUrls = new Set(socketImages.map((i) => i.url));
+      const mergedImages = [
+        ...socketImages,
+        ...backendImages.filter((i) => !seenUrls.has(i.url)),
+      ];
+      // Use backend steps if available; fall back to streaming tool calls
+      // (converted to steps format) so cards survive the StreamingMessage → MessageItem handoff.
+      const backendSteps = data.steps && data.steps.length > 0 ? data.steps : null;
+      const streamingSteps = toolCallsRef.current.length > 0
+        ? [{
+            iteration: 1,
+            thoughts: thinkingTextRef.current || "",
+            tool_calls: toolCallsRef.current.map((tc) => ({
+              tool_name: tc.tool,
+              params: tc.params,
+              success: tc.result?.success,
+              duration_ms: tc.durationMs,
+              output_preview: tc.result?.success ? tc.result.output : tc.result?.error,
+              artifact: tc.result?.artifact || null,
+              self_edit: tc.result?.self_edit || null,
+              verification: tc.result?.verification || null,
+              undo: tc.result?.undo || null,
+              card: tc.result?.card || null,
+            })),
+          }]
+        : [];
+      if (isSynthesized && !backendSteps) {
+        streamingSteps.push({
+          iteration: (data.iterations || streamingSteps.length) + 1,
+          thoughts: "",
+          tool_calls: [],
+          synthesized: true,
+        });
+      }
+      return {
+        content: data.response || "",
+        toolCalls: backendSteps || streamingSteps,
+        iterations: data.iterations || 0,
+        aborted: data.aborted || false,
+        sessionId: data.session_id,
+        // The turn's id. chat:message_saved names the database row by it
+        // once the reply is written, which is what a thumb refers to.
+        requestId: data.request_id || null,
+        tokenUsage: data.token_usage || null,
+        generatedImages: mergedImages,
+        // Clips still rendering; chat:media_ready swaps each for its video.
+        pendingMedia: data.pending_media || [],
+        // Cleared on completion — persisting the last "Calling LLM..."
+        // status into history caused MessageItem's live spinner to never
+        // stop, because its only guard is thinkingText && toolCalls.length.
+        thinkingText: "",
+        // The agent-loop reasoning trail. Persists so the user can scroll
+        // back and see what the agent was thinking on each step instead
+        // of only the post-loop summary.
+        agentThinkingSteps: agentStepsRef.current,
+        thinking: finalThinking,
+        truncated: isTruncated,
+        synthesized: isSynthesized,
+        verified: typeof data.verified === "boolean" ? data.verified : null,
+        // Agent mode only: {remaining, total} steps for the banner above
+        // the input. Absent on plain chat, which keeps the banner hidden.
+        budget: data.budget && typeof data.budget === "object" ? data.budget : null,
+        // Plan mode: the plan this reply proposes or reports on, and which
+        // step of a running plan it is.
+        plan: data.plan || null,
+        findings: data.findings || "",
+        planResult: data.plan_result || null,
+        selfAnalysis: data.self_analysis || null,
+        planStep: data.plan_step ?? null,
+      };
+    };
+
     chatService.onThinking((data) => {
       console.debug(`[SOCKET-CHAT] RECV chat:thinking (StreamingMessage cb) session=${data.session_id} iter=${data.iteration} status=${data.status} source=${data.source} (check vs join time)`);
       if (!mountedRef.current || data.session_id !== sessionIdRef.current) {
@@ -144,24 +234,38 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         return;
       }
       debugLog('[StreamingMessage] RECEIVED chat:thinking event: source=', data.source, 'iteration=', data.iteration, 'status=', data.status, 'has_reasoning=', !!data.reasoning, 'session=', data.session_id);
+      // What a step did arrives after the step's own line; it joins that
+      // step rather than becoming a new one or replacing the status text.
+      if (data.source === "agent_loop" && data.kind === "outcome") {
+        setAgentThinkingSteps((prev) => withStepOutcome(prev, data.iteration, data.outcome));
+        return;
+      }
       setStatus("thinking");
       const text = data.status || `Iteration ${data.iteration}...`;
-      setThinkingText(text);
+      setThinkingText(data.status || "");
+      setThinkingIteration(data.iteration);
       thinkingTextRef.current = text;
       // Agent-loop reasoning gets appended as a step so the user sees the
       // full chain ("step 8: clear address bar... step 9: previous attempt
       // failed... step 10: try Backspace") instead of just the latest line.
       if (data.source === "agent_loop" && data.reasoning) {
         debugLog('[StreamingMessage] APPENDING agent_loop step: iteration=', data.iteration, 'label=', data.status || '', 'reasoningLen=', (data.reasoning||'').length, 'currentStepsBefore=', agentStepsRef.current.length);
-        setAgentThinkingSteps((prev) => [
-          ...prev,
-          {
-            iteration: data.iteration,
-            label: data.status || "",
-            reasoning: data.reasoning,
-            ...(data.kind ? { kind: data.kind } : {}),
-          },
-        ]);
+        setAgentThinkingSteps((prev) => {
+          const isFollowup = data.kind === "followup";
+          const merged = isFollowup
+            ? withStepFollowup(prev, data.iteration, data.status || "", data.reasoning)
+            : null;
+          if (merged) return merged;
+          return [
+            ...prev,
+            {
+              iteration: data.iteration,
+              label: data.status || "",
+              reasoning: data.reasoning,
+              ...(data.kind && !isFollowup ? { kind: data.kind } : {}),
+            },
+          ];
+        });
       }
     });
 
@@ -220,6 +324,9 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
       });
       // If we were waiting for approval and got a result, clear global pending state
       setPendingApproval(false);
+      // A tool Network Access refused: offer to turn it on. Repeating the
+      // turn is the person's call, so nothing runs again by itself.
+      if (data.result && data.result.success === false) offerNetworkAccess(data.result);
     });
 
     chatService.onToolOutputChunk((data) => {
@@ -287,84 +394,51 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         setTokenUsage(data.token_usage);
       }
       if (onCompleteRef.current) {
-        // Merge images from socket events with any from the complete payload
-        const socketImages = imagesRef.current || [];
-        const backendImages = (data.generated_images || []).map((img) => ({
-          url: img.url,
-          alt: img.alt || "Generated image",
-          caption: img.caption || "",
-        }));
-        // Deduplicate by URL
-        const seenUrls = new Set(socketImages.map((i) => i.url));
-        const mergedImages = [
-          ...socketImages,
-          ...backendImages.filter((i) => !seenUrls.has(i.url)),
-        ];
-        // Use backend steps if available; fall back to streaming tool calls
-        // (converted to steps format) so cards survive the StreamingMessage → MessageItem handoff.
-        const backendSteps = data.steps && data.steps.length > 0 ? data.steps : null;
-        const streamingSteps = toolCallsRef.current.length > 0
-          ? [{
-              iteration: 1,
-              thoughts: thinkingTextRef.current || "",
-              tool_calls: toolCallsRef.current.map((tc) => ({
-                tool_name: tc.tool,
-                params: tc.params,
-                success: tc.result?.success,
-                duration_ms: tc.durationMs,
-                output_preview: tc.result?.success ? tc.result.output : tc.result?.error,
-                artifact: tc.result?.artifact || null,
-              })),
-            }]
-          : [];
-        if (isSynthesized && !backendSteps) {
-          streamingSteps.push({
-            iteration: (data.iterations || streamingSteps.length) + 1,
-            thoughts: "",
-            tool_calls: [],
-            synthesized: true,
-          });
-        }
         debugLog('[StreamingMessage] CALLING onComplete prop with agentThinkingSteps.length=', agentStepsRef.current.length);
-        onCompleteRef.current({
-          content: data.response || "",
-          toolCalls: backendSteps || streamingSteps,
-          iterations: data.iterations || 0,
-          aborted: data.aborted || false,
-          sessionId: data.session_id,
-          // The turn's id. chat:message_saved names the database row by it
-          // once the reply is written, which is what a thumb refers to.
-          requestId: data.request_id || null,
-          tokenUsage: data.token_usage || null,
-          generatedImages: mergedImages,
-          // Cleared on completion — persisting the last "Calling LLM..."
-          // status into history caused MessageItem's live spinner to never
-          // stop, because its only guard is thinkingText && toolCalls.length.
-          thinkingText: "",
-          // The agent-loop reasoning trail. Persists so the user can scroll
-          // back and see what the agent was thinking on each step instead
-          // of only the post-loop summary.
-          agentThinkingSteps: agentStepsRef.current,
-          thinking: finalThinking,
-          truncated: isTruncated,
-          synthesized: isSynthesized,
-          verified: typeof data.verified === "boolean" ? data.verified : null,
-          webSearchOffer: data.web_search_offer || null,
-        });
+        onCompleteRef.current(buildResult(data, isTruncated, isSynthesized, finalThinking));
       }
+    });
+
+    // One step of an approved plan finished: hand it over as its own message
+    // and start the next step's stream empty. The run's own chat:complete
+    // arrives after the last step.
+    chatService.onPlanStepDone((data) => {
+      if (!mountedRef.current || data.session_id !== sessionIdRef.current) return;
+      const isSynthesized = Array.isArray(data.steps) && data.steps.some((s) => s && s.synthesized === true);
+      const finalThinking = typeof data.thinking === "string" && data.thinking
+        ? data.thinking
+        : joinReasoning(reasoningSegmentsRef.current);
+      if (onSegmentRef.current) {
+        onSegmentRef.current(buildResult(data, data.truncated === true, isSynthesized, finalThinking));
+      }
+      setContent("");
+      setToolCalls([]);
+      setImages([]);
+      imagesRef.current = [];
+      setAgentThinkingSteps([]);
+      agentStepsRef.current = [];
+      reasoningSegmentsRef.current = [];
+      reasoningStartRef.current = null;
+      reasoningElapsedRef.current = null;
+      setReasoningText("");
+      setReasoningElapsedMs(null);
+      setPendingApproval(false);
+      setThinkingText("");
+      thinkingTextRef.current = "";
+      setStatus("thinking");
     });
 
     chatService.onError((data) => {
       if (!mountedRef.current || data.session_id !== sessionIdRef.current) return;
       setStatus("error");
-      setErrorMsg(data.error || "Unknown error");
+      setErrorMsg(data.error || "");
     });
 
     chatService.onImage((data) => {
       if (!mountedRef.current || data.session_id !== sessionIdRef.current) return;
       const newImg = {
         url: data.image_url,
-        alt: data.alt || "Generated image",
+        alt: data.alt || t("chat.generatedMedia.image"),
         caption: data.caption || "",
       };
       setImages((prev) => {
@@ -378,12 +452,27 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
       if (!mountedRef.current || data.session_id !== sessionIdRef.current) return;
       const newVid = {
         url: data.video_url,
-        alt: data.alt || "Generated video",
+        alt: data.alt || t("chat.generatedMedia.video"),
         caption: data.caption || "",
         type: "video",
       };
       setImages((prev) => {
         const updated = [...prev, newVid];
+        imagesRef.current = updated;
+        return updated;
+      });
+    });
+
+    chatService.onAudio((data) => {
+      if (!mountedRef.current || data.session_id !== sessionIdRef.current) return;
+      const newAud = {
+        url: data.audio_url,
+        alt: data.alt || t("chat.generatedMedia.audio"),
+        caption: data.caption || "",
+        type: "audio",
+      };
+      setImages((prev) => {
+        const updated = [...prev, newAud];
         imagesRef.current = updated;
         return updated;
       });
@@ -431,8 +520,8 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         >
           <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
             <CircularProgress size={14} />
-            <Typography variant="body2" color="text.secondary">
-              Processing...
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t("chat.message.processing")}
             </Typography>
           </Box>
         </Paper>
@@ -497,8 +586,10 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         {(status === "thinking" || pendingApproval) && (
           <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: toolCalls.length > 0 ? 1 : 0 }}>
             <CircularProgress size={14} color="primary" />
-            <Typography variant="body2" color="text.secondary">
-              {pendingApproval ? "Waiting for your approval..." : thinkingText}
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {pendingApproval
+                ? t("chat.streaming.waitingApproval")
+                : thinkingText || t("chat.streaming.iteration", { iteration: thinkingIteration })}
             </Typography>
           </Box>
         )}
@@ -508,7 +599,7 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
             chat thread isn't dominated by a long stack of accordions. */}
         {agentThinkingSteps.length > 0 && (
           <Box sx={{ mb: 1, mt: 0.5 }}>
-            <AgentThinkingTrail steps={agentThinkingSteps} />
+            <AgentThinkingTrail steps={agentThinkingSteps} streaming={isActive} />
           </Box>
         )}
 
@@ -526,7 +617,7 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         {isActive && toolCalls.filter(tc => tc.isPending).length > 1 && (
           <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, mb: 1 }}>
             <Chip 
-              label={`Executing ${toolCalls.filter(tc => tc.isPending).length} tools in parallel`}
+              label={t("chat.streaming.parallelTools", { count: toolCalls.filter(tc => tc.isPending).length })}
               size="small"
               color="info"
               variant="outlined"
@@ -550,6 +641,8 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
             consent={tc.consent}
             consentImage={tc.consentImage}
             consentPrompt={tc.consentPrompt}
+            approvalReason={tc.approvalReason}
+            approvalOnceOnly={tc.approvalOnceOnly}
             onApproval={(approved, scope) =>
               chatService.sendToolApproval(sessionId, approved, {
                 ...(scope ? { scope, tools: [tc.tool] } : {}),
@@ -560,12 +653,21 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
           />
         ))}
 
-        {/* Inline images and videos (from tool results) */}
+        {/* Inline images, videos and spoken audio (from tool results) */}
         {images.length > 0 && (
           <Box sx={{ mb: 1 }}>
             {images.map((img, idx) => (
               <Box key={idx} sx={{ mb: 1 }}>
-                {img.type === "video" ? (
+                {img.type === "audio" ? (
+                  <Box
+                    component="audio"
+                    controls
+                    autoPlay
+                    aria-label={img.alt || t("chat.generatedMedia.audio")}
+                    sx={{ width: "100%", maxWidth: 400, display: "block" }}
+                    src={guardedMediaSrc(img.url)}
+                  />
+                ) : img.type === "video" ? (
                   <Box
                     component="video"
                     controls
@@ -601,17 +703,16 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
                     image={guardedMediaSrc(img.url)}
                     alt={img.alt}
                     onClick={() => {
-                      const imgList = images.filter(i => i.type !== "video").map(i => ({ url: i.url, name: i.alt || i.caption || "Image" }));
+                      const imgList = images.filter(i => i.type !== "video").map(i => ({ url: i.url, name: i.alt || i.caption || t("chat.streaming.image") }));
                       const imgIdx = imgList.findIndex(i => i.url === img.url);
-                      setLightbox({ url: img.url, name: img.alt || "Image", images: imgList, index: Math.max(0, imgIdx) });
+                      setLightbox({ url: img.url, name: img.alt || t("chat.streaming.image"), images: imgList, index: Math.max(0, imgIdx) });
                     }}
                   />
                 )}
                 {img.caption && (
                   <Typography
                     variant="caption"
-                    color="text.secondary"
-                    sx={{ mt: 0.5, display: "block", fontStyle: "italic" }}
+                    sx={{ color: "text.secondary", mt: 0.5, display: "block", fontStyle: "italic" }}
                   >
                     {img.caption}
                   </Typography>
@@ -676,17 +777,16 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         {status === "complete" && truncated && (
           <Typography
             variant="caption"
-            color="text.secondary"
-            sx={{ display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
+            sx={{ color: "text.secondary", display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
           >
-            Response reached the output limit.
+            {t("chat.message.outputLimit")}
           </Typography>
         )}
 
         {/* Error display */}
         {status === "error" && (
           <Typography variant="body2" color="error" sx={{ mt: 0.5 }}>
-            Error: {errorMsg}
+            {t("chat.streaming.error", { error: errorMsg || t("chat.toolCall.unknownError") })}
           </Typography>
         )}
 
@@ -694,13 +794,13 @@ const StreamingMessage = forwardRef(({ chatService, sessionId, onComplete }, ref
         {status === "complete" && tokenUsage && (
           <Box sx={{ mt: 0.75, display: "flex", gap: 0.5, flexWrap: "wrap" }}>
             <Chip
-              label={`↑ ${tokenUsage.input_tokens.toLocaleString()} in`}
+              label={t("chat.streaming.tokensIn", { tokens: tokenUsage.input_tokens.toLocaleString(uiLocale()) })}
               size="small"
               variant="outlined"
               sx={{ fontSize: "0.6rem", height: 18, color: "text.secondary", borderColor: "divider" }}
             />
             <Chip
-              label={`↓ ${tokenUsage.output_tokens.toLocaleString()} out`}
+              label={t("chat.streaming.tokensOut", { tokens: tokenUsage.output_tokens.toLocaleString(uiLocale()) })}
               size="small"
               variant="outlined"
               sx={{ fontSize: "0.6rem", height: 18, color: "text.secondary", borderColor: "divider" }}
@@ -745,6 +845,8 @@ StreamingMessage.propTypes = {
   chatService: PropTypes.object.isRequired,
   sessionId: PropTypes.string.isRequired,
   onComplete: PropTypes.func,
+  // A finished step of an approved plan, shaped like onComplete's result.
+  onSegment: PropTypes.func,
 };
 
 export default StreamingMessage;

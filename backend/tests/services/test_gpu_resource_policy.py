@@ -128,6 +128,10 @@ def test_gpu_session_releases_on_exception(fresh_gate, monkeypatch):
 
 
 def test_gpu_session_ram_admit_uses_custom_weight(fresh_gate, monkeypatch):
+    # A machine big enough for the 32 GB weight, so the "can never fit" refusal
+    # stays out of this test whatever RAM the host running it has.
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg, "total_ram_gb", lambda: 64.0)
     admitted = []
     monkeypatch.setattr(grp, "_load_admit_or_busy", lambda slot, ram_gb=2.0: admitted.append(ram_gb) or object())
     monkeypatch.setattr(grp, "_orchestrator_request", lambda slot, mb, **kw: None)
@@ -238,6 +242,7 @@ def test_gpu_session_fit_refusal_after_claim_skips_cooldown(fresh_gate, monkeypa
     """A require_fit refusal never touched the card: the gate is released with
     no post-release cooldown, while a completed session still starts one."""
     _patch_vram(monkeypatch, free_mb=5000, total_mb=16376)
+    monkeypatch.setattr(grp.time, "sleep", lambda s: None)
     with pytest.raises(GpuBusyError, match="another model/render may be resident"):
         with grp.gpu_session(JobKind.VIDEO_RENDER, "fit", vram_estimate_mb=14000, require_fit=True):
             pass

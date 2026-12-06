@@ -12,7 +12,8 @@ Brakes for outreach, under that stop:
      Also false while public posting is stopped.
   2. A person's approval for every draft. There is no setting that lets a draft post
      without one; what may happen after the approval is per platform (platforms.py).
-  3. cadence checks — Redis-backed, per-platform. Hard caps: 1 post / 30 min / platform, 8 posts / 24h / platform.
+  3. cadence checks — Redis-backed, per-platform. Hard caps: 1 post / 30 min / platform (a machine may set
+     its own gap with GUAARDVARK_OUTREACH_MIN_GAP_SECONDS, never under 5 min), 8 posts / 24h / platform.
 
 Plus task-level abort on 2 servo failures (enforced by the loop, not here).
 
@@ -28,8 +29,26 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# Hard caps — change these in code, not config, so a misclick can't open the firehose.
-CADENCE_MIN_GAP_SECONDS = 30 * 60        # 1 per 30 min per platform
+# Hard caps — the default and the floor change in code, not in Settings, so a misclick can't open the firehose.
+DEFAULT_MIN_GAP_SECONDS = 30 * 60        # 1 per 30 min per platform
+MIN_GAP_FLOOR_SECONDS = 5 * 60           # the shortest gap a machine may set for itself
+MIN_GAP_ENV = "GUAARDVARK_OUTREACH_MIN_GAP_SECONDS"
+
+
+def _min_gap_seconds() -> int:
+    """The gap between posts on one platform: the default unless this machine's
+    environment names a shorter or longer one, never below the floor."""
+    raw = os.environ.get(MIN_GAP_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MIN_GAP_SECONDS
+    try:
+        return max(MIN_GAP_FLOOR_SECONDS, int(raw))
+    except ValueError:
+        logger.warning("%s=%r is not a whole number of seconds; using %s", MIN_GAP_ENV, raw, DEFAULT_MIN_GAP_SECONDS)
+        return DEFAULT_MIN_GAP_SECONDS
+
+
+CADENCE_MIN_GAP_SECONDS = _min_gap_seconds()
 CADENCE_DAILY_CAP = 8                    # 8 per day per platform
 CADENCE_DAILY_WINDOW_SECONDS = 24 * 3600
 SERVO_FAILURE_ABORT_THRESHOLD = 2
@@ -199,6 +218,37 @@ def _write_setting(key: str, value: str) -> None:
             db.session.rollback()
         except Exception:
             pass
+
+
+# Drafts waiting for a person on one platform before a scout stops adding to
+# them. A queue of ten is an evening's review; past that the oldest threads
+# have gone stale by the time they are read. GUAARDVARK_OUTREACH_REVIEW_BACKLOG
+# changes it; 0 removes the limit.
+REVIEW_BACKLOG_LIMIT = 10
+
+
+def review_backlog_reason(platform: str) -> Optional[str]:
+    """``review_backlog:<n>`` when ``platform`` has that many drafts waiting
+    for review and the limit is reached; None when a scout may add more."""
+    try:
+        limit = int(os.environ.get("GUAARDVARK_OUTREACH_REVIEW_BACKLOG", REVIEW_BACKLOG_LIMIT))
+    except ValueError:
+        limit = REVIEW_BACKLOG_LIMIT
+    if limit <= 0:
+        return None
+    try:
+        from backend.models import SocialOutreachLog
+
+        waiting = (
+            SocialOutreachLog.query
+            .filter(SocialOutreachLog.platform == (platform or "").strip().lower())
+            .filter(SocialOutreachLog.status == "drafted")
+            .count()
+        )
+    except Exception as e:
+        logger.warning("review backlog unreadable for %s: %s", platform, e)
+        return None
+    return f"review_backlog:{waiting}" if waiting >= limit else None
 
 
 def cadence_allows_post(platform: str) -> tuple[bool, Optional[str]]:

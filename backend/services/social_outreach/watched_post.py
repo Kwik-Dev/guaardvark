@@ -1,7 +1,8 @@
 """One browser post, started by a person who is watching it happen.
 
-Reddit, YouTube and Facebook have no posting path here but the agent browser
-(platforms.WATCHED). Such a draft is posted only when, after approving it, a
+Reddit and Facebook have no posting path here but the agent browser, and neither
+does YouTube unless a connected account posts comments (api_post, which takes the
+draft instead). A draft for the browser is posted only when, after approving it, a
 person presses "Post now, I'm watching" for it on the Approvals page while the
 Agent Screen is open and streaming in the app (agent_screen_presence). The
 click starts exactly that one post; a second click is refused while it runs,
@@ -11,7 +12,10 @@ and nothing posts these drafts on a schedule or in a batch.
 running-post slot in Redis and queues ``run`` on the worker. ``run`` checks the
 gates again, claims the row and drives the browser. The person must still be
 watching at the submit step; if the viewer has gone away the claim is handed
-back and nothing is published. A post that does not start within
+back and nothing is published. At the click, on the worker and again at the
+submit step the draft is put to post_guard: outreach does not answer its own
+content, comment twice in a thread, or post a link that is not its own. A post
+that does not start within
 ``START_WINDOW_S`` of the click is not started at all.
 
 The outcome of the last post is kept in Redis for the Approvals page
@@ -26,8 +30,8 @@ import re
 import time
 from typing import Any, Callable, NamedTuple, Optional
 
-from backend.services.social_outreach import kill_switch, platforms, transitions
-from backend.utils import agent_screen_presence
+from backend.services.social_outreach import kill_switch, platforms, post_guard, transitions
+from backend.utils import agent_screen_presence, live_changes
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +61,14 @@ class StartOutcome(NamedTuple):
     status: Optional[str]
 
 
-def _refusal(row) -> Optional[str]:
+# The running slot and the last outcome live in Redis, not in a watched table,
+# so changes to them are announced here (backend/utils/live_changes.py).
+CHANGE_TOPIC = "outreach_post"
+
+
+def _refusal(row, approved_only: bool = True, viewer_required: bool = True) -> Optional[str]:
     """Why ``row`` may not be posted now, in words the person can act on."""
-    if row.status != "approved":
+    if approved_only and row.status != "approved":
         return f"Only an approved draft can be posted; this one is '{row.status}'."
     policy = platforms.policy_for(row.platform)
     if policy is None:
@@ -70,6 +79,11 @@ def _refusal(row) -> Optional[str]:
         return f"{policy.label} drafts are sent by the {policy.label} bot, not from here."
     if not platforms.posts(row.platform, row.action):
         return f"Nothing here can post a {row.action or 'post'} on {policy.label}."
+    # Asked before the switches, so a draft that can never post as written
+    # says so even while posting is off.
+    guarded = post_guard.queue_refusal(row)
+    if guarded:
+        return guarded.message
     stopped = kill_switch.posting_stop_reason()
     if stopped:
         return stopped
@@ -83,10 +97,31 @@ def _refusal(row) -> Optional[str]:
     cadence_ok, cadence_reason = kill_switch.cadence_allows_post((row.platform or "").strip().lower())
     if not cadence_ok:
         return f"{policy.label} posting limit: {cadence_reason}."
+    if not viewer_required:
+        return None
     watching, why = agent_screen_presence.watching()
     if not watching:
         return why
     return None
+
+
+def needs_viewer(row) -> bool:
+    """True when this draft posts through the watched browser, so a person
+    must have the Agent Screen open; False when a connected account posts it."""
+    from backend.services.social_outreach import api_post
+
+    return not api_post.handles(row)
+
+
+def refusal_before_approval(row, viewer_required: bool = True) -> Optional[str]:
+    """Why approving ``row`` now would not lead to a post (a limit, a switch,
+    nobody watching the Agent Screen), so a caller that approves and posts in
+    one step can leave the draft as it is. None when the post may start."""
+    from backend.services.social_outreach import api_post
+
+    if api_post.handles(row):
+        return api_post._refusal(row, approved_only=False)
+    return _refusal(row, approved_only=False, viewer_required=viewer_required)
 
 
 def _row(event_id: int):
@@ -104,6 +139,7 @@ def _take_slot(event_id: int) -> Optional[str]:
         return "Redis is unavailable, so the post cannot be started safely."
     value = json.dumps({"event_id": event_id, "since": time.time()})
     if r.set(RUNNING_KEY, value, nx=True, ex=RUNNING_TTL_S):
+        live_changes.announce(CHANGE_TOPIC)
         return None
     running = _running(r)
     which = f" (draft #{running['event_id']})" if running else ""
@@ -127,6 +163,7 @@ def release_slot(event_id: int) -> None:
         running = _running(r)
         if running and running.get("event_id") == event_id:
             r.delete(RUNNING_KEY)
+            live_changes.announce(CHANGE_TOPIC)
     except Exception as e:  # noqa: BLE001 - the slot also expires on its own
         logger.warning("watched post: could not free the running slot: %s", e)
 
@@ -138,6 +175,7 @@ def _remember(event_id: int, posted: bool, message: str) -> None:
             r.set(LAST_KEY, json.dumps({
                 "event_id": event_id, "posted": posted, "message": message, "at": time.time(),
             }), ex=LAST_TTL_S)
+            live_changes.announce(CHANGE_TOPIC)
     except Exception as e:  # noqa: BLE001 - the row's status is the record
         logger.warning("watched post: could not keep the outcome: %s", e)
 
@@ -151,6 +189,15 @@ def start(event_id: int, dispatch: Optional[Callable[[int, float], Any]] = None)
     row = _row(event_id)
     if row is None:
         return StartOutcome(False, "not found", None)
+    from backend.services.social_outreach import api_post
+
+    if api_post.handles(row):
+        posted, message = api_post.post(row)
+        _remember(event_id, posted, message)
+        return StartOutcome(posted, message, transitions.current_status(event_id))
+    turned_away = post_guard.turn_away(row)
+    if turned_away:
+        return StartOutcome(False, turned_away, transitions.current_status(event_id))
     refusal = _refusal(row)
     if refusal:
         return StartOutcome(False, refusal, row.status)
@@ -227,6 +274,9 @@ def _run(event_id: int, clicked_at: float) -> tuple[bool, str]:
     row = _row(event_id)
     if row is None:
         return False, "The draft no longer exists."
+    turned_away = post_guard.turn_away(row)
+    if turned_away:
+        return False, turned_away
     refusal = _refusal(row)
     if refusal:
         return False, refusal
@@ -242,6 +292,7 @@ def _run(event_id: int, clicked_at: float) -> tuple[bool, str]:
             return False, f"The draft changed before the post started (now '{transitions.current_status(event_id)}')."
 
         left: list[str] = []
+        stopped: list[post_guard.Refusal] = []
         gate = transitions.submit_gate(event_id)
 
         def before_submit() -> bool:
@@ -249,6 +300,13 @@ def _run(event_id: int, clicked_at: float) -> tuple[bool, str]:
             if not still:
                 left.append(why or agent_screen_presence.NOT_WATCHING)
                 transitions.release_claim(event_id)
+                return False
+            # The page is read with the text typed and the box focused: who
+            # wrote the post, the comment this box answers, and the comments
+            # already there. Ours, or unreadable, and nothing is submitted.
+            ours = post_guard.page_refusal(row)
+            if ours is not None:
+                stopped.append(ours)
                 return False
             return gate()
 
@@ -260,6 +318,9 @@ def _run(event_id: int, clicked_at: float) -> tuple[bool, str]:
 
     if success:
         return True, f"Posted draft #{event_id}."
+    if stopped:
+        transitions.abort_in_flight(event_id, stopped[0].reason)
+        return False, stopped[0].message
     if left:
         return False, f"Nothing was posted: the Agent Screen was closed before the submit step. {left[0]}"
     if reason == transitions.WITHDRAWN_BEFORE_SUBMIT:
@@ -288,7 +349,9 @@ def _post(row, before_submit: Callable[[], bool]) -> tuple[bool, str]:
         text = row.posted_text or row.draft_text
         if platform == "reddit":
             from backend.services.social_outreach.reddit_outreach import post_comment_via_servo
-            success, reason = post_comment_via_servo(row.target_url, text, before_submit=before_submit)
+            success, reason = post_comment_via_servo(
+                row.target_url, text, image_path=_image_path(row), before_submit=before_submit,
+            )
         elif platform == "youtube":
             from backend.services.social_outreach.youtube_outreach import post_youtube_comment_via_servo
             success, reason = post_youtube_comment_via_servo(
@@ -296,7 +359,9 @@ def _post(row, before_submit: Callable[[], bool]) -> tuple[bool, str]:
             )
         elif platform == "facebook":
             from backend.services.social_outreach.facebook_outreach import post_comment_via_bidi
-            success, reason = post_comment_via_bidi(row.target_url, text, before_submit=before_submit)
+            success, reason = post_comment_via_bidi(
+                row.target_url, text, image_path=_image_path(row), before_submit=before_submit,
+            )
         else:
             raise _NotPostable(f"unsupported: no poster for action 'comment' on platform '{platform}'")
         if success:
@@ -309,21 +374,7 @@ def _post(row, before_submit: Callable[[], bool]) -> tuple[bool, str]:
         # The content agent stores a reply's draft_text as a JSON envelope
         # {draft, anchor, incoming_*}: the anchor names the parent comment, and
         # posted_text holds the plain reply typed into the composer.
-        reply_text = (row.posted_text or "").strip()
-        anchor_hint = ""
-        try:
-            if row.draft_text and row.draft_text.strip().startswith("{"):
-                envelope = json.loads(row.draft_text)
-                anchor_hint = (
-                    envelope.get("anchor")
-                    or envelope.get("anchor_hint")
-                    or envelope.get("parent_text")
-                    or ""
-                )[:200]
-                if not reply_text:
-                    reply_text = (envelope.get("draft") or "").strip()
-        except (json.JSONDecodeError, AttributeError, TypeError) as e:
-            logger.warning("reply envelope parse failed for row %s: %s", row.id, e)
+        reply_text, anchor_hint = reply_parts(row)
         if not anchor_hint or not reply_text:
             raise _NotPostable("reply_missing_anchor_or_text")
         from backend.services.social_outreach.youtube_outreach import post_youtube_reply_via_servo
@@ -333,6 +384,34 @@ def _post(row, before_submit: Callable[[], bool]) -> tuple[bool, str]:
         if success:
             record_post_via_backend(
                 row.id, row.target_url, row.target_thread_id, reply_text, row.task_id, platform=platform,
+            )
+        return success, reason
+
+    if action == "post":
+        # The account's own post in a community, with the infographic the row carries.
+        text = (row.posted_text or row.draft_text or "").strip()
+        image = _image_path(row)
+        if not text:
+            raise _NotPostable("post row has no text")
+        if platform == "facebook":
+            from backend.services.social_outreach.facebook_outreach import group_ref, post_to_group_via_bidi
+            group = group_ref(row.target_url or "")
+            if not group:
+                raise _NotPostable("post row names no Facebook group")
+            success, reason = post_to_group_via_bidi(group, text, image_path=image, before_submit=before_submit)
+        elif platform == "reddit":
+            from backend.services.social_outreach.self_share import submit_image_post
+            m = re.search(r"/r/([^/]+)", row.target_url or "")
+            if not m:
+                raise _NotPostable("post row names no subreddit")
+            if not image:
+                raise _NotPostable("post row carries no image")
+            success, reason = submit_image_post(m.group(1), text, image, before_submit=before_submit)
+        else:
+            raise _NotPostable(f"unsupported: no poster for action 'post' on platform '{platform}'")
+        if success:
+            record_post_via_backend(
+                row.id, row.target_url, row.target_thread_id, text, row.task_id, platform=platform,
             )
         return success, reason
 
@@ -363,10 +442,49 @@ def _post(row, before_submit: Callable[[], bool]) -> tuple[bool, str]:
     raise _NotPostable(f"unsupported: no poster for action '{action}' on platform '{platform}'")
 
 
+def _image_path(row) -> Optional[str]:
+    """The file of the image ``row`` carries, or None when it carries none.
+    A row whose image is recorded but no longer on disk cannot be posted."""
+    from backend.services.social_outreach import infographics
+
+    media = infographics.media_of(row)
+    if not media:
+        return None
+    try:
+        document_id = int(media["document_id"])
+        # The same picture the person approved, and still one outreach may use.
+        current = infographics.media_for(document_id)
+        if current.get("path") != media.get("path"):
+            raise ValueError("the file behind it changed after the draft was approved")
+        return str(infographics.file_path(document_id))
+    except Exception as e:
+        raise _NotPostable(f"attach_failed: nothing was posted; the image for this post is unavailable ({e})")
+
+
+def reply_parts(row) -> tuple[str, str]:
+    """A reply draft's (text, anchor). The anchor names the parent comment."""
+    reply_text = (row.posted_text or "").strip()
+    anchor_hint = ""
+    try:
+        if row.draft_text and row.draft_text.strip().startswith("{"):
+            envelope = json.loads(row.draft_text)
+            anchor_hint = (
+                envelope.get("anchor")
+                or envelope.get("anchor_hint")
+                or envelope.get("parent_text")
+                or ""
+            )[:200]
+            if not reply_text:
+                reply_text = (envelope.get("draft") or "").strip()
+    except (json.JSONDecodeError, AttributeError, TypeError) as e:
+        logger.warning("reply envelope parse failed for row %s: %s", row.id, e)
+    return reply_text, anchor_hint
+
+
 def _record_share(row, posted_text: str) -> None:
     import requests
 
-    from backend.services.social_outreach.reddit_outreach import backend_url
+    from backend.services.social_outreach.reddit_outreach import backend_headers, backend_url
 
     try:
         requests.post(
@@ -379,6 +497,7 @@ def _record_share(row, posted_text: str) -> None:
                 "target_thread_id": None,
                 "task_id": row.task_id,
             },
+            headers=backend_headers(),
             timeout=10,
         )
     except Exception as e:  # noqa: BLE001 - the post is out; the reaper and history show it

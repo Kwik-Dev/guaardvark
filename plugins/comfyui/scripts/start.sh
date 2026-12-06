@@ -7,7 +7,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$PLUGIN_ROOT/../.." && pwd)"
 COMFYUI_DIR="$PLUGIN_ROOT/ComfyUI"
+
+# Everything this script prints also lands in the plugin's log as it happens.
+# The Plugins page Logs panel reads logs/comfyui.log, and a first start
+# installs custom nodes and Python packages for minutes before ComfyUI writes
+# a line. stdout and stderr stay separate for the plugin runner (errors go to
+# stderr, see err() below; stdout is scanned for "Warning:" lines). ComfyUI
+# below appends to the same file directly, so its output is not teed twice.
+LOG_DIR="$PROJECT_ROOT/logs"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/comfyui.log"
+exec > >(tee -a "$LOG_FILE") 2> >(tee -a "$LOG_FILE" >&2)
+echo "--- ComfyUI start script, $(date '+%Y-%m-%d %H:%M:%S') ---"
+
 VENV_PYTHON="$PROJECT_ROOT/backend/venv/bin/python"
+# GUAARDVARK_COMFYUI_OWN_VENV=1 runs ComfyUI from its own environment on a newer
+# PyTorch (scripts/setup_venv.sh builds it); the backend keeps backend/venv.
+if [ "${GUAARDVARK_COMFYUI_OWN_VENV:-0}" = "1" ]; then
+    if [ -x "$PLUGIN_ROOT/venv/bin/python" ]; then
+        VENV_PYTHON="$PLUGIN_ROOT/venv/bin/python"
+    else
+        echo "GUAARDVARK_COMFYUI_OWN_VENV=1 but $PLUGIN_ROOT/venv is not built; using backend/venv (run plugins/comfyui/scripts/setup_venv.sh)" >&2
+    fi
+fi
 # Port from plugin.local.json (untracked per-install override) or plugin.json; 8188 fallback.
 PORT=$(python3 -c '
 import json, sys
@@ -25,6 +47,15 @@ else:
 err() { echo "Error: $*" >&2; }
 
 # Check ComfyUI app tree exists
+if [ ! -e "$COMFYUI_DIR" ]; then
+    err "ComfyUI is not installed yet. Install it with the Install button on the ComfyUI card (Plugins page)."
+    exit 1
+fi
+if [ ! -f "$COMFYUI_DIR/main.py" ] && [ ! -d "$COMFYUI_DIR/comfy" ]; then
+    # No app here, only what a model download or an interrupted install left.
+    err "ComfyUI is not installed yet. Install it with the Install button on the ComfyUI card (Plugins page)."
+    exit 1
+fi
 if [ ! -f "$COMFYUI_DIR/main.py" ]; then
     err "ComfyUI not found at $COMFYUI_DIR/main.py"
     err "Restore the app tree (preserves models/): bash $SCRIPT_DIR/restore_app.sh"
@@ -71,14 +102,25 @@ DOTENV
     ) && eval "$_dotenv_exports"
 fi
 
+# Network Access: what this start may download, and the environment ComfyUI runs
+# in (scripts/lib/network_access.sh). Read once, here; a later change of mode
+# reaches ComfyUI at its next start.
+# shellcheck source=../../../scripts/lib/network_access.sh
+. "$PROJECT_ROOT/scripts/lib/network_access.sh"
+echo "Network Access: $(gv_network_mode)"
+
 # Install ComfyUI + custom-node deps into backend/venv (shared — no plugin venv)
 # shellcheck source=install_deps.sh
 source "$SCRIPT_DIR/install_deps.sh"
+if [ ! -f "$PLUGIN_ROOT/.custom_nodes_installed" ] || [ ! -f "$PLUGIN_ROOT/.requirements_installed" ]; then
+    echo "Installing ComfyUI's custom nodes and Python packages."
+    echo "A first start can take several minutes; progress follows below."
+fi
 install_comfyui_python_deps
 
 # Comfy-Org/ComfyUI#15441: comfy-kitchen>=0.2.28 annotates torch.library
 # custom ops with PEP 585 list[int] / X | None. infer_schema accepts those
-# only from torch 2.7+. This venv is 2.6+cu124, so a raw 0.2.31 import
+# only from torch 2.7+. On torch 2.6 a raw 0.2.31 import
 # crashed main.py before --listen bound the plugin port. Rewrite those
 # annotations in site-packages (re-applied after pip). Do not downgrade
 # kitchen — current ComfyUI needs 0.2.31 APIs (int8_attention_is_available).
@@ -87,7 +129,7 @@ import importlib.metadata as m, sys
 from pathlib import Path
 def ver(name):
     try:
-        return tuple(int(x) for x in m.version(name).split(".")[:3])
+        return tuple(int(x) for x in m.version(name).split("+")[0].split(".")[:3])
     except Exception:
         return (0, 0, 0)
 if ver("torch") >= (2, 7):
@@ -129,6 +171,37 @@ for path in root.rglob("*.py"):
     changed += 1
 if changed:
     print(f"Patched {changed} comfy_kitchen file(s) for torch<2.7 custom-op schemas")
+PY
+
+# The same rewrite leaves comfy-kitchen's flash-attention decode kernel taking
+# tensors laid out for torch 2.7+: on 2.6 every TextGenerate run (FLUX 3 Klein's
+# prompt upsampler, MOSS-Image's prompt enhancer) failed with "Unsupported Flash
+# Attention tensor strides" / "Unsupported tree merge strides". Report the kernel
+# unavailable below 2.7 so ComfyUI decodes on PyTorch attention instead. That path
+# is slow (measured 1.1 s per token against ~93 tokens/s with the kernel on torch
+# 2.15), so FLUX 3 Klein refuses ComfyUI below 2.7 (comfyui_image_generator).
+"$VENV_PYTHON" - <<'PY'
+import importlib.metadata as m, sys
+from pathlib import Path
+try:
+    torch_ver = tuple(int(x) for x in m.version("torch").split("+")[0].split(".")[:2])
+except Exception:
+    sys.exit(0)
+path = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "comfy_kitchen" / "flash_attention.py"
+if not path.is_file():
+    sys.exit(0)
+src = path.read_text(encoding="utf-8")
+doc = '    """Return whether flash attention decode is available on the requested device."""\n'
+guard = "    return False  # torch<2.7: the decode kernel's tensor layout does not match; patched by Guaardvark start.sh\n"
+if torch_ver >= (2, 7):
+    # A venv patched on 2.6 and since moved to a newer torch gets the kernel back.
+    if guard in src:
+        path.write_text(src.replace(guard, "", 1), encoding="utf-8")
+        print("Re-enabled comfy_kitchen flash-attention decode on torch 2.7+")
+    sys.exit(0)
+if doc in src and guard not in src:
+    path.write_text(src.replace(doc, doc + guard, 1), encoding="utf-8")
+    print("Disabled comfy_kitchen flash-attention decode for torch<2.7")
 PY
 
 # Upstream leak (Comfy-Org/ComfyUI#13109, open as of 0.30.0): unpatch_model()
@@ -190,11 +263,6 @@ open(path, "w").write(src)
 print("Applied comfy/float.py kitchen-import guard (except Exception)")
 PYEOF
 
-# Log file
-LOG_DIR="$PROJECT_ROOT/logs"
-mkdir -p "$LOG_DIR"
-LOG_FILE="$LOG_DIR/comfyui.log"
-
 echo "Starting ComfyUI..."
 echo "Dir: $COMFYUI_DIR"
 echo "Port: $PORT"
@@ -246,6 +314,12 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export HF_HUB_DISABLE_TELEMETRY=1
 export DO_NOT_TRACK=1
+export ORT_DISABLE_TELEMETRY=1
+# Some nodes fetch weights with torch.hub, requests or a plain URL, which the Hub
+# setting above does not stop. When Network Access is not Internet, their HTTP
+# clients are pointed at a closed local port as well (backend/utils/child_network.py
+# holds the same values for the backend's own launch).
+gv_network_offline_env
 cd "$COMFYUI_DIR"
 # Under memory pressure the kernel must kill ComfyUI, never the desktop
 # (2026-08-04 client box lockups). Children inherit; unprivileged raises allowed.

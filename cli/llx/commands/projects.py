@@ -1,7 +1,7 @@
 """Project management commands."""
 
 import typer
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx import output
 
@@ -10,8 +10,8 @@ projects_app = typer.Typer(help="Project management", no_args_is_help=True)
 
 @projects_app.command("list")
 def projects_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List all projects."""
     server = server or get_global_server()
@@ -35,23 +35,19 @@ def projects_list(
         } for p in projects]
         output.print_table(rows, columns=["id", "name", "client", "docs", "tasks"], title=f"Projects ({len(rows)})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @projects_app.command("create")
 def projects_create(
     name: str = typer.Argument(..., help="Project name"),
-    client_id: int = typer.Option(None, "--client", "-c", help="Client ID"),
+    client_id: int = typer.Option(..., "--client", "-c", help="Client the project belongs to (see: guaardvark clients list)"),
     description: str = typer.Option("", "--desc", "-d", help="Description"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
-    """Create a new project."""
+    """Create a new project under a client."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
@@ -68,19 +64,15 @@ def projects_create(
         else:
             output.print_success(f"Created project: {name} (id: {result.get('id', '?')})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @projects_app.command("info")
 def projects_info(
     project_id: int = typer.Argument(..., help="Project ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show project details."""
     server = server or get_global_server()
@@ -103,31 +95,22 @@ def projects_info(
                 "Tasks": project.get("task_count", 0),
             }, title="Project Details")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @projects_app.command("delete")
 def projects_delete(
     project_id: int = typer.Argument(..., help="Project ID"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a project."""
     server = server or get_global_server()
-    if not force:
-        typer.confirm(f"Delete project {project_id}?", abort=True)
+    output.confirm_destructive(f"Delete project {project_id}?", force)
     try:
         client = get_client(server)
         client.delete(f"/api/projects/{project_id}")
         output.print_success(f"Deleted project {project_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

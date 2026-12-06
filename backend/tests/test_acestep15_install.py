@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from backend.services import audio_foundry_models as afm
+from backend.tests.fixtures.model_files import write_model_file
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / "plugins" / "audio_foundry"
@@ -54,8 +55,7 @@ def _build_env(root: Path, commit: str = CATALOG["source"]["commit"]) -> None:
 def _place_weights(root: Path) -> None:
     ckpt = root / CATALOG["local_dir"] / "checkpoints"
     for name in CATALOG["files"]:
-        (ckpt / name).parent.mkdir(parents=True, exist_ok=True)
-        (ckpt / name).write_text("x")
+        write_model_file(ckpt / name)
 
 
 def test_the_catalog_pins_what_install_and_the_runner_read():
@@ -89,6 +89,14 @@ def test_installed_only_with_the_environment_and_every_weight(install_root):
     row = afm._hub_row(entry)
     assert row["installed"] is True and row["missing_files"] == []
     assert row["license"] == "MIT" and row["vram_note"]
+
+
+def test_the_vram_note_states_the_catalogs_measured_reserve():
+    vram = CATALOG["vram"]
+    assert isinstance(vram["reserve_mb"], int) and vram["reserve_mb"] > 0
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", vram["measured"]) and vram["method"]
+    note = afm._hub_row(_entry())["vram_note"]
+    assert f"{vram['reserve_mb'] / 1000:.1f} GB" in note and vram["card"] in note
 
 
 def test_v1_is_unaffected_by_the_15_helpers():
@@ -224,7 +232,22 @@ def test_15_is_refused_until_installed_then_forwarded(client, monkeypatch):
     assert forwarded == [("/generate/music", {"style_prompt": "x", "model": "ace-step-1.5"})]
 
 
-def test_no_model_still_goes_straight_to_the_sidecar(client):
+def test_no_model_is_the_installed_default(client, monkeypatch):
     c, forwarded = client
+    # v1 installed alone, or nothing installed: the sidecar's own default, no model sent.
+    monkeypatch.setattr(afm, "installed_default_music_model", lambda: "ace-step")
     res = c.post("/api/audio-foundry/generate/music", json={"style_prompt": "x"})
     assert res.status_code == 202 and forwarded == [("/generate/music", {"style_prompt": "x"})]
+
+    monkeypatch.setattr(afm, "installed_default_music_model", lambda: "ace-step-1.5")
+    monkeypatch.setattr(afm, "missing_parts", lambda model_id: [])
+    res = c.post("/api/audio-foundry/generate/music", json={"style_prompt": "x", "direct": True})
+    assert res.status_code == 202
+    assert forwarded[-1] == ("/generate/music", {"style_prompt": "x", "direct": True, "model": "ace-step-1.5"})
+
+
+def test_default_music_model_prefers_installed_in_order():
+    assert afm.default_music_model([]) == "ace-step"
+    assert afm.default_music_model(["ace-step", "ace-step-1.5", afm.MINIMAX_MUSIC3_ID]) == "ace-step-1.5"
+    assert afm.default_music_model(["ace-step", afm.MINIMAX_MUSIC3_ID]) == "ace-step"
+    assert afm.default_music_model([afm.MINIMAX_MUSIC3_ID, "kokoro"]) == afm.MINIMAX_MUSIC3_ID

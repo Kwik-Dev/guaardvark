@@ -10,6 +10,7 @@ from flask import Blueprint, request, jsonify
 from backend.utils.response_utils import success_response, error_response
 from backend.models import Task, db
 from backend.services.task_handlers import get_handler_registry, register_all_handlers
+from backend.services.cron_schedule import CronUnavailable, next_cron_run as _next_cron_run
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def get_queue_summary():
 
         running_task_details = []
         for task in running_tasks:
-            handler = registry.get_handler(task.task_handler) if task.task_handler else None
+            handler = registry.get(task.task_handler) if task.task_handler else None
             running_task_details.append({
                 "id": task.id,
                 "job_id": task.job_id,
@@ -216,7 +217,7 @@ def create_task():
             return error_response("handler is required", status_code=400)
 
         registry = _ensure_handlers_registered()
-        handler = registry.get_handler(handler_name)
+        handler = registry.get(handler_name)
         if not handler:
             return error_response(f"Unknown handler: {handler_name}", status_code=400)
 
@@ -224,9 +225,11 @@ def create_task():
         config = data.get("config", {})
         # TODO: Add JSON schema validation
 
-        # Create task
+        # Create task (tasks.name is NOT NULL)
+        description = data.get("description", f"{handler.display_name} task")
         task = Task(
-            description=data.get("description", f"{handler.display_name} task"),
+            name=(data.get("name") or description or f"{handler.display_name} task")[:255],
+            description=description,
             status="pending",
             task_handler=handler_name,
             handler_config=config,
@@ -236,14 +239,18 @@ def create_task():
             retry_delay=data.get("retry_delay", 60)
         )
 
-        # Set next_run_at for scheduled tasks
+        # A cron task waits for its first run time. check_scheduled_tasks
+        # dispatches pending tasks by due_date, and one without a due_date runs
+        # at once.
         if task.schedule_type == "scheduled" and task.cron_expression:
             try:
-                from croniter import croniter
-                cron = croniter(task.cron_expression, datetime.now())
-                task.next_run_at = cron.get_next(datetime)
-            except Exception as e:
-                logger.warning(f"Could not parse cron expression: {e}")
+                local_run, utc_run = _next_cron_run(task.cron_expression)
+            except CronUnavailable as e:
+                return error_response(str(e), status_code=503, error_code="CRON_UNAVAILABLE")
+            except ValueError as e:
+                return error_response(str(e), status_code=400, error_code="INVALID_CRON")
+            task.next_run_at = local_run
+            task.due_date = utc_run
 
         db.session.add(task)
         db.session.commit()
@@ -287,7 +294,7 @@ def get_task(task_id):
             return error_response(f"Task {task_id} not found", status_code=404)
 
         registry = _ensure_handlers_registered()
-        handler = registry.get_handler(task.task_handler) if task.task_handler else None
+        handler = registry.get(task.task_handler) if task.task_handler else None
 
         return success_response({
             "task": {
@@ -415,7 +422,7 @@ def execute_task(task_id):
             return error_response(f"Task {task_id} is not pending (status: {task.status})", status_code=400)
 
         registry = _ensure_handlers_registered()
-        handler = registry.get_handler(task.task_handler)
+        handler = registry.get(task.task_handler)
         if not handler:
             return error_response(f"Handler {task.task_handler} not found", status_code=400)
 

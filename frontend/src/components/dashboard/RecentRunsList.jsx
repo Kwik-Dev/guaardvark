@@ -2,10 +2,12 @@
 // Rows come from recentRuns.js; each opens the run on its own page.
 
 import React from "react";
-import { Alert, Box, Button, Chip, CircularProgress, List, ListItemButton, ListItemText, Typography } from "@mui/material";
+import { Box, Button, Chip, CircularProgress, List, ListItemButton, ListItemText, Typography } from "@mui/material";
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { RECENT_LIMIT, runStatus } from "./recentRuns";
+import { uiLocale, useUiTranslation } from "../../i18n";
 
-const formatDate = (iso) => (iso ? new Date(iso).toLocaleDateString() : "");
+const formatDate = (iso) => (iso ? new Date(iso).toLocaleDateString(uiLocale()) : "");
 
 /**
  * @param {Array<{key, name, status, date, detail, path}>} rows
@@ -16,12 +18,14 @@ const formatDate = (iso) => (iso ? new Date(iso).toLocaleDateString() : "");
  * @param {{label: string, path: string}} viewAll  the full list, linked when there are more rows
  */
 const RecentRunsList = ({ rows, loading, error, emptyText, onOpen, viewAll }) => {
+  // Status chips come from runStatus(), which reads the interface language.
+  useUiTranslation();
   if (loading) return <CircularProgress size={22} sx={{ display: "block", mx: "auto", my: 2 }} />;
   if (error) {
     return (
-      <Alert severity="warning" sx={{ my: 1 }}>
+      <CollapsibleAlert severity="warning" sx={{ my: 1 }}>
         {error}
-      </Alert>
+      </CollapsibleAlert>
     );
   }
   if (rows.length === 0) {
@@ -53,7 +57,9 @@ const RecentRunsList = ({ rows, loading, error, emptyText, onOpen, viewAll }) =>
                   </Box>
                 }
                 secondary={[formatDate(row.date), row.detail].filter(Boolean).join(" • ")}
-                secondaryTypographyProps={{ noWrap: true, sx: { fontSize: "0.65rem" } }}
+                slotProps={{
+                  secondary: { noWrap: true, sx: { fontSize: "0.65rem" } }
+                }}
               />
             </ListItemButton>
           );

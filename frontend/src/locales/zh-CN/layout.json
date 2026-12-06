@@ -1,0 +1,171 @@
+{
+  "notAvailable": "不可用",
+  "modelStatus": {
+    "loaded": "已加载",
+    "notLoaded": "未加载",
+    "textModel": "文本模型：{{model}}",
+    "textNotAvailable": "文本：不可用",
+    "visionModel": "视觉模型：{{model}} ({{status}})",
+    "vision": "视觉",
+    "imageGenModel": "图像生成模型：{{model}} ({{status}})",
+    "imageGen": "图像生成"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "制作",
+      "lora_train": "训练主体",
+      "indexing": "索引",
+      "image_generation": "图像生成",
+      "video_gen": "视频生成",
+      "video_render": "视频生成",
+      "upscale": "超分辨率",
+      "model_download": "模型下载",
+      "csv_processing": "CSV 生成",
+      "file_generation": "文件生成",
+      "analysis": "分析",
+      "upload": "上传",
+      "llm_processing": "LLM",
+      "web_scraping": "网页抓取",
+      "backup": "备份",
+      "training": "训练",
+      "task_processing": "任务",
+      "voice_processing": "语音",
+      "document_processing": "文档",
+      "wordpress_pull": "WP 拉取",
+      "wordpress_push": "WP 推送",
+      "wordpress_processing": "WordPress",
+      "outreach": "外联",
+      "code": "代码",
+      "processing": "处理中",
+      "unknown": "工作中"
+    },
+    "chips": {
+      "image": "图像",
+      "video": "视频",
+      "upscale": "超分辨率"
+    },
+    "rendering": "渲染中",
+    "waitingForGpu": "等待 GPU",
+    "queued": "已入队",
+    "processing": "处理中...",
+    "indexingRunning": "{{text}} ({{running}} 正在运行, {{waiting}} 等待中)",
+    "documentsWaiting": "有 {{count}} 个文档等待开始",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: 等待 GPU",
+    "chipWaitingSystem": "{{label}}: 等待系统",
+    "chipQueued": "{{label}}: 已入队",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "空闲",
+    "failedWithReason": "{{label}}: 失败 — {{reason}}",
+    "failedNoReason": "{{label}}: 失败 — 未提供原因",
+    "complete": "{{label}}: 已完成",
+    "itemCount": "{{current}} / {{total}} ({{percent}}%)",
+    "showJobs": "显示所有正在进行的任务",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — 等待中",
+    "downloadProgress": "{{name}} · {{done}} / {{total}}",
+    "downloadStarting": "{{name}} · 正在开始",
+    "downloadInstalling": "{{name}} · 正在设置",
+    "renderError": "进度条错误 - 请检查控制台"
+  },
+  "systemMetrics": {
+    "fetchFailed": "获取系统指标失败: {{message}}",
+    "connecting": "正在连接...",
+    "memory": "内存",
+    "utilization": "利用率",
+    "temperature": "温度",
+    "noGpuTools": "无 GPU 工具"
+  },
+  "taskQueue": {
+    "fetchFailed": "获取队列数据失败",
+    "summary": "任务队列：{{running}} 正在运行，{{pending}} 等待中",
+    "runningCount": "{{count}} 正在运行",
+    "title": "任务队列",
+    "runningChip": "{{count}} 正在运行",
+    "pendingChip": "{{count}} 等待中",
+    "todayChip": "{{count}} 今日",
+    "failedChip": "{{count}} 失败",
+    "activeTasks": "活动任务",
+    "nextScheduled": "下次计划：{{handler}} 于 {{time}}",
+    "byHandler": "按处理程序",
+    "empty": "队列中无活动任务"
+  },
+  "windowControls": {
+    "closeHint": "要关闭应用程序，请按 Alt+F4 或使用您的系统窗口控件。",
+    "restore": "点击还原窗口",
+    "exitKiosk": "退出全屏模式 (F11)",
+    "minimize": "最小化窗口 (隐藏内容)",
+    "close": "关闭应用程序 (Ctrl+Q 或 Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "重置卡片布局",
+    "layout": "布局",
+    "cards": {
+      "prompt": "提示词",
+      "settings": "设置",
+      "queue": "队列",
+      "results": "结果",
+      "status": "状态"
+    },
+    "queueEmpty": "队列为空或正在渲染中。",
+    "useLayout": "布局：{{name}}",
+    "layouts": {
+      "columns": "列",
+      "library": "宽库",
+      "compose": "组合",
+      "tiles": "平铺",
+      "stacked": "堆叠"
+    },
+    "status": {
+      "model": "模型",
+      "size": "尺寸",
+      "steps": "步数",
+      "queue": "队列",
+      "idle": "空闲",
+      "active": "{{count}} 个活动中",
+      "running": "运行中",
+      "queued": "排队中",
+      "none": "未选择"
+    },
+    "fullScreen": "全屏",
+    "exitFullScreen": "退出全屏"
+  },
+  "power": {
+    "button": "电源",
+    "runningNow": "正在运行",
+    "gpuJob": "有任务正在使用显卡",
+    "failed": "无法执行",
+    "keeps": "文档、对话、媒体、规则和设置。",
+    "shutdown": {
+      "label": "关闭",
+      "hint": "停止所有服务",
+      "title": "关闭 Guaardvark",
+      "description": "停止后端、工作进程、ComfyUI 以及此界面。所有进行中的生成、索引任务和对话回复都将丢失。在从终端重新启动之前，Guaardvark 将保持关闭状态。",
+      "confirm": "立即关闭"
+    },
+    "restart": {
+      "label": "重启",
+      "hint": "完全重启：检查软件包并重新构建界面",
+      "title": "重启 Guaardvark",
+      "description": "重启后端、工作进程和 ComfyUI，并在启动过程中检查软件包、重新构建界面。所有进行中的生成、索引任务和对话回复都将丢失，在服务恢复之前此页面会断开连接。",
+      "confirm": "立即重启"
+    },
+    "fast": {
+      "label": "快速重启",
+      "hint": "跳过软件包检查和界面构建",
+      "title": "快速重启",
+      "description": "使用已安装的软件包原样重启后端、工作进程和 ComfyUI，不重新构建界面。所有进行中的生成、索引任务和对话回复都将丢失，在服务恢复之前此页面会断开连接。",
+      "confirm": "立即重启"
+    },
+    "stopped": {
+      "title": "Guaardvark 已关闭",
+      "description": "所有服务均已停止。如需重新启动，请在托管它的机器上的终端中运行：",
+      "reload": "运行后请重新加载此页面。"
+    }
+  },
+  "savedSettings": {
+    "reset": "重置设置",
+    "resetHint": "将此页面的设置恢复为默认值。在此之前，您在这里的选择会被记住。",
+    "resetDone": "设置已恢复为默认值。"
+  }
+}

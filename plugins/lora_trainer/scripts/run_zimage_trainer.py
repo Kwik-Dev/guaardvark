@@ -15,8 +15,11 @@ Training notes / anticipated fails handled here:
     grads/Adam states stay smaller. unwrap PeftModel before every train (and on
     OOM) so a failed run cannot double-wrap on retry.
   - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True reduces fragmentation OOMs.
-  - Turbo distillation: training on Turbo is imperfect; we use moderate steps/rank
-    and document adapter path via ZIMAGE_TURBO_TRAIN_ADAPTER if present later.
+  - Turbo distillation: training straight on Turbo erodes it. Measured 2026-11-19
+    (31 images, 1024 px, rank 32, attention_ffn, 1500 steps, trigger-only renders):
+    without the adapter the LoRA rendered soft and kept only hair and lip colour;
+    with the training adapter (v2) fused it rendered sharp and kept hair
+    streaks, piercings and an arm sleeve.
   - CUDA_VISIBLE_DEVICES='' poison: parent RealLoraTrainer forces a real device.
   - Save format: pipeline.save_lora_weights (diffusers/peft) so
     ZImagePipeline.load_lora_weights works at inference.
@@ -36,9 +39,12 @@ from pathlib import Path
 # Must be set before the first CUDA context is created in this process.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+_RECLAIM_EVERY_STEPS = 5
+
 _pipeline = None
 _torch = None
 _model_id = None
+_train_adapter = None
 
 
 def _dev() -> str:
@@ -188,7 +194,7 @@ def _resolve_model_path(model_id: str) -> str:
 
 
 def _do_load(cmd: dict) -> dict:
-    global _pipeline, _torch, _model_id
+    global _pipeline, _torch, _model_id, _train_adapter
     model_id = cmd.get("model_id") or "Tongyi-MAI/Z-Image-Turbo"
     if _pipeline is not None and _model_id == model_id:
         return {"ok": True}
@@ -251,16 +257,29 @@ def _do_load(cmd: dict) -> dict:
         _model_id = None
         return {"ok": False, "error": f"failed to load Z-Image: {e}\n{traceback.format_exc()}"}
 
-    # Optional turbo training adapter (Ostris) if operator placed it on disk
-    adapter = os.environ.get("ZIMAGE_TURBO_TRAIN_ADAPTER", "").strip()
+    # The turbo training adapter, fused into the frozen base so the trained LoRA
+    # is the only adapter saved; renders then run on plain Turbo without it.
+    # The caller names the installed file; the env var serves a hand-run daemon.
+    requested = (cmd.get("train_adapter") or "").strip()
+    adapter = requested or os.environ.get("ZIMAGE_TURBO_TRAIN_ADAPTER", "").strip()
+    _train_adapter = None
     if adapter and Path(adapter).exists():
         try:
             _pipeline.load_lora_weights(adapter, adapter_name="turbo_train_adapter")
+            _pipeline.fuse_lora(adapter_names=["turbo_train_adapter"])
+            _pipeline.unload_lora_weights()
+            _train_adapter = Path(adapter).name
             _eprint(f"[run_zimage_trainer] loaded turbo train adapter: {adapter}")
         except Exception as e:
-            _eprint(f"[run_zimage_trainer] turbo adapter load failed (continuing): {e}")
+            _pipeline = None
+            _model_id = None
+            return {"ok": False, "error": f"the training adapter {adapter} failed to load: {e}"}
+    elif requested:
+        _pipeline = None
+        _model_id = None
+        return {"ok": False, "error": f"the training adapter {requested} is not on disk"}
 
-    return {"ok": True}
+    return {"ok": True, "train_adapter": _train_adapter}
 
 
 def _do_train(cmd: dict) -> dict:
@@ -282,11 +301,19 @@ def _do_train(cmd: dict) -> dict:
         return {"ok": False, "error": "no ref_image_paths provided"}
 
     resolution = max(512, (int(params.get("resolution") or 512) // 64) * 64)
+    # "float8" keeps the frozen base's weights in float8 on the card and computes
+    # in bf16 (diffusers layerwise casting), about half the transformer's memory.
+    base_storage = (params.get("base_storage") or "bf16").lower()
+    # "attention" adapts q/k/v/out only; "attention_ffn" also adapts each block's
+    # feed-forward (w1/w2/w3), the layout ai-toolkit's Z-Image LoRAs use.
+    lora_targets = (params.get("lora_targets") or "attention").lower()
     # Soft-cap: on ≤16.5GB cards 768 train_loop peaks ~13GB for the trainer alone;
     # with desktop/other CUDA (~0.7–1GB) + allocator holes it OOMs around step 7–8.
     # 512 leaves ~1GB headroom on the 16GB dev card (measured).
     gpu_gb = _gpu_total_gb()
     max_res = 512 if gpu_gb and gpu_gb <= 16.5 else 768
+    if base_storage == "float8":
+        max_res = 1024
     if resolution > max_res:
         _eprint(
             f"[run_zimage_trainer] clamping resolution {resolution} -> {max_res} "
@@ -327,11 +354,22 @@ def _do_train(cmd: dict) -> dict:
 
         if hasattr(transformer, "enable_gradient_checkpointing"):
             transformer.enable_gradient_checkpointing()
+        if base_storage == "float8":
+            # Before PEFT wraps the attention layers, so the casting hooks sit on
+            # the frozen base layers and the LoRA weights stay bf16.
+            transformer.enable_layerwise_casting(
+                storage_dtype=_torch.float8_e4m3fn, compute_dtype=_torch.bfloat16,
+            )
+            _eprint("[run_zimage_trainer] base transformer stored in float8, computed in bf16")
 
         lora_config = LoraConfig(
             r=rank,
             lora_alpha=alpha,
-            target_modules=["to_q", "to_k", "to_v", "to_out.0"],
+            target_modules=(
+                ["to_q", "to_k", "to_v", "to_out.0", "w1", "w2", "w3"]
+                if lora_targets == "attention_ffn"
+                else ["to_q", "to_k", "to_v", "to_out.0"]
+            ),
             init_lora_weights="gaussian",
         )
         transformer = get_peft_model(transformer, lora_config)
@@ -461,9 +499,9 @@ def _do_train(cmd: dict) -> dict:
             xt = (1.0 - u_b) * x0 + u_b * noise
             target = noise - x0
 
-            # Model expects timestep like inference: normalized; pipeline uses (1000-t)/1000
-            # For continuous u we pass u as the normalized "how much noise"
-            timestep = u.to(dtype=_torch.float32)
+            # The pipeline feeds the transformer (1000 - t) / 1000 with t = sigma * 1000,
+            # so 1.0 means clean and 0.0 pure noise (its t_clean embedding is ones).
+            timestep = (1.0 - u).to(dtype=_torch.float32)
 
             latent_in = xt.unsqueeze(2)  # match pipeline unsqueeze
             latent_list = list(latent_in.unbind(dim=0))
@@ -501,7 +539,10 @@ def _do_train(cmd: dict) -> dict:
             del loss
 
             # Allocator hygiene — without this, reserved-but-free holes OOM ~step 7 on 16GB.
-            if (step + 1) % 25 == 0:
+            # Captions of different lengths grow the reserve by about 0.2 GB a
+            # step at 1024 px (measured 2026-11-20: 10.2 GB after a reclaim, 14.7 GB
+            # 25 steps later on a 16 GB card), so reclaim often.
+            if (step + 1) % _RECLAIM_EVERY_STEPS == 0:
                 _cuda_reclaim()
 
         # ── save diffusers-compatible LoRA ──────────────────────────────────
@@ -565,6 +606,11 @@ def _do_train(cmd: dict) -> dict:
             "base_model_id": "zimage-turbo",
             "steps": steps,
             "resolution": resolution,
+            "rank": rank,
+            "alpha": alpha,
+            "lora_targets": lora_targets,
+            "base_storage": base_storage,
+            "train_adapter": _train_adapter,
         }
     except _torch.cuda.OutOfMemoryError as e:
         cur = step + 1 if step >= 0 else "n/a"

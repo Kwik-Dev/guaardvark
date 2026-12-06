@@ -15,8 +15,10 @@ import {
   Download as DownloadIcon,
 } from "@mui/icons-material";
 import UnifiedWaveform from "./UnifiedWaveform";
+import { useUiTranslation } from "../../i18n";
 
 const WaveformPlayer = ({ src, title, duration, onDownload, color }) => {
+  const { t } = useUiTranslation();
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [audioLevels, setAudioLevels] = useState([]);
@@ -92,7 +94,7 @@ const WaveformPlayer = ({ src, title, duration, onDownload, color }) => {
         style={{ display: "none" }}
       />
       
-      <Stack direction="row" spacing={2} alignItems="center">
+      <Stack direction="row" spacing={2} sx={{ alignItems: "center" }}>
         <IconButton
           onClick={togglePlay}
           size="large"
@@ -107,8 +109,8 @@ const WaveformPlayer = ({ src, title, duration, onDownload, color }) => {
         </IconButton>
 
         <Box sx={{ flexGrow: 1, minWidth: 0 }}>
-          <Typography variant="subtitle1" fontWeight="bold" noWrap>
-            {title || "Generated Audio"}
+          <Typography variant="subtitle1" noWrap sx={{ fontWeight: "bold" }}>
+            {title || t("audio.player.generatedAudio")}
           </Typography>
           
           <Box sx={{ mt: 1, mb: 1 }}>
@@ -126,19 +128,23 @@ const WaveformPlayer = ({ src, title, duration, onDownload, color }) => {
             size="small"
             value={progress}
             onChange={handleSliderChange}
-            sx={{ 
+            sx={{
               mt: -1.5,
               color: color || "primary.main",
-              "& .MuiSlider-thumb": { width: 12, height: 12 }
+              "& .MuiSlider-thumb": { width: 12, height: 12 },
+              // The value moves a little every animation frame. MUI's 150 ms
+              // `left`/`width` transition restarts on each change and never
+              // gets anywhere, so the thumb stood still while the song played.
+              "& .MuiSlider-thumb, & .MuiSlider-track": { transition: "none" },
             }}
           />
         </Box>
 
-        <Stack spacing={0} alignItems="center" sx={{ minWidth: 60 }}>
-          <Typography variant="caption" fontWeight="bold">
+        <Stack spacing={0} sx={{ alignItems: "center", minWidth: 60 }}>
+          <Typography variant="caption" sx={{ fontWeight: "bold" }}>
             {duration ? `${duration.toFixed(1)}s` : "--"}
           </Typography>
-          <Tooltip title="Download">
+          <Tooltip title={t("audio.player.download")}>
             <IconButton onClick={() => onDownload(src)} size="small">
               <DownloadIcon />
             </IconButton>

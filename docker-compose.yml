@@ -7,21 +7,25 @@
 ###############################################################################
 
 services:
-  # PostgreSQL, Redis and Ollama are published on this host's loopback only.
-  # The backend reaches them over the compose network (postgres:5432,
-  # redis:6379, ollama:11434); the published ports are for tools on this host
-  # (psql, redis-cli, ollama). ./start-docker.sh gives a new install its own
-  # random GUAARDVARK_POSTGRES_PASSWORD and GUAARDVARK_REDIS_PASSWORD in the
-  # .env next to this file; without them both fall back to the stock
-  # "guaardvark". Ollama has no login. GUAARDVARK_POSTGRES_PUBLISH_HOST,
+  # Every port is published on this host's loopback only; Docker's port rules
+  # bypass UFW, so a port on 0.0.0.0 is open to the whole network. Containers
+  # reach each other over the compose network (postgres:5432, redis:6379,
+  # ollama:11434, backend:5000), and the frontend passes /api/ to the backend
+  # there. ./start-docker.sh gives a new install its own random
+  # GUAARDVARK_POSTGRES_PASSWORD and GUAARDVARK_REDIS_PASSWORD in the .env next
+  # to this file; without them both fall back to the stock "guaardvark".
+  # Ollama has no login. GUAARDVARK_FRONTEND_PUBLISH_HOST,
+  # GUAARDVARK_BACKEND_PUBLISH_HOST, GUAARDVARK_POSTGRES_PUBLISH_HOST,
   # GUAARDVARK_REDIS_PUBLISH_HOST and GUAARDVARK_OLLAMA_PUBLISH_HOST in that
-  # .env (e.g. 0.0.0.0) publish one on other interfaces deliberately; see
-  # INSTALL.md.
+  # .env (e.g. 0.0.0.0) publish one on other interfaces deliberately, and the
+  # matching *_PUBLISH_PORT moves its port on this host (for a machine that
+  # already runs Guaardvark natively, for one); see INSTALL.md.
 
   # ── PostgreSQL ─────────────────────────────────────────────────────────
   postgres:
     restart: unless-stopped
-    image: postgres:16-alpine
+    # Document search stores its vectors here and needs the pgvector extension.
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: guaardvark
       # Read only when the image creates the database (an empty pgdata volume).
@@ -30,7 +34,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "${GUAARDVARK_POSTGRES_PUBLISH_HOST:-127.0.0.1}:5432:5432"
+      - "${GUAARDVARK_POSTGRES_PUBLISH_HOST:-127.0.0.1}:${GUAARDVARK_POSTGRES_PUBLISH_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U guaardvark"]
       interval: 10s
@@ -47,7 +51,7 @@ services:
     # holds at each start.
     command: ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD"']
     ports:
-      - "${GUAARDVARK_REDIS_PUBLISH_HOST:-127.0.0.1}:6379:6379"
+      - "${GUAARDVARK_REDIS_PUBLISH_HOST:-127.0.0.1}:${GUAARDVARK_REDIS_PUBLISH_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
       interval: 10s
@@ -59,13 +63,26 @@ services:
     restart: unless-stopped
     image: ollama/ollama:latest
     ports:
-      - "${GUAARDVARK_OLLAMA_PUBLISH_HOST:-127.0.0.1}:11434:11434"
+      - "${GUAARDVARK_OLLAMA_PUBLISH_HOST:-127.0.0.1}:${GUAARDVARK_OLLAMA_PUBLISH_PORT:-11434}:11434"
+    # The CUDA driver compiles the runner's GPU kernels on first use and caches them in /root/.nv.
+    # Without a volume every container start compiled them again: gemma4:12b took 25 s to load
+    # and 48 s to answer (16 GB desktop card; ~110 s under Docker Desktop on WSL2), 2.5 s with the
+    # cache kept. One model's kernels take ~90 MB; the driver's default limit is smaller than a few.
+    environment:
+      CUDA_CACHE_MAXSIZE: "2147483648"
+      # No Ollama cloud models or Ollama web search: chat runs on this machine.
+      OLLAMA_NO_CLOUD: "${OLLAMA_NO_CLOUD:-1}"
     volumes:
       - ollama_models:/root/.ollama
+      - ollama_cuda_cache:/root/.nv
 
   # ── Backend (Flask + Celery) ───────────────────────────────────────────
   backend:
     restart: unless-stopped
+    # Messages that send someone to "this machine" (the API key one, for
+    # instance) name it by host name; a container's own is a random id.
+    # start-docker.sh passes this machine's name.
+    hostname: ${GUAARDVARK_DOCKER_HOSTNAME:-guaardvark}
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
@@ -82,6 +99,8 @@ services:
       OLLAMA_BASE_URL: http://ollama:11434
       OLLAMA_HOST: http://ollama:11434
       FLASK_PORT: "5000"
+      # The Web UI's port on this host, which browsers use as their origin.
+      VITE_PORT: ${GUAARDVARK_FRONTEND_PUBLISH_PORT:-5173}
       # The UI reaches the backend through the frontend container, so even a
       # browser on this host counts as another device: protected actions
       # (running tools, automation, backups, ...) need this key. Compose reads
@@ -89,6 +108,9 @@ services:
       GUAARDVARK_API_KEY: ${GUAARDVARK_API_KEY:-}
       # Tells Settings → API key that the key is managed in that .env.
       GUAARDVARK_DOCKER: "1"
+      # Ollama is the ollama service above, so the backend never starts or
+      # stops it (the Ollama card's "I run Ollama myself" switch).
+      GUAARDVARK_OLLAMA_EXTERNAL: "1"
       # Browser origins besides http://localhost:5173, comma-separated, e.g.
       # http://192.168.1.20:5173 to open the UI from another device. The
       # container cannot see this host's addresses. The backend answers only
@@ -102,12 +124,20 @@ services:
       # pip version checks.
       HF_HUB_DISABLE_TELEMETRY: "1"
       DO_NOT_TRACK: "1"
+      ORT_DISABLE_TELEMETRY: "1"
       UNSLOTH_DISABLE_STATISTICS: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      # A Hugging Face token from the .env next to this file: some models
+      # (FLUX 3 Klein, for one) are gated and download only with it, and
+      # downloads without one can be rate-limited.
+      HF_TOKEN: ${HF_TOKEN:-}
+      # A fixed chat context size for named models instead of the one sized
+      # from free memory, e.g. qwen3.8:27b=32768 (see INSTALL.md).
+      GUAARDVARK_NUM_CTX: ${GUAARDVARK_NUM_CTX:-}
       # Optional — set your Anthropic key for Uncle Claude:
       # ANTHROPIC_API_KEY: sk-ant-...
     ports:
-      - "5000:5000"
+      - "${GUAARDVARK_BACKEND_PUBLISH_HOST:-127.0.0.1}:${GUAARDVARK_BACKEND_PUBLISH_PORT:-5000}:5000"
     volumes:
       - app_data:/app/data
       - app_logs:/app/logs
@@ -115,6 +145,21 @@ services:
       # and WordPress site keys and the key that encrypts them. A volume of its
       # own, so they outlive a rebuilt or recreated container.
       - app_config:/root/.config/guaardvark
+      # What plugins build at runtime: the ComfyUI app and its models, plugin
+      # environments, install stamps. The image's plugin sources are copied in
+      # at every start (docker/entrypoint.sh), so an update keeps all of it.
+      - plugins:/app/plugins
+      # Downloaded model caches (Hugging Face, torch hub) and pip's cache.
+      - app_cache:/root/.cache
+      # This install's node id and the hardware it detected.
+      - app_home:/root/.guaardvark
+      # The .env the app writes its own settings to.
+      - app_state:/app/state
+      # Extensions (extensions/README.md): the extensions/ folder next to this
+      # file, so one copied there loads when the backend restarts. Read-only, so the
+      # container never writes into this checkout. The backend half only; the
+      # web UI image is built without extension pages.
+      - ./extensions:/app/extensions:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -122,8 +167,8 @@ services:
         condition: service_healthy
       ollama:
         condition: service_started
-    # The API plus the two Celery workers start_celery.sh runs natively, with the
-    # same queues. An autoresearch run's worker (queue research) is started in
+    # The API, the two Celery workers start_celery.sh runs natively with the
+    # same queues, and beat for the scheduled jobs. An autoresearch run's worker (queue research) is started in
     # this container on demand by backend/services/research_worker.py.
     command: >
       sh -c "
@@ -132,6 +177,7 @@ services:
         python -m flask run --host 0.0.0.0 --port 5000 &
         CELERY_WORKER_MODE=true celery -A backend.celery_app.celery worker --hostname=main@%h --queues=health,default,indexing,generation,training_gpu --concurrency=1 --max-memory-per-child=4096000 --loglevel=info &
         CELERY_WORKER_MODE=true celery -A backend.celery_app.celery worker --hostname=training@%h --queues=training --concurrency=1 --max-memory-per-child=4096000 --loglevel=info &
+        celery -A backend.celery_app.celery beat --scheduler=backend.celery_beat_gates:GatedScheduler --schedule=/app/data/celerybeat-schedule --loglevel=info &
         wait
       "
 
@@ -142,13 +188,18 @@ services:
       context: .
       dockerfile: docker/Dockerfile.frontend
     ports:
-      - "5173:5173"
+      - "${GUAARDVARK_FRONTEND_PUBLISH_HOST:-127.0.0.1}:${GUAARDVARK_FRONTEND_PUBLISH_PORT:-5173}:5173"
     depends_on:
       - backend
 
 volumes:
   pgdata:
   ollama_models:
+  ollama_cuda_cache:
   app_data:
   app_logs:
   app_config:
+  plugins:
+  app_cache:
+  app_home:
+  app_state:

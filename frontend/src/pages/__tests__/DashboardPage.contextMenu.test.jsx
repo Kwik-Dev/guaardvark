@@ -24,6 +24,8 @@ vi.mock("../../components/dashboard/ClientsDashboardCard", () => makeCard("Clien
 vi.mock("../../components/dashboard/CSVGenerationCard", () => makeCard("CSV Generation"));
 vi.mock("../../components/dashboard/CodeGenerationCard", () => makeCard("Code Generation"));
 vi.mock("../../components/dashboard/ImageGenerationCard", () => makeCard("Image Generation"));
+vi.mock("../../components/dashboard/VideoGenerationCard", () => makeCard("Videos"));
+vi.mock("../../components/dashboard/ApprovalsCard", () => makeCard("Waiting for You"));
 vi.mock("../../components/dashboard/FileManagerCard", () => makeCard("File Manager"));
 vi.mock("../../components/dashboard/FamilySelfImprovementCard", () => makeCard("Family & Self-improvement"));
 vi.mock("../../components/dashboard/RAGAutoresearchCard", () => makeCard("RAG Autoresearch"));
@@ -115,6 +117,8 @@ describe("DashboardPage right-click", () => {
     const labels = screen.getAllByRole("menuitem").map((el) => el.textContent);
     expect(labels).toEqual([
       "Cycle layout (next: Compact)",
+      "Tile cards",
+      "Fit all cards on screen",
       "Reset layout…",
       "Show GPU Memory",
       "Show Tasks",
@@ -148,6 +152,8 @@ describe("DashboardPage right-click", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dashboard Cards" }));
     expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual([
       "Cycle layout (next: Compact)",
+      "Tile cards",
+      "Fit all cards on screen",
       "Reset layout…",
       "Show GPU Memory",
       "Sticky Notes",

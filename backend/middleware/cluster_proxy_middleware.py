@@ -22,7 +22,7 @@ def cluster_proxy_before_request():
         # Lazy imports — avoids triggering cluster_* module loading in solo mode
         from backend.services.cluster_proxy import (
             WorkloadClassifier, LoopDetector, ProxyTargetResolver,
-            HttpProxyForwarder,
+            HttpProxyForwarder, must_stay_local,
         )
         from backend.services.cluster_routing import get_routing_store
 
@@ -39,9 +39,15 @@ def cluster_proxy_before_request():
             log.debug("[ROUTE] %s %s → local (no_table)", workload, request.path)
             return None
 
+        if must_stay_local(workload, request):
+            log.debug("[ROUTE] %s %s → local (needs this machine's files)", workload, request.path)
+            return None
+
         from backend.utils.node_identity import local_node_id
         local_id = local_node_id()
         model_hint = _extract_model_hint(request, workload)
+
+        from backend.utils import network_access as na
 
         forwarder = HttpProxyForwarder()
         last_error = None
@@ -52,6 +58,10 @@ def cluster_proxy_before_request():
                 log.info("[ROUTE] %s %s → local (exhausted, last_error=%s)",
                          workload, request.path, last_error)
                 return None
+            refused = na.check(target.base_url, "interconnector")
+            if refused is not None:
+                last_error = refused.message
+                continue
             try:
                 return forwarder.forward(target, workload, request)
             except Exception as e:

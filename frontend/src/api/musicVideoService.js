@@ -1,4 +1,5 @@
 import axios from "axios";
+import { translate } from "../i18n";
 
 /**
  * Music Video Service for the Music Video page.
@@ -19,6 +20,14 @@ export const getMusicVideo = async (id) => {
 
 export const createMusicVideo = async (data) => {
   const response = await axios.post(`${API_BASE}/music-video`, data);
+  return response.data;
+};
+
+// One photo of the person a video stars; the name goes into settings.source_photos.
+export const uploadMusicVideoPhoto = async (file) => {
+  const form = new FormData();
+  form.append("file", file);
+  const response = await axios.post(`${API_BASE}/music-video/photos`, form);
   return response.data;
 };
 
@@ -120,7 +129,7 @@ export const pollMusicVideoStoryboards = async (id, { intervalMs = 5000, maxAtte
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
-  throw new Error("Storyboard generation timed out");
+  throw new Error(translate("messages.musicVideo.storyboardTimeout"));
 };
 
 export const regenMusicVideoStoryboard = async (id, index, data = {}) => {

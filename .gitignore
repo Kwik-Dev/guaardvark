@@ -32,6 +32,7 @@ data/indexes/
 
 # Video editor projects + migrated session (runtime user data, per-machine)
 data/video-editor-projects/
+data/varkvid/
 data/video_editor_session.json.migrated
 
 # App-mutated runtime state (written by the backend at runtime, per-machine)
@@ -60,6 +61,7 @@ data/training/.gguf_converter-*/
 # Per-machine UI state and MCP server config
 data/folder_state.json
 data/images_windows_state.json
+data/boards/
 data/config/
 # Demo render workspaces: logs, pids and scripts with machine paths
 data/demo_assets/launch/
@@ -70,6 +72,8 @@ data/plugin_config.json
 data/social_outreach/
 # Interconnector runtime state (master core_files_registry.json + client last_core_sync.json)
 data/interconnector/
+# The updater's state, journal and pre-update database dumps.
+data/updater/
 # Half of an atomic synced-file write, left only if the process died mid-write
 *.sync-tmp
 data/outreach/
@@ -81,6 +85,7 @@ data/conversations/sessions/
 data/conversations/daily/
 data/conversations/summaries/
 data/training/screenshots/
+data/training/demonstrations/
 data/training/failures/
 data/training/datasets/*.jsonl
 data/training/scrub_terms.txt
@@ -93,6 +98,11 @@ data/training/eye_bench/
 data/training/model_coord_probe.json
 # Per-recipe run/verdict counters written by feedback; machine state.
 data/agent/recipe_stats.json
+# What this install learned on top of the shipped agent knowledge files
+# (backend/services/agent_knowledge.py). It belongs to the install's user.
+data/agent/local/
+# Notes from answers about Guaardvark's own code (backend/services/self_analysis.py).
+data/agent/code_notes.json
 data/training/knowledge/servo_archive*.jsonl
 data/training/knowledge/*.pre_purge
 data/training/knowledge/feedback.jsonl
@@ -100,6 +110,12 @@ data/training/poisoned_data_backup/
 
 # Agent desktop shortcuts (generated with local paths at runtime)
 data/agent/desktop/
+
+# Wayland desktop bridge runtime state: the portal restore token and its log
+data/desktop_bridge/
+
+# Import graphs and repository maps of project folders, rebuilt from disk
+data/code_maps/
 
 # Agent browser state — cookies, sessions, history, cache, anything that
 # should never leave the local machine. Was previously only excluded via
@@ -138,7 +154,6 @@ pids/
 
 # Local-only dev tooling config (not part of the shipped test config)
 pyrightconfig.json
-pytest.ini
 
 # Runtime cluster state — regenerated on startup, never committed
 data/cluster/
@@ -152,6 +167,9 @@ plugins/upscaling/test_gfpgan.py
 
 # Frontend build
 frontend/dist/
+# A rebuild made while Guaardvark runs (scripts/frontend_rebuild.py)
+frontend/dist.next/
+frontend/dist.old/
 frontend/.vite/
 
 # Databases

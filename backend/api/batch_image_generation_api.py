@@ -21,8 +21,17 @@ import time
 import threading
 
 from backend.services.job_types import batch_failure, describe_failure
+from backend.utils import network_access as na
 
 logger = logging.getLogger(__name__)
+
+
+def _license_details(refusal):
+    """error.details for a Commercial-safe models refusal: the licence the
+    person can acknowledge to go ahead, when there is one."""
+    from backend.services.model_license import refusal_details
+    ack = refusal_details(refusal)
+    return {"license": ack} if ack else None
 
 # Import dependencies with fallback handling
 try:
@@ -134,6 +143,20 @@ def _hf_cache_repo_dir(repo_id: str) -> Optional[Path]:
         return None
 
 
+def _bytes_fetched(dests: List[Path], dest_baseline: int,
+                   hf_cache: Optional[Path], cache_baseline: int) -> int:
+    """Bytes a download has added on disk, each transferred byte counted once.
+
+    SD and SDXL fill the hub cache, then save_pretrained writes the same
+    weights into the install folder before the cache is removed, so for a
+    while one transfer sits on disk twice. The larger growth is the transfer.
+    Every other install writes only its own folders and the cache stays put.
+    """
+    dest_growth = max(0, sum(_dir_bytes(d) for d in dests) - dest_baseline)
+    cache_growth = max(0, _dir_bytes(hf_cache) - cache_baseline) if hf_cache is not None else 0
+    return max(dest_growth, cache_growth)
+
+
 def _image_download_dest(img, catalog_key: str, hf_model_id: str) -> Path:
     """Directory whose growth is the download — Comfy unet/loras, or the snapshot path."""
     from backend.services.user_image_models import user_download_dir
@@ -156,6 +179,27 @@ def _image_download_watch_dirs(img, catalog_key: str, hf_model_id: str) -> List[
     except Exception as e:  # noqa: BLE001 — progress only; the download itself decides
         logger.debug("companion watch dirs for %s skipped: %s", catalog_key, e)
     return dirs
+
+
+def _snapshot_bytes_to_fetch(img, hf_model_id: str, dests: List[Path]) -> int:
+    """Bytes a snapshot install still has to transfer, or 0 when unknown.
+
+    Covers the families installed with snapshot_download (Krea 2, Z-Image, Sana),
+    whose size comes from the Hub's file listing; files already in the install
+    folder from an interrupted run are subtracted.
+    """
+    try:
+        if img._user_file_entry(hf_model_id) is not None:
+            return 0
+        if img._model_family(hf_model_id) not in ("krea2", "zimage", "sana"):
+            return 0
+        total = img.snapshot_download_bytes(hf_model_id)
+        if not total:
+            return 0
+        return max(total - sum(_dir_bytes(d) for d in dests), 1)
+    except Exception as e:  # noqa: BLE001 — the figure only shapes the progress bar
+        logger.debug("snapshot size for %s skipped: %s", hf_model_id, e)
+        return 0
 
 
 def _reconcile_image_download_status_on_load() -> None:
@@ -192,20 +236,23 @@ _reconcile_image_download_status_on_load()
 # downloader; the status route mirrors that run under the pack's id.
 _DELEGATED_PACK: str | None = None
 
-# Approximate model sizes in GB (HuggingFace repo total). Curated set only —
+# Download sizes in GiB: the files Install fetches from each repo (gallery
+# images, PDFs and redundant root checkpoints are skipped). Curated set only —
 # matches offline_image_generator.available_models after the 2026-05-29 cull.
 IMAGE_MODEL_SIZES = {
-    "Tongyi-MAI/Z-Image-Turbo": 16.0,
-    "krea/Krea-2-Turbo": 28.0,
-    "krea/Krea-2-Raw": 28.0,
-    "krea2-turbo": 28.0,
-    "krea2-raw": 28.0,
+    "Tongyi-MAI/Z-Image-Turbo": 30.6,
+    "krea/Krea-2-Turbo": 33.2,
+    "krea/Krea-2-Raw": 33.2,
+    "krea2-turbo": 33.2,
+    "krea2-raw": 33.2,
     "stabilityai/stable-diffusion-xl-base-1.0": 6.9,
     "stabilityai/sdxl-turbo": 6.9,
-    "SG161222/Realistic_Vision_V5.1_noVAE": 2.1,
-    "emilianJR/epiCRealism": 2.1,
-    "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers": 9.7,
-    "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers": 7.7,
+    # No fp16 variant in either repo, so Install fetches the fp32 UNet, VAE and
+    # text encoder (3.97 GiB, Hub file sizes read 2026-12-02).
+    "SG161222/Realistic_Vision_V5.1_noVAE": 4.0,
+    "emilianJR/epiCRealism": 4.0,
+    "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers": 9.1,
+    "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers": 7.2,
 }
 
 def _catalog_size_gb(path: str) -> float:
@@ -233,7 +280,45 @@ _AVAILABILITY_REASONS = {
         "Not downloaded and the source could not be reached. Check network access, "
         "or install the weights manually."
     ),
+    # The "ComfyUI (auto backend)" row (offline_image_generator._comfyui_router_availability).
+    "no_engine": (
+        "ComfyUI is running but has no image engine this row can route to. "
+        "Install FLUX.1 Dev from Manage Image Models."
+    ),
 }
+
+
+def _availability_reason(availability: str) -> str:
+    """The sentence for a model kept out of the picker. A stopped ComfyUI gets
+    the sentence every tool gives for it (plugin_bridge.service_down_message)."""
+    if availability == "comfyui_down":
+        try:
+            from backend.services.plugin_bridge import service_down_message
+            return service_down_message("comfyui", context="image")
+        except Exception:  # noqa: BLE001
+            return "ComfyUI is not running. Start the ComfyUI plugin on the Plugins page."
+    return _AVAILABILITY_REASONS.get(availability, "Unavailable on this machine.")
+
+
+def _suggested_model_id(rows: list, fits) -> Optional[str]:
+    """The model to suggest installing first on this machine: the catalog's
+    recommended one when its RAM need fits, else the first offline model by
+    catalog order that fits. None when nothing fits (the recommended flag then
+    stays where the catalog put it).
+
+    ``fits(row)`` is the shared system_load_gate.ram_fits_machine answer."""
+    recommended = next((r for r in rows if r.get("recommended")), None)
+    if recommended is None or fits(recommended):
+        return recommended["id"] if recommended else None
+    for r in rows:
+        if r.get("user") or r.get("family") is None:
+            continue
+        if r.get("engine") == "comfy":
+            # Needs ComfyUI running; Auto renders offline models only.
+            continue
+        if fits(r):
+            return r["id"]
+    return None
 
 def _resolve_catalog_model(model_ref: str):
     """Map a catalog key (krea2-turbo, krea2-raw) or HF repo id to (key, hf_id)."""
@@ -358,13 +443,18 @@ def _apply_character_casting(data: Dict[str, Any], params: Dict[str, Any]) -> No
 
     When ``subject_ids`` is omitted, auto-resolves from prompt text (trigger words,
     ``[bracket]`` tokens, cast names) so Discord / bare callers load LoRAs the same
-    way the chat ``generate_image`` tool does.
+    way the chat ``generate_image`` tool does. ``auto_cast: false`` turns that off,
+    for a caller passing on text from people who must not reach the Cast Library.
+    A request that picks its own LoRAs (``adapters``) is not cast from its text
+    either: a cast render skips those LoRAs, so a name in the prompt would drop
+    the style the person switched on.
 
     Raises ValueError if every selected id is untrained or missing.
     """
     subject_ids = data.get("subject_ids") or []
     auto_resolved = False
-    if not subject_ids:
+    picked_loras = isinstance(data.get("adapters"), list) and any(data.get("adapters"))
+    if not subject_ids and data.get("auto_cast", True) is not False and not picked_loras:
         subject_ids = _resolve_subject_ids_from_prompts(data.get("prompts"))
         auto_resolved = bool(subject_ids)
         if auto_resolved:
@@ -646,6 +736,11 @@ def _parse_generation_params(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
     # Quality enhancement parameters
     params['content_preset'] = data.get('content_preset') or None  # None = auto-detect
     params['auto_enhance'] = _as_bool(data.get('auto_enhance'), True)
+    # Words added after each prompt (stills_policy.resolve_enhance_mode): unset
+    # adds only the chosen Style's; "offline" also the content type's quality
+    # and anatomy words; "none" nothing.
+    enhance = str(data.get('enhance') or '').strip().lower()
+    params['enhance'] = enhance if enhance in ('none', 'picks', 'offline') else None
     params['enhance_anatomy'] = _as_bool(data.get('enhance_anatomy'), True)
     params['enhance_faces'] = _as_bool(data.get('enhance_faces'), True)
     params['enhance_hands'] = _as_bool(data.get('enhance_hands'), True)
@@ -736,6 +831,196 @@ def _auto_resolves_to(gen) -> Optional[str]:
     return None
 
 
+# One prompt for each intent branch of OfflineImageGenerator._auto_select_model
+# (plain, face, person, illustration, landscape, product), so the models list
+# can say whether Auto, with no Stills model chosen, sends prompts to more than
+# one model on this machine.
+_AUTO_ROUTER_PROBES = (
+    "",
+    "close-up portrait of a woman's face",
+    "a man walking down a city street",
+    "an anime illustration of a castle",
+    "a mountain landscape at sunrise",
+    "a product photo of a watch on a white table",
+)
+# Router picks per set of installed models; they change only with an install.
+_AUTO_ROUTER_PICKS: dict = {}
+
+
+def _auto_routing(gen, auto_model: Optional[str], installed: tuple) -> tuple:
+    """How Auto picks its model here, as (source, models).
+
+    source "settings": every Auto prompt renders with the Stills model chosen
+    in Settings > Generation, and models is [auto_model]. "router": none is
+    chosen, so the router picks per prompt; models is its picks over one prompt
+    per intent branch, auto_model first, and lists more than one model when
+    prompts can land on different ones. (None, []) when Auto names no model.
+    """
+    if gen is None or not auto_model:
+        return None, []
+    preferred = getattr(gen, "configured_default_for_auto", None)
+    try:
+        if callable(preferred) and preferred() == auto_model:
+            return "settings", [auto_model]
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Stills default not consulted for Auto's routing: %s", e)
+    picks = _AUTO_ROUTER_PICKS.get(installed)
+    if picks is None:
+        picks = [auto_model]
+        select = getattr(gen, "_auto_select_model", None)
+        for probe in _AUTO_ROUTER_PROBES if callable(select) else ():
+            try:
+                key = select(probe, "realistic")
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Auto router probe failed: %s", e)
+                continue
+            if key and key not in picks:
+                picks.append(str(key))
+        _AUTO_ROUTER_PICKS.clear()
+        _AUTO_ROUTER_PICKS[installed] = picks
+    return "router", list(picks)
+
+
+def _fit_auto_sampling(sampling_model, params: dict, gen) -> None:
+    """Square the steps and guidance of an Auto prompts batch with the model
+    every prompt renders with (``target``), when the page says which model it
+    set them for (``sampling_model``, the auto_model of /batch-image/models).
+
+    Intake pins Auto to the Settings > Generation choice, or with LoRAs to the
+    model they were checked against, and for a pinned model outside the default
+    stills family resamples untyped steps to that model's default
+    (BatchImageGenerator._resample_for_stills_default), which would replace a
+    preset the page offered for that very model.
+
+    - Set for ``target`` itself, on a model intake resamples: the steps stand
+      as a picked model's preset would, but only inside the model's working
+      envelope and over its measured floor, where the untyped clamps would keep
+      them anyway, so only the resample is skipped.
+    - Set for another model (Settings changed while the page stayed open, or a
+      scheduled batch runs after it changed) on a model intake does not
+      resample: steps take ``target``'s default and guidance its range, with a
+      steps notice. On a model intake resamples, intake does it.
+
+    Typed steps, picked models, cast renders and requests that name no
+    sampling model (API callers, chat) are left as they are. A Media-page
+    Regenerate sends the page's snapshot, sampling_model included, so it gets
+    the same treatment as the batch it repeats; batches saved before the page
+    sent one name none.
+    """
+    sampling = str(sampling_model or "").strip()
+    if (
+        not sampling or sampling.lower() == "auto" or gen is None
+        or params.get("steps_explicit")
+        or str(params.get("model") or "auto").strip().lower() != "auto"
+        or params.get("subject_ids")
+    ):
+        return
+    from backend.services.image_render_limits import envelope_cfg, envelope_steps
+    from backend.services.media_model_registry import DEFAULT_STILLS_MODEL
+    from backend.services.stills_defaults import model_family, resolve_stills_defaults
+
+    lora_key = params.get("lora_auto_model") if params.get("adapter_loras") else None
+    target = lora_key or _auto_resolves_to(gen)
+    if not target:
+        return
+    preferred = None
+    resolver = getattr(gen, "configured_default_for_auto", None)
+    if callable(resolver):
+        try:
+            preferred = resolver()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Stills default not consulted for Auto's sampling: %s", e)
+    pinned = bool(lora_key) or (bool(preferred) and preferred == target)
+    resampled_at_intake = pinned and model_family(target) != model_family(DEFAULT_STILLS_MODEL)
+    steps = int(params.get("steps") or 0)
+
+    if sampling == target:
+        if (
+            resampled_at_intake
+            and envelope_steps(target, steps) == steps
+            and not resolve_stills_defaults(target, steps=steps)["steps_notice"]
+        ):
+            params["steps_explicit"] = True
+        return
+    if resampled_at_intake:
+        return
+
+    own_steps = int(resolve_stills_defaults(target)["steps"])
+    guidance = params.get("guidance")
+    own_guidance = envelope_cfg(target, guidance)
+    changes = []
+    if steps != own_steps:
+        changes.append(f"steps {steps} → {own_steps}")
+        params["steps"] = own_steps
+    if guidance is None or abs(float(guidance) - own_guidance) > 1e-6:
+        changes.append(f"guidance {guidance} → {own_guidance:g}")
+        params["guidance"] = own_guidance
+    if not changes:
+        return
+    if params.get("steps_requested") is None:
+        params["steps_requested"] = steps
+    from backend.services.user_image_models import model_label
+    label = model_label(gen, target)
+    was = model_label(gen, sampling)
+    note = f"Auto renders with {label}; the page was set for {was}: " + ", ".join(changes) + "."
+    prior = params.get("steps_notice")
+    params["steps_notice"] = f"{prior} {note}" if prior else note
+    logger.info("Auto prompts batch: %s", note)
+
+
+def _lora_check_model(gen, model: Optional[str]) -> Optional[str]:
+    """The model user LoRAs are checked against, and render with, for a request
+    naming ``model``: the model itself, or for Auto the model Auto resolves to
+    here (_auto_resolves_to, the auto_model the page lists LoRAs for), whatever
+    its family. None when Auto cannot name one.
+    """
+    key = (model or "").strip() or "auto"
+    if key.lower() != "auto":
+        return key
+    return _auto_resolves_to(gen)
+
+
+def _lora_auto_pin(gen, model: Optional[str], sampling_model, adapters: list) -> Optional[str]:
+    """For Auto with LoRAs, the model the page showed them for (``sampling_model``)
+    while it is installed and takes every one of them; else None.
+
+    A scheduled batch or a Media-page Regenerate replays its request later, when
+    Auto may resolve to another model (one installed since), which would refuse
+    the LoRAs as another family's or stack them on a model nobody picked.
+    """
+    if (model or "").strip().lower() not in ("", "auto") or gen is None:
+        return None
+    pinned = str(sampling_model or "").strip()
+    if not pinned or pinned.lower() == "auto":
+        return None
+    try:
+        model_id = (getattr(gen, "available_models", {}) or {}).get(pinned)
+        if not model_id or not gen._is_model_downloaded(model_id):
+            return None
+        from backend.services.user_image_models import resolve_user_loras
+        _paths, _scale, err = resolve_user_loras(gen, pinned, adapters)
+    except Exception as e:  # noqa: BLE001 — Auto is resolved as it is today
+        logger.debug("LoRAs not pinned to %s: %s", pinned, e)
+        return None
+    return None if err else pinned
+
+
+_VRAM_GB: list = []
+
+
+def _high_res_ok_pixels(meta) -> int | None:
+    """The measured size a model renders cleanly at on this machine's card, from its registry row; None when no
+    measurement covers a card this size. nvidia-smi is read once per process."""
+    high = (meta or {}).get("high_res")
+    if not high:
+        return None
+    if not _VRAM_GB:
+        from backend.services.modelfile_generator import detect_vram_gb
+        _VRAM_GB.append(max(detect_vram_gb() or [0.0]))
+    # A "16 GB" card reports a little under 16 (16376 MiB is 15.99 GiB).
+    return int(high["max_pixels"]) if _VRAM_GB[0] >= high["min_vram_gb"] - 0.5 else None
+
+
 @batch_image_bp.route("/models", methods=["GET"])
 def list_models():
     """List all available models and their installation status."""
@@ -753,12 +1038,25 @@ def list_models():
         # is asked about models that are not on disk only when the person asks
         # (?check=1, Check access in Manage models), never on page load.
         check = request.args.get("check", "").lower() in ("1", "true", "yes")
+        if check:
+            na.require(na.hugging_face_url(), "model-lookup")
         meta = generator.image_generator.get_available_models(probe_remote=check)
         from backend.services.stills_defaults import prompt_style, prompt_style_for_family
+        from backend.services.system_load_gate import (
+            effective_ram_hard_min_gb, ram_fits_machine, running_under_wsl, total_ram_gb,
+        )
+        image_gen = generator.image_generator
+        total_ram = total_ram_gb()
         models = []
         unavailable = []
         for model_id, info in sorted(meta.items(), key=lambda kv: kv[1].get("order", 99)):
             family = info.get("family")
+            ram_need = vram_need = None
+            try:
+                ram_need = image_gen.model_ram_need_gb(model_id)
+                vram_need = image_gen.model_vram_need_mb(model_id)
+            except Exception as e:  # noqa: BLE001 — a figure missing must not empty the list
+                logger.debug("RAM/VRAM need for %s unavailable: %s", model_id, e)
             row = {
                 "id": model_id,
                 "path": info["id"],
@@ -777,11 +1075,26 @@ def list_models():
                 # ComfyUI models: the files (model + companions) Install still has
                 # to fetch, in the editing packs' "<entry>:<file>" shape.
                 "missing_files": list(info.get("missing_files") or []),
+                # Of those, the files on disk but cut short or unreadable.
+                "incomplete_files": dict(info.get("incomplete_files") or {}),
                 # "natural": an LLM text encoder that reads prompts as prose, so
                 # the page's content-type tags and anatomy phrasing are not
                 # applied (offline_image_generator.enhance_prompt_for_quality).
                 # "tags": CLIP-era models that take the tag suffixes.
                 "prompt_style": prompt_style_for_family(family) if family else prompt_style(model_id),
+                "high_res_ok_pixels": _high_res_ok_pixels(generator.image_generator.model_meta.get(model_id)),
+                # System RAM and VRAM a render is admitted at (default canvas),
+                # from the registry; None where the row has no figure.
+                "ram_gb": round(ram_need, 1) if ram_need is not None else None,
+                "vram_mb": vram_need,
+                # False when the RAM need plus the floor is more than this
+                # system has in all: Install warns, and the suggestion skips it.
+                "fits_ram": ram_fits_machine(ram_need, total_ram) is not False,
+                "engine": info.get("engine"),
+                "license_info": info.get("license_info"),
+                "commercial_blocked": bool(info.get("commercial_blocked")),
+                "commercial_block_reason": info.get("commercial_block_reason"),
+                "commercial_ack": info.get("commercial_ack"),
             }
             # A model the user cannot actually run must not sit in the picker — that
             # is how a gated Krea 2 got selected and silently produced SD 1.5 output.
@@ -789,12 +1102,19 @@ def list_models():
             if info.get("selectable", True):
                 models.append(row)
             else:
-                row["reason"] = _AVAILABILITY_REASONS.get(
-                    row["availability"], "Unavailable on this machine."
-                )
+                row["reason"] = (row["commercial_block_reason"]
+                                 or _availability_reason(row["availability"]))
                 unavailable.append(row)
 
-        from backend.services.user_image_models import catalog_rows, family_choices
+        # The suggestion follows this machine's RAM: where the catalog's
+        # recommended model can never be admitted, the best one that can is
+        # flagged instead (Auto makes the same choice among installed models).
+        suggested = _suggested_model_id(models, lambda r: r["fits_ram"])
+        if suggested is not None:
+            for r in models:
+                r["recommended"] = r["id"] == suggested
+
+        from backend.services.user_image_models import catalog_rows, encoder_rows, family_choices
         try:
             from backend.services.image_editing_packs import pack_rows
             editing = pack_rows()
@@ -802,6 +1122,10 @@ def list_models():
             logger.warning("image editing pack rows failed: %s", e)
             editing = []
         auto_model = _auto_resolves_to(generator.image_generator)
+        auto_source, auto_models = _auto_routing(
+            generator.image_generator, auto_model,
+            tuple(sorted(mid for mid, info in meta.items() if info.get("downloaded"))),
+        )
         return success_response({
             "models": models,
             "unavailable_models": unavailable,
@@ -810,15 +1134,31 @@ def list_models():
             # apply before a model is picked.
             "auto_model": auto_model,
             "auto_prompt_style": prompt_style(auto_model or "auto"),
+            # "settings" (every Auto prompt renders with auto_model) or "router"
+            # (picked per prompt; auto_models has more than one entry when
+            # prompts can land on different models here).
+            "auto_source": auto_source,
+            "auto_models": auto_models,
+            # The RAM this system sees (under WSL, what Ubuntu was given) and the
+            # admission floor, for the cards' RAM figures and Install's warning.
+            "machine": {
+                "total_ram_gb": round(total_ram, 1) if total_ram is not None else None,
+                "ram_floor_gb": round(effective_ram_hard_min_gb(total_ram), 1),
+                "wsl": running_under_wsl(),
+            },
             # User LoRAs never enter the picker; the page shows them as chips and
             # the modal lists them with Install / Remove.
             "adapters": catalog_rows(generator.image_generator),
+            # User text encoders: picked per render under Text encoder.
+            "encoders": encoder_rows(generator.image_generator),
             "families": family_choices(),
             # Chat photo tools' packs (Qwen-Image-Edit, PuLID, background
             # removal): installed through the video downloader, listed here.
             "editing": editing,
         })
 
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Error listing models: {e}")
         return error_response(str(e), 500)
@@ -867,6 +1207,9 @@ def _start_image_model_download(model_path: str):
             )
 
         img = generator.image_generator
+        blocked = img.commercial_block_reason(catalog_key)
+        if blocked:
+            return error_response(str(blocked), 409, "LICENSE_NOT_COMMERCIAL", details=_license_details(blocked))
         if img._is_model_downloaded(catalog_key) or img._is_model_downloaded(hf_model_id):
             return success_response({
                 "message": f"{catalog_key} is already installed",
@@ -889,6 +1232,8 @@ def _start_image_model_download(model_path: str):
                     "entry — no install path for it", 501
                 )
             return _video_api.start_video_model_download(catalog_key)
+
+        na.require(na.hugging_face_url(), "model-install")
 
         user_entry = (getattr(img, "user_entries", None) or {}).get(catalog_key) or {}
         file_bytes = sum(int(f.get("size") or 0) for f in (user_entry.get("files") or []))
@@ -938,14 +1283,19 @@ def _start_image_model_download(model_path: str):
             total_bytes = int(total_gb * 1024**3) if total_gb else 1
             dests = _image_download_watch_dirs(generator.image_generator, catalog_key, hf_model_id)
             hf_cache = _hf_cache_repo_dir(hf_model_id)
-            watched = [d for d in (*dests, hf_cache) if d is not None]
-            baseline = sum(_dir_bytes(d) for d in watched)
+            dest_baseline = sum(_dir_bytes(d) for d in dests)
+            cache_baseline = _dir_bytes(hf_cache) if hf_cache is not None else 0
             stalled = threading.Event()
 
             try:
+                remaining = _snapshot_bytes_to_fetch(generator.image_generator, hf_model_id, dests)
+                if remaining:
+                    total_bytes = remaining
+                    total_gb = round(remaining / 1024**3, 2)
                 with model_download_lock:
                     if model_download_status.get("epoch") == epoch:
                         model_download_status["status"] = "downloading"
+                        model_download_status["total_gb"] = total_gb
                         model_download_status["updated_at"] = time.time()
                         _persist_image_download_status()
 
@@ -954,12 +1304,18 @@ def _start_image_model_download(model_path: str):
                 def _monitor_progress():
                     last_bytes = -1
                     last_change = time.time()
+                    # Shown bytes never go backwards: removing the SD hub cache
+                    # at the end leaves only the install folder's copy, which
+                    # can be smaller than the transfer (fp32 saved as fp16).
+                    peak = 0
                     while not stop_monitor.is_set():
                         try:
-                            downloaded = max(0, sum(_dir_bytes(d) for d in watched) - baseline)
+                            on_disk = _bytes_fetched(dests, dest_baseline, hf_cache, cache_baseline)
+                            peak = max(peak, on_disk)
+                            downloaded = peak
                             now_m = time.time()
-                            if downloaded != last_bytes:
-                                last_bytes = downloaded
+                            if on_disk != last_bytes:
+                                last_bytes = on_disk
                                 last_change = now_m
                             elif (now_m - last_change) > _DOWNLOAD_STALL_SECONDS:
                                 stalled.set()
@@ -977,7 +1333,10 @@ def _start_image_model_download(model_path: str):
                                 return
                             elapsed = now_m - _start_time
                             speed = (downloaded / (1024 * 1024)) / max(elapsed, 0.1)
-                            pct = min(int((downloaded / max(total_bytes, 1)) * 100), 99)
+                            # An estimate the transfer has outgrown follows the bytes
+                            # on disk, so the two figures never contradict each other.
+                            shown_total = max(total_bytes, downloaded, 1)
+                            pct = min(int((downloaded / shown_total) * 100), 99)
                             with model_download_lock:
                                 if model_download_status.get("epoch") != epoch:
                                     return
@@ -985,6 +1344,7 @@ def _start_image_model_download(model_path: str):
                                     "progress": pct,
                                     "speed_mbps": round(speed, 1),
                                     "downloaded_gb": round(downloaded / 1024**3, 2),
+                                    "total_gb": round(shown_total / 1024**3, 2),
                                     "updated_at": now_m,
                                 })
                                 _persist_image_download_status()
@@ -1009,6 +1369,7 @@ def _start_image_model_download(model_path: str):
                     if stalled.is_set():
                         return
                     if success:
+                        total_gb = model_download_status.get("total_gb") or total_gb
                         model_download_status.update({
                             "status": "completed",
                             "progress": 100,
@@ -1053,6 +1414,9 @@ def _start_image_model_download(model_path: str):
             "model_path": hf_model_id,
         })
 
+    except na.NetworkAccessBlocked as e:
+        # Returned, not raised: add_user_image_model reads this as a response.
+        return na.error_response(e)
     except Exception as e:
         logger.error(f"Error starting model download: {e}")
         return error_response(str(e), 500)
@@ -1079,6 +1443,8 @@ def get_download_status():
                 # is the pack, so report the pack. A finished run is reported
                 # once, then forgotten, so reopening the modal stays quiet.
                 vstatus["current_model"] = _DELEGATED_PACK
+                # Tells a reader of both routes it is one run, not two.
+                vstatus["delegated_to"] = "video"
                 if not vstatus.get("is_downloading"):
                     _DELEGATED_PACK = None
                 return success_response(vstatus)
@@ -1088,6 +1454,7 @@ def get_download_status():
                 str(vstatus.get("current_model") or "").startswith("flux")
                 and float(vstatus.get("updated_at") or 0) >= float(status.get("updated_at") or 0)
             ):
+                vstatus["delegated_to"] = "video"
                 return success_response(vstatus)
         return success_response(status)
     except Exception as e:
@@ -1161,10 +1528,14 @@ def preview_hf_image_model():
     url = (data.get("url") or "").strip()
     if not url:
         return error_response("Paste a Hugging Face URL or org/repo.", 400)
+    na.require(na.hugging_face_url(), "model-lookup")
     repo_id = None
     try:
         repo_id = parse_hf_url(url)["hf_repo"]
-        return success_response(preview_hf_url(url))
+        preview = preview_hf_url(url)
+        from backend.services.model_license import card_license_fields
+        preview.update(card_license_fields(preview.get("license"), preview["hf_repo"]))
+        return success_response(preview)
     except ValueError as e:
         return error_response(str(e), 400)
     except Exception as e:
@@ -1174,9 +1545,11 @@ def preview_hf_image_model():
 
 @batch_image_bp.route("/models/user", methods=["POST"])
 def add_user_image_model():
-    """Register a user image model or LoRA, then Install it unless told not to."""
-    from backend.services.user_image_models import add_user_model, preview_hf_url
-    from backend.services.user_model_families import DuplicateUserModel, hf_inspect_url
+    """Register a user image model, LoRA or text encoder; Install it only when
+    the request says ``install: true``. Downloads start only from a visible
+    Install, so a caller that leaves the flag out registers the entry and no more."""
+    from backend.services.user_image_models import add_user_model, header_problem, preview_hf_url
+    from backend.services.user_model_families import DuplicateUserModel, hf_inspect_url, sanitize_repo_src
     from backend.services.video_model_registry import classify_hf_download_error
     if not service_available:
         return error_response("Batch image generation service not available", 503)
@@ -1192,8 +1565,9 @@ def add_user_image_model():
             src = files[0].get("src")
         url = hf_inspect_url(hf_repo, revision, src)
     if url:
+        na.require(na.hugging_face_url(), "model-lookup")
         try:
-            inspected = preview_hf_url(url)
+            inspected = preview_hf_url(url, read_headers=False)
         except ValueError as e:
             return error_response(str(e), 400)
         except Exception as e:
@@ -1208,26 +1582,65 @@ def add_user_image_model():
         has_model_index = bool(inspected.get("has_model_index"))
     else:
         return error_response("Paste a Hugging Face URL or org/repo.", 400)
-    # Z-Image LoRAs load through Diffusers, which takes plain LoRA files only. Read
-    # the file's header now so a LoKr file or a full checkpoint is turned away with a
-    # reason before its download starts.
-    if (data.get("role") or "").strip() == "lora" and (data.get("family") or "").strip() == "zimage":
+    role = (data.get("role") or "").strip()
+    family = (data.get("family") or "").strip()
+    slot = (data.get("slot") or "").strip() or None
+    # The files as the catalog will record them: build_user_entry drops a row
+    # without a src and cleans the path, so the header checks below read the
+    # same files that would be downloaded.
+    try:
+        srcs = [
+            sanitize_repo_src(s) for s in (
+                (f.get("src") if isinstance(f, dict) else None) or "" for f in files
+            ) if s
+        ]
+    except ValueError as e:
+        return error_response(str(e), 400)
+    # Z-Image and Krea 2 LoRAs load through Diffusers, which takes plain LoRA files
+    # only. Read each file's header now so a LoKr file or a full checkpoint is
+    # turned away with a reason before its download starts.
+    if role == "lora" and family in ("zimage", "krea2"):
         from backend.services.zimage_lora_check import hf_lora_problem
-        srcs = [f.get("src") if isinstance(f, dict) else f for f in files]
-        if len(srcs) == 1 and srcs[0]:
-            problem = hf_lora_problem(hf_repo, srcs[0], revision)
+        for src in srcs:
+            problem = hf_lora_problem(hf_repo, src, revision, family)
             if problem:
+                _fam_label = "Krea 2" if family == "krea2" else "Z-Image"
                 return error_response(
-                    f"{Path(srcs[0]).name} can't be added as a Z-Image LoRA. {problem}", 400
+                    f"{Path(src).name} can't be added as a {_fam_label} LoRA. {problem}", 400
                 )
+    # A text encoder added as a model (or a model added as a text encoder) is
+    # turned away here, from the file's header, before its download starts.
+    if len(srcs) == 1 and not has_model_index:
+        problem = header_problem(
+            role=role, family=family, slot=slot, hf_repo=hf_repo, src=srcs[0], revision=revision,
+        )
+        if problem:
+            return error_response(problem, 400)
+    # A LoRA keeps the trigger words its card and its file header declare, for
+    # the page to offer. The header is the one the checks above read.
+    trigger_words = None
+    if role == "lora":
+        from backend.services.lora_trigger_words import hf_header_trigger_words
+        trigger_words = list((inspected or {}).get("trigger_words") or [])
+        if len(srcs) == 1:
+            trigger_words += hf_header_trigger_words(hf_repo, srcs[0], revision)
     generator = get_batch_image_generator()
     if not generator.image_generator:
         return error_response("Image generator not initialized", 503)
+    # Commercial-safe models: a non-commercial repo is not added. One whose
+    # licence can be acknowledged is, so its row can offer that; its Install
+    # is refused until then.
+    from backend.services.model_license import card_license_fields
+    card = card_license_fields((inspected or {}).get("license"), hf_repo)
+    if card["commercial_blocked"] and not card["commercial_ack"]:
+        return error_response(card["commercial_block_reason"], 409, "LICENSE_NOT_COMMERCIAL")
     try:
         mid, entry = add_user_model(
             generator.image_generator,
-            role=(data.get("role") or "").strip(),
-            family=(data.get("family") or "").strip(),
+            license=(inspected or {}).get("license"),
+            role=role,
+            family=family,
+            slot=slot,
             hf_repo=hf_repo,
             files=files,
             has_model_index=has_model_index,
@@ -1235,6 +1648,7 @@ def add_user_image_model():
             description=(data.get("description") or "").strip() or None,
             revision=revision,
             known_files=inspected["files"] if inspected else None,
+            trigger_words=trigger_words,
         )
     except DuplicateUserModel as e:
         return error_response(str(e), 409, data={"id": e.model_id})
@@ -1244,7 +1658,7 @@ def add_user_image_model():
         logger.error("add user image model failed: %s", e)
         return error_response(str(e), 500)
     download_payload = None
-    if str(data.get("install", "true")).lower() != "false":
+    if str(data.get("install", "false")).strip().lower() in ("true", "1", "yes"):
         dl = _start_image_model_download(mid)
         resp_obj, status = dl if isinstance(dl, tuple) else (dl, getattr(dl, "status_code", 200))
         body = resp_obj.get_json(silent=True) or {}
@@ -1258,7 +1672,10 @@ def add_user_image_model():
             download_payload = body.get("data")
     return success_response({
         "id": mid,
-        "entry": {k: entry.get(k) for k in ("name", "role", "family", "kind", "hf_repo", "files", "size_gb", "applies_to", "engine")},
+        "entry": {k: entry.get(k) for k in (
+            "name", "role", "family", "kind", "hf_repo", "files", "size_gb", "applies_to", "engine",
+            "slot", "shared_with", "trigger_words",
+        )},
         "download": download_payload,
     })
 
@@ -1593,6 +2010,40 @@ def enhance_prompt():
         return error_response(str(e), 500)
 
 
+@batch_image_bp.route("/rewrite-prompt", methods=["POST"])
+def rewrite_prompt():
+    """The prompt wand: the chat-model rewrite of the prompts in the box for
+    this model's family, returned for the box, never sent to the model
+    (services/prompt_wand.py).
+
+    Body: {"prompts": [str], "model"?: str, "style"?: str, "director_guidance"?: str,
+    "direction"?: str, "instruction"?: str}; direction is one of
+    prompt_wand.DIRECTIONS and instruction a typed change ("make it night time").
+    Returns {"prompts": [str], "changed": int, "status": str|null}, plus
+    "variations": [str] for direction "variations".
+    """
+    from backend.services.prompt_wand import WandRefused, rewrite_prompts
+    data = request.get_json(silent=True) or {}
+    prompts = data.get("prompts")
+    if not isinstance(prompts, list):
+        return error_response("prompts must be a list of strings", 400)
+    try:
+        return success_response(rewrite_prompts(
+            prompts,
+            medium="image",
+            model=str(data.get("model") or "auto"),
+            style=str(data.get("style") or ""),
+            extra_guidance=(data.get("director_guidance") or None),
+            direction=(data.get("direction") or None),
+            instruction=(data.get("instruction") or None),
+        ))
+    except WandRefused as e:
+        return error_response(str(e), 400)
+    except Exception as e:
+        logger.error(f"Prompt wand failed: {e}")
+        return error_response(str(e), 500)
+
+
 @batch_image_bp.route("/expand-concept", methods=["POST"])
 def expand_concept():
     """Director-powered: turn high-level idea + N into a reviewable plan (treatment + per-shot prompts).
@@ -1678,6 +2129,187 @@ def generate_from_csv():
         logger.error(f"Error starting CSV batch generation: {e}")
         return error_response(str(e), 500)
 
+class BatchRequestError(ValueError):
+    """A prompts batch the caller has to change; ``status`` is the HTTP code and
+    ``failure`` the describe_failure record when the refusal has a kind."""
+
+    def __init__(self, message: str, status: int = 400, failure: Optional[dict] = None):
+        super().__init__(message)
+        self.status = status
+        self.failure = failure
+
+
+def _refuse_uninstalled_model(prompt: str, params: dict) -> None:
+    """Raise when the batch's model is not installed, so nothing is queued.
+
+    Every prompt of a prompts batch shares ``params``, so one probe answers for
+    all of them. A probe that cannot run leaves the decision to the batch
+    worker, which asks again before its GPU session.
+    """
+    if params.get("allow_model_download"):
+        return
+    try:
+        from backend.services.batch_image_generator import BatchPrompt
+        probe = BatchPrompt(
+            id="preflight", prompt=prompt,
+            model=params.get("lora_auto_model") or params.get("model") or "auto",
+            loras=list(params.get("loras") or []),
+            subject_ids=list(params.get("subject_ids") or []),
+            adapter_loras=list(params.get("adapter_loras") or []),
+        )
+        refusal = get_batch_image_generator().refusal_before_start([probe])
+    except Exception as e:  # noqa: BLE001
+        logger.debug("model preflight skipped: %s", e)
+        return
+    if refusal:
+        from backend.services.job_types import RenderErrorKind, failure_kind
+        kind = RenderErrorKind.MODEL_NOT_INSTALLED
+        if failure_kind(refusal) == RenderErrorKind.LICENSE_NOT_COMMERCIAL:
+            kind = RenderErrorKind.LICENSE_NOT_COMMERCIAL
+        raise BatchRequestError(
+            str(refusal), 409, failure=describe_failure(kind, refusal, "image"),
+        )
+
+
+def queue_prompts_batch(data: dict) -> dict:
+    """Validate a prompts batch as Image Gen sends it and queue it.
+
+    Returns the route's response data. Shared by POST /generate/prompts and
+    the Media page's Regenerate, so both go through the same parameter
+    parsing, character casting and LoRA resolution.
+    """
+    prompts = data.get('prompts', [])
+    logger.debug(f"Batch image API received prompts (count={len(prompts)})")
+    if not prompts:
+        raise BatchRequestError("No prompts provided")
+    if not isinstance(prompts, list):
+        raise BatchRequestError("Prompts must be a list")
+
+    validated_prompts = []
+    for i, prompt in enumerate(prompts):
+        if isinstance(prompt, str):
+            validated_prompts.append(prompt.strip())
+        elif isinstance(prompt, dict) and 'prompt' in prompt:
+            validated_prompts.append(prompt['prompt'].strip())
+        else:
+            logger.warning(f"Invalid prompt at index {i}: {prompt}")
+
+    if not validated_prompts:
+        raise BatchRequestError("No valid prompts found")
+
+    if len(validated_prompts) > PROMPT_BATCH_MAX_ITEMS:
+        raise BatchRequestError(
+            f"Too many prompts ({len(validated_prompts)}); maximum is {PROMPT_BATCH_MAX_ITEMS} per batch"
+        )
+
+    params, validation_info = _parse_generation_params(data)
+
+    # Character casting: subject_ids → identity core via render_character_still
+    _apply_character_casting(data, params)
+
+    cast_warnings = params.pop("_cast_warnings", None) or []
+    if cast_warnings:
+        validation_info.setdefault("warnings", []).extend(cast_warnings)
+
+    # User LoRAs (Manage Image Models): ids → files + strength. A cast render
+    # goes through the character pipeline, which owns its own adapters.
+    adapters = data.get("adapters") if isinstance(data.get("adapters"), list) else []
+    if adapters:
+        from backend.services.user_image_models import resolve_user_loras
+        gen = get_batch_image_generator().image_generator
+        cast = bool(params.get("subject_ids"))
+        check_model = _lora_auto_pin(gen, params.get("model"), data.get("sampling_model"), adapters) \
+            or _lora_check_model(gen, params.get("model"))
+        if check_model is None and not cast:
+            # Auto names no model only when nothing is installed; refuse with the
+            # same install failure _refuse_uninstalled_model gives a plain Auto batch.
+            missing = None
+            try:
+                missing = gen.missing_model_message("auto") if gen is not None else None
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Auto install check skipped: %s", e)
+            if missing:
+                from backend.services.job_types import RenderErrorKind
+                raise BatchRequestError(
+                    str(missing), 409,
+                    failure=describe_failure(RenderErrorKind.MODEL_NOT_INSTALLED, missing, "image"),
+                )
+            raise BatchRequestError(
+                "Auto has no installed model to stack your LoRAs on. Pick a model, "
+                "or install one in Manage Image Models."
+            )
+        paths, scale, lora_err = resolve_user_loras(gen, check_model or "auto", adapters)
+        if lora_err:
+            raise BatchRequestError(lora_err)
+        if cast:
+            validation_info.setdefault("warnings", []).append(
+                "A cast character is selected, so your LoRAs were not stacked on this render."
+            )
+        else:
+            params["adapter_loras"] = paths
+            params["adapter_scale"] = scale
+            # Each LoRA with the strength it asked for, so a retry or the Media
+            # page's Regenerate asks for the same. The stack renders at the largest
+            # of them (``scale``), which resolving these again gives back.
+            from backend.services.user_image_models import lora_strength
+            entries = getattr(gen, "user_entries", {}) or {}
+            recorded = []
+            for a in adapters:
+                aid = ((a.get("id") if isinstance(a, dict) else a) or "").strip()
+                if aid:
+                    recorded.append({"id": aid, "strength": lora_strength(entries.get(aid), a)})
+            params["adapters"] = recorded
+            # Auto is resolved once, here: batch intake renders every Auto prompt
+            # of this batch with the model the LoRAs were checked against, instead
+            # of routing each prompt on its own (BatchImageGenerator._apply_stills_default_to_auto).
+            if (params.get("model") or "auto").strip().lower() == "auto":
+                params["lora_auto_model"] = check_model
+            validation_info.setdefault("warnings", []).append(
+                "Your LoRAs are on, so your prompt goes to the model as you wrote it: the prompt "
+                "rewrite would drop a LoRA's trigger word."
+            )
+
+    # User text encoders (Manage Image Models): ids → {slot: loader filename}.
+    encoder_ids = data.get("text_encoders") if isinstance(data.get("text_encoders"), list) else []
+    if encoder_ids:
+        from backend.services.user_image_models import resolve_user_encoders
+        chosen, encoder_err = resolve_user_encoders(
+            get_batch_image_generator().image_generator, params.get("model") or "auto", encoder_ids
+        )
+        if encoder_err:
+            raise BatchRequestError(encoder_err)
+        if params.get("subject_ids"):
+            validation_info.setdefault("warnings", []).append(
+                "A cast character is selected, so your text encoder was not used on this render."
+            )
+        else:
+            params["text_encoders"] = chosen
+
+    try:
+        _fit_auto_sampling(data.get("sampling_model"), params, get_batch_image_generator().image_generator)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Auto sampling not checked against the page's model: %s", e)
+
+    _refuse_uninstalled_model(validated_prompts[0], params)
+    batch_id = start_batch_from_prompts(validated_prompts, **params)
+
+    response_data = {
+        "batch_id": batch_id,
+        "message": "Batch generation started",
+        "prompt_count": len(validated_prompts),
+        "parameters": {k: v for k, v in params.items() if not str(k).startswith("_")},
+    }
+
+    # Include validation warnings if any
+    if validation_info.get("warnings") or validation_info.get("recommendations"):
+        response_data["validation"] = {
+            "warnings": validation_info.get("warnings", []),
+            "recommendations": validation_info.get("recommendations", []),
+            "corrected_values": validation_info.get("corrected_values", {})
+        }
+    return response_data
+
+
 @batch_image_bp.route("/generate/prompts", methods=["POST"])
 def generate_from_prompts():
     """Start batch generation from JSON prompt list."""
@@ -1689,85 +2321,15 @@ def generate_from_prompts():
         if not data:
             return error_response("No JSON data provided", 400)
 
-        # Extract prompts
-        prompts = data.get('prompts', [])
-        logger.debug(f"Batch image API received prompts (count={len(prompts)})")
-        if not prompts:
-            return error_response("No prompts provided", 400)
+        return success_response(queue_prompts_batch(data), status_code=201)
 
-        if not isinstance(prompts, list):
-            return error_response("Prompts must be a list", 400)
-
-        # Validate prompts
-        validated_prompts = []
-        for i, prompt in enumerate(prompts):
-            if isinstance(prompt, str):
-                validated_prompts.append(prompt.strip())
-            elif isinstance(prompt, dict) and 'prompt' in prompt:
-                validated_prompts.append(prompt['prompt'].strip())
-            else:
-                logger.warning(f"Invalid prompt at index {i}: {prompt}")
-
-        if not validated_prompts:
-            return error_response("No valid prompts found", 400)
-
-        if len(validated_prompts) > PROMPT_BATCH_MAX_ITEMS:
+    except BatchRequestError as e:
+        if e.failure:
             return error_response(
-                f"Too many prompts ({len(validated_prompts)}); maximum is {PROMPT_BATCH_MAX_ITEMS} per batch",
-                400,
-            )
-
-        # Parse generation parameters
-        params, validation_info = _parse_generation_params(data)
-
-        # Character casting: subject_ids → identity core via render_character_still
-        try:
-            _apply_character_casting(data, params)
-        except ValueError as e:
-            return error_response(str(e), 400)
-
-        cast_warnings = params.pop("_cast_warnings", None) or []
-        if cast_warnings:
-            validation_info.setdefault("warnings", []).extend(cast_warnings)
-
-        # User LoRAs (Manage Image Models): ids → files + strength. A cast render
-        # goes through the character pipeline, which owns its own adapters.
-        adapters = data.get("adapters") if isinstance(data.get("adapters"), list) else []
-        if adapters:
-            from backend.services.user_image_models import resolve_user_loras
-            paths, scale, lora_err = resolve_user_loras(
-                get_batch_image_generator().image_generator, params.get("model") or "auto", adapters
-            )
-            if lora_err:
-                return error_response(lora_err, 400)
-            if params.get("subject_ids"):
-                validation_info.setdefault("warnings", []).append(
-                    "A cast character is selected, so your LoRAs were not stacked on this render."
-                )
-            else:
-                params["adapter_loras"] = paths
-                params["adapter_scale"] = scale
-
-        # Start batch generation
-        batch_id = start_batch_from_prompts(validated_prompts, **params)
-
-        response_data = {
-            "batch_id": batch_id,
-            "message": "Batch generation started",
-            "prompt_count": len(validated_prompts),
-            "parameters": {k: v for k, v in params.items() if not str(k).startswith("_")},
-        }
-        
-        # Include validation warnings if any
-        if validation_info.get("warnings") or validation_info.get("recommendations"):
-            response_data["validation"] = {
-                "warnings": validation_info.get("warnings", []),
-                "recommendations": validation_info.get("recommendations", []),
-                "corrected_values": validation_info.get("corrected_values", {})
-            }
-
-        return success_response(response_data, status_code=201)
-
+                str(e), e.status,
+                error_code=str(e.failure.get("kind") or "model_not_installed").upper(),
+                data={"failure": e.failure})
+        return error_response(str(e), e.status)
     except ValueError as e:
         logger.warning(f"Invalid batch image request: {e}")
         return error_response(str(e), 400)
@@ -1818,6 +2380,7 @@ def get_batch_generation_status(batch_id: str):
             "estimated_time_remaining": status.estimated_time_remaining,
             "error": status.error,
             "display_name": getattr(status, "display_name", None) or status.batch_id,
+            "kind": getattr(status, "kind", "image"),
             "retry_data": getattr(status, "retry_data", None),
             "gpu_wait_reason": getattr(status, "gpu_wait_reason", None),
             "progress_percentage": _progress_percentage(status),
@@ -1924,6 +2487,7 @@ def list_batch_generations():
                 batch_data = {
                     "batch_id": batch.batch_id,
                     "display_name": getattr(batch, "display_name", None) or batch.batch_id,
+                    "kind": getattr(batch, "kind", "image"),
                     "status": batch.status,
                     "total_images": batch.total_images,
                     "completed_images": batch.completed_images,
@@ -2034,11 +2598,21 @@ def download_batch_results(batch_id: str):
                     except OSError:
                         pass
 
-            return Response(
+            def remove_archive():
+                try:
+                    os.unlink(temp_zip.name)
+                except OSError:
+                    pass
+
+            response = Response(
                 stream_with_context(generate()),
                 mimetype='application/zip',
                 headers={'Content-Disposition': f'attachment; filename="{zip_filename}"'}
             )
+            # A HEAD request, or a client gone before the first chunk, never
+            # starts generate(), so its finally cannot remove the archive.
+            response.call_on_close(remove_archive)
+            return response
 
     except Exception as e:
         logger.error(f"Error downloading batch results: {e}")
@@ -2454,57 +3028,34 @@ def get_batch_preview(batch_id: str):
 
 @batch_image_bp.route("/delete/<batch_id>", methods=["DELETE"])
 def delete_batch(batch_id: str):
-    """Delete a batch and all its files."""
+    """Delete a batch from disk, wherever it sits in the Library, with its
+    Library rows and history. Refused while the batch is queued or rendering.
+    Answers with what was removed: images, files and bytes."""
+    from backend.services.generation_history_service import (
+        BatchBusy,
+        BatchNotFound,
+        BatchRefused,
+        delete_image_batch,
+    )
     try:
-        if not service_available:
-            return error_response("Batch image generation service not available", 503)
-
-        generator = get_batch_image_generator()
-        status = _load_batch_status(generator, batch_id)
-        if not status:
-            return error_response("Batch not found", 404)
-
-        # A batch that is running, or still waiting in the queue, must not lose
-        # its directory: the worker would pick it up and fail every prompt into
-        # a folder that no longer exists. Cancel it first.
-        if status.status in generator._ACTIVE_STATUSES:
-            return error_response(
-                "Batch is still queued or running — cancel it before deleting.", 409
-            )
-
-        # Delete the batch directory
-        if status.output_dir and os.path.exists(status.output_dir):
-            import shutil
-            try:
-                shutil.rmtree(status.output_dir)
-                logger.info(f"Deleted batch directory: {status.output_dir}")
-            except Exception as e:
-                logger.error(f"Error deleting batch directory: {e}")
-                return error_response(f"Failed to delete batch files: {str(e)}", 500)
-
-        generator.forget_batch(batch_id)
-
-        # The directory is gone, so the rows that pointed into it have to go
-        # too — otherwise the Documents tree keeps an empty folder and the
-        # Jobs page keeps history for a batch that no longer exists.
-        db_removed = {}
-        try:
-            from backend.services.generation_history_service import delete_batch_history_rows
-            db_removed = delete_batch_history_rows(
-                image_batch_ids=[batch_id], triggered_by="batch_image_delete"
-            )
-        except Exception as e:
-            logger.error(f"Batch {batch_id} files deleted but its database rows remain: {e}")
-
-        return success_response({
-            "batch_id": batch_id,
-            "deleted": db_removed,
-            "message": "Batch deleted successfully"
-        })
-
+        result = delete_image_batch(batch_id, triggered_by="batch_image_delete")
+    except BatchNotFound:
+        return error_response("Batch not found", 404)
+    except BatchBusy:
+        return error_response(
+            "Batch is still queued or running — cancel it before deleting.", 409
+        )
+    except BatchRefused as e:
+        return error_response(f"Batch cannot be deleted: {e}", 400)
     except Exception as e:
-        logger.error(f"Error deleting batch: {e}")
-        return error_response(str(e), 500)
+        logger.error(f"Error deleting batch {batch_id}: {e}")
+        return error_response(f"Failed to delete batch files: {e}", 500)
+
+    logger.info(
+        f"Deleted batch {batch_id} ({result['path']}): "
+        f"{result['files']} files, {result['bytes']} bytes"
+    )
+    return success_response({**result, "message": "Batch deleted"})
 
 @batch_image_bp.route("/rename/<batch_id>", methods=["PUT"])
 def rename_batch(batch_id: str):

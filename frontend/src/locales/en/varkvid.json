@@ -1,0 +1,206 @@
+{
+  "title": "VarkVid",
+  "needsMelt": "VarkVid renders with melt, which is not installed here. Install Shotcut or the melt package, then reload this page.",
+  "needsVoice": "No voice is available. Start Audio Foundry on the Plugins page, or install a Piper voice in Settings.",
+  "planning": "Writing the plan. On a CPU this usually takes under a minute.",
+  "rendering": "Rendering",
+  "stop": "Stop",
+  "failed": "That did not finish.",
+  "jobLost": "The server restarted and that job was lost. Start it again.",
+  "brief": {
+    "label": "What is the video about?",
+    "placeholder": "A one-minute video on why backing up your photos matters, for people who have never done it.",
+    "factsToggle": "Add facts or figures",
+    "facts": "Facts the video may use",
+    "factsHelp": "Paste notes or numbers. A number only appears in a stat or chart if it is here or in your brief.",
+    "count": "{{used}} of {{limit}} characters",
+    "length": "Length",
+    "shape": "Shape",
+    "look": "Look",
+    "lookAuto": "Match the mood",
+    "plan": "Write a plan",
+    "lookAutoNow": "Mood: {{look}}",
+    "newPlan": "Write a new plan",
+    "newPlanHelp": "A new plan replaces the one on the Plan card."
+  },
+  "shapes": {
+    "wide": "Wide 16:9",
+    "tall": "Tall 9:16"
+  },
+  "looks": {
+    "midnight": "Midnight",
+    "ember": "Ember",
+    "forest": "Forest",
+    "paper": "Paper",
+    "signal": "Signal",
+    "tide": "Tide"
+  },
+  "plan": {
+    "title": "Title",
+    "summary": "Summary",
+    "spoken": "About {{time}} long",
+    "renderTime_one": "Renders in about {{time}} here, from your last render",
+    "renderTime_other": "Renders in about {{time}} here, from {{count}} past renders",
+    "renderUnmeasured": "Render time not measured on this machine yet",
+    "addShot": "Add a shot",
+    "voice": "Voice",
+    "voiceAuto": "Best available",
+    "speaker": "{{name}}'s voice",
+    "speakerNarrator": "Same as the narrator",
+    "speakersHelp": "This plan is a conversation. A narration line that starts with a speaker's name and a colon, like \"{{name}}: ...\", is read in that speaker's voice. The names are not spoken or shown.",
+    "music": "Music",
+    "musicAuto": "Match the mood",
+    "musicNone": "No music",
+    "addMusic": "Use my own track",
+    "redoNote": "What should change? (optional)",
+    "redo": "Redo the plan",
+    "approve": "Approve and render",
+    "emptyTitle": "No plan yet",
+    "emptyText": "Describe the video in the Brief card and press Write a plan. You get a shot-by-shot plan to change or approve before anything renders, then a narrated video with motion graphics, captions and music. No GPU needed.",
+    "shots_one": "{{count}} shot",
+    "shots_other": "{{count}} shots",
+    "clear": "Clear the plan",
+    "problems_one": "{{count}} shot needs a fix before this can render.",
+    "problems_other": "{{count}} shots need a fix before this can render.",
+    "piper": "Piper",
+    "myVoices": "My voices",
+    "savedVoiceUnavailable": "{{clip}} (saved voice, not available now)",
+    "musicEmpty": "No music is installed here. Add a track of your own, or render without music.",
+    "change": "Change the plan"
+  },
+  "shot": {
+    "layout": "Layout",
+    "narration": "Narration",
+    "onePerLine": "One per line",
+    "up": "Move up",
+    "down": "Move down",
+    "remove": "Remove this shot",
+    "preview": "How this shot will look",
+    "choosePicture": "Choose a picture",
+    "chooseClip": "Choose a clip",
+    "number": "Shot {{number}} of {{count}}",
+    "close": "Close this shot",
+    "edit": "Edit shot {{number}}",
+    "noWords": "No words on screen yet",
+    "noNarration": "No narration yet",
+    "previewTooLong": "The text is too long for this layout",
+    "previewIncomplete": "This layout needs more text before it can be drawn"
+  },
+  "layouts": {
+    "title": "Title",
+    "statement": "Big line",
+    "stat": "Big number",
+    "list": "List",
+    "steps": "Steps",
+    "compare": "Compare",
+    "quote": "Quote",
+    "chart": "Chart",
+    "still": "Picture",
+    "clip": "Video clip",
+    "closing": "Closing"
+  },
+  "fields": {
+    "heading": "Words on screen",
+    "kicker": "Small label",
+    "value": "Number",
+    "label": "What it measures",
+    "items": "Items",
+    "left_title": "Left heading",
+    "right_title": "Right heading",
+    "left_items": "Left items",
+    "right_items": "Right items",
+    "attribution": "Who said it",
+    "action": "Button text"
+  },
+  "notes": {
+    "number_not_in_brief": "Check this number: {{value}} is not in your brief",
+    "shorter_than_asked": "This plan runs about {{value}}s, shorter than you asked for.",
+    "planner_fallback": "The planner did not give a usable plan, so this one is built from your own words. Edit it, or redo the plan."
+  },
+  "problems": {
+    "too_long": "This text does not fit the layout. Shorten it.",
+    "missing": "This layout needs more text.",
+    "no_narration": "Add narration for this shot.",
+    "no_media": "Choose a file for this shot.",
+    "unknown_template": "Choose a layout.",
+    "missingFields": "This layout needs: {{fields}}."
+  },
+  "run": {
+    "video": "Video",
+    "captions": "Captions",
+    "shotcut": "Open in Shotcut",
+    "shotcutHelp": "Shotcut opens on the computer that runs Guaardvark, not in this browser.",
+    "emptyTitle": "No videos yet",
+    "emptyText": "Videos you render appear here.",
+    "openPlan": "Open its plan"
+  },
+  "needsModel": "No chat model is set, so a plan cannot be written. Pick one in Settings.",
+  "openSettings": "Open Settings",
+  "planningShort": "Writing the plan",
+  "stopRender": "Stop the render",
+  "stopping": "Stopping",
+  "stages": {
+    "waiting": "Waiting for another video to finish",
+    "voice": "Reading the script aloud",
+    "draw": "Drawing the shots",
+    "render": "Rendering the video",
+    "done": "Done",
+    "planning": "Writing the plan"
+  },
+  "stageOf": "{{shape}} ({{position}} of {{count}}): {{stage}}",
+  "cards": {
+    "brief": "Brief",
+    "sound": "Voice and music",
+    "plan": "Plan",
+    "videos": "Videos"
+  },
+  "status": {
+    "planner": "Planner",
+    "plannerHelp": "The chat model that writes the plan. Change it in Settings.",
+    "noModel": "No chat model",
+    "voice": "Voice",
+    "noVoice": "None available",
+    "renderer": "Renderer",
+    "noMelt": "melt not installed"
+  },
+  "why": {
+    "noModel": "Pick a chat model in Settings first.",
+    "brief": "Say what the video is about first.",
+    "noMelt": "melt is not installed, so nothing can render.",
+    "noVoice": "No voice is available to read the script."
+  },
+  "lengths": {
+    "30": "30 seconds",
+    "60": "1 minute",
+    "90": "1½ minutes",
+    "120": "2 minutes"
+  },
+  "plannerErrors": {
+    "model_missing": "Ollama does not have {{model}}. Pull it, or pick another chat model in Settings.",
+    "unreachable": "Ollama could not be reached. Start it on the Plugins page.",
+    "timeout": "{{model}} took too long to answer.",
+    "failed": "Ollama returned an error."
+  },
+  "confirm": {
+    "openTitle": "Replace the plan on the card?",
+    "openText": "The plan this video was made from takes the place of the plan you are editing.",
+    "clearTitle": "Clear the plan?",
+    "clearText": "The plan on the card is removed. The brief stays.",
+    "replanTitle": "Write over your changes?",
+    "replanText": "You changed this plan by hand. The planner writes a new plan in its place.",
+    "replan": "Write the plan",
+    "keeps": "your finished videos"
+  },
+  "chatCard": {
+    "render": "Render",
+    "edit": "Edit in VarkVid",
+    "open": "Open in VarkVid",
+    "gone": "This VarkVid is no longer on this machine.",
+    "sheetAlt": "The plan's {{count}} shots, numbered in order"
+  },
+  "schedule": {
+    "name": "VarkVid: {{title}}",
+    "noPlan": "Write a plan first."
+  },
+  "runMissing": "That VarkVid run is not on this machine."
+}

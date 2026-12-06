@@ -16,6 +16,22 @@ logger = logging.getLogger(__name__)
 FACE_HELPER_FILES = ("detection_Resnet50_Final.pth", "parsing_parsenet.pth")
 FACE_HELPER_ENTRY = "facexlib-face"
 ESRGAN_FILE = "RealESRGAN_x2plus.pth"
+# GFPGAN's licence (backend/services/model_license.py), read 2026-12-02: the
+# repository is Apache 2.0 "except for the third-party components" (StyleGAN2
+# code under NVIDIA's non-commercial licence, DFDNet under CC BY-NC-SA), and
+# nothing published says which terms cover the weights.
+GFPGAN_LICENSE = {
+    "name": "Apache License 2.0 with non-commercial third-party components",
+    "url": "https://github.com/TencentARC/GFPGAN/blob/master/LICENSE",
+    "commercial": "unknown",
+}
+
+
+
+def license_entries():
+    """``(entry, name)`` for GFPGAN, as the gate hands it to model_license."""
+    yield {"license": GFPGAN_LICENSE}, "GFPGAN"
+
 
 _helper_swap_lock = threading.Lock()
 
@@ -40,7 +56,11 @@ try:
     except Exception as import_err:
         restoration_available = False
         gfpgan_import_error = str(import_err)
-        logger.warning(f"GFPGAN import failed: {import_err}")
+        if isinstance(import_err, ModuleNotFoundError):
+            # requirements-cv.txt is an optional extra; most installs lack it.
+            logger.info(f"Face restoration is not installed ({import_err})")
+        else:
+            logger.warning(f"GFPGAN import failed: {import_err}")
 except ImportError as e:
     restoration_available = False
     gfpgan_import_error = str(e)
@@ -55,7 +75,8 @@ except ImportError:
 
 
 def _present(path: Path) -> bool:
-    return path.is_file() and path.stat().st_size > 0
+    from backend.utils.model_file_integrity import file_complete
+    return file_complete(path)
 
 
 def _gfpganer_reading_helper_from(helper_dir: Optional[Path], **kwargs):
@@ -148,6 +169,10 @@ class FaceRestorationService:
 
     def _weights_problem(self) -> Optional[str]:
         """What is missing for a load from this machine's files, or None."""
+        from backend.services import model_license
+        blocked = model_license.commercial_block_reason(*next(license_entries()))
+        if blocked:
+            return f"Face restoration skipped: {blocked}"
         problems = []
         local = [f"GFPGANv{self.gfpgan_model_version}.pth", ESRGAN_FILE]
         missing_local = [f for f in local if not _present(self.models_dir / f)]

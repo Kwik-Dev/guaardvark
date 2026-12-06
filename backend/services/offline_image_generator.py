@@ -12,6 +12,9 @@ from datetime import datetime
 import tempfile
 import threading
 
+from backend.services import model_license
+from backend.utils import network_access as na
+
 # Prevent PyTorch VRAM heap fragmentation
 if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -82,6 +85,33 @@ _FATAL_CUDA_MARKERS = (
     "device-side assert",          # cudaErrorAssert
     "uncorrectable ecc error",     # cudaErrorECCUncorrectable
 )
+
+
+def _note_unload_during_batch(model_id) -> None:
+    """Log who unloads the image model while a batch is running. Between two of
+    its images the pipeline is idle and can be taken; this names the caller so a
+    mid-batch reload is traceable. Never blocks: the batch registry is read only
+    when its lock is free."""
+    import sys
+    import traceback
+
+    mod = sys.modules.get("backend.services.batch_image_generator")
+    batches = getattr(mod, "_batch_generator_instance", None) if mod else None
+    lock = getattr(batches, "batch_lock", None)
+    if lock is None or not lock.acquire(blocking=False):
+        return
+    try:
+        running = [bid for bid, st in batches.active_batches.items() if st.status == "running"]
+    finally:
+        lock.release()
+    if not running:
+        return
+    callers = " <- ".join(
+        f"{frame.name} ({os.path.basename(frame.filename)}:{frame.lineno})"
+        for frame in reversed(traceback.extract_stack()[-8:-2])
+    )
+    logger.warning("Unloading %s while batch %s is running; called from %s",
+                   model_id, ", ".join(running), callers)
 
 
 def forget_pipeline_slot() -> None:
@@ -179,6 +209,11 @@ class ImageGenerationRequest:
     model: str = "auto"
     content_preset: Optional[str] = None
     auto_enhance: bool = True
+    # With auto_enhance on: "picks" adds only the chosen Style's words (the
+    # default); "offline" also adds the content type's quality words, anatomy
+    # phrasing and coherence guards (stills_policy.resolve_enhance_mode).
+    # Both build the same negative prompt.
+    enhance_mode: str = "picks"
     enhance_anatomy: bool = True
     enhance_faces: bool = True
     enhance_hands: bool = True
@@ -189,7 +224,7 @@ class ImageGenerationRequest:
     # Batch runs set this so we don't reload/unload a 6B pipeline every image —
     # that peak (especially Z-Image CPU offload) was OOM-killing the Flask process.
     keep_pipeline_loaded: bool = False
-    # Character LoRAs (Z-Image / future). Paths to .safetensors + optional strength.
+    # LoRAs for the offline engine (Z-Image, Krea 2). Paths to .safetensors + strength.
     loras: Optional[List[str]] = None
     lora_scale: float = 1.0
     # Lets generation download a model that is not installed. No caller in the
@@ -226,6 +261,8 @@ def normalize_zimage_lora_state_dict(state_dict: Dict[str, Any]) -> Dict[str, An
       ZImagePipeline expects ``transformer.layers.*.attention.to_q.lora_A.weight``
       (no PEFT ``base_model.model`` wrapper). Without this remap, PEFT raises
       "Target modules {...} not found in the base model".
+    - Bare Diffusers names (``layers.0.attention.to_q.lora_A.weight``) get the
+      ``transformer.`` prefix the loader filters on.
     - LoRAs trained against ComfyUI's Z-Image module tree name the attention
       projections ``attention.qkv`` (fused) and ``attention.out``. See
       ``_split_fused_zimage_attention``.
@@ -239,8 +276,19 @@ def normalize_zimage_lora_state_dict(state_dict: Dict[str, Any]) -> Dict[str, An
             nk = "transformer." + nk[len("base_model.model.") :]
         elif ".base_model.model." in nk:
             nk = nk.replace(".base_model.model.", ".", 1)
+        elif nk.split(".", 1)[0] in _ZIMAGE_TRANSFORMER_ROOTS:
+            # Bare Diffusers names (some PEFT and ai-toolkit saves): Diffusers keeps
+            # only "transformer."-prefixed keys and would place none of these.
+            nk = "transformer." + nk
         out[nk] = value
     return _split_fused_zimage_attention(out)
+
+
+# Top-level modules of ZImageTransformer2DModel.
+_ZIMAGE_TRANSFORMER_ROOTS = frozenset({
+    "layers", "context_refiner", "noise_refiner", "t_embedder", "cap_embedder",
+    "all_x_embedder", "all_final_layer",
+})
 
 
 # ComfyUI's Z-Image attention block ("<block>.attention.qkv" / ".out", or the kohya
@@ -359,6 +407,12 @@ class OfflineImageGenerator:
             "flux-dev": "comfy:flux-dev",
             # Qwen-Image 2.1 — text-to-image via ComfyUI 0.37+; same sentinel shape.
             "qwen-image-21": "comfy:qwen-image-21",
+            # MOSS-Image — text-to-image via ComfyUI 0.42+; same sentinel shape.
+            "moss-image": "comfy:moss-image",
+            # FLUX 3 Image Klein — text-to-image via ComfyUI 0.41+; gated download.
+            "flux3-klein": "comfy:flux3-klein",
+            # MiniMax H3 stills — one frame from the H3 video model via ComfyUI 0.46+.
+            "minimax-h3-t2i": "comfy:minimax-h3-t2i",
             # ComfyUI generic backend — chat/batch route to the reachable ComfyUI
             # and pick whichever image engine is installed (Z-Image / FLUX).
             "comfyui": "comfy:comfyui",
@@ -376,7 +430,8 @@ class OfflineImageGenerator:
         # get_available_models() and model_recommender still honour it.
         self.hidden_models: set[str] = set()
         # Offline Diffusers cannot load these — batch/API must route to ComfyUI.
-        self.comfy_only_models = {"flux-dev", "qwen-image-21", "comfyui"}
+        self.comfy_only_models = {"flux-dev", "qwen-image-21", "moss-image", "flux3-klein",
+                                  "minimax-h3-t2i", "comfyui"}
         # User-added entries (backend/services/user_image_models.py): family by id
         # or repo, file-kind entries keyed by their "user:<id>" sentinel, and the
         # catalog rows themselves. Filled by load_user_catalog() below.
@@ -385,19 +440,30 @@ class OfflineImageGenerator:
         self.user_entries: Dict[str, Dict[str, Any]] = {}
         # UI metadata for the visible models (label/description/recommended/order).
         # Drives the centralized dropdown via get_available_models().
+        # ``license`` is the model's licence record (backend/services/model_license.py),
+        # read from its repo 2026-12-02; Commercial-safe models offers only the "yes"
+        # ones. The ComfyUI rows carry none here: their weights are video-registry
+        # entries of the same id and that record decides. Realistic Vision and Epic
+        # Realism declare theirs in card metadata only, with no licence file.
         self.model_meta = {
-            "zimage-turbo": {"label": "Z-Image Turbo (Best daily)", "description": "Strong prompt adherence + text, fast (~9 steps / CFG 0). Default daily driver.", "recommended": True, "order": 0},
+            "zimage-turbo": {"license": model_license.APACHE_2, "label": "Z-Image Turbo (Best daily)", "description": "Strong prompt adherence + text, fast (~9 steps / CFG 0). Default daily driver.", "recommended": True, "order": 0,
+                             # Largest size rendered cleanly on a card this size; Image Gen warns about memory only above it.
+                             "high_res": {"max_pixels": 2688 * 1472, "min_vram_gb": 16,
+                                          "measured": "2688x1472, four pictures per batch, 16 GB NVIDIA card, 2026-11-03"}},
             "flux-dev": {"label": "FLUX.1 Dev (Max quality)", "description": "Highest ceiling stills via ComfyUI (~28 steps, FluxGuidance). Slower; needs Comfy + flux1-dev weights.", "recommended": False, "order": 1, "engine": "comfy"},
             "qwen-image-21": {"label": "Qwen-Image 2.1 (ComfyUI)", "description": "Prose prompts, native 2K, transparent renders; 25 steps, cfg 1 (official template). Needs ComfyUI 0.37+. Qwen Research License: non-commercial research and evaluation only.", "recommended": False, "order": 1, "engine": "comfy"},
+            "moss-image": {"label": "MOSS-Image (ComfyUI)", "description": "Exact lettering in English and Chinese, posters and layouts from long prose prompts; 25 steps, cfg 2.5 (official template). Needs ComfyUI 0.42+. Apache 2.0.", "recommended": False, "order": 1, "engine": "comfy"},
+            "flux3-klein": {"label": "FLUX 3 Image Klein (ComfyUI)", "description": "BFL's FLUX 3 open-weights model with its prompt upsampler; 15 steps, cfg 1 (official template). Needs ComfyUI 0.41+ and a Hugging Face login. FLUX Kommunity Licence: commercial use only under US$5M annual revenue.", "recommended": False, "order": 1, "engine": "comfy"},
+            "minimax-h3-t2i": {"label": "MiniMax H3 Stills (ComfyUI)", "description": "Still pictures from the MiniMax H3 video model, with the files the H3 video model installs; 30 steps, no CFG (official template). Needs ComfyUI 0.46+. MiniMax H3 Community License: the USA, EU, UK and South Korea are Excluded Territories; commercial products must display 'MiniMax H3'.", "recommended": False, "order": 1, "engine": "comfy"},
             "comfyui": {"label": "ComfyUI (auto backend)", "description": "Routes image generation to the running ComfyUI plugin and picks the installed engine (Z-Image or FLUX).", "recommended": False, "order": 1, "engine": "comfy"},
-            "krea2-turbo": {"label": "Krea 2 Turbo", "description": "12B aesthetic-first model, native 2K, 8 steps CFG-free. Fast inference.", "recommended": False, "order": 2},
-            "krea2-raw": {"label": "Krea 2 Raw", "description": "Base 12B checkpoint — less post-trained than Turbo (~52 steps, CFG 3.5). Use for mature/creative prompts or LoRA base.", "recommended": False, "order": 3},
-            "sd-xl": {"label": "SDXL Base", "description": "High-res 1024, reliable, huge LoRA ecosystem.", "recommended": False, "order": 4},
-            "sdxl-turbo": {"label": "SDXL Turbo (Fast)", "description": "Fast 1024 previews, few steps.", "recommended": False, "order": 5},
-            "realistic-vision": {"label": "Realistic Vision", "description": "Top photoreal faces & portraits.", "recommended": False, "order": 6},
-            "epic-realism": {"label": "Epic Realism", "description": "Cinematic photorealism.", "recommended": False, "order": 7},
-            "sana-sprint": {"label": "Sana Sprint 1.6B (Fast)", "description": "1024 stills in 2 steps; sharper than the 0.6B.", "recommended": False, "order": 8},
-            "sana-sprint-0.6b": {"label": "Sana Sprint 0.6B (Fastest)", "description": "The quickest 1024 stills; runs on 8 GB cards.", "recommended": False, "order": 9},
+            "krea2-turbo": {"license": model_license.KREA2_COMMUNITY, "label": "Krea 2 Turbo", "description": "12B aesthetic-first model, native 2K, 8 steps CFG-free. Fast inference.", "recommended": False, "order": 2},
+            "krea2-raw": {"license": model_license.KREA2_COMMUNITY, "label": "Krea 2 Raw", "description": "Base 12B checkpoint — less post-trained than Turbo (~52 steps, CFG 3.5). Use for mature/creative prompts or LoRA base.", "recommended": False, "order": 3},
+            "sd-xl": {"license": model_license.OPENRAIL_PP_M, "label": "SDXL Base", "description": "High-res 1024, reliable, huge LoRA ecosystem.", "recommended": False, "order": 4},
+            "sdxl-turbo": {"license": model_license.STABILITY_COMMUNITY, "label": "SDXL Turbo (Fast)", "description": "Fast 1024 previews, few steps.", "recommended": False, "order": 5},
+            "realistic-vision": {"license": model_license.CREATIVEML_OPENRAIL_M, "label": "Realistic Vision", "description": "Top photoreal faces & portraits.", "recommended": False, "order": 6},
+            "epic-realism": {"license": model_license.CREATIVEML_OPENRAIL_M, "label": "Epic Realism", "description": "Cinematic photorealism.", "recommended": False, "order": 7},
+            "sana-sprint": {"license": model_license.APACHE_2, "label": "Sana Sprint 1.6B (Fast)", "description": "1024 stills in 2 steps; sharper than the 0.6B.", "recommended": False, "order": 8},
+            "sana-sprint-0.6b": {"license": model_license.APACHE_2, "label": "Sana Sprint 0.6B (Fastest)", "description": "The quickest 1024 stills; runs on 8 GB cards.", "recommended": False, "order": 9},
         }
 
         self.anatomy_negative = "deformed body, distorted anatomy, extra limbs, missing limbs, extra arms, missing arms, extra legs, missing legs, fused limbs, disconnected limbs, floating limbs, asymmetrical body, disproportionate limbs, twisted torso, broken spine, impossible pose, malformed body, mutated anatomy, gross proportions, extra heads, conjoined, siamese, bad anatomy, cropped body, out of frame body, duplicate person, clone"
@@ -619,6 +685,7 @@ class OfflineImageGenerator:
         files, so they finish last. A sharded component also ships an index naming
         every piece, which makes "is this complete?" exactly checkable.
         """
+        from backend.utils.model_file_integrity import file_incomplete, file_problem
         try:
             import json
             with open(model_path / "model_index.json") as f:
@@ -648,16 +715,23 @@ class OfflineImageGenerator:
                 except Exception:
                     return False
                 for shard in set(weight_map.values()):
-                    if not (comp_dir / shard).is_file():
+                    problem = file_problem(comp_dir / shard)
+                    if problem:
                         logger.debug(
-                            f"{model_path.name}: '{component}' missing shard {shard}"
+                            f"{model_path.name}: '{component}' shard {shard}: {problem}"
                         )
                         return False
                 continue
 
-            if not any(comp_dir.glob("*.safetensors")) and not any(comp_dir.glob("*.bin")):
+            weights = [*comp_dir.glob("*.safetensors"), *comp_dir.glob("*.bin")]
+            if not weights:
                 logger.debug(f"{model_path.name}: '{component}' has no weight file")
                 return False
+            for weight in weights:
+                problem = file_incomplete(weight)
+                if problem:
+                    logger.debug(f"{model_path.name}: '{component}' {weight.name}: {problem}")
+                    return False
 
         return True
 
@@ -679,8 +753,9 @@ class OfflineImageGenerator:
             root / "clip" / "t5" / t5_name,
             root / "text_encoders" / t5_name,
         ]
-        t5_ok = any(p.is_file() and p.stat().st_size > 0 for p in t5_candidates)
-        return all(p.is_file() and p.stat().st_size > 0 for p in (unet, vae, clip)) and t5_ok
+        from backend.utils.model_file_integrity import file_complete
+        t5_ok = any(file_complete(p) for p in t5_candidates)
+        return all(file_complete(p) for p in (unet, vae, clip)) and t5_ok
 
     @staticmethod
     def _comfyui_assets_present() -> bool:
@@ -704,6 +779,19 @@ class OfflineImageGenerator:
             return bool(engines)
         except Exception:
             return False
+
+    @staticmethod
+    def _comfyui_router_availability() -> str:
+        """Why the "ComfyUI (auto backend)" row is not ready: ``comfyui_down``
+        when ComfyUI does not answer, ``no_engine`` when it runs without an
+        image engine this row can route to. Reads the /object_info answer
+        _comfyui_assets_present just cached, so no further request is made."""
+        try:
+            from backend.services.comfyui_image_generator import ComfyUIImageGenerator
+            info = ComfyUIImageGenerator()._object_info()
+        except Exception:  # noqa: BLE001
+            info = None
+        return "comfyui_down" if info is None else "no_engine"
 
     def is_comfy_only_model(self, model_key: str) -> bool:
         key = (model_key or "").strip().lower()
@@ -733,6 +821,24 @@ class OfflineImageGenerator:
         except Exception as e:  # noqa: BLE001 — a listing must not fail on one row
             logger.debug("missing_files_for(%s) failed: %s", model_key, e)
         return []
+
+    def incomplete_files_for(self, model_key: str) -> Dict[str, str]:
+        """``{"<entry>:<file>": reason}`` for the missing_files_for entries that
+        are on disk but cut short or unreadable."""
+        if not self.is_comfy_only_model(model_key):
+            return {}
+        try:
+            if self._user_file_entry(model_key) is not None:
+                from backend.services.user_image_models import user_incomplete_files
+                return user_incomplete_files(self, model_key)
+            mid = str(self.available_models.get(model_key) or model_key)
+            catalog_key = mid.split(":", 1)[1] if mid.startswith("comfy:") else model_key
+            from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY, incomplete_plan_files
+            if catalog_key in VIDEO_MODEL_REGISTRY:
+                return incomplete_plan_files(catalog_key)
+        except Exception as e:  # noqa: BLE001 — a listing must not fail on one row
+            logger.debug("incomplete_files_for(%s) failed: %s", model_key, e)
+        return {}
 
     # How long a repo-access verdict stays good. The menu asks per model, so without
     # a cache every dropdown open would fan out HTTP requests.
@@ -779,6 +885,9 @@ class OfflineImageGenerator:
             )
         else:
             probe_url = f"https://huggingface.co/{repo_id}/resolve/main/model_index.json"
+        # Not cached: the answer changes as soon as Network Access does.
+        if na.check(probe_url, "model-lookup") is not None:
+            return "network_off"
         try:
             import requests
             resp = requests.head(probe_url, timeout=6, allow_redirects=True)
@@ -846,6 +955,9 @@ class OfflineImageGenerator:
         fault = self.gpu_fault_message()
         if fault:
             return fault
+        refusal = self.license_refusal(model_key or self._catalog_key_for(model_id) or "")
+        if refusal:
+            return refusal
         if self.is_comfy_only_model(model_key or ""):
             return (
                 f"'{model_key}' runs through ComfyUI and its weights are not installed. "
@@ -868,6 +980,12 @@ class OfflineImageGenerator:
             )
         if not self._is_model_downloaded(model_id):
             access = self._probe_repo_access(model_id)
+            if access == "network_off":
+                blocked = na.check(na.hugging_face_url(), "model-install")
+                return (
+                    f"'{model_key}' is not downloaded ({model_id}). "
+                    + (blocked.message if blocked else "")
+                ).strip()
             if access == "gated":
                 return (
                     f"'{model_key}' is not downloaded: {model_id} is a gated repository. "
@@ -899,20 +1017,138 @@ class OfflineImageGenerator:
             "log for the loader error — usually VRAM pressure or an incomplete download."
         )
 
+    def license_entry(self, model_key: str) -> Dict[str, Any]:
+        """``model_key`` as a model-table entry for model_license: its name and licence record.
+
+        A user-added model carries the licence tag of its Hugging Face card,
+        or none; both read as the helper reads them (an unknown tag or no tag
+        is "unknown").
+        """
+        meta = self.model_meta.get(model_key) or {}
+        user = (getattr(self, "user_entries", None) or {}).get(model_key)
+        licence = user.get("license") if user is not None else meta.get("license")
+        entry = {"name": meta.get("label") or model_key, "license": licence}
+        if user is not None and user.get("hf_repo"):
+            # What an "I've checked this licence" acknowledgement is filed under,
+            # the same before the repo is added and after.
+            entry["hf_repo"] = user["hf_repo"]
+        return entry
+
+    def license_entries(self):
+        """``(entry, name)`` for every catalog model this engine holds the licence
+        of (user-added models, LoRAs and encoders included), as the gates hand
+        them to model_license. ComfyUI models are video-registry entries and
+        are listed there."""
+        users = getattr(self, "user_entries", None) or {}
+        try:
+            from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY as in_video_registry
+        except Exception:  # noqa: BLE001 - then every key is this table's own
+            in_video_registry = {}
+        for model_key in list(self.available_models):
+            if model_key == "comfyui":
+                continue
+            if model_key not in users and model_key in in_video_registry:
+                continue
+            entry = self.license_entry(model_key)
+            yield entry, entry["name"]
+
+    def commercial_block_reason(self, model_key: str) -> Optional[str]:
+        """Why Commercial-safe models refuses ``model_key``, or None.
+
+        None whenever the setting is off, for "auto" and for the ComfyUI
+        router row, which name no model of their own. A ComfyUI model is the
+        video-registry entry of the same id, companions included.
+        """
+        if not model_license.commercial_safe_enabled():
+            return None
+        if not model_key or model_key in ("auto", "comfyui") or model_key not in self.available_models:
+            return None
+        if model_key not in (getattr(self, "user_entries", None) or {}):
+            try:
+                from backend.services import video_model_registry as vmr
+                if model_key in vmr.VIDEO_MODEL_REGISTRY:
+                    return vmr.commercial_block_reason(model_key)
+            except Exception as e:
+                logger.debug("video registry licence lookup failed for %s: %s", model_key, e)
+        entry = self.license_entry(model_key)
+        return model_license.commercial_block_reason(entry, entry["name"])
+
+    def license_refusal(self, model_key: str):
+        """commercial_block_reason as the failure a generation path returns, or None."""
+        blocked = self.commercial_block_reason(model_key)
+        if not blocked:
+            return None
+        return model_license.render_failure(blocked)
+
+    def _catalog_key_for(self, model_id: str) -> Optional[str]:
+        """The catalog key whose weights are ``model_id`` (a repo id or a sentinel)."""
+        if model_id in self.available_models:
+            return model_id
+        return next((k for k, v in self.available_models.items() if v == model_id), None)
+
+    def license_fields(self, model_key: str) -> Dict[str, Any]:
+        """model_license.license_fields for a model row."""
+        entry = self.license_entry(model_key)
+        if model_key not in (getattr(self, "user_entries", None) or {}):
+            try:
+                from backend.services import video_model_registry as vmr
+                if model_key in vmr.VIDEO_MODEL_REGISTRY:
+                    return vmr.license_fields(model_key)
+            except Exception as e:
+                logger.debug("video registry licence lookup failed for %s: %s", model_key, e)
+        return model_license.license_fields(entry, entry["name"])
+
     def missing_model_message(self, model_key: str) -> Optional[str]:
-        """The install hint when an offline model's weights are not on this machine, else None.
+        """Why ``model_key`` cannot render on this machine, else None: its licence
+        while Commercial-safe models is on, or the install hint when an offline
+        model's weights are not here.
 
         For every generation path, none of which downloads; checked before any
         GPU admission, which would evict the chat model for a request about to
         be refused.
         """
-        if not model_key or model_key == "auto" or self.is_comfy_only_model(model_key):
+        if not model_key or model_key == "auto":
+            return None if self._auto_has_model() else self._no_model_failure()
+        refusal = self.license_refusal(model_key)
+        if refusal:
+            return refusal
+        if self.is_comfy_only_model(model_key):
             return None
         model_id = self.available_models.get(model_key)
         if not model_id or self._is_model_downloaded(model_id):
             return None
         self._install_needed = model_id
         return self._load_failure_reason(model_key, model_id)
+
+    def _auto_has_model(self) -> bool:
+        """Whether Auto has anything to render with: an offline model on disk, or
+        a Stills default from Settings that can run here (ComfyUI ones included)."""
+        for key, model_id in self.available_models.items():
+            if key in self.comfy_only_models:
+                continue
+            if self._is_model_downloaded(model_id):
+                return True
+        return bool(self.configured_default_for_auto())
+
+    def _no_model_failure(self):
+        """The typed failure for an Auto request on a machine with no image model."""
+        from backend.services.job_types import RenderErrorKind, RenderFailure
+        if self._device not in ("cuda", "mps"):
+            # The recommended models refuse to run on the processor (see the
+            # family guard in _generate), so suggesting one here would waste
+            # the download.
+            message = (
+                "No image model is downloaded, and image generation has no GPU "
+                "to use on this machine (no working NVIDIA or Apple silicon "
+                "device). The recommended models, Z-Image Turbo and Krea 2, "
+                "do not run on the processor. See docs/HARDWARE.md."
+            )
+        else:
+            message = (
+                "No image model is downloaded yet. Open Settings → Image Models "
+                "and download one (Z-Image Turbo is the recommended default)."
+            )
+        return RenderFailure(RenderErrorKind.MODEL_NOT_INSTALLED, message)
 
     def _resolve_model_ref(self, model_ref: str) -> str:
         """Catalog key (e.g. krea2-turbo) → HF repo id; pass through HF ids and auto."""
@@ -924,7 +1160,8 @@ class OfflineImageGenerator:
         """turbo = CFG-distilled 8-step; raw = base checkpoint ~52 steps / CFG 3.5."""
         key = (model_ref or "").lower()
         mid = self._resolve_model_ref(model_ref).lower()
-        if "raw" in key or "krea-2-raw" in mid.replace("_", "-"):
+        from backend.services.stills_defaults import is_krea2_raw
+        if is_krea2_raw(key) or "krea-2-raw" in mid.replace("_", "-"):
             return "raw"
         return "turbo"
 
@@ -968,6 +1205,12 @@ class OfflineImageGenerator:
             return "zimage"
         if "qwen-image-21" in mid or key.startswith("qwen-image-21"):
             return "qwen-image-21"
+        if "moss-image" in mid or key.startswith("moss-image"):
+            return "moss-image"
+        if "minimax-h3-t2i" in mid or key.startswith("minimax-h3-t2i"):
+            return "minimax-h3-t2i"
+        if "flux3" in mid or key.startswith("flux3"):
+            return "flux3-klein"
         if "flux" in mid or key.startswith("flux"):
             return "flux"
         if "sana" in mid or key.startswith("sana"):
@@ -1036,7 +1279,7 @@ class OfflineImageGenerator:
     # (2026-07-11); sequential offload is used on consumer cards and peaks lower.
     # Per-family prices are declared in media_model_registry.IMAGE_FAMILY_SPECS
     # (vram_mb, vram_mb_sequential, ram_gb, *_slope_*), with the measurements
-    # behind them; the Diffusers families are read here.
+    # behind them; VRAM is priced by image_render_limits.family_still_vram_mb.
     _FAMILY_VRAM_MB = _offline_family_values("vram_mb")
     _KREA2_SEQUENTIAL_VRAM_MB = _offline_family_values("vram_mb_sequential")["krea2"]  # layer-by-layer offload on ≤18GB cards
     # CPU-RAM footprint with enable_model_cpu_offload (weights + PyTorch arena).
@@ -1047,10 +1290,6 @@ class OfflineImageGenerator:
     # measured peak RSS flat at 20.9-21.0 GB across 1024/1448/2048 AFTER those fixes.
     # Measured again on a 32GB/RTX5080 box 2026-08-05: 16.3 GB peak for a single
     # 1024 image, 19.9 GB across a 15-image batch - so 21.0 remains conservative.
-    # auto-router worst-case: zimage leads on consumer cards; krea2 when absent
-    _OFFLOAD_TURBO_VRAM_MB = 11000
-    # Prefer sequential offload for krea2 on consumer cards (module offload OOMs).
-    _SEQUENTIAL_OFFLOAD_VRAM_GB = 18.0
     # Resolution scaling (2026-08-04 client box 2048² incident): the flat constants
     # above were measured at ~1024², but admission approved 2048² (4× the pixels)
     # under the same numbers. Slope = additional cost per megapixel ABOVE the 1MP
@@ -1092,46 +1331,71 @@ class OfflineImageGenerator:
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _sequential_at_or_below_gb(family: str) -> float:
+        """Card size up to which ``family`` loads with sequential CPU offload (its
+        registry row); 0 for a family that never does."""
+        return float(_image_limits_for(family).get("sequential_at_or_below_vram_gb") or 0)
+
+    @staticmethod
+    def _group_offload_at_or_below_gb(family: str) -> float:
+        """Card size up to which ``family`` loads with group offload (its registry
+        row); 0 for a family that never does."""
+        return float(_image_limits_for(family).get("group_offload_at_or_below_vram_gb") or 0)
+
+    # Room left above the render RAM stop after pinning, for the rest of the system.
+    _GROUP_PIN_HEADROOM_GB = 2.0
+
+    @staticmethod
+    def _group_offload_pins(family: str) -> bool:
+        """Whether group offload may keep its pinned host copy: growing this process
+        to the row's ``group_offload_pin_rss_gb`` must still leave the render RAM
+        stop free, or the watchdog would abort the first step."""
+        peak_gb = float(_image_limits_for(family).get("group_offload_pin_rss_gb") or 0)
+        if peak_gb <= 0:
+            return False
+        try:
+            import psutil
+            from backend.services.system_load_gate import render_ram_stop_gb
+            gib = 1024 ** 3
+            free_gb = psutil.virtual_memory().available / gib
+            growth_gb = max(0.0, peak_gb - psutil.Process().memory_info().rss / gib)
+            left_gb = free_gb - growth_gb
+            need_gb = render_ram_stop_gb() + OfflineImageGenerator._GROUP_PIN_HEADROOM_GB
+        except Exception:  # noqa: BLE001
+            return False
+        logger.info(
+            f"{family}: group offload pin check: {free_gb:.1f}GB free, {growth_gb:.1f}GB to grow, "
+            f"{left_gb:.1f}GB left vs {need_gb:.1f}GB needed"
+        )
+        return left_gb >= need_gb
+
     def _will_use_sequential_for_krea2(self) -> bool:
-        """True when krea2 loads with sequential CPU offload (≤18GB CUDA cards)."""
+        """True when krea2 loads with sequential CPU offload (see its registry row)."""
         if self._force_sequential_offload:
             return True
         total = self._cuda_total_vram_gb()
-        return total > 0 and total <= self._SEQUENTIAL_OFFLOAD_VRAM_GB
+        return total > 0 and total <= self._sequential_at_or_below_gb("krea2")
 
     def _vram_estimate_mb(
         self, model_id: str, width: Optional[int] = None, height: Optional[int] = None
     ) -> int:
-        # No dims ⇒ assume the 1MP calibration point ⇒ exactly the flat constants
-        # (backward compatible with every estimate-only caller).
+        """VRAM a render on ``model_id`` is admitted at on this card, priced by
+        image_render_limits.family_still_vram_mb. Auto prices the family it would
+        pick: Krea 2 on roomy cards, else Z-Image."""
+        from backend.services.image_render_limits import family_still_vram_mb
         if model_id in (None, "", "auto"):
-            # Auto leads with zimage on consumer GPUs; worst-case is still ~11GB.
-            # On roomy GPUs auto may pick krea2 — use the sequential/model peak.
-            if self._prefer_krea2_for_auto():
-                family, base = "krea2", self._FAMILY_VRAM_MB["krea2"]
-            else:
-                family, base = "zimage", self._OFFLOAD_TURBO_VRAM_MB
+            family, row = ("krea2" if self._prefer_krea2_for_auto() else "zimage"), {}
         else:
-            family = self._model_family(model_id)
-            if _image_limits_for(family).get("engine") == "comfy":
-                # ComfyUI families (FLUX, Qwen-Image 2.1) are priced flat by their row.
-                base = int(_image_limits_for(family)["vram_mb"])
-            elif family == "krea2" and self._will_use_sequential_for_krea2():
-                base = self._KREA2_SEQUENTIAL_VRAM_MB
-            elif family == "sdxl" and self._sdxl_offloads():
-                base = int(_image_limits_for("sdxl")["vram_mb_offload"])
-            elif self._limits_row(model_id).get("vram_mb"):
-                base = int(self._limits_row(model_id)["vram_mb"])
-            else:
-                base = self._FAMILY_VRAM_MB.get(family, 4000)
-        extra_mp = self._extra_megapixels(width, height)
-        if extra_mp > 0:
-            try:
-                slope = int(os.environ["GUAARDVARK_VRAM_SLOPE_MB_PER_MP"])
-            except (KeyError, ValueError):
-                slope = self._FAMILY_VRAM_SLOPE_MB_PER_MP.get(family, 1500)
-            base += round(extra_mp * slope)
-        return base
+            family, row = self._model_family(model_id), self._limits_row(model_id)
+        return family_still_vram_mb(
+            family,
+            row,
+            width=width,
+            height=height,
+            probe=lambda: self._cuda_total_vram_gb() * 1024,
+            sequential=True if getattr(self, "_force_sequential_offload", False) else None,
+        )
 
     def _ram_estimate_gb(
         self, model_id: str, width: Optional[int] = None, height: Optional[int] = None
@@ -1154,6 +1418,35 @@ class OfflineImageGenerator:
                 slope = self._FAMILY_RAM_SLOPE_GB_PER_MP.get(family, 1.0)
             base += extra_mp * slope
         return base
+
+    def model_ram_need_gb(self, model_key: str) -> Optional[float]:
+        """System RAM a render on catalog key ``model_key`` is admitted at, at its
+        default canvas: the registry figure admission uses. None for the ComfyUI
+        router row (its engine is not known until it routes) and unknown keys."""
+        model_id = self.available_models.get(model_key or "")
+        if not model_id or model_key == "comfyui":
+            return None
+        return self._ram_estimate_gb(model_id)
+
+    def model_fits_ram(self, model_key: str, total_gb: Optional[float] = None) -> bool:
+        """False only when ``model_key``'s RAM need can never be admitted on this
+        machine (system_load_gate.ram_fits_machine); unknown counts as fitting."""
+        from backend.services.system_load_gate import ram_fits_machine
+        try:
+            need = self.model_ram_need_gb(model_key)
+        except Exception as e:  # noqa: BLE001 — no figure: never refuse on a guess
+            logger.debug("RAM need for %s unavailable: %s", model_key, e)
+            need = None
+        return ram_fits_machine(need, total_gb) is not False
+
+    def model_vram_need_mb(self, model_key: str) -> Optional[int]:
+        """VRAM a render on ``model_key`` is booked at on this card at its default
+        canvas (the registry price admission uses); None for the ComfyUI router
+        row and unknown keys."""
+        model_id = self.available_models.get(model_key or "")
+        if not model_id or model_key == "comfyui":
+            return None
+        return int(self._vram_estimate_mb(model_id))
 
     def _ensure_vram_for_pipeline(
         self, model_id: str, width: Optional[int] = None, height: Optional[int] = None
@@ -1189,7 +1482,8 @@ class OfflineImageGenerator:
                     torch.cuda.empty_cache()
                 free_b, total_b = torch.cuda.mem_get_info()
                 free_mb, total_mb = free_b // (1024 * 1024), total_b // (1024 * 1024)
-                margin_mb = max(1024, int(total_mb * 0.10))
+                from backend.services.gpu_memory_orchestrator import admission_margin_mb
+                margin_mb = admission_margin_mb(total_mb)
                 if free_mb - margin_mb < estimate_mb:
                     from backend.services.gpu_resource_policy import evict_ollama_models
                     logger.info(
@@ -1225,7 +1519,8 @@ class OfflineImageGenerator:
             held_mb = torch.cuda.memory_allocated() // (1024 * 1024)
             free_b, total_b = torch.cuda.mem_get_info()
             free_mb, total_mb = free_b // (1024 * 1024), total_b // (1024 * 1024)
-            margin_mb = max(1024, int(total_mb * 0.10))
+            from backend.services.gpu_memory_orchestrator import admission_margin_mb
+            margin_mb = admission_margin_mb(total_mb)
             need_mb = max(0, estimate_mb - held_mb)
             if free_mb - margin_mb < need_mb:
                 from backend.services.gpu_resource_policy import evict_ollama_models
@@ -1244,17 +1539,17 @@ class OfflineImageGenerator:
         expires while a job runs for minutes — nothing guarded the denoise
         itself. On breach we RAISE (never pipeline._interrupt: interrupt skips
         remaining steps but still runs the VAE decode — potentially the very
-        allocation being fled). Floor: GUAARDVARK_MIN_FREE_RAM_GB, default
-        max(8GB, 6% of total). Returns None when psutil is unavailable.
+        allocation being fled). Floor: system_load_gate.render_ram_stop_gb
+        (GUAARDVARK_MIN_FREE_RAM_GB, else 15% of total RAM capped at 8 GB, a
+        share with a cap like the admission floor). Returns None when psutil
+        is unavailable.
         """
         try:
             import psutil
         except Exception:
             return None
-        try:
-            floor_gb = float(os.environ["GUAARDVARK_MIN_FREE_RAM_GB"])
-        except (KeyError, ValueError):
-            floor_gb = max(8.0, 0.06 * psutil.virtual_memory().total / (1024 ** 3))
+        from backend.services.system_load_gate import render_ram_stop_gb
+        floor_gb = render_ram_stop_gb()
 
         def _cb(pipe, step, timestep, callback_kwargs):
             avail_gb = psutil.virtual_memory().available / (1024 ** 3)
@@ -1274,20 +1569,29 @@ class OfflineImageGenerator:
 
         return _cb
 
-    def _denoise_callback(self, should_stop: Optional[Callable[[], bool]] = None):
-        """Per-step denoise callback: the RAM watchdog, plus the caller's stop
-        check when one is given. None when there is neither.
+    def _denoise_callback(self, should_stop: Optional[Callable[[], bool]] = None,
+                          total_steps: Optional[int] = None):
+        """Per-step denoise callback: the RAM watchdog, the caller's stop check
+        when one is given, and the step count on the progress footer entry this
+        render shows on. None when there is none of these.
 
         A stop raises RenderStopped for the same reason the watchdog raises:
         pipeline._interrupt would still run the VAE decode and hand back an image.
         """
+        from backend.services import footer_jobs
         watchdog = self._ram_watchdog_callback()
-        if should_stop is None:
+        entry = footer_jobs.current() if total_steps else None
+        if should_stop is None and entry is None:
             return watchdog
         from backend.services.gpu_resource_policy import raise_if_stopped
 
         def _cb(pipe, step, timestep, callback_kwargs):
-            raise_if_stopped(should_stop, f"at denoise step {step}")
+            if should_stop is not None:
+                raise_if_stopped(should_stop, f"at denoise step {step}")
+            if entry is not None:
+                done = min(int(step) + 1, int(total_steps))
+                entry.update(f"{entry.title}: step {done} of {total_steps}",
+                             progress=5 + done * 90 // int(total_steps))
             if watchdog is not None:
                 return watchdog(pipe, step, timestep, callback_kwargs)
             return callback_kwargs
@@ -1470,18 +1774,45 @@ class OfflineImageGenerator:
         else:  # general / complex
             prefs = [lead, second, "sd-xl", "realistic-vision"]
 
-        for key in prefs:
-            model_id = self.available_models.get(key)
-            if model_id and self._is_model_downloaded(model_id):
+        # Installed models Commercial-safe models refuses: never picked while a
+        # usable one is installed. With none usable the first of these is
+        # returned, so the refusal names the licence instead of "no model".
+        blocked_installed = []
+
+        def _usable(key):
+            if self.commercial_block_reason(key):
+                blocked_installed.append(key)
+                return False
+            return True
+
+        def _installed():
+            for key in prefs:
+                model_id = self.available_models.get(key)
+                if model_id and self._is_model_downloaded(model_id) and _usable(key):
+                    yield key
+            # Nothing preferred is downloaded — fall back to any downloaded model.
+            for key, model_id in self.available_models.items():
+                if key in prefs or key in self.comfy_only_models:
+                    continue  # comfy-only: sentinel id, nothing on disk to load
+                if self._is_model_downloaded(model_id) and _usable(key):
+                    yield key
+
+        # An installed model whose RAM need this machine can never hold would be
+        # refused at admission; the next installed one that fits renders instead.
+        # With none that fits, the first stays, so the refusal says why.
+        from backend.services.system_load_gate import total_ram_gb
+        total_ram = total_ram_gb()
+        first_installed = None
+        for key in _installed():
+            first_installed = first_installed or key
+            if self.model_fits_ram(key, total_ram):
                 logger.info(f"Auto-router selected '{key}' for prompt: {prompt[:60]}...")
                 return key
-
-        # Nothing preferred is downloaded — fall back to any downloaded model.
-        for key, model_id in self.available_models.items():
-            if key in self.comfy_only_models:
-                continue  # sentinel id, nothing on disk to load
-            if self._is_model_downloaded(model_id):
-                return key
+            logger.info("Auto: skipping %r, its RAM need does not fit this machine", key)
+        if first_installed:
+            return first_installed
+        if blocked_installed:
+            return blocked_installed[0]
         # Genuinely nothing on disk. Returning a model that isn't there would only
         # push the failure downstream, so let the caller report it honestly.
         return None
@@ -1504,7 +1835,7 @@ class OfflineImageGenerator:
             mid = self.available_models.get(key)
             if not mid or mid == failed_resolved or key == failed_key:
                 continue
-            if self._is_model_downloaded(mid):
+            if self._is_model_downloaded(mid) and not self.commercial_block_reason(key):
                 return key
         return None
 
@@ -1597,6 +1928,29 @@ class OfflineImageGenerator:
             if "/" not in f and f.endswith((".safetensors", ".ckpt", ".pt", ".bin"))
         ]
 
+    def snapshot_download_bytes(self, model_id: str) -> int:
+        """Bytes ``_snapshot_with_retry`` fetches for a repo, from the Hub's file listing.
+
+        Applies the same filters as the download (ignore patterns, redundant root
+        checkpoints). Returns 0 when the listing cannot be read.
+        """
+        try:
+            from huggingface_hub import HfApi
+            from huggingface_hub.utils import filter_repo_objects
+            # The install thread waits on this before its stall monitor starts.
+            info = HfApi().model_info(model_id, files_metadata=True, timeout=15, token=self._hf_token())
+            sizes = {s.rfilename: int(s.size or 0) for s in (info.siblings or [])}
+        except Exception as e:
+            logger.debug(f"Could not read file sizes for {model_id}: {e}")
+            return 0
+        ignore = list(self._SNAPSHOT_IGNORE_PATTERNS)
+        if "model_index.json" in sizes:
+            ignore.extend(
+                f for f in sizes
+                if "/" not in f and f.endswith((".safetensors", ".ckpt", ".pt", ".bin"))
+            )
+        return sum(sizes[f] for f in filter_repo_objects(sizes, ignore_patterns=ignore))
+
     def _snapshot_with_retry(self, model_id: str, model_path: Path) -> tuple[bool, str | None]:
         """snapshot_download with weight-only filtering and resume-on-failure.
 
@@ -1658,6 +2012,16 @@ class OfflineImageGenerator:
             msg = "Diffusion service not available for model download"
             logger.error(msg)
             return False, msg
+
+        blocked = self.commercial_block_reason(self._catalog_key_for(model_id) or "")
+        if blocked:
+            logger.warning("Not downloading %s: %s", model_id, blocked)
+            return False, blocked
+
+        refused = na.check(na.hugging_face_url(), "model-install")
+        if refused is not None:
+            logger.warning("Not downloading %s: %s", model_id, refused)
+            return False, refused.message
 
         try:
             if stop is not None and stop.is_set():
@@ -1744,12 +2108,28 @@ class OfflineImageGenerator:
                 load_kwargs["safety_checker"] = None
                 load_kwargs["requires_safety_checker"] = False
 
+            # Repos that publish half-precision weights do so as the "fp16" variant.
+            # Without asking for it diffusers fetches the fp32 files, twice the size
+            # (13.9 GB against 6.9 GB for SDXL Turbo), only to cast them down here.
+            if gpu_dtype != torch.float32:
+                load_kwargs["variant"] = "fp16"
+
+            from huggingface_hub import constants as hf_constants
+            hub_cache_dir = Path(hf_constants.HF_HUB_CACHE) / ("models--" + model_id.replace("/", "--"))
+            hub_cache_existed = hub_cache_dir.exists()
+
             logger.info(f"Downloading with {pipeline_class.__name__} (family: {family})")
 
-            pipeline = pipeline_class.from_pretrained(
-                model_id,
-                **load_kwargs
-            )
+            try:
+                pipeline = pipeline_class.from_pretrained(model_id, **load_kwargs)
+            except ValueError as e:
+                # diffusers raises this before fetching any weights when the repo
+                # has no fp16 files (Realistic Vision 5.1, epiCRealism).
+                if "variant" not in load_kwargs or "variant" not in str(e):
+                    raise
+                logger.info(f"{model_id} has no fp16 variant; downloading its default weights")
+                load_kwargs.pop("variant")
+                pipeline = pipeline_class.from_pretrained(model_id, **load_kwargs)
 
             pipeline.save_pretrained(model_path)
 
@@ -1757,10 +2137,31 @@ class OfflineImageGenerator:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+            # Generation loads from model_path, so the hub cache this download filled
+            # is a second full copy of the weights. A cache that was there before
+            # the install is left alone.
+            if not hub_cache_existed and hub_cache_dir.is_dir():
+                import shutil
+                shutil.rmtree(hub_cache_dir, ignore_errors=True)
+                logger.info(f"Removed the hub cache copy of {model_id} ({hub_cache_dir})")
+
             logger.info(f"Model {model_id} downloaded successfully")
             return True, None
 
         except Exception as e:
+            if "cuda error" in str(e).lower():
+                # from_pretrained() fetches every file before it builds the
+                # pipeline, and only the build touches the card. Calling this a
+                # download failure sends people to their network connection.
+                first_line = str(e).strip().splitlines()[0]
+                logger.exception(f"{model_id} downloaded, but the GPU failed while it was loaded for saving: {first_line}")
+                if is_fatal_cuda_error(e):
+                    return False, self._mark_gpu_fault(e, "model install")
+                return False, (
+                    f"The model's files downloaded, but the graphics card reported an error while they "
+                    f"were being loaded ({first_line}). The files are kept, so installing again does not "
+                    f"download them twice. If it happens again, restart Guaardvark first."
+                )
             logger.exception(f"Failed to download model {model_id}: {e}")
             return False, str(e)
 
@@ -1822,6 +2223,12 @@ class OfflineImageGenerator:
             logger.error(
                 "Refusing to load %s: %s", model_id, self.gpu_fault_message()
             )
+            return False
+
+        # The last stop for Commercial-safe models: every render loads here.
+        blocked = self.commercial_block_reason(self._catalog_key_for(model_id) or "")
+        if blocked:
+            logger.error("Refusing to load %s: %s", model_id, blocked)
             return False
 
         # Whatever happens next, the pipeline is no longer waiting idle.
@@ -1962,8 +2369,33 @@ class OfflineImageGenerator:
                 total_gb = self._cuda_total_vram_gb()
                 use_sequential = (
                     want_sequential
-                    or (total_gb > 0 and total_gb <= self._SEQUENTIAL_OFFLOAD_VRAM_GB)
+                    or (total_gb > 0 and total_gb <= self._sequential_at_or_below_gb(family))
                 )
+                use_group = (
+                    not use_sequential
+                    and total_gb > 0
+                    and total_gb <= self._group_offload_at_or_below_gb(family)
+                )
+                if use_group:
+                    pinned = self._group_offload_pins(family)
+                    try:
+                        self._pipeline.enable_group_offload(
+                            onload_device=torch.device(self._device),
+                            offload_type="leaf_level",
+                            use_stream=True,
+                            low_cpu_mem_usage=not pinned,
+                        )
+                        offload_mode = "group"
+                        logger.info(
+                            f"{family}: enabled group offload "
+                            f"({'pinned' if pinned else 'low-RAM'}, VRAM={total_gb:.1f}GB)"
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"{family} group offload unavailable ({e}); "
+                            f"falling back to sequential offload"
+                        )
+                        use_sequential = True
                 if use_sequential:
                     try:
                         self._pipeline.enable_sequential_cpu_offload()
@@ -1978,7 +2410,7 @@ class OfflineImageGenerator:
                             f"trying model offload"
                         )
                         use_sequential = False
-                if offload_mode != "sequential":
+                if offload_mode not in ("sequential", "group"):
                     try:
                         self._pipeline.enable_model_cpu_offload()
                         offload_mode = "model"
@@ -2307,7 +2739,14 @@ class OfflineImageGenerator:
                                    enhance_anatomy: bool = True,
                                    enhance_faces: bool = True,
                                    enhance_hands: bool = True,
-                                   family: str = "") -> Tuple[str, str, Dict[str, Any]]:
+                                   family: str = "",
+                                   style_only: bool = False) -> Tuple[str, str, Dict[str, Any]]:
+        """The prompt and negative a render sends.
+
+        ``style_only`` keeps the positive prompt to the person's words plus the
+        chosen style's words (tag families) or style sentence (natural
+        families); the negative is built the same either way.
+        """
         logger.debug(
             "Image prompt enhancement started "
             f"(prompt_len={len(prompt)}, auto_enhance={auto_enhance})"
@@ -2406,7 +2845,14 @@ class OfflineImageGenerator:
                 seen.add(e_clean.lower())
                 unique_enhancements.append(e_clean)
 
-        enhanced_prompt = f"{prompt}, {', '.join(unique_enhancements)}"
+        if style_only:
+            style_words = (style_config.get("positive_suffix", "") or "").strip()
+            enhancements = [(3, style_words)] if style_words else []
+            unique_enhancements = [style_words] if style_words else []
+
+        enhanced_prompt = (
+            f"{prompt}, {', '.join(unique_enhancements)}" if unique_enhancements else prompt
+        )
 
         # Long-context encoders (Krea2/Z-Image) encode a fixed number of tokens
         # and the tokenizer truncates SILENTLY — on long user prompts the tail
@@ -2714,10 +3160,7 @@ Negative Prompt: {negative_prompt}""",
             if request.model in (None, "", "auto"):
                 request.model = self._auto_select_model(request.prompt, request.style)
                 if not request.model:
-                    result.error = (
-                        "No image model is downloaded yet. Open Settings → Image Models "
-                        "and download one (Z-Image Turbo is the recommended default)."
-                    )
+                    result.error = self._no_model_failure()
                     return result
             if (
                 self._has_text_intent(request.prompt)
@@ -2746,6 +3189,11 @@ Negative Prompt: {negative_prompt}""",
                 )
                 return result
             logger.info(f"Using model: {request.model} -> {model_id}")
+            refusal = self.license_refusal(request.model)
+            if refusal:
+                result.error = refusal
+                logger.warning(f"Model {request.model} ({model_id}) refused: {refusal}")
+                return result
             if not request.allow_model_download:
                 missing = self.missing_model_message(request.model)
                 if missing:
@@ -2889,7 +3337,6 @@ Negative Prompt: {negative_prompt}""",
                 # Best-effort VRAM hygiene after successful load for this job.
                 # Helps the chat LLM reload faster on the next turn.
                 try:
-                    import torch
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                         torch.cuda.empty_cache()
@@ -2932,7 +3379,9 @@ Negative Prompt: {negative_prompt}""",
                     )
                     style_negative = style_config.get("negative_prompt", "") or ""
                     enhanced_prompt = request.prompt
-                    if self._prompt_style(family) == "natural":
+                    if not request.auto_enhance:
+                        pass
+                    elif self._prompt_style(family) == "natural":
                         enhanced_prompt = self._natural_style_prompt(request.prompt, request.style)
                     elif request.style == "realistic":
                         light_real = "photorealistic, professional photography, natural lighting, sharp focus"
@@ -2952,9 +3401,14 @@ Negative Prompt: {negative_prompt}""",
                         enhance_anatomy=request.enhance_anatomy,
                         enhance_faces=request.enhance_faces,
                         enhance_hands=request.enhance_hands,
-                        family=family
+                        family=family,
+                        style_only=request.enhance_mode != "offline",
                     )
-                    logger.info(f"Content detection: {detection.get('recommended_preset')}, enhancements: {len(detection.get('enhancements_applied', []))}")
+                    logger.info(
+                        "Prompt words (%s): content type %s, %d phrase(s) added",
+                        request.enhance_mode, detection.get('recommended_preset'),
+                        len(detection.get('enhancements_applied', [])),
+                    )
                 else:
                     # auto_enhance=False: keep the user's positive prompt intact.
                     # Only attach style negatives (no positive suffix stuffing).
@@ -2999,7 +3453,7 @@ Negative Prompt: {negative_prompt}""",
                 )
                 logger.info(f"Generating image: {enhanced_prompt[:100]}...")
 
-                # Character LoRAs (Z-Image): load before forward, unload after so the
+                # LoRAs (Z-Image, Krea 2): load before forward, unload after so the
                 # next request cannot leak identity adapters across subjects.
                 lora_paths = list(getattr(request, "loras", None) or [])
                 lora_scale = float(getattr(request, "lora_scale", 1.0) or 1.0)
@@ -3059,7 +3513,7 @@ Negative Prompt: {negative_prompt}""",
                 # Mid-denoise RAM floor (2026-08-04): admission can't guard a
                 # minutes-long forward; the watchdog aborts per-step on breach.
                 # The same callback ends the forward when the caller stops.
-                _watchdog = self._denoise_callback(request.should_stop)
+                _watchdog = self._denoise_callback(request.should_stop, request.num_inference_steps)
                 _watchdog_kwargs = (
                     {"callback_on_step_end": _watchdog} if _watchdog else {}
                 )
@@ -3254,6 +3708,10 @@ Negative Prompt: {negative_prompt}""",
                                 self._ensure_vram_for_pipeline(model_id, request.width, request.height)
                                 if self._load_pipeline(model_id, force_sequential=(prior_offload == "sequential"),
                                                        allow_download=request.allow_model_download):
+                                    if lora_paths:
+                                        # The reload dropped them; without this the
+                                        # retry renders the bare model as a success.
+                                        self._apply_loras(family, lora_paths, lora_scale)
                                     if request.seed is not None:
                                         generator = self._seed_generator(request.seed)
                                     else:
@@ -3313,6 +3771,8 @@ Negative Prompt: {negative_prompt}""",
                             if self._load_pipeline(model_id, force_sequential=True,
                                                    allow_download=request.allow_model_download):
                                 try:
+                                    if lora_paths:
+                                        self._apply_loras(family, lora_paths, lora_scale)
                                     # Rebuild generator after OOM (device state may be dirty)
                                     if request.seed is not None:
                                         generator = self._seed_generator(
@@ -3344,11 +3804,20 @@ Negative Prompt: {negative_prompt}""",
                                     else:
                                         raise
 
-                        # Attempt 2: lighter model fallback
+                        # Attempt 2: lighter model fallback. A LoRA fits one family,
+                        # so a LoRA render fails here rather than return an image
+                        # from another model without it.
                         if output is None:
                             fb_key = self._oom_fallback_catalog_key(failed_label)
                             if not fb_key:
                                 raise infer_err
+                            if lora_paths:
+                                raise RuntimeError(
+                                    f"CUDA out of memory with {failed_label} and its LoRA "
+                                    f"({oom_summary}). Not falling back to '{fb_key}', which "
+                                    "cannot use the LoRA. Free GPU memory or render smaller, "
+                                    "then retry."
+                                ) from infer_err
                             logger.warning(
                                 f"{failed_label} OOM → falling back to '{fb_key}'"
                             )
@@ -3462,7 +3931,6 @@ Negative Prompt: {negative_prompt}""",
 
                 # Extra hygiene: release what we can so the chat LLM can reload promptly.
                 try:
-                    import torch
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                         torch.cuda.synchronize()
@@ -3550,39 +4018,77 @@ Negative Prompt: {negative_prompt}""",
         return result
 
     def _apply_loras(self, family: str, lora_paths: List[str], scale: float = 1.0) -> None:
-        """Load character LoRA weights onto the resident pipeline (Z-Image first).
+        """Load LoRA weights onto the resident Z-Image or Krea 2 pipeline.
 
         Anticipated fails:
-          - SDXL LoRA on Z-Image pipeline → raise (caller must route by sidecar)
+          - LoRA for another family → raise (caller must route by sidecar)
           - missing file → skip with warning
           - pipeline without load_lora_weights → raise
+          - a file the loader accepts but places nowhere → raise
         """
         self._unload_loras()
         if not lora_paths or self._pipeline is None:
             return
-        if family not in ("zimage",):
-            # SDXL/Flux character LoRAs stay on the Comfy path today.
+        if family not in ("zimage", "krea2"):
+            # SDXL/Flux LoRAs stay on the Comfy path.
             raise RuntimeError(
-                f"Offline LoRA apply is only implemented for Z-Image (got family={family}). "
-                "SDXL/FLUX cast LoRAs must use ComfyUI."
+                f"Offline LoRA apply is only implemented for Z-Image and Krea 2 "
+                f"(got family={family}). SDXL/FLUX LoRAs must use ComfyUI."
             )
+        label = "Krea 2" if family == "krea2" else "Z-Image"
         if not hasattr(self._pipeline, "load_lora_weights"):
             raise RuntimeError("Loaded pipeline cannot load_lora_weights (upgrade diffusers)")
 
-        adapters = []
+        adapters: List[str] = []
         weights = []
+        try:
+            self._load_lora_stack(family, label, lora_paths, scale, adapters, weights)
+        except BaseException:
+            # A later file failing must not leave the earlier ones (or part of
+            # the failing one) on the resident pipeline, untracked.
+            self._discard_failed_loras(adapters)
+            raise
+
+        if not adapters:
+            raise RuntimeError("No valid LoRA files to load")
+        try:
+            if hasattr(self._pipeline, "set_adapters"):
+                self._pipeline.set_adapters(adapters, adapter_weights=weights)
+        except Exception as e:
+            logger.warning("set_adapters failed (%s); adapters loaded with default scale", e)
+        self._loaded_lora_adapters = adapters
+        logger.info("Applied %d %s LoRA(s) scale=%.2f", len(adapters), label, scale)
+
+    def _load_lora_stack(self, family, label, lora_paths, scale, adapters, weights) -> None:
+        """Load each file as adapter ``cast_<i>``, appending its name to ``adapters``
+        as soon as the pipeline may hold any of it (the caller deletes those on failure)."""
+        from backend.services.lora_library_paths import lora_path_problem
+
         for i, path in enumerate(lora_paths):
+            outside = lora_path_problem(path)
+            if outside:
+                raise RuntimeError(outside)
             p = Path(path)
             if not p.is_file():
-                logger.warning("LoRA path missing, skipping: %s", path)
-                continue
+                # Skipping it would render without the character or style that
+                # was asked for and report success.
+                from backend.services.job_types import RenderErrorKind, RenderFailure
+                raise RuntimeError(RenderFailure(
+                    RenderErrorKind.INVALID_REQUEST,
+                    f"LoRA {p.name} is missing: {path} is not on disk. Install it again in "
+                    "Manage Image Models, retrain it in the Cast Library, or take it off this render.",
+                ))
+            from backend.utils.model_file_integrity import file_incomplete
+            cut = file_incomplete(p)
+            if cut:
+                raise RuntimeError(f"Can't use LoRA {p.name}: the file is incomplete ({cut}).")
             # Reject obvious SDXL kohya keys if sidecar says so
             try:
                 from backend.services.media_model_registry import read_lora_sidecar
                 meta = read_lora_sidecar(str(p))
-                if meta and meta.get("family") and meta.get("family") != "zimage":
+                if meta and meta.get("family") and meta.get("family") != family:
                     raise RuntimeError(
-                        f"LoRA {p.name} is family={meta.get('family')} but pipeline is Z-Image"
+                        f"LoRA {p.name} is family={meta.get('family')} but pipeline is {label}"
                     )
             except RuntimeError:
                 raise
@@ -3591,7 +4097,7 @@ Negative Prompt: {negative_prompt}""",
             name = f"cast_{i}"
             from backend.services.zimage_lora_check import lora_file_problem, plain_load_error
 
-            problem = lora_file_problem(p)
+            problem = lora_file_problem(p, family)
             if problem:
                 raise RuntimeError(f"Can't use LoRA {p.name}. {problem}")
             try:
@@ -3602,32 +4108,106 @@ Negative Prompt: {negative_prompt}""",
                 from safetensors.torch import load_file as _load_st
 
                 raw = _load_st(str(p), device="cpu")
-                remapped = normalize_zimage_lora_state_dict(raw)
+                if family == "krea2":
+                    from backend.services.krea2_lora import normalize_krea2_lora_state_dict
+
+                    remapped = normalize_krea2_lora_state_dict(raw)
+                else:
+                    remapped = normalize_zimage_lora_state_dict(raw)
                 n_rewritten = sum(1 for k in remapped if k not in raw)
                 if n_rewritten:
                     logger.info(
-                        "Z-Image LoRA %s: rewrote %d of %d keys to Diffusers names",
+                        "%s LoRA %s: rewrote %d of %d keys to Diffusers names",
+                        label,
                         p.name,
                         n_rewritten,
                         len(remapped),
                     )
+                adapters.append(name)
                 self._pipeline.load_lora_weights(remapped, adapter_name=name)
             except Exception as e:
                 raise RuntimeError(
-                    f"Failed to load Z-Image LoRA {p.name}: {plain_load_error(e)}"
+                    f"Failed to load {label} LoRA {p.name}: {plain_load_error(e, family)}"
                 ) from e
-            adapters.append(name)
+            if name not in (
+                getattr(getattr(self._pipeline, "transformer", None), "peft_config", None) or {}
+            ):
+                # Diffusers keeps only keys prefixed "transformer." and, when none are
+                # left, logs a warning and returns without registering the adapter;
+                # the render would be the base model presented as the LoRA's.
+                raise RuntimeError(
+                    f"Failed to load {label} LoRA {p.name}: none of its weights landed "
+                    "on the model, so it would change nothing. It may be made for a "
+                    "different model, or saved in a layout this engine can't read; "
+                    f"look for another copy of it made for {label}."
+                )
             weights.append(float(scale))
 
-        if not adapters:
-            raise RuntimeError("No valid LoRA files to load")
+    def _discard_failed_loras(self, names: List[str]) -> None:
+        """Undo a partly loaded LoRA stack: delete exactly ``names`` and put back the
+        CPU-offload hooks a failed diffusers load can leave removed.
+
+        ``names`` includes the adapter that failed: diffusers removes it itself when
+        injection or the state-dict copy fails, but deleting a name that is not
+        there is a no-op, and it covers whatever a failure elsewhere leaves.
+
+        ``load_lora_adapter`` strips the pipeline's accelerate offload hooks before
+        injecting and re-adds them only on success, so an injection or
+        state-dict failure (a shape mismatch, say) returns with the components
+        left without them, and the next render would run on the CPU.
+        """
+        if self._pipeline is None:
+            self._loaded_lora_adapters = []
+            return
+        if names:
+            self._loaded_lora_adapters = list(names)
+            self._unload_loras()
+        mode = getattr(self, "_pipeline_offload_mode", None)
+        if mode == "group":
+            # diffusers takes group offload off a component for the LoRA load and puts
+            # it back; a component left without it would render on the CPU, so drop
+            # the pipeline and let the next request load it again.
+            try:
+                import torch.nn as nn
+                from diffusers.hooks.group_offloading import _is_group_offload_enabled
+
+                modules = [c for c in (getattr(self._pipeline, "components", None) or {}).values()
+                           if isinstance(c, nn.Module)]
+                if all(_is_group_offload_enabled(c) for c in modules):
+                    return
+                logger.warning("Group offload missing after a failed LoRA load; unloading the pipeline")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Could not check group offload after a failed LoRA load (%s); "
+                               "unloading the pipeline", e)
+            try:
+                self._unload_pipeline_unlocked()
+            except Exception as unload_err:  # noqa: BLE001
+                logger.warning("Pipeline unload after failed LoRA load failed: %s", unload_err)
+            return
+        if mode not in ("model", "sequential"):
+            return
         try:
-            if hasattr(self._pipeline, "set_adapters"):
-                self._pipeline.set_adapters(adapters, adapter_weights=weights)
-        except Exception as e:
-            logger.warning("set_adapters failed (%s); adapters loaded with default scale", e)
-        self._loaded_lora_adapters = adapters
-        logger.info("Applied %d Z-Image LoRA(s) scale=%.2f", len(adapters), scale)
+            import torch.nn as nn
+
+            modules = [c for c in (getattr(self._pipeline, "components", None) or {}).values()
+                       if isinstance(c, nn.Module)]
+            if not modules or any(hasattr(c, "_hf_hook") for c in modules):
+                return
+            # The same calls diffusers makes to put the hooks back after a load.
+            if mode == "sequential":
+                self._pipeline.enable_sequential_cpu_offload()
+            else:
+                self._pipeline.enable_model_cpu_offload()
+            logger.info("Restored %s CPU offload after a failed LoRA load", mode)
+        except Exception as e:  # noqa: BLE001
+            # Without the hooks the resident pipeline would render on the CPU;
+            # drop it so the next request loads it again.
+            logger.warning("Could not restore %s CPU offload after a failed LoRA load (%s); "
+                           "unloading the pipeline", mode, e)
+            try:
+                self._unload_pipeline_unlocked()
+            except Exception as unload_err:  # noqa: BLE001
+                logger.warning("Pipeline unload after failed LoRA load failed: %s", unload_err)
 
     def _unload_loras(self) -> None:
         """Remove character LoRA adapters from the resident pipeline."""
@@ -3717,6 +4297,8 @@ Negative Prompt: {negative_prompt}""",
             )
             return False
         try:
+            if self._pipeline is not None:
+                _note_unload_during_batch(self._current_model)
             unloaded = self._unload_pipeline_unlocked()
             if unloaded and forget_slot:
                 forget_pipeline_slot()
@@ -3876,6 +4458,14 @@ Negative Prompt: {negative_prompt}""",
                     torch.cuda.ipc_collect()
             except Exception:
                 pass
+            # Group offload's pinned host copies stay in PyTorch's pinned-memory cache
+            # after the tensors are freed (measured 2026-12-01: RSS 33.2 GB after the
+            # pipeline was deleted, 5.1 GB after this call).
+            try:
+                if hasattr(torch._C, "_host_emptyCache"):
+                    torch._C._host_emptyCache()
+            except Exception:
+                pass
 
         # More aggressive: return memory to OS (glibc)
         try:
@@ -3937,6 +4527,10 @@ Negative Prompt: {negative_prompt}""",
                     # Same catalog rule as txt2img: never resolve an arbitrary
                     # string into a Hugging Face repo download.
                     result.error = f"Unknown image model: {model}"
+                    return result
+                refusal = self.license_refusal(model)
+                if refusal:
+                    result.error = refusal
                     return result
                 model_id = self.available_models[model]
                 family = self._model_family(model_id)
@@ -4108,6 +4702,9 @@ Negative Prompt: {negative_prompt}""",
           ``downloadable``   not on disk but fetchable — Install fetches it; selecting it does not
           ``needs_token``    gated repo and no HF_TOKEN configured
           ``unreachable``    not on disk and the repo could not be reached
+          ``comfyui_down``   the ComfyUI router row: ComfyUI is not answering
+          ``no_engine``      the ComfyUI router row: ComfyUI runs, with no image engine
+          ``license``        Commercial-safe models is on and the licence is not commercial
 
         A row's ``gated`` is true when a probe found the repo gated while a token is
         configured: still downloadable, with the terms checked at download time.
@@ -4139,10 +4736,17 @@ Negative Prompt: {negative_prompt}""",
             except Exception as e:
                 logger.debug(f"Model availability probe failed: {e}")
 
+        from backend.services.comfyui_version import comfyui_version, offered
+        comfy_ver = comfyui_version()
         for model_key, model_id in self.available_models.items():
             if model_key in self.hidden_models:
                 continue
             meta = self.model_meta.get(model_key, {})
+            # A ComfyUI graph whose registry entry (the key, else its family)
+            # needs a newer ComfyUI than this install runs is not offered.
+            if not (offered(model_key, comfy_ver)
+                    and offered(meta.get("family") or self._model_family(model_key), comfy_ver)):
+                continue
             downloaded = self._is_model_downloaded(model_id)
             gated = False
             if downloaded:
@@ -4151,6 +4755,10 @@ Negative Prompt: {negative_prompt}""",
                 user_entry = (getattr(self, "user_entries", None) or {}).get(model_key) or {}
                 if user_entry.get("engine") == "comfy" and user_entry.get("role") == "generation":
                     availability = "downloadable"
+                elif model_key == "comfyui":
+                    # The router row has nothing of its own to download: it is
+                    # ready when ComfyUI runs an image engine (_comfyui_assets_present).
+                    availability = self._comfyui_router_availability()
                 else:
                     try:
                         from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
@@ -4163,9 +4771,15 @@ Negative Prompt: {negative_prompt}""",
                 availability = "downloadable"
             else:
                 access = self._probe_repo_access(model_id)
-                availability = "downloadable" if access in ("ok", "gated") else access
+                # network_off: not asked, so read as unprobed.
+                availability = "downloadable" if access in ("ok", "gated", "network_off") else access
                 gated = access == "gated"
+            licence = self.license_fields(model_key) if model_key != "comfyui" else {}
+            if licence.get("commercial_blocked"):
+                # Listed, never selectable: the row says which licence and why.
+                availability = "license"
             models[model_key] = {
+                **licence,
                 "id": model_id,
                 "name": model_key,
                 "label": meta.get("label", model_key),
@@ -4180,11 +4794,16 @@ Negative Prompt: {negative_prompt}""",
                 # ComfyUI rows say which files are still missing (model + companions),
                 # the way the editing packs do; offline rows have no file list.
                 "missing_files": [] if downloaded else self.missing_files_for(model_key),
+                # Of those, the files that are on disk but cut short or unreadable.
+                "incomplete_files": {} if downloaded else self.incomplete_files_for(model_key),
                 "size_estimate": (
                     "28-36GB" if "krea" in model_id.lower()
                     else "23GB+Comfy" if "flux" in model_key or "flux" in model_id.lower()
                     else "17GB+Comfy" if "qwen-image-21" in model_key
-                    else "16GB" if "z-image" in model_id.lower() or "zimage" in model_key
+                    else "13GB+Comfy" if "moss-image" in model_key
+                    else "18GB+Comfy" if "flux3" in model_key
+                    else "42GB+Comfy" if "minimax-h3-t2i" in model_key
+                    else "31GB" if "z-image" in model_id.lower() or "zimage" in model_key
                     else "Comfy backend" if model_key == "comfyui"
                     else "12-15GB" if "xl" in model_id.lower()
                     else "4-7GB"
@@ -4247,6 +4866,11 @@ Negative Prompt: {negative_prompt}""",
 
 
 _generator_instance = None
+
+def license_entries():
+    """OfflineImageGenerator.license_entries for the process's generator."""
+    return get_image_generator().license_entries()
+
 
 def get_image_generator() -> OfflineImageGenerator:
     global _generator_instance

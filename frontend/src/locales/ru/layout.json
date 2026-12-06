@@ -1,0 +1,171 @@
+{
+  "notAvailable": "Н/Д",
+  "modelStatus": {
+    "loaded": "Загружена",
+    "notLoaded": "Не загружена",
+    "textModel": "Текстовая модель: {{model}}",
+    "textNotAvailable": "Текст: Н/Д",
+    "visionModel": "Визуальная модель: {{model}} ({{status}})",
+    "vision": "Зрение",
+    "imageGenModel": "Модель генерации изображений: {{model}} ({{status}})",
+    "imageGen": "Генерация изображений"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "Производство",
+      "lora_train": "Объект обучения",
+      "indexing": "Индексация",
+      "image_generation": "Генерация изображений",
+      "video_gen": "Генерация видео",
+      "video_render": "Генерация видео",
+      "upscale": "Апскейл",
+      "model_download": "Загрузка модели",
+      "csv_processing": "Генерация CSV",
+      "file_generation": "Генерация файлов",
+      "analysis": "Анализ",
+      "upload": "Загрузка",
+      "llm_processing": "LLM",
+      "web_scraping": "Парсинг веб-страниц",
+      "backup": "Резервное копирование",
+      "training": "Обучение",
+      "task_processing": "Задача",
+      "voice_processing": "Голос",
+      "document_processing": "Документы",
+      "wordpress_pull": "WP Pull",
+      "wordpress_push": "WP Push",
+      "wordpress_processing": "WordPress",
+      "outreach": "Охват",
+      "code": "Код",
+      "processing": "Обработка",
+      "unknown": "Выполнение"
+    },
+    "chips": {
+      "image": "Изображение",
+      "video": "Видео",
+      "upscale": "Апскейл"
+    },
+    "rendering": "Рендеринг",
+    "waitingForGpu": "Ожидание GPU",
+    "queued": "В очереди",
+    "processing": "Обработка...",
+    "indexingRunning": "{{text}} ({{running}} выполняется, {{waiting}} в ожидании)",
+    "documentsWaiting": "Ожидание начала обработки {{count}} документов",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: ожидание GPU",
+    "chipWaitingSystem": "{{label}}: ожидание системы",
+    "chipQueued": "{{label}}: в очереди",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "Простой",
+    "failedWithReason": "{{label}}: Ошибка — {{reason}}",
+    "failedNoReason": "{{label}}: Ошибка — причина не указана",
+    "complete": "{{label}}: Завершено",
+    "itemCount": "{{current}} из {{total}} ({{percent}}%)",
+    "showJobs": "Показывать каждую задачу в процессе",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — ожидание",
+    "downloadProgress": "{{name}} · {{done}} из {{total}}",
+    "downloadStarting": "{{name}} · запуск",
+    "downloadInstalling": "{{name}} · настройка",
+    "renderError": "Ошибка индикатора прогресса — проверьте консоль"
+  },
+  "systemMetrics": {
+    "fetchFailed": "Ошибка получения системных показателей: {{message}}",
+    "connecting": "СОЕДИНЕНИЕ...",
+    "memory": "ПАМЬ",
+    "utilization": "ИЗУЛ",
+    "temperature": "ТЕМП",
+    "noGpuTools": "НЕТ ИНСТРУМЕНТОВ GPU"
+  },
+  "taskQueue": {
+    "fetchFailed": "Ошибка получения данных очереди",
+    "summary": "Очередь задач: {{running}} выполняется, {{pending}} в ожидании",
+    "runningCount": "{{count}} выполняется",
+    "title": "Очередь задач",
+    "runningChip": "{{count}} Выполняется",
+    "pendingChip": "{{count}} Ожидание",
+    "todayChip": "{{count}} Сегодня",
+    "failedChip": "{{count}} Ошибки",
+    "activeTasks": "Активные задачи",
+    "nextScheduled": "Следующая по расписанию: {{handler}} в {{time}}",
+    "byHandler": "По обработчику",
+    "empty": "Нет активных задач в очереди"
+  },
+  "windowControls": {
+    "closeHint": "Чтобы закрыть приложение, нажмите Alt+F4 или используйте элементы управления Системы.",
+    "restore": "Нажмите, чтобы восстановить окно",
+    "exitKiosk": "Выход из режима киоска (F11)",
+    "minimize": "Свернуть окно (скрыть содержимое)",
+    "close": "Закрыть приложение (Ctrl+Q или Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "Сбросить макет карточек",
+    "layout": "Макет",
+    "cards": {
+      "prompt": "Промпт",
+      "settings": "Настройки",
+      "queue": "Очередь",
+      "results": "Результаты",
+      "status": "Статус"
+    },
+    "queueEmpty": "Очередь пуста или идет рендеринг.",
+    "useLayout": "Макет: {{name}}",
+    "layouts": {
+      "columns": "Колонки",
+      "library": "Широкая Библиотека",
+      "compose": "Композиция",
+      "tiles": "Плитки",
+      "stacked": "Стек"
+    },
+    "status": {
+      "model": "Модель",
+      "size": "Размер",
+      "steps": "Шаги",
+      "queue": "Очередь",
+      "idle": "Простой",
+      "active": "{{count}} активно",
+      "running": "Выполняется",
+      "queued": "В очереди",
+      "none": "Не выбрано"
+    },
+    "fullScreen": "Полный экран",
+    "exitFullScreen": "Выход из полного экрана"
+  },
+  "power": {
+    "button": "Питание",
+    "runningNow": "Сейчас выполняется",
+    "gpuJob": "Задача использует видеокарту",
+    "failed": "Не удалось выполнить",
+    "keeps": "документы, чаты, медиа, правила и настройки.",
+    "shutdown": {
+      "label": "Выключить",
+      "hint": "Остановить все службы",
+      "title": "Выключить Guaardvark",
+      "description": "Останавливает бэкенд, воркеры, ComfyUI и этот интерфейс. Все текущие генерации, задачи индексации и ответы чата будут потеряны. Guaardvark останется выключенным, пока его снова не запустят из терминала.",
+      "confirm": "Выключить сейчас"
+    },
+    "restart": {
+      "label": "Перезапустить",
+      "hint": "Полный перезапуск: проверка пакетов и пересборка интерфейса",
+      "title": "Перезапустить Guaardvark",
+      "description": "Перезапускает бэкенд, воркеры и ComfyUI, по ходу запуска проверяя пакеты и пересобирая интерфейс. Все текущие генерации, задачи индексации и ответы чата будут потеряны, а эта страница отключится, пока службы не вернутся.",
+      "confirm": "Перезапустить сейчас"
+    },
+    "fast": {
+      "label": "Быстрый перезапуск",
+      "hint": "Без проверки пакетов и сборки интерфейса",
+      "title": "Быстрый перезапуск",
+      "description": "Перезапускает бэкенд, воркеры и ComfyUI с установленными пакетами как есть и без сборки интерфейса. Все текущие генерации, задачи индексации и ответы чата будут потеряны, а эта страница отключится, пока службы не вернутся.",
+      "confirm": "Перезапустить сейчас"
+    },
+    "stopped": {
+      "title": "Guaardvark выключен",
+      "description": "Все службы остановлены. Чтобы запустить снова, выполните это в терминале на компьютере, где он установлен:",
+      "reload": "Когда он запустится, перезагрузите эту страницу."
+    }
+  },
+  "savedSettings": {
+    "reset": "Сбросить настройки",
+    "resetHint": "Вернуть настройки этой страницы к значениям по умолчанию. До этого ваш выбор здесь запоминается.",
+    "resetDone": "Настройки возвращены к значениям по умолчанию."
+  }
+}

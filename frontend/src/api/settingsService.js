@@ -1,5 +1,5 @@
 import { BASE_URL, handleResponse } from "./apiClient";
-import { API_TIMEOUT_GENERATION } from "../config/constants";
+import { translate } from "../i18n";
 
 export const getVersion = async () => {
   try {
@@ -30,7 +30,8 @@ export const clearPycache = async () => {
 
 export const getProfile = async () => {
   const response = await fetch(`${BASE_URL}/settings/profile`);
-  return await handleResponse(response);
+  const body = await handleResponse(response);
+  return body?.data ?? body;
 };
 
 export const setProfile = async (name) => {
@@ -69,6 +70,31 @@ export const updateAlwaysApprovedTools = async (change) => {
 };
 
 /**
+ * Whether a chat run that has read outside content (a web page, a file, the
+ * clipboard, the screen, command output) asks before every later change.
+ * @returns {Promise<boolean>}
+ */
+export const getAgentTaintApproval = async () => {
+  const response = await fetch(`${BASE_URL}/settings/agent_taint_approval`);
+  const data = await handleResponse(response, { quiet: true });
+  return Boolean(data?.data?.agent_taint_approval);
+};
+
+/**
+ * @param {boolean} enabled
+ * @returns {Promise<boolean>} the stored value
+ */
+export const setAgentTaintApproval = async (enabled) => {
+  const response = await fetch(`${BASE_URL}/settings/agent_taint_approval`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent_taint_approval: Boolean(enabled) }),
+  });
+  const data = await handleResponse(response);
+  return Boolean(data?.data?.agent_taint_approval);
+};
+
+/**
  * How the start/stop scripts treat Ollama, as recorded in .env.
  * @returns {Promise<{keep_running: boolean, external: boolean, env_writable: boolean}>}
  */
@@ -92,6 +118,30 @@ export const setOllamaLifecycle = async (body) => {
   return data;
 };
 
+/**
+ * The ComfyUI card's "I run ComfyUI myself" switch, as recorded in .env.
+ * @returns {Promise<{external: boolean, env_writable: boolean}>}
+ */
+export const getComfyUILifecycle = async () => {
+  const response = await fetch(`${BASE_URL}/settings/comfyui_lifecycle`);
+  return await handleResponse(response);
+};
+
+/**
+ * Persist the switch. The backend applies it at once; start.sh and stop.sh on their next run.
+ * @param {{external: boolean}} body
+ */
+export const setComfyUILifecycle = async (body) => {
+  const response = await fetch(`${BASE_URL}/settings/comfyui_lifecycle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await handleResponse(response);
+  if (typeof data === "object" && data !== null && data.error) throw new Error(data.error);
+  return data;
+};
+
 export const getGenerationHistoryCounts = async () => {
   const endpoint = `${BASE_URL}/meta/generation-history`;
   try {
@@ -103,10 +153,14 @@ export const getGenerationHistoryCounts = async () => {
   }
 };
 
-export const deleteGenerationHistory = async () => {
+export const deleteGenerationHistory = async (include = []) => {
   const endpoint = `${BASE_URL}/meta/generation-history`;
   try {
-    const response = await fetch(endpoint, { method: "DELETE" });
+    const response = await fetch(endpoint, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ include }),
+    });
     const data = await handleResponse(response);
     if (typeof data === "object" && data !== null && data.error)
       throw new Error(data.error);
@@ -223,6 +277,30 @@ export const getRerankerStatus = async () => {
 /** Start downloading the reranker's weights (the only path that fetches them). */
 export const installReranker = async () => {
   const response = await fetch(`${BASE_URL}/meta/reranker/install`, { method: "POST" });
+  return await handleResponse(response);
+};
+
+/** The PDF layout models Docling reads: enabled, installed, size, and any install in progress. */
+export const getDoclingModelsStatus = async () => {
+  const response = await fetch(`${BASE_URL}/meta/docling`);
+  return await handleResponse(response, { quiet: true });
+};
+
+/** Start downloading the PDF layout models (the only path that fetches them). */
+export const installDoclingModels = async () => {
+  const response = await fetch(`${BASE_URL}/meta/docling/install`, { method: "POST" });
+  return await handleResponse(response);
+};
+
+/** The agent's browser build: installed or not, and any install in progress. */
+export const getAgentBrowserStatus = async () => {
+  const response = await fetch(`${BASE_URL}/agent-browser`);
+  return await handleResponse(response, { quiet: true });
+};
+
+/** Start downloading the agent's browser (the only path that fetches it). */
+export const installAgentBrowser = async () => {
+  const response = await fetch(`${BASE_URL}/agent-browser/install`, { method: "POST" });
   return await handleResponse(response);
 };
 
@@ -353,30 +431,70 @@ export const testLLM = async () => {
   }
 };
 
-export const runAllTests = async () => {
-  const endpoint = `${BASE_URL}/meta/run-tests`;
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_GENERATION);
+const diagnosticsCall = async (path, { method = "GET", body } = {}) => {
+  const response = await fetch(`${BASE_URL}/meta/${path}`, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await handleResponse(response);
+  if (typeof data === "object" && data !== null && data.error)
+    throw new Error(data.error);
+  return data?.run ?? null;
+};
 
-    const response = await fetch(endpoint, {
-      method: "POST",
-      signal: controller.signal
-    });
+// Diagnostics and the test suite run in the background. Each call below
+// returns the run's snapshot: its steps, the check or test in hand, counts
+// and failures. Poll getDiagnosticRun(id) while `running` is true.
+export const startSelfTest = (options = {}) =>
+  diagnosticsCall("selftest/start", {
+    method: "POST",
+    body: { mode: options.mode || "basic", include_legacy: options.include_legacy ?? true },
+  });
 
-    clearTimeout(timeoutId);
+export const startTestSuite = (scope = "quick") =>
+  diagnosticsCall("run-tests", { method: "POST", body: { scope } });
 
-    const data = await handleResponse(response);
-    if (typeof data === "object" && data !== null && data.error)
-      throw new Error(data.error);
-    return data;
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      throw new Error('Test suite timed out after 5 minutes');
-    }
-    console.error("settingsService: Error running test suite:", err.message);
-    throw err;
-  }
+export const getDiagnosticRun = (runId) => diagnosticsCall(`runs/${encodeURIComponent(runId)}`);
+
+/** The newest run of a kind ("diagnostics" or "tests"), or null. */
+export const getLatestDiagnosticRun = (kind) =>
+  diagnosticsCall(`runs/latest?kind=${encodeURIComponent(kind)}`);
+
+export const cancelDiagnosticRun = (runId) =>
+  diagnosticsCall(`runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+
+/**
+ * Network Access (backend/utils/network_access.py snapshot()):
+ * { mode: "off"|"local"|"internet", modes, web_search, model_code_network,
+ *   trust_local_network, effective: {outbound, inbound, web_search,
+ *   model_code_network, trust_local_network}, pinned, pinned_note,
+ *   trust_local_network_manageable, trust_local_network_note }
+ * The three switches are the stored values; `effective` is what applies under
+ * the current mode. Throws on failure (error.status, error.data).
+ */
+export const getNetworkAccess = async () => {
+  const response = await fetch(`${BASE_URL}/settings/network_access`, { cache: "no-store" });
+  const body = await handleResponse(response, { quiet: true });
+  return body?.data ?? body;
+};
+
+/**
+ * Change any of { mode, web_search, model_code_network, trust_local_network }
+ * and get the new snapshot back. Only this machine, or a browser signed in
+ * with the API key, may change it: another device gets 403
+ * (network_control_key_required, local_only or api_key_required). A pinned
+ * mode, Trust local network that cannot be managed here, or web search while
+ * the screen agent runs answer 409 with the reason as the message.
+ */
+export const updateNetworkAccess = async (changes) => {
+  const response = await fetch(`${BASE_URL}/settings/network_access`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  const body = await handleResponse(response, { quiet: true });
+  return body?.data ?? body;
 };
 
 export const getWebAccess = async () => {
@@ -578,6 +696,48 @@ export const setBehaviorLearning = async (enabled) => {
   }
 };
 
+export const getModelCodeNetwork = async () => {
+  try {
+    return await handleResponse(await fetch(`${BASE_URL}/settings/model_code_network`));
+  } catch (err) {
+    return { error: err.message };
+  }
+};
+
+export const setModelCodeNetwork = async (enabled) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/model_code_network`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_code_network: !!enabled }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    return { error: err.message };
+  }
+};
+
+export const getPlanModeDefault = async () => {
+  try {
+    return await handleResponse(await fetch(`${BASE_URL}/settings/plan_mode_default`));
+  } catch (err) {
+    return { error: err.message };
+  }
+};
+
+export const setPlanModeDefault = async (enabled) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/plan_mode_default`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_mode_default: !!enabled }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    return { error: err.message };
+  }
+};
+
 export const getChatThinkingDefault = async () => {
   try {
     const response = await fetch(`${BASE_URL}/settings/chat_thinking_default`);
@@ -677,7 +837,7 @@ export const triggerReboot = async () => {
   try {
     const response = await fetch(`${BASE_URL}/reboot`, { method: "POST" });
     if (response.status === 202) {
-      return { message: "Reboot initiated." };
+      return { message: translate("messages.settings.rebootStarted") };
     }
     const data = await handleResponse(response);
     if (typeof data === "object" && data !== null && data.error)
@@ -692,7 +852,7 @@ export const triggerReboot = async () => {
       err.message,
     );
     return {
-      warning: "Reboot initiated, connection may have been lost as expected.",
+      warning: translate("messages.settings.rebootConnectionLost"),
       error: err.message,
     };
   }
@@ -722,6 +882,31 @@ export const setConfineToolPaths = async (enabled) => {
   }
 };
 
+// "Save settings inside generated files" (backend/utils/embedded_recipe.py): on by default.
+export const getEmbedRecipe = async () => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/embed_recipe`);
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error getting the embedded settings switch:", err.message);
+    return { error: err.message };
+  }
+};
+
+export const setEmbedRecipe = async (enabled) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/embed_recipe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ embed_recipe_in_files: !!enabled }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error setting the embedded settings switch:", err.message);
+    return { error: err.message };
+  }
+};
+
 // Job order (backend/services/job_arbiter.py): off keeps every queue's own order.
 export const getJobPriority = async () => {
   try {
@@ -743,6 +928,62 @@ export const setJobPriority = async (enabled) => {
     return await handleResponse(response);
   } catch (err) {
     console.error("settingsService: Error setting job order:", err.message);
+    return { error: err.message };
+  }
+};
+
+// Commercial-safe models (backend/services/model_license.py): off unless set.
+export const getCommercialSafeModels = async () => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/commercial_safe_models`);
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error getting commercial-safe models:", err.message);
+    return { error: err.message };
+  }
+};
+
+export const setCommercialSafeModels = async (enabled) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/commercial_safe_models`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ commercial_safe_models: !!enabled }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error setting commercial-safe models:", err.message);
+    return { error: err.message };
+  }
+};
+
+// "I meet these conditions" for one licence, by the key a refusal or a model row
+// names it with; revoke withdraws it. The server describes the licence from its own
+// records. Both answer with the switch and the list.
+export const acknowledgeCommercialLicense = async (ack) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/commercial_safe_models/acknowledge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: ack?.key }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error acknowledging a licence:", err.message);
+    return { error: err.message };
+  }
+};
+
+export const revokeCommercialLicense = async (key) => {
+  try {
+    const response = await fetch(`${BASE_URL}/settings/commercial_safe_models/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+    return await handleResponse(response);
+  } catch (err) {
+    console.error("settingsService: Error withdrawing a licence acknowledgement:", err.message);
     return { error: err.message };
   }
 };
@@ -835,6 +1076,24 @@ export const setMusicDirectory = async (path) => {
     console.error("settingsService: Error setting music directory:", err.message);
     return { error: err.message };
   }
+};
+
+/** Chat model while rendering: { choice, models: [{name, size, parameter_size}], automatic }. */
+export const getChatModelWhileRendering = async () => {
+  const response = await fetch(`${BASE_URL}/settings/chat_model_while_rendering`);
+  return await handleResponse(response);
+};
+
+/** choice: "auto", "same" or one of the offered model names. */
+export const setChatModelWhileRendering = async (choice) => {
+  const response = await fetch(`${BASE_URL}/settings/chat_model_while_rendering`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ choice }),
+  });
+  const data = await handleResponse(response);
+  if (typeof data === "object" && data !== null && data.error) throw new Error(data.error);
+  return data;
 };
 
 /** Keep ready: { enabled, state, detail, model, env_writable }. */

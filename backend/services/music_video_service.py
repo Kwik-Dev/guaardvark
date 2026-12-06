@@ -350,17 +350,66 @@ def compute_bar_cut_plan(
     return cuts
 
 
-def default_keyframe_model() -> str:
-    """Storyboard and keyframe stills default to Z-Image Turbo when its weights are
-    on disk (offline, as on the Images page), else FLUX-schnell through ComfyUI."""
-    try:
-        from backend.services.offline_image_generator import get_image_generator
-        info = (get_image_generator().get_available_models() or {}).get("zimage-turbo") or {}
-        if info.get("availability") == "ready":
-            return "zimage-turbo"
-    except Exception:  # noqa: BLE001 — a probe failure keeps the ComfyUI default
-        pass
-    return "flux-schnell"
+# Keyframe and storyboard models in the order a new project prefers them, and
+# where each one's install state is read: the Images page's catalog for an
+# offline pipeline, the video registry's install plan (unet, encoders, VAE) for
+# a ComfyUI one. SDXL is in neither, so its state is unknown here: it is never
+# picked for anyone, and can still be picked by hand.
+#
+# "renders": "stills" means a keyframe without a cast renders as the Images
+# page renders that catalog model through ComfyUI
+# (music_video_tasks._render_stills_keyframe): steps, guidance, negative and
+# canvas limits come from the model's registry rows, not from Music Video's own
+# keyframe defaults.
+KEYFRAME_MODELS = (
+    {"id": "moss-image", "image_model": "moss-image", "renders": "stills"},
+    {"id": "zimage-turbo", "image_model": "zimage-turbo"},
+    {"id": "flux-schnell", "video_model": "flux-schnell"},
+    {"id": "flux-dev-lora", "video_model": "flux-dev"},
+    {"id": "sdxl"},
+    {"id": "sdxl-lora"},
+)
+# What a machine with none of them installed opens on.
+KEYFRAME_CATALOG_DEFAULT = "flux-schnell"
+
+
+def keyframe_model_rows() -> list[dict]:
+    """``{"id", "installed"}`` for each of KEYFRAME_MODELS, in order.
+    ``installed`` is None where this machine's state cannot be read."""
+    image_models = None
+    rows = []
+    for entry in KEYFRAME_MODELS:
+        installed = None
+        try:
+            if "image_model" in entry:
+                if image_models is None:
+                    from backend.services.offline_image_generator import get_image_generator
+                    image_models = get_image_generator().get_available_models() or {}
+                info = image_models.get(entry["image_model"]) or {}
+                installed = info.get("availability") == "ready"
+            elif "video_model" in entry:
+                from backend.services.video_model_registry import is_plan_installed
+                installed = is_plan_installed(entry["video_model"])
+        except Exception:  # noqa: BLE001 — an unreadable state is reported as unknown
+            installed = None
+        rows.append({"id": entry["id"], "installed": installed})
+    return rows
+
+
+def stills_keyframe_model(keyframe_model: str | None) -> str | None:
+    """The Images page catalog model a keyframe renders as, for an entry of
+    KEYFRAME_MODELS declared ``"renders": "stills"``; None for the others."""
+    key = (keyframe_model or "").strip().lower()
+    for entry in KEYFRAME_MODELS:
+        if entry["id"] == key and entry.get("renders") == "stills":
+            return entry["image_model"]
+    return None
+
+
+def default_keyframe_model(rows: list[dict] | None = None) -> str:
+    """The first installed model in KEYFRAME_MODELS, else KEYFRAME_CATALOG_DEFAULT."""
+    rows = keyframe_model_rows() if rows is None else rows
+    return next((r["id"] for r in rows if r["installed"]), KEYFRAME_CATALOG_DEFAULT)
 
 
 def probe_duration(path: str) -> float:
@@ -386,6 +435,7 @@ def fill_clip_to_duration(
     height: int = 1920,
     method: str = "forward",
     max_stretch: float = 2.0,
+    trim_start_s: float = 0.0,
 ) -> str:
     """Fill/trim a short generated clip to EXACTLY ``target_s`` seconds.
 
@@ -410,9 +460,16 @@ def fill_clip_to_duration(
 
     A ``-t target_s`` hard-trims so the output is EXACT for any case — the
     assembler contract (music_video_tasks: source_out == cut_len) depends on it.
+    ``trim_start_s`` drops that much of the source's start first (a singing
+    clip's pre-roll), so frame 0 of the output is the cut's first frame.
     Pure ffmpeg — zero GPU; the caller runs it OUTSIDE the GPU gate.
     """
     src_len = probe_duration(src_clip) or 5.0
+    if trim_start_s > 0:
+        src_len = max(src_len - trim_start_s, 0.1)
+        input_opts_trim = ["-ss", f"{trim_start_s:.4f}"]
+    else:
+        input_opts_trim = []
     cover = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1"
     input_opts: list[str] = []
 
@@ -442,7 +499,7 @@ def fill_clip_to_duration(
         graph += "[v]"
 
     cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", *input_opts, "-i", src_clip,
+        "ffmpeg", "-y", "-loglevel", "error", *input_opts, *input_opts_trim, "-i", src_clip,
         "-filter_complex", graph, "-map", "[v]",
         "-t", f"{target_s:.4f}", "-r", str(fps), "-an",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", output_path,
@@ -511,6 +568,29 @@ def clip_input_hash(clip: dict, settings: dict | None, fallback_prompt: str | No
         "rerenders": int(clip.get("rerenders") or 0),
         "settings": {k: s.get(k) for k in CLIP_RENDER_SETTING_KEYS},
     }
+    # Only when set, so clips rendered before render speeds keep their digest.
+    if s.get("render_speed"):
+        payload["render_speed"] = s.get("render_speed")
+    # Only when set, so clips rendered before per-cut cast keep their digest.
+    if "subject_ids" in clip:
+        payload["subject_ids"] = clip.get("subject_ids")
+    # Only when the video stars a photo, so every other clip keeps its digest.
+    if s.get("source_photos"):
+        from backend.services.music_video_photos import photo_signature
+        payload["photos"] = photo_signature(s)
+        if clip.get("photo_as_is"):
+            payload["photo_as_is"] = True
+    # A singing cut also renders from the vocal stem and the singer settings.
+    # Only for those, so every other clip keeps the digest it had before.
+    if clip.get("kind") == "performance":
+        from backend.services.music_video_performance import PERFORMANCE_DEFAULTS, PERFORMANCE_RENDER_KEYS
+        payload["kind"] = "performance"
+        payload["stem"] = (s.get("vocal_stem") or {}).get("song_signature")
+        payload["perf"] = {k: s.get(k, PERFORMANCE_DEFAULTS[k]) for k in PERFORMANCE_RENDER_KEYS}
+        if s.get("singer_pronoun"):
+            payload["singer_pronoun"] = s.get("singer_pronoun")
+        if s.get("performance_long_takes"):
+            payload["long_takes"] = True
     raw = _json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -571,6 +651,31 @@ def prune_unused_clip_files(clip_dir, idx: int, keep_paths) -> list[str]:
 
 def clean_settings(settings: dict | None) -> dict:
     return {k: v for k, v in (settings or {}).items() if k not in TRANSIENT_SETTING_KEYS}
+
+
+EXPLICIT_LORA_KEYS = ("loras", "lora_paths")
+
+
+def explicit_lora_problem(settings: dict | None) -> str | None:
+    """Why a video's explicit ``loras`` / ``lora_paths`` cannot be used, in a
+    sentence for the person, or None. Each entry must be a bare LoRA name or a
+    file inside Guaardvark's model and Cast Library folders (lora_library_paths);
+    Cast members chosen by ``subject_ids`` are resolved from the library already."""
+    from backend.services.lora_library_paths import lora_path_problem
+
+    for key in EXPLICIT_LORA_KEYS:
+        value = (settings or {}).get(key)
+        if value in (None, "", [], ()):
+            continue
+        if not isinstance(value, (list, tuple)):
+            return f"Settings '{key}' must be a list of LoRA files."
+        for p in value:
+            if not isinstance(p, str):
+                return f"Settings '{key}' must be a list of LoRA files."
+            problem = lora_path_problem(p.strip()) if p.strip() else None
+            if problem:
+                return problem
+    return None
 
 
 def snapshot_of(mv) -> dict:
@@ -682,8 +787,13 @@ class MusicVideoService(PipelineService):
         settings: dict | None = None,
     ) -> MusicVideo:
         settings = dict(settings or {})
+        lora_problem = explicit_lora_problem(settings)
+        if lora_problem:
+            raise ValueError(lora_problem)
         if not settings.get("keyframe_model"):
             settings["keyframe_model"] = default_keyframe_model()
+        from backend.services.music_video_performance import NEW_VIDEO_RENDER_SPEED
+        settings.setdefault("render_speed", NEW_VIDEO_RENDER_SPEED)
         mv = MusicVideo(
             name=name,
             song_document_id=song_document_id,

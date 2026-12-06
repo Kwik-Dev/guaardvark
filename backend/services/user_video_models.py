@@ -27,6 +27,8 @@ from backend.services.user_model_families import (
 logger = logging.getLogger(__name__)
 
 USER_MODEL_PREFIX = "user-"
+# The strength an added video LoRA renders at when a request names none. Not yet
+# measured against 1.0 on a Wan 2.2 LoRA; record that comparison here when it is run.
 DEFAULT_ADAPTER_STRENGTH = 0.7
 WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin")
 _CATALOG_LOCK = threading.Lock()
@@ -53,6 +55,7 @@ _LIKE_GENERATION_KEYS = (
     "frame_rule",
     "min_vram_gb",
     "vram_mb",
+    "min_comfyui",
 )
 
 
@@ -361,6 +364,7 @@ def add_user_model(**kwargs) -> tuple[str, dict, list]:
     """Validate, persist, and register. Returns (id, entry, verify problems)."""
     from backend.services.video_model_registry import register_video_model, VIDEO_MODEL_REGISTRY
 
+    licence = kwargs.pop("license", None)
     files = kwargs.get("files") or []
     hf_repo = kwargs.get("hf_repo") or ""
     revision = kwargs.get("revision") or "main"
@@ -370,11 +374,15 @@ def add_user_model(**kwargs) -> tuple[str, dict, list]:
         if dup:
             raise DuplicateUserModel(dup)
         mid, entry = build_user_entry(**kwargs)
+        # The model card's licence tag (inspect_hf_repo), None when the card
+        # has none; a clone of a shipped repo keeps that entry's record.
+        entry.setdefault("license", licence)
         if mid in VIDEO_MODEL_REGISTRY and not is_user_model_id(mid):
             raise ValueError(f"'{mid}' is a shipped model and cannot be replaced.")
         problems = register_video_model(mid, entry, replace=is_user_model_id(mid) and mid in VIDEO_MODEL_REGISTRY)
         catalog["models"][mid] = entry
         _write_catalog(catalog)
+        _forget_license_index()
     return mid, entry, problems
 
 
@@ -391,6 +399,7 @@ def remove_user_model(model_id: str, *, delete_files: bool = False) -> dict:
             raise KeyError(f"Unknown user model '{model_id}'")
         VIDEO_MODEL_REGISTRY.pop(model_id, None)
         _write_catalog(catalog)
+        _forget_license_index()
     removed_files = []
     skipped_shared = []
     if delete_files and entry:
@@ -436,3 +445,9 @@ def load_user_catalog() -> list:
         except Exception as e:
             logger.error("user video model %s failed to register: %s", mid, e)
     return problems
+
+
+def _forget_license_index() -> None:
+    """The catalog changed: the licences that can be acknowledged are re-read."""
+    from backend.services import model_license
+    model_license.forget_license_index()

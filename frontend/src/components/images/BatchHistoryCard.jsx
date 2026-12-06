@@ -1,14 +1,15 @@
-import React from 'react';
-import { Box, Button, Chip, IconButton, Tooltip, Typography } from '@mui/material';
+import React, { useRef } from 'react';
+import { Box, Button, Chip, Typography } from '@mui/material';
 import {
-  Close as CloseIcon,
   Download,
   Image as ImageIcon,
   Settings as SettingsIcon,
   Visibility,
 } from '@mui/icons-material';
+import BatchDeleteButton from './BatchDeleteButton';
 import EntityContextMenu from '../common/EntityContextMenu';
 import useContextMenu from '../../hooks/useContextMenu';
+import { useUiTranslation } from '../../i18n';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -27,14 +28,18 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
   onOpen,
   onLoad,
   onHide,
+  onDelete,
+  live = false,
   onDownload,
   onAdjustRetry,
 }) {
+  const { t } = useUiTranslation();
   const imgCount = batch.completed_images ?? batch.total_images ?? 0;
-  const rawName = batch.display_name || `Batch ${batch.batch_id.slice(0, 8)}`;
+  const rawName = batch.display_name || t('images.batchCard.fallbackName', { id: batch.batch_id.slice(0, 8) });
   const label = rawName.length > 36 ? rawName.slice(0, 35).trimEnd() + '…' : rawName;
   const isCompleted = batch.status === 'completed';
   const menu = useContextMenu();
+  const deleteRef = useRef(null);
 
   return (
     <>
@@ -93,7 +98,7 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
           {imgCount > 0 ? (
             <img
               src={`${API_BASE}/batch-image/preview/${batch.batch_id}`}
-              alt="Preview"
+              alt={t('images.batchCard.previewAlt')}
               loading="lazy"
               decoding="async"
               width={256}
@@ -115,7 +120,7 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
             <Visibility sx={{ fontSize: 32, color: 'white' }} />
           </Box>
           <Chip
-            label={`${imgCount} image${imgCount !== 1 ? 's' : ''}`}
+            label={t('images.shared.imageCount', { count: imgCount })}
             size="small"
             sx={{
               position: 'absolute', top: 6, right: 6,
@@ -135,22 +140,25 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
               }}
             />
           )}
-          <Tooltip title="Clear batch from list">
-            <IconButton
-              size="small"
-              className="batch-delete"
-              onClick={(e) => { e.stopPropagation(); onHide(batch.batch_id); }}
-              sx={{
-                position: 'absolute', top: 4, left: 4,
+          <Box
+            className="batch-delete"
+            sx={{ position: 'absolute', top: 4, left: 4, opacity: 0, transition: 'opacity 0.2s', '&:focus-within': { opacity: 1 } }}
+          >
+            <BatchDeleteButton
+              ref={deleteRef}
+              batchId={batch.batch_id}
+              name={rawName}
+              imageCount={imgCount}
+              live={live}
+              onDelete={onDelete}
+              buttonSx={{
                 width: 24, height: 24,
                 bgcolor: 'rgba(0,0,0,0.6)', color: 'white',
-                opacity: 0, transition: 'opacity 0.2s',
                 '&:hover': { bgcolor: 'error.main' },
               }}
-            >
-              <CloseIcon sx={{ fontSize: 16 }} />
-            </IconButton>
-          </Tooltip>
+              iconSx={{ fontSize: 16 }}
+            />
+          </Box>
         </Box>
       </Box>
 
@@ -159,7 +167,10 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
           {label}
         </Typography>
         {dateStr && (
-          <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.7rem', display: 'block', mb: 0.5 }}>
+          <Typography
+            variant="caption"
+            sx={{ color: "text.secondary", fontSize: '0.7rem', display: 'block', mb: 0.5 }}
+          >
             {dateStr}
           </Typography>
         )}
@@ -174,7 +185,7 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
                 onClick={(e) => { e.stopPropagation(); onOpen(batch, 0); }}
                 sx={{ textTransform: 'none', borderRadius: 1, fontSize: '0.75rem', py: 0.2, px: 1 }}
               >
-                Browse
+                {t('images.batchCard.browse')}
               </Button>
               <Button
                 size="small"
@@ -183,7 +194,7 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
                 onClick={(e) => { e.stopPropagation(); onDownload(batch.batch_id); }}
                 sx={{ textTransform: 'none', borderRadius: 1, fontSize: '0.75rem', py: 0.2, px: 1 }}
               >
-                Download
+                {t('images.shared.download')}
               </Button>
             </>
           )}
@@ -194,7 +205,7 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
             onClick={(e) => { e.stopPropagation(); onAdjustRetry(batch.batch_id); }}
             sx={{ textTransform: 'none', borderRadius: 1, fontSize: '0.75rem', py: 0.2, px: 1 }}
           >
-            Adjust &amp; Retry
+            {t('images.batchCard.adjustRetry')}
           </Button>
         </Box>
       </Box>
@@ -205,15 +216,15 @@ const BatchHistoryCard = React.memo(function BatchHistoryCard({
       actions={
         menu.payload
           ? [
-              isCompleted && { label: 'Browse', onClick: () => onOpen(batch, 0) },
-              isCompleted && { label: 'Download', onClick: () => onDownload(batch.batch_id) },
-              !isCompleted && { label: 'Load batch', onClick: () => onLoad(batch.batch_id) },
-              { label: 'Adjust & Retry', onClick: () => onAdjustRetry(batch.batch_id) },
-              {
-                label: 'Clear from list',
-                onClick: () => onHide(batch.batch_id),
+              isCompleted && { label: t('images.batchCard.browse'), onClick: () => onOpen(batch, 0) },
+              isCompleted && { label: t('images.shared.download'), onClick: () => onDownload(batch.batch_id) },
+              !isCompleted && { label: t('images.batchCard.loadBatch'), onClick: () => onLoad(batch.batch_id) },
+              { label: t('images.batchCard.adjustRetry'), onClick: () => onAdjustRetry(batch.batch_id) },
+              { label: t('images.batchCard.hideFromList'), onClick: () => onHide(batch.batch_id), dividerBefore: true },
+              !live && {
+                label: t('images.batchCard.deleteMenu'),
+                onClick: () => deleteRef.current?.open(),
                 color: 'error.main',
-                dividerBefore: true,
               },
             ]
           : []

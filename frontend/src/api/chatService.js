@@ -4,6 +4,7 @@ import { BASE_URL, handleResponse } from "./apiClient";
 import { validateChatInput, checkRateLimit, ValidationError } from "../utils/inputValidation";
 import { RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_MS } from "../config/constants";
 import { debugLog } from "../utils/debugLog";
+import { translate } from "../i18n";
 
 // The Code Editor's AI Assistant keeps its own chat session. Its prompts carry
 // whole files, and without a session id the backend files them under its
@@ -80,7 +81,7 @@ export const sendQuery = async (
       };
     }
 
-    return { error: err.message || "Failed to send query." };
+    return { error: err.message || translate("messages.chat.sendQueryFailed") };
   }
 };
 
@@ -116,7 +117,7 @@ export const sendCommandToQueryApi = async (
       err.message,
       err.data || ""
     );
-    throw new Error(err.message || "Failed to send command.");
+    throw new Error(err.message || translate("messages.chat.sendCommandFailed"));
   }
 };
 
@@ -130,9 +131,7 @@ class EnhancedChatService {
 
   /**
    * Send a message through enhanced chat with context management. The browser
-   * never searches the web by itself: a reply whose question looked like it
-   * needed current information carries the backend's web_search_offer, and
-   * the search runs only when the person clicks it.
+   * never searches the web by itself; the backend searches when the turn needs it.
    */
   async sendEnhancedMessage(sessionId, message, options = {}) {
     const {
@@ -155,7 +154,7 @@ class EnhancedChatService {
     const requestKey = `${sessionId}_${message}`;
     if (this.activeRequests.has(requestKey)) {
       debugLog('chatService: Duplicate request detected, blocking', { sessionId });
-      throw new Error('Duplicate request detected');
+      throw new Error(translate("messages.chat.duplicateRequest"));
     }
 
     // Check for recent identical request
@@ -208,7 +207,6 @@ class EnhancedChatService {
             content: data.data.response,
             userMessageId: data.data.user_message_id, // Pass through user message ID
             webSearchUsed: data.data.web_search_used === true,
-            webSearchOffer: data.data.web_search_offer || null,
             context_info: data.data.context_info,
             rag_info: data.data.rag_info,
             enhanced: true,
@@ -298,7 +296,7 @@ class EnhancedChatService {
       }
 
       // Get regular chat history
-      const historyResponse = await fetch(`${BASE_URL}/chat/${sessionId}?limit=${limit}`);
+      const historyResponse = await fetch(`${BASE_URL}/enhanced-chat/${sessionId}/history?limit=${limit}`);
       const historyData = await handleResponse(historyResponse);
 
       // Combine with local context if available
@@ -314,7 +312,7 @@ class EnhancedChatService {
     } catch (error) {
       console.error('Enhanced Chat: Error getting history:', error);
       // Fallback to basic history
-      const response = await fetch(`${BASE_URL}/chat/${sessionId}?limit=${limit}`);
+      const response = await fetch(`${BASE_URL}/enhanced-chat/${sessionId}/history?limit=${limit}`);
       const data = await handleResponse(response);
       return {
         messages: data.messages || [],
@@ -391,7 +389,7 @@ class EnhancedChatService {
 
     if (!response.ok) {
       console.error('chatService: Basic chat API error:', response.status, response.statusText);
-      throw new Error(`Chat API error: ${response.status}`);
+      throw new Error(translate("messages.chat.apiError", { status: response.status }));
     }
 
     debugLog('chatService: Basic chat API response received, processing stream');
@@ -532,7 +530,7 @@ export const clearSessionContext = async (sessionId) => {
 
 export const getSystemHealth = async () => {
   try {
-    const response = await fetch(`${BASE_URL}/enhanced-chat/system-health`);
+    const response = await fetch(`${BASE_URL}/rag-debug/system-health`);
     const data = await handleResponse(response);
     return data.success ? data.data : null;
   } catch (error) {
@@ -593,7 +591,7 @@ export const listChatSessions = async (projectId, limit = 50, offset = 0) => {
     return data;
   } catch (err) {
     console.error("chatService: Error listing chat sessions:", err.message);
-    return { sessions: [], total: 0 };
+    throw err;
   }
 };
 
@@ -612,7 +610,7 @@ export const exportChatSessions = async () => {
   const response = await fetch(`${BASE_URL}/chat-sessions/export`, { method: "POST" });
   const data = await handleResponse(response);
   if (!data || data.success === false) {
-    throw new Error((data && data.error) || "Chat export failed");
+    throw new Error((data && data.error) || translate("messages.chat.exportFailed"));
   }
   return data;
 };

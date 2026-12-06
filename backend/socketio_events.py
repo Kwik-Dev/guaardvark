@@ -365,6 +365,14 @@ def handle_subscribe_gpu():
         logger.debug(f"Could not send initial GPU status: {e}")
 
 
+@socketio.on("subscribe_changes")
+def handle_subscribe_changes():
+    """Join the room that hears "data:changed" (backend/utils/live_changes.py)."""
+    from backend.utils.live_changes import ROOM
+
+    join_room(ROOM)
+
+
 @socketio.on("subscribe_plugins")
 def handle_subscribe_plugins():
     """Subscribe to plugin list pushes (replaces HTTP polling on /plugins)."""
@@ -435,7 +443,7 @@ def emit_learning_question(question_id: str, question_type: str, text: str,
 
 def emit_step_preview(demonstration_id: int, step_index: int,
                       target_description: str, action_type: str,
-                      confidence: float):
+                      confidence: float, precondition_ok: bool = True):
     """Preview the next action for GUIDED mode confirmation."""
     socketio.emit("agent:step_preview", {
         "demonstration_id": demonstration_id,
@@ -443,6 +451,45 @@ def emit_step_preview(demonstration_id: int, step_index: int,
         "target_description": target_description,
         "action_type": action_type,
         "confidence": confidence,
+        "precondition_ok": precondition_ok,
+    })
+
+
+def emit_step_review(demonstration_id: int, step_index: int,
+                     target_description: str, machine_success: bool,
+                     error: str = "", next_description: str = ""):
+    """Put a finished step to the person for their verdict."""
+    socketio.emit("agent:step_review", {
+        "demonstration_id": demonstration_id,
+        "step_index": step_index,
+        "target_description": target_description,
+        "machine_success": machine_success,
+        "error": error,
+        "next_description": next_description,
+    })
+
+
+def emit_step_signed(demonstration_id: int, step_index: int, description: str,
+                     lesson_id: str, pearl_id: int = None):
+    """A step the person signed off, now a pearl of the attempt's lesson."""
+    socketio.emit("agent:step_signed", {
+        "demonstration_id": demonstration_id,
+        "step_index": step_index,
+        "description": description,
+        "lesson_id": lesson_id,
+        "pearl_id": pearl_id,
+    })
+
+
+def emit_lesson_saved(demonstration_id: int, lesson: dict = None):
+    """The outcome of turning a fully signed-off attempt into a Lesson.
+
+    lesson is {memory_id, title, steps, already_saved}, or None when no
+    lesson could be made.
+    """
+    socketio.emit("agent:lesson_saved", {
+        "demonstration_id": demonstration_id,
+        "lesson": lesson,
     })
 
 
@@ -482,22 +529,17 @@ def handle_learning_answer(data):
 def handle_step_confirm(data):
     """User confirms a previewed step in GUIDED mode."""
     from backend.services.agent_control_service import get_agent_control_service
-    service = get_agent_control_service()
-    if hasattr(service, '_step_confirm_event'):
-        service._step_confirm_data = data
-        service._step_confirm_event.set()
-    logger.info(f"Step confirmed: step_index={data.get('step_index')}")
+    delivered = get_agent_control_service().confirm_apprentice_step(data)
+    logger.info(f"Step confirmed: step_index={data.get('step_index')} delivered={delivered}")
 
 
 @socketio.on("agent:step_correct")
 def handle_step_correct(data):
-    """User corrects a previewed step in GUIDED mode."""
+    """User rejects a previewed step: the replay ends instead of running it."""
     from backend.services.agent_control_service import get_agent_control_service
-    service = get_agent_control_service()
-    if hasattr(service, '_step_confirm_event'):
-        service._step_confirm_data = data
-        service._step_confirm_event.set()
-    logger.info(f"Step corrected: step_index={data.get('step_index')}, correction={data.get('correction')}")
+    delivered = get_agent_control_service().confirm_apprentice_step({**(data or {}), "verdict": "stop"})
+    logger.info(f"Step corrected: step_index={data.get('step_index')}, correction={data.get('correction')} "
+                f"delivered={delivered}")
 
 
 # --- Swarm Events ---
@@ -527,9 +569,8 @@ def emit_swarm_event(event_type: str, task_id: str, data: dict):
 def _handle_chat_send_local(payload):
     """Process a chat:send payload on this node — same path as POST /api/chat/unified
     but entered via Socket.IO (used when the cluster bridge forwards here)."""
-    import threading
     import uuid
-    from flask import current_app, request as _req
+    from flask import current_app
     from backend.socketio_instance import socketio as _sio
 
     if not isinstance(payload, dict):
@@ -561,6 +602,9 @@ def _handle_chat_send_local(payload):
         options["attached_images"] = attached_images
         if any(image_urls):
             options["attached_image_urls"] = image_urls
+    # The session's saved mode applies here exactly as on POST /api/chat/unified.
+    from backend.api.unified_chat_api import _merge_session_mode_options
+    options = _merge_session_mode_options(session_id, options)
     # Named here so the brain's turn decision and its telemetry row say where
     # the turn came from; AgentBrain reuses an id it is given.
     options["surface"] = "cluster"
@@ -574,9 +618,7 @@ def _handle_chat_send_local(payload):
             project_id = None
 
     # Abort any already-running generation for this session
-    from backend.services.unified_chat_engine import (
-        begin_new_turn, begin_turn, end_turn, turn_replaced,
-    )
+    from backend.services.unified_chat_engine import begin_new_turn, turn_replaced
     turn_mark = begin_new_turn(session_id)
 
     def emit_fn(event, data_payload):
@@ -591,82 +633,29 @@ def _handle_chat_send_local(payload):
 
     app = current_app._get_current_object()
 
-    # Phase 2.2 tighten: AgentBrain sole canonical router here too (socket local bridge).
-    # Legacy only if AGENT_BRAIN_ENABLED=false or brain not ready. No silent dual path when enabled.
-    use_agent_brain = False
-    agent_brain = None
-    agent_brain_enabled = False
-    engine = None
-    try:
-        from backend.config import AGENT_BRAIN_ENABLED
-        agent_brain_enabled = AGENT_BRAIN_ENABLED
-        brain_state = getattr(app, "brain_state", None)
-        if AGENT_BRAIN_ENABLED and brain_state and brain_state.is_ready:
-            from backend.services.agent_brain import AgentBrain
-            agent_brain = AgentBrain(state=brain_state)
-            use_agent_brain = True
-    except Exception:
-        pass
-
-    if not use_agent_brain:
-        if agent_brain_enabled:
-            logger.error("[BRIDGE-LOCAL] AGENT_BRAIN_ENABLED=true but not ready; sole router enforced, no legacy")
-            emit_fn("chat:error", {"error": "AgentBrain enabled but not ready"})
-            return
-        try:
-            llm = app.config.get("LLAMA_INDEX_LLM")
-            if not llm:
-                from backend.utils.llm_service import get_llm_for_startup
-                llm = get_llm_for_startup()
-                app.config["LLAMA_INDEX_LLM"] = llm
-            from backend.tools.tool_registry_init import initialize_all_tools
-            registry = initialize_all_tools()
-            from backend.services.unified_chat_engine import UnifiedChatEngine
-            engine = UnifiedChatEngine(registry, llm)
-        except Exception as _e:
-            logger.error("[BRIDGE-LOCAL] engine init failed: %s", _e)
-            emit_fn("chat:error", {"error": "LLM not available"})
-            return
+    # AgentBrain routes the turn whenever it is enabled; never a silent fallback.
+    from backend.services.chat_turn import build_router, route_turn, run_chat_turn
+    agent_brain, engine, router_error = build_router(app)
+    if router_error:
+        logger.error("[BRIDGE-LOCAL] %s", router_error)
+        emit_fn("chat:error", {"error": router_error})
+        return
 
     def _run():
-        import contextlib
-        from backend.services import job_arbiter
-        begin_turn(session_id, turn_mark)
-        # Job order on: background work holds while this turn runs.
-        interactive_turn = contextlib.ExitStack()
-        interactive_turn.enter_context(
-            job_arbiter.interactive("voice_chat" if is_voice_message else "chat", session_id)
+        run_chat_turn(
+            session_id=session_id,
+            turn_mark=turn_mark,
+            emit_fn=emit_fn,
+            is_voice_message=is_voice_message,
+            log_tag="SOCKET-BRIDGE",
+            body=lambda: route_turn(
+                session_id=session_id, message=message,
+                options=options, emit_fn=emit_fn, app=app,
+                project_id=project_id, image_data=image_data,
+                image_url=image_url, is_voice_message=is_voice_message,
+                agent_brain=agent_brain, engine=engine, log_tag="SOCKET-BRIDGE",
+            ),
         )
-        try:
-            logger.info(f"[SOCKET-CHAT][BRIDGE-LOCAL] BACKEND THREAD START session={session_id}")
-
-            # Direct tool / slash intercept ( /imagine etc ) — do this BEFORE routing
-            # to brain or legacy. Guarantees bypass for slash commands in socket path too.
-            try:
-                from backend.services.slash_command_executor import run_direct_tool_turn
-                if run_direct_tool_turn(options, message, session_id, emit_fn, app,
-                                        project_id=project_id, log_tag="SOCKET-BRIDGE"):
-                    return  # direct path handled
-            except Exception as _dir_e:
-                logger.debug(f"Direct intercept (bridge) skipped: {_dir_e}")
-
-            if use_agent_brain:
-                agent_brain.process(
-                    session_id=session_id, message=message,
-                    options=options, emit_fn=emit_fn, app=app,
-                    project_id=project_id, image_data=image_data,
-                    image_url=image_url, is_voice_message=is_voice_message,
-                )
-            else:
-                engine.chat(session_id, message, options, emit_fn, app=app,
-                            project_id=project_id, image_data=image_data,
-                            image_url=image_url, is_voice_message=is_voice_message)
-        except Exception as _e:
-            logger.error("[BRIDGE-LOCAL] engine error: %s", _e, exc_info=True)
-            emit_fn("chat:error", {"error": str(_e)})
-        finally:
-            interactive_turn.close()
-            end_turn(session_id)
 
     # One turn per session, shared with POST /api/chat/unified: the previous
     # turn (stopped by begin_new_turn above) gets a moment to exit first.
@@ -703,7 +692,11 @@ def handle_chat_send(payload):
             return
     try:
         from flask import current_app, request as _req
-        if current_app.config.get("CLUSTER_ENABLED", False):
+        from backend.services.plan_mode import session_in_plan_mode
+        # A plan-mode chat stays here: its plans and their approval live in
+        # this machine's database.
+        if (current_app.config.get("CLUSTER_ENABLED", False)
+                and not session_in_plan_mode((payload or {}).get("session_id") if isinstance(payload, dict) else None)):
             from backend.services.cluster_routing import get_routing_store
             from backend.services.fleet_map import get_fleet_map
             from backend.services.cluster_socketio_bridge import SocketIOBridgeRegistry
@@ -721,11 +714,15 @@ def handle_chat_send(payload):
                     node = InterconnectorNode.query.filter_by(
                         node_id=route.primary).first()
                     if node is not None and node.online:
+                        from backend.utils import network_access as na
+
                         target = NodeTarget(node_id=node.node_id, host=node.host,
                                             port=node.port)
-                        bridge = SocketIOBridgeRegistry.get_or_create(_req.sid, target)
-                        bridge.forward_send(payload)
-                        return
+                        # A node Network Access does not reach: answered here.
+                        if na.check(target.base_url, "interconnector") is None:
+                            bridge = SocketIOBridgeRegistry.get_or_create(_req.sid, target)
+                            bridge.forward_send(payload)
+                            return
     except Exception as _e:
         logger.warning("[BRIDGE] cluster routing failed, handling locally: %s", _e)
     # Fall through to local handling
@@ -791,7 +788,16 @@ def _looks_like_node_handshake(request) -> bool:
 
 @socketio.on("connect")
 def on_connect(auth=None):
-    """Gate cluster node-to-node handshakes behind a signature; browser sessions pass through."""
+    """Refuse devices Network Access keeps out (Flask's before_request hooks do
+    not run for Socket.IO), then gate cluster node-to-node handshakes behind a
+    signature; browser sessions pass through."""
+    from backend.utils.network_access import inbound_refusal
+    from socketio.exceptions import ConnectionRefusedError as SocketConnectionRefused
+
+    refusal = inbound_refusal()
+    if refusal is not None:
+        raise SocketConnectionRefused(refusal[0], {"code": "network_access_device_refused",
+                                                   "needed": refusal[1]})
     if not _cluster_auth_check(auth):
         return False
     return True

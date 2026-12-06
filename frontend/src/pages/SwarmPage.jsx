@@ -20,6 +20,7 @@ import {
   DialogActions,
   TextField,
   CircularProgress,
+
   Stack,
   Collapse,
   LinearProgress,
@@ -30,6 +31,7 @@ import {
   MenuItem,
   InputLabel,
   FormControl,
+  FormHelperText,
   Tabs,
   Tab,
 } from "@mui/material";
@@ -49,6 +51,7 @@ import {
   ExpandLess as CollapseIcon,
   Speed as SpeedIcon,
   AttachMoney as CostIcon,
+  DataUsage as TokensIcon,
   Schedule as TimeIcon,
   AccountTree as BranchIcon,
   CheckCircle as DoneIcon,
@@ -61,6 +64,9 @@ import {
 } from "@mui/icons-material";
 import { useTheme } from "@mui/material/styles";
 
+import { CardWorkspace } from "../components/board";
+import ScheduleRequestButton from "../components/jobs/ScheduleRequestButton";
+import { useUiTranslation, translate, Trans } from "../i18n";
 import PageLayout from "../components/layout/PageLayout";
 import { useSnackbar } from "../components/common/SnackbarProvider";
 import EntityContextMenu from "../components/common/EntityContextMenu";
@@ -76,6 +82,7 @@ import {
   getTemplates,
   getTemplateContent,
   saveTemplate,
+  draftPlan,
   getTaskLogs,
   getTaskDiff,
   getConnectivity,
@@ -86,22 +93,22 @@ import {
 // poll interval in ms — fallback if Socket.IO fails or for initial sync
 const POLL_INTERVAL = 10000;
 
-// status -> color/icon mapping
-const STATUS_CONFIG = {
-  pending: { color: "default", icon: <PendingIcon fontSize="small" />, label: "Pending" },
-  blocked: { color: "default", icon: <PendingIcon fontSize="small" />, label: "Blocked" },
-  queued: { color: "info", icon: <PendingIcon fontSize="small" />, label: "Queued" },
-  running: { color: "primary", icon: <RunningIcon fontSize="small" />, label: "Running" },
-  done: { color: "success", icon: <DoneIcon fontSize="small" />, label: "Done" },
-  failed: { color: "error", icon: <FailedIcon fontSize="small" />, label: "Failed" },
-  needs_review: { color: "warning", icon: <ReviewIcon fontSize="small" />, label: "Needs Review" },
-  merged: { color: "success", icon: <MergeIcon fontSize="small" />, label: "Merged" },
-  cancelled: { color: "default", icon: <CloseIcon fontSize="small" />, label: "Cancelled" },
+// status -> color/icon mapping; a function so the labels follow the language
+const statusConfig = () => ({
+  pending: { color: "default", icon: <PendingIcon fontSize="small" />, label: translate("swarm.taskStatus.pending") },
+  blocked: { color: "default", icon: <PendingIcon fontSize="small" />, label: translate("swarm.taskStatus.blocked") },
+  queued: { color: "info", icon: <PendingIcon fontSize="small" />, label: translate("swarm.taskStatus.queued") },
+  running: { color: "primary", icon: <RunningIcon fontSize="small" />, label: translate("swarm.taskStatus.running") },
+  done: { color: "success", icon: <DoneIcon fontSize="small" />, label: translate("swarm.taskStatus.done") },
+  failed: { color: "error", icon: <FailedIcon fontSize="small" />, label: translate("swarm.taskStatus.failed") },
+  needs_review: { color: "warning", icon: <ReviewIcon fontSize="small" />, label: translate("swarm.taskStatus.needsReview") },
+  merged: { color: "success", icon: <MergeIcon fontSize="small" />, label: translate("swarm.taskStatus.merged") },
+  cancelled: { color: "default", icon: <CloseIcon fontSize="small" />, label: translate("swarm.taskStatus.cancelled") },
   // The agent exited cleanly but committed and changed nothing.
-  no_changes: { color: "warning", icon: <ReviewIcon fontSize="small" />, label: "No changes" },
+  no_changes: { color: "warning", icon: <ReviewIcon fontSize="small" />, label: translate("swarm.taskStatus.noChanges") },
   // The agent ran past agent_timeout_minutes and was stopped.
-  timed_out: { color: "error", icon: <FailedIcon fontSize="small" />, label: "Timed out" },
-};
+  timed_out: { color: "error", icon: <FailedIcon fontSize="small" />, label: translate("swarm.taskStatus.timedOut") },
+});
 
 
 // Task states whose logs and diff are worth opening.
@@ -110,6 +117,7 @@ const VIEWABLE_TASK_STATUSES = ["running", "done", "failed", "needs_review", "no
 // ─── Main Page ───────────────────────────────────────────────────────
 
 const SwarmPage = () => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
   const { showMessage } = useSnackbar();
   const itemMenu = useContextMenu();
@@ -127,11 +135,15 @@ const SwarmPage = () => {
   const [launchOpen, setLaunchOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [taskViewOpen, setTaskViewOpen] = useState(false);
+  // logsNote/diffNote ("loading", "none", "failed") pick the placeholder shown
+  // instead of logs or a diff; its text is translated at render.
   const [taskViewData, setTaskViewData] = useState({ 
     taskId: "", 
     swarmId: "", 
     logs: "", 
+    logsNote: null, 
     diff: "", 
+    diffNote: null, 
     tab: 0 
   });
   const [isDiffLoading, setIsDiffLoading] = useState(false);
@@ -146,11 +158,15 @@ const SwarmPage = () => {
 
   // launch form
   const [planPath, setPlanPath] = useState("");
+  const [repoPath, setRepoPath] = useState("");
   const [flightMode, setFlightMode] = useState(false);
   const [maxAgents, setMaxAgents] = useState(5);
   const [autoMerge, setAutoMerge] = useState(false);
+  const [dirtyTreeSeen, setDirtyTreeSeen] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState("");
   const [launching, setLaunching] = useState(false);
+  // The agent backend picked in the launch dialog; "" until the person picks.
+  const [runOnPick, setRunOnPick] = useState("");
 
   // ─── Data Fetching ─────────────────────────────────────────────
 
@@ -160,7 +176,8 @@ const SwarmPage = () => {
       if (res.success !== false) {
         const data = res.data || res;
         setSwarms(data.swarms || []);
-        setServiceOnline(true);
+        // A stopped service still answers 200, with an empty list.
+        setServiceOnline(data.service_online !== false);
         setError(null);
       }
     } catch {
@@ -184,7 +201,9 @@ const SwarmPage = () => {
       const res = await getTemplates();
       if (res.success !== false) {
         const data = res.data || res;
-        setTemplates(data.templates || []);
+        // A plan with {NAMES} left to fill in is launched by the feature that
+        // fills them, not from this page.
+        setTemplates((data.templates || []).filter((tmpl) => !(tmpl.placeholders || []).length));
       }
     } catch {
       // silent
@@ -236,6 +255,11 @@ const SwarmPage = () => {
     return () => clearInterval(interval);
   }, [fetchStatus]);
 
+  // Every launch dialog starts with no hosted backend picked.
+  useEffect(() => {
+    if (!launchOpen) setRunOnPick("");
+  }, [launchOpen]);
+
   // ─── Actions ───────────────────────────────────────────────────
 
   // Template dropdown + template card share this handler. Picking a template
@@ -245,14 +269,31 @@ const SwarmPage = () => {
   const handleTemplateSelect = (filename) => {
     setSelectedTemplate(filename);
     if (filename) {
-      setPlanPath(`plugins/swarm/templates/${filename}`);
+      const picked = templates.find((tmpl) => tmpl.filename === filename);
+      setPlanPath(picked?.plan_path || `plugins/swarm/templates/${filename}`);
     }
   };
+
+  // Backends this launch could run on: installed, and local when Flight Mode
+  // is on. A local one is what the service uses anyway, so it is preselected;
+  // a hosted one runs only when the person picks it.
+  const runOnOptions = (connectivity?.backends || [])
+    .filter((b) => b.installed && (flightMode ? !b.requires_internet : b.available))
+    // Backends that run on this machine first, then by the service's own order.
+    .sort((a, b) => a.requires_internet - b.requires_internet || a.priority - b.priority);
+  const runOn =
+    runOnOptions.find((b) => b.name === runOnPick) ||
+    runOnOptions.find((b) => !b.requires_internet) ||
+    null;
+  const backendLabel = (b) =>
+    t(b.requires_internet ? "swarm.runOn.hosted" : "swarm.runOn.local", {
+      name: t(`swarm.runOn.names.${b.name}`, { defaultValue: b.name }),
+    });
 
   const handleLaunch = async () => {
     const path = planPath.trim();
     if (!path) {
-      showMessage("Enter a plan file path", "warning");
+      showMessage(t("swarm.messages.enterPlanPath"), "warning");
       return;
     }
 
@@ -260,67 +301,82 @@ const SwarmPage = () => {
     try {
       const res = await launchSwarm({
         planPath: path,
+        repoPath: repoPath.trim(),
         flightMode,
         maxAgents,
         autoMerge,
+        acknowledgeDirtyTree: dirtyTreeSeen,
+        defaultBackend: runOn?.name,
       });
       if (res.success !== false) {
         const data = res.data || res;
-        showMessage(`Swarm launched: ${data.swarm_id}`, "success");
+        showMessage(t("swarm.messages.launched", { id: data.swarm_id }), "success");
         setLaunchOpen(false);
         setPlanPath("");
+        setRepoPath("");
         setSelectedTemplate("");
+        setDirtyTreeSeen(false);
         await fetchStatus();
       } else {
-        showMessage(res.message || "Launch failed", "error");
+        showMessage(res.message || t("swarm.messages.launchFailed"), "error");
       }
     } catch (err) {
-      showMessage(err.message || "Launch failed", "error");
+      // A checkout with uncommitted changes: agents start from the last
+      // commit, so those changes are not in their copies. Say so in the
+      // dialog; the next press of Launch goes ahead.
+      if (!dirtyTreeSeen && /uncommitted changes/i.test(err.message || "")) {
+        setDirtyTreeSeen(true);
+      } else {
+        showMessage(err.message || t("swarm.messages.launchFailed"), "error");
+      }
     } finally {
       setLaunching(false);
     }
   };
 
   const handleCancel = async (swarmId) => {
-    if (!swarmId) { showMessage("No swarm ID", "warning"); return; }
+    if (!swarmId) { showMessage(t("swarm.messages.noSwarmId"), "warning"); return; }
     try {
       const res = await cancelSwarm(swarmId);
-      showMessage(res.message || "Cancelled", "success");
+      showMessage(res.message || t("swarm.messages.cancelled"), "success");
       await fetchStatus();
     } catch (err) {
-      showMessage(err.message || "Cancel failed", "error");
+      showMessage(err.message || t("swarm.messages.cancelFailed"), "error");
     }
   };
 
   const handleMerge = async (swarmId) => {
-    if (!swarmId) { showMessage("No swarm ID", "warning"); return; }
+    if (!swarmId) { showMessage(t("swarm.messages.noSwarmId"), "warning"); return; }
     try {
       const res = await mergeSwarm(swarmId);
       const data = res.data || res;
       showMessage(
-        `Merged ${data.merged || 0} branches, ${data.conflicts || 0} conflicts`,
+        t("swarm.messages.merged", { merged: data.merged || 0, conflicts: data.conflicts || 0 }),
         data.conflicts > 0 ? "warning" : "success"
       );
       await fetchStatus();
     } catch (err) {
-      showMessage(err.message || "Merge failed", "error");
+      showMessage(err.message || t("swarm.messages.mergeFailed"), "error");
     }
   };
 
   const handleCleanup = async (swarmId) => {
-    if (!swarmId) { showMessage("No swarm ID", "warning"); return; }
+    if (!swarmId) { showMessage(t("swarm.messages.noSwarmId"), "warning"); return; }
     try {
+      // Branches whose work was never merged are kept by the service and
+      // named in its reply.
       const res = await cleanupSwarm(swarmId, { deleteBranches: true });
-      showMessage(res.message || "Cleaned up", "success");
+      const kept = (res.data || res).branches_kept || [];
+      showMessage(res.message || t("swarm.messages.cleanedUp"), kept.length ? "warning" : "success");
       await fetchStatus();
       await fetchHistory();
     } catch (err) {
-      showMessage(err.message || "Cleanup failed", "error");
+      showMessage(err.message || t("swarm.messages.cleanupFailed"), "error");
     }
   };
 
   const handleViewTask = async (swarmId, taskId, initialTab = 0) => {
-    setTaskViewData({ taskId, swarmId, logs: "Loading logs...", diff: "", tab: initialTab });
+    setTaskViewData({ taskId, swarmId, logs: "", logsNote: "loading", diff: "", diffNote: null, tab: initialTab });
     setTaskViewOpen(true);
     
     try {
@@ -330,7 +386,8 @@ const SwarmPage = () => {
       
       setTaskViewData(prev => ({ 
         ...prev, 
-        logs: logsData.logs || "(no logs)" 
+        logs: logsData.logs || "", 
+        logsNote: logsData.logs ? null : "none" 
       }));
 
       // If opening diff tab, fetch it immediately
@@ -338,7 +395,7 @@ const SwarmPage = () => {
         fetchDiff(swarmId, taskId);
       }
     } catch (err) {
-      showMessage("Could not fetch logs", "error");
+      showMessage(t("swarm.messages.logsFailed"), "error");
     }
   };
 
@@ -349,10 +406,11 @@ const SwarmPage = () => {
       const data = res.data || res;
       setTaskViewData(prev => ({ 
         ...prev, 
-        diff: data.diff || "(no changes in worktree)" 
+        diff: data.diff || "", 
+        diffNote: data.diff ? null : "none" 
       }));
     } catch (err) {
-      setTaskViewData(prev => ({ ...prev, diff: "Failed to fetch diff" }));
+      setTaskViewData(prev => ({ ...prev, diff: "", diffNote: "failed" }));
     } finally {
       setIsDiffLoading(false);
     }
@@ -366,7 +424,7 @@ const SwarmPage = () => {
         setEditorFilename(filename);
         setEditorContent(data.content || "");
       } catch (err) {
-        showMessage("Failed to load template", "error");
+        showMessage(t("swarm.messages.templateLoadFailed"), "error");
         return;
       }
     } else {
@@ -378,7 +436,7 @@ const SwarmPage = () => {
 
   const handleSavePlan = async () => {
     if (!editorFilename.trim() || !editorContent.trim()) {
-      showMessage("Filename and content are required", "warning");
+      showMessage(t("swarm.messages.filenameAndContentRequired"), "warning");
       return;
     }
     
@@ -386,15 +444,16 @@ const SwarmPage = () => {
     try {
       const res = await saveTemplate(editorFilename, editorContent);
       if (res.success !== false) {
-        showMessage("Plan saved to templates", "success");
+        showMessage(t("swarm.messages.planSaved"), "success");
         await fetchTemplates();
-        setPlanPath(`plugins/swarm/templates/${res.filename || editorFilename}`);
+        const saved = res.data || res;
+        setPlanPath(saved.plan_path || `data/outputs/swarm_plans/${saved.filename || editorFilename}`);
         setEditorOpen(false);
       } else {
-        showMessage(res.message || "Save failed", "error");
+        showMessage(res.message || t("swarm.messages.saveFailed"), "error");
       }
     } catch (err) {
-      showMessage(err.message || "Save failed", "error");
+      showMessage(err.message || t("swarm.messages.saveFailed"), "error");
     } finally {
       setIsSaving(false);
     }
@@ -410,47 +469,47 @@ const SwarmPage = () => {
       const isRunning = swarm.status === "running";
       const isExpanded = expandedSwarm === swarm.swarm_id;
       const actions = [
-        isRunning && { label: "Cancel", onClick: () => handleCancel(swarm.swarm_id), color: "error.main" },
-        !isRunning && (swarm.tasks || []).length > 0 && { label: "Merge All", onClick: () => handleMerge(swarm.swarm_id) },
-        !isRunning && { label: "Clean Up", onClick: () => handleCleanup(swarm.swarm_id) },
+        isRunning && { label: t("swarm.actions.cancel"), onClick: () => handleCancel(swarm.swarm_id), color: "error.main" },
+        !isRunning && (swarm.tasks || []).length > 0 && { label: t("swarm.actions.mergeAll"), onClick: () => handleMerge(swarm.swarm_id) },
+        !isRunning && { label: t("swarm.actions.cleanUp"), onClick: () => handleCleanup(swarm.swarm_id) },
       ].filter(Boolean);
       if (actions.length) actions[0] = { ...actions[0], dividerBefore: true };
       return [
         {
-          label: isExpanded ? "Collapse" : "Expand",
+          label: isExpanded ? t("swarm.menu.collapse") : t("swarm.menu.expand"),
           onClick: () => setExpandedSwarm(isExpanded ? null : swarm.swarm_id),
         },
         ...actions,
-        { label: "Copy swarm ID", onClick: () => copyText(swarm.swarm_id), dividerBefore: true },
+        { label: t("swarm.menu.copySwarmId"), onClick: () => copyText(swarm.swarm_id), dividerBefore: true },
       ];
     }
     if (p.kind === "task") {
       const { swarmId, task } = p;
       const canView = VIEWABLE_TASK_STATUSES.includes(task.status);
       return [
-        canView && { label: "View logs", onClick: () => handleViewTask(swarmId, task.id) },
-        canView && { label: "View diff", onClick: () => handleViewTask(swarmId, task.id, 1) },
+        canView && { label: t("swarm.menu.viewLogs"), onClick: () => handleViewTask(swarmId, task.id) },
+        canView && { label: t("swarm.menu.viewDiff"), onClick: () => handleViewTask(swarmId, task.id, 1) },
         task.branch_name && {
-          label: "Copy branch name",
+          label: t("swarm.menu.copyBranchName"),
           onClick: () => copyText(task.branch_name),
           dividerBefore: canView,
         },
-        { label: "Copy task ID", onClick: () => copyText(task.id), dividerBefore: canView && !task.branch_name },
+        { label: t("swarm.menu.copyTaskId"), onClick: () => copyText(task.id), dividerBefore: canView && !task.branch_name },
       ];
     }
     if (p.kind === "history") {
       return [
-        { label: "Clean Up", onClick: () => handleCleanup(p.h.swarm_id) },
-        { label: "Copy swarm ID", onClick: () => copyText(p.h.swarm_id), dividerBefore: true },
+        { label: t("swarm.actions.cleanUp"), onClick: () => handleCleanup(p.h.swarm_id) },
+        { label: t("swarm.menu.copySwarmId"), onClick: () => copyText(p.h.swarm_id), dividerBefore: true },
       ];
     }
     if (p.kind === "template") {
       return [
         {
-          label: "Launch…",
+          label: t("swarm.menu.launch"),
           onClick: () => {
             handleTemplateSelect(p.tmpl.filename);
-            setLaunchOpen(true);
+            (setDirtyTreeSeen(false), setLaunchOpen(true));
           },
         },
       ];
@@ -460,47 +519,23 @@ const SwarmPage = () => {
 
   const handleAiPlanBuilder = async () => {
     if (!aiPrompt.trim()) {
-      showMessage("Enter what you want to achieve", "warning");
+      showMessage(t("swarm.messages.enterGoal"), "warning");
       return;
     }
 
     setIsAiGenerating(true);
     try {
-      // Use the main chat API to generate a plan.md structure
-      const sessionId = `swarm_builder_${Math.random().toString(36).substring(7)}`;
-      const response = await fetch("/api/enhanced-chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionId,
-          message: `Generate a swarm plan.md file for the following request: ${aiPrompt}. 
-          The format must be markdown with ## headers for each task. 
-          Each task should have:
-          - Assign to: any
-          - Files: (list of files)
-          - Deps: (IDs of tasks it depends on)
-          - Description: (what to do)
-          
-          Provide ONLY the markdown content, no extra talk.`,
-          chat_mode: "instinct"
-        }),
-      });
-
-      const result = await response.json();
-      // The enhanced-chat API returns success_response which wraps data in a 'data' field
-      const responseData = result.data || result;
-      
-      if (responseData.response) {
-        // Strip markdown code fences if present
-        let content = responseData.response.trim();
-        if (content.startsWith("```markdown")) content = content.split("```markdown")[1].split("```")[0];
-        else if (content.startsWith("```")) content = content.split("```")[1].split("```")[0];
-        
-        setEditorContent(content);
-        showMessage("Plan generated by AI!", "success");
+      const res = await draftPlan(aiPrompt.trim());
+      const drafted = res.data || res;
+      if (drafted.markdown) {
+        setEditorContent(drafted.markdown);
+        showMessage(t("swarm.messages.planGenerated"), "success");
+      } else {
+        showMessage(res.message || t("swarm.messages.aiGenerationFailed"), "error");
       }
     } catch (err) {
-      showMessage("AI generation failed", "error");
+      // The backend says why: no model loaded, or a reply that held no plan.
+      showMessage(err.message || t("swarm.messages.aiGenerationFailed"), "error");
     } finally {
       setIsAiGenerating(false);
     }
@@ -512,19 +547,19 @@ const SwarmPage = () => {
 
   return (
     <PageLayout
-      title="Swarm"
+      title={t("swarm.title")}
       variant="standard"
       actions={
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <Chip
             icon={isOnline ? <OnlineIcon /> : <OfflineIcon />}
-            label={isOnline ? "Online" : "Offline"}
+            label={isOnline ? t("swarm.header.online") : t("swarm.header.offline")}
             color={isOnline ? "success" : "default"}
             size="small"
             variant="outlined"
           />
           {!serviceOnline && (
-            <Chip label="Service Offline" color="error" size="small" variant="outlined" />
+            <Chip label={t("swarm.header.serviceOffline")} color="error" size="small" variant="outlined" />
           )}
           <Button
             variant="outlined"
@@ -536,7 +571,7 @@ const SwarmPage = () => {
               fetchHistory();
             }}
           >
-            Refresh
+            {t("swarm.header.refresh")}
           </Button>
           <Button
             variant="outlined"
@@ -545,15 +580,15 @@ const SwarmPage = () => {
             onClick={() => handleOpenEditor()}
             disabled={!serviceOnline}
           >
-            Create New Plan
+            {t("swarm.header.createPlan")}
           </Button>
           <Button
             variant="contained"
             startIcon={<LaunchIcon />}
-            onClick={() => setLaunchOpen(true)}
+            onClick={() => (setDirtyTreeSeen(false), setLaunchOpen(true))}
             disabled={!serviceOnline}
           >
-            Launch Swarm
+            {t("swarm.header.launchSwarm")}
           </Button>
         </Stack>
       }
@@ -564,12 +599,18 @@ const SwarmPage = () => {
         </CollapsibleAlert>
       )}
 
-      {/* Active Swarms */}
-      {swarms.length > 0 && (
-        <Box sx={{ mb: 4 }}>
-          <Typography variant="subtitle1" fontWeight={600} sx={{ mb: 2 }}>
-            Active Swarms
-          </Typography>
+      {/* Running swarms, templates and past swarms are cards on the shared board. */}
+      <CardWorkspace
+        boardKey="swarm"
+        cards={[
+          {
+            id: "active",
+            title: t("swarm.sections.activeSwarms"),
+            layout: { x: 0, y: 0, w: 110, h: 90 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
+      {swarms.length > 0 ? (
+        <Box>
           <Stack spacing={2}>
             {swarms.map((swarm) => (
               <SwarmCard
@@ -590,17 +631,49 @@ const SwarmPage = () => {
                 />            ))}
           </Stack>
         </Box>
-      )}
-
-      {/* Templates */}
-      {templates.length > 0 && swarms.length === 0 && (
-        <Box sx={{ mb: 4 }}>
-          <Typography variant="subtitle1" fontWeight={600} sx={{ mb: 2 }}>
-            Quick Launch Templates
+      ) : !loading && (
+        <Paper
+          sx={{
+            p: 6,
+            textAlign: "center",
+            border: "1px solid",
+            borderColor: "divider",
+          }}
+        >
+          <FlightIcon
+            sx={{ fontSize: 64, color: "text.secondary", mb: 2 }}
+          />
+          <Typography variant="h6" sx={{ mb: 1 }}>
+            {t("swarm.empty.title")}
           </Typography>
+          <Typography variant="body2" sx={{ color: "text.secondary", mb: 3 }}>
+            {t("swarm.empty.description")}
+            {!serviceOnline && ` ${t("swarm.empty.startPlugin")}`}
+          </Typography>
+          <Button
+            variant="contained"
+            startIcon={<LaunchIcon />}
+            onClick={() => (setDirtyTreeSeen(false), setLaunchOpen(true))}
+            disabled={!serviceOnline}
+          >
+            {t("swarm.empty.launchFirst")}
+          </Button>
+        </Paper>
+      )}
+              </Box>
+            ),
+          },
+          {
+            id: "templates",
+            title: t("swarm.sections.quickLaunchTemplates"),
+            layout: { x: 110, y: 0, w: 65, h: 45 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
+      {templates.length > 0 ? (
+        <Box>
           <Grid container spacing={2}>
             {templates.map((tmpl) => (
-              <Grid item xs={12} sm={6} md={3} key={tmpl.filename}>
+              <Grid key={tmpl.filename} size={{ xs: 12, sm: 6 }}>
                 <Card
                   sx={{
                     cursor: "pointer",
@@ -614,22 +687,22 @@ const SwarmPage = () => {
                   }}
                   onClick={() => {
                     handleTemplateSelect(tmpl.filename);
-                    setLaunchOpen(true);
+                    (setDirtyTreeSeen(false), setLaunchOpen(true));
                   }}
                   onContextMenu={(e) => itemMenu.open(e, { kind: "template", tmpl })}
                 >
                   <CardContent>
-                    <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1 }}>
                       <TemplateIcon fontSize="small" color="primary" />
-                      <Typography variant="subtitle2" fontWeight={600}>
+                      <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
                         {tmpl.title}
                       </Typography>
                     </Stack>
-                    <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                    <Typography variant="body2" sx={{ color: "text.secondary", mb: 1 }}>
                       {tmpl.description}
                     </Typography>
                     <Chip
-                      label={`${tmpl.task_count} tasks`}
+                      label={t("swarm.taskCount", { count: tmpl.task_count })}
                       size="small"
                       variant="outlined"
                     />
@@ -639,14 +712,20 @@ const SwarmPage = () => {
             ))}
           </Grid>
         </Box>
+      ) : (
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>{t("swarm.sections.noTemplates")}</Typography>
       )}
-
-      {/* History */}
-      {history.length > 0 && (
-        <Box sx={{ mb: 4 }}>
-          <Typography variant="subtitle1" fontWeight={600} sx={{ mb: 2 }}>
-            Recent Swarms
-          </Typography>
+              </Box>
+            ),
+          },
+          {
+            id: "history",
+            title: t("swarm.sections.recentSwarms"),
+            layout: { x: 110, y: 45, w: 65, h: 45 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
+      {history.length > 0 ? (
+        <Box>
           <Stack spacing={1}>
             {history.map((h) => (
               <Paper
@@ -660,26 +739,25 @@ const SwarmPage = () => {
               >
                 <Stack
                   direction="row"
-                  justifyContent="space-between"
-                  alignItems="center"
+                  sx={{ justifyContent: "space-between", alignItems: "center" }}
                 >
                   <Box>
-                    <Typography variant="body2" fontWeight={600}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {h.swarm_id}
                     </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {h.task_count} tasks
-                      {h.flight_mode ? " | Flight Mode" : ""}
-                      {h.total_cost_usd > 0
-                        ? ` | $${h.total_cost_usd.toFixed(2)}`
-                        : " | Free (local)"}
+                    <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                      {t("swarm.taskCount", { count: h.task_count })}
+                      {h.flight_mode ? ` | ${t("swarm.flightMode")}` : ""}
+                      {usageParts(h.usage_reported, h.total_tokens, h.total_cost_usd)
+                        .map((part) => ` | ${part}`)
+                        .join("")}
                     </Typography>
                   </Box>
                   <IconButton
                     size="small"
                     onClick={() => handleCleanup(h.swarm_id)}
                   >
-                    <Tooltip title="Clean up">
+                    <Tooltip title={t("swarm.history.cleanUp")}>
                       <CloseIcon fontSize="small" />
                     </Tooltip>
                   </IconButton>
@@ -688,38 +766,14 @@ const SwarmPage = () => {
             ))}
           </Stack>
         </Box>
+      ) : (
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>{t("swarm.sections.noHistory")}</Typography>
       )}
-
-      {/* Empty state */}
-      {!loading && swarms.length === 0 && history.length === 0 && (
-        <Paper
-          sx={{
-            p: 6,
-            textAlign: "center",
-            border: "1px solid",
-            borderColor: "divider",
-          }}
-        >
-          <FlightIcon
-            sx={{ fontSize: 64, color: "text.secondary", mb: 2 }}
-          />
-          <Typography variant="h6" sx={{ mb: 1 }}>
-            No Swarms Running
-          </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
-            Launch a swarm of AI agents to work on your codebase in parallel.
-            {!serviceOnline && " Start the swarm plugin first."}
-          </Typography>
-          <Button
-            variant="contained"
-            startIcon={<LaunchIcon />}
-            onClick={() => setLaunchOpen(true)}
-            disabled={!serviceOnline}
-          >
-            Launch Your First Swarm
-          </Button>
-        </Paper>
-      )}
+              </Box>
+            ),
+          },
+        ]}
+      />
 
       {/* ─── Launch Dialog ──────────────────────────────────────── */}
       <Dialog
@@ -728,23 +782,23 @@ const SwarmPage = () => {
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle>Launch Swarm</DialogTitle>
+        <DialogTitle>{t("swarm.launchDialog.title")}</DialogTitle>
         <DialogContent>
           <Stack spacing={2.5} sx={{ mt: 1 }}>
             {templates.length > 0 && (
               <FormControl fullWidth size="small">
-                <InputLabel>Template (optional)</InputLabel>
+                <InputLabel>{t("swarm.launchDialog.template")}</InputLabel>
                 <Select
                   value={selectedTemplate}
-                  label="Template (optional)"
+                  label={t("swarm.launchDialog.template")}
                   onChange={(e) => handleTemplateSelect(e.target.value)}
                 >
                   <MenuItem value="">
-                    <em>Custom plan file</em>
+                    <em>{t("swarm.launchDialog.customPlanFile")}</em>
                   </MenuItem>
-                  {templates.map((t) => (
-                    <MenuItem key={t.filename} value={t.filename}>
-                      {t.title} ({t.task_count} tasks)
+                  {templates.map((tmpl) => (
+                    <MenuItem key={tmpl.filename} value={tmpl.filename}>
+                      {t("swarm.launchDialog.templateOption", { title: tmpl.title, count: tmpl.task_count })}
                     </MenuItem>
                   ))}
                 </Select>
@@ -752,17 +806,55 @@ const SwarmPage = () => {
             )}
 
             <TextField
-              label="Plan file path"
+              label={t("swarm.launchDialog.planPath")}
               value={planPath}
               onChange={(e) => setPlanPath(e.target.value)}
               fullWidth
               size="small"
-              placeholder="path/to/plan.md or select a template above"
-              helperText="Relative to GUAARDVARK_ROOT or absolute path"
+              placeholder={t("swarm.launchDialog.planPathPlaceholder")}
+              helperText={t("swarm.launchDialog.planPathHelp")}
+            />
+
+            {runOnOptions.length > 0 ? (
+              <FormControl fullWidth size="small" required>
+                <InputLabel id="swarm-run-on-label">{t("swarm.runOn.label")}</InputLabel>
+                <Select
+                  labelId="swarm-run-on-label"
+                  value={runOn?.name || ""}
+                  label={t("swarm.runOn.label")}
+                  onChange={(e) => setRunOnPick(e.target.value)}
+                >
+                  {runOnOptions.map((b) => (
+                    <MenuItem key={b.name} value={b.name}>
+                      {backendLabel(b)}
+                    </MenuItem>
+                  ))}
+                </Select>
+                {!runOn && <FormHelperText>{t("swarm.runOn.choose")}</FormHelperText>}
+                {runOn?.requires_internet && (
+                  <FormHelperText>
+                    {t(`swarm.runOn.notes.${runOn.name}`, { defaultValue: t("swarm.runOn.hostedNote") })}
+                  </FormHelperText>
+                )}
+              </FormControl>
+            ) : connectivity && (
+              <CollapsibleAlert severity="warning" variant="outlined">
+                {flightMode ? t("swarm.runOn.noneOffline") : t("swarm.runOn.none")}
+              </CollapsibleAlert>
+            )}
+
+            <TextField
+              label={t("swarm.launchDialog.repoPath")}
+              value={repoPath}
+              onChange={(e) => setRepoPath(e.target.value)}
+              fullWidth
+              size="small"
+              placeholder={t("swarm.launchDialog.repoPathPlaceholder")}
+              helperText={t("swarm.launchDialog.repoPathHelp")}
             />
 
             <TextField
-              label="Max concurrent agents"
+              label={t("swarm.launchDialog.maxAgents")}
               type="number"
               value={maxAgents}
               onChange={(e) =>
@@ -770,7 +862,9 @@ const SwarmPage = () => {
               }
               fullWidth
               size="small"
-              inputProps={{ min: 1, max: 20 }}
+              slotProps={{
+                htmlInput: { min: 1, max: 20 }
+              }}
             />
 
             <Stack direction="row" spacing={2}>
@@ -782,9 +876,9 @@ const SwarmPage = () => {
                   />
                 }
                 label={
-                  <Stack direction="row" spacing={0.5} alignItems="center">
+                  <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
                     <FlightIcon fontSize="small" />
-                    <span>Flight Mode</span>
+                    <span>{t("swarm.flightMode")}</span>
                   </Stack>
                 }
               />
@@ -795,26 +889,49 @@ const SwarmPage = () => {
                     onChange={(e) => setAutoMerge(e.target.checked)}
                   />
                 }
-                label="Auto-merge"
+                label={t("swarm.launchDialog.autoMerge")}
               />
             </Stack>
 
-            {flightMode && (
+            {flightMode && runOnOptions.length > 0 && (
               <CollapsibleAlert severity="info" variant="outlined">
-                Flight Mode: offline backends only (Ollama). Conflicts will be
-                auto-serialized.
+                {t("swarm.launchDialog.flightModeInfo")}
+              </CollapsibleAlert>
+            )}
+            {dirtyTreeSeen && (
+              <CollapsibleAlert severity="warning" variant="outlined">
+                {t("swarm.launchDialog.dirtyTree")}
               </CollapsibleAlert>
             )}
           </Stack>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setLaunchOpen(false)} disabled={launching}>
-            Cancel
+            {t("swarm.launchDialog.cancel")}
           </Button>
+          <ScheduleRequestButton
+            disabled={launching || !planPath.trim() || !runOn}
+            onScheduled={() => setLaunchOpen(false)}
+            job={() => ({
+              type: "swarm",
+              name: t("swarm.launchDialog.scheduledName", { plan: planPath.trim().split("/").pop() }),
+              request: {
+                plan_path: planPath.trim(),
+                repo_path: repoPath.trim() || undefined,
+                flight_mode: flightMode,
+                max_agents: maxAgents,
+                auto_merge: autoMerge,
+                default_backend: runOn?.name,
+                dry_run: false,
+                self_code: false,
+                acknowledge_dirty_tree: false,
+              },
+            })}
+          />
           <Button
             onClick={handleLaunch}
             variant="contained"
-            disabled={launching || !planPath.trim()}
+            disabled={launching || !planPath.trim() || !runOn}
             startIcon={
               launching ? (
                 <CircularProgress size={18} />
@@ -825,7 +942,7 @@ const SwarmPage = () => {
               )
             }
           >
-            {flightMode ? "Launch (Flight Mode)" : "Launch"}
+            {flightMode ? t("swarm.launchDialog.launchFlightMode") : t("swarm.launchDialog.launch")}
           </Button>
         </DialogActions>
       </Dialog>
@@ -838,19 +955,19 @@ const SwarmPage = () => {
         fullWidth
       >
         <DialogTitle sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span>Swarm Plan Editor</span>
+          <span>{t("swarm.editor.title")}</span>
           <Chip label={editorFilename} size="small" variant="outlined" />
         </DialogTitle>
         <DialogContent dividers>
           <Stack spacing={2} sx={{ mb: 3 }}>
-            <Typography variant="body2" color="text.secondary">
-              Describe your task, and AI will generate the plan.md structure for you.
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t("swarm.editor.aiHint")}
             </Typography>
             <Stack direction="row" spacing={1}>
               <TextField
                 fullWidth
                 size="small"
-                placeholder="e.g., 'Refactor all API endpoints to use the new Response model'"
+                placeholder={t("swarm.editor.aiPlaceholder")}
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
                 disabled={isAiGenerating}
@@ -862,13 +979,13 @@ const SwarmPage = () => {
                 startIcon={isAiGenerating ? <CircularProgress size={16} /> : <SpeedIcon />}
                 sx={{ whiteSpace: "nowrap" }}
               >
-                AI Suggest Plan
+                {t("swarm.editor.aiSuggest")}
               </Button>
             </Stack>
           </Stack>
 
           <TextField
-            label="Filename (e.g. migrate_api.md)"
+            label={t("swarm.editor.filename")}
             value={editorFilename}
             onChange={(e) => setEditorFilename(e.target.value)}
             fullWidth
@@ -877,7 +994,7 @@ const SwarmPage = () => {
           />
           
           <TextField
-            label="Plan Content (Markdown)"
+            label={t("swarm.editor.content")}
             value={editorContent}
             onChange={(e) => setEditorContent(e.target.value)}
             fullWidth
@@ -891,14 +1008,14 @@ const SwarmPage = () => {
           />
           
           <Box sx={{ mt: 1 }}>
-            <Typography variant="caption" color="text.secondary">
-              Format: Use <b>## Task Name</b> for each task. Add <b>Deps: [1]</b> for dependencies.
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
+              <Trans i18nKey="swarm.editor.formatHint" components={{ bold: <b /> }} />
             </Typography>
           </Box>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setEditorOpen(false)} disabled={isSaving}>
-            Cancel
+            {t("swarm.editor.cancel")}
           </Button>
           <Button
             onClick={handleSavePlan}
@@ -906,7 +1023,7 @@ const SwarmPage = () => {
             disabled={isSaving || !editorContent.trim()}
             startIcon={isSaving ? <CircularProgress size={18} /> : <EditIcon />}
           >
-            Save to Templates
+            {t("swarm.editor.saveToTemplates")}
           </Button>
         </DialogActions>
       </Dialog>
@@ -919,8 +1036,8 @@ const SwarmPage = () => {
         fullWidth
       >
         <DialogTitle sx={{ pb: 0 }}>
-          <Stack direction="row" justifyContent="space-between" alignItems="center">
-            <Typography variant="h6">Task Detail: {taskViewData.taskId}</Typography>
+          <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center" }}>
+            <Typography variant="h6">{t("swarm.taskView.title", { id: taskViewData.taskId })}</Typography>
             <IconButton onClick={() => setTaskViewOpen(false)}>
               <CloseIcon />
             </IconButton>
@@ -929,14 +1046,14 @@ const SwarmPage = () => {
             value={taskViewData.tab} 
             onChange={(e, v) => {
               setTaskViewData(prev => ({ ...prev, tab: v }));
-              if (v === 1 && !taskViewData.diff) {
+              if (v === 1 && !taskViewData.diff && !taskViewData.diffNote) {
                 fetchDiff(taskViewData.swarmId, taskViewData.taskId);
               }
             }}
             sx={{ mt: 1 }}
           >
-            <Tab label="Logs" icon={<LogsIcon />} iconPosition="start" />
-            <Tab label="Live Diff" icon={<BranchIcon />} iconPosition="start" />
+            <Tab label={t("swarm.taskView.logsTab")} icon={<LogsIcon />} iconPosition="start" />
+            <Tab label={t("swarm.taskView.liveDiffTab")} icon={<BranchIcon />} iconPosition="start" />
           </Tabs>
         </DialogTitle>
         <DialogContent dividers>
@@ -955,16 +1072,20 @@ const SwarmPage = () => {
                 borderColor: "divider",
               }}
             >
-              {taskViewData.logs || "(no output yet)"}
+              {taskViewData.logsNote === "loading"
+                ? t("swarm.taskView.loadingLogs")
+                : taskViewData.logsNote === "none"
+                  ? t("swarm.taskView.noLogs")
+                  : taskViewData.logs || t("swarm.taskView.noOutputYet")}
             </Box>
           )}
 
           {taskViewData.tab === 1 && (
             <Box>
               {isDiffLoading ? (
-                <Stack alignItems="center" sx={{ py: 4 }}>
+                <Stack sx={{ alignItems: "center", py: 4 }}>
                   <CircularProgress size={24} sx={{ mb: 1 }} />
-                  <Typography variant="caption">Fetching worktree diff...</Typography>
+                  <Typography variant="caption">{t("swarm.taskView.fetchingDiff")}</Typography>
                 </Stack>
               ) : (
                 <Box
@@ -985,7 +1106,13 @@ const SwarmPage = () => {
                     "& .diff-meta": { color: "info.main", fontWeight: "bold" },
                   }}
                 >
-                  {taskViewData.diff.split("\n").map((line, i) => {
+                  {taskViewData.diffNote ? (
+                    <div>
+                      {taskViewData.diffNote === "failed"
+                        ? t("swarm.taskView.diffFailed")
+                        : t("swarm.taskView.noChanges")}
+                    </div>
+                  ) : taskViewData.diff.split("\n").map((line, i) => {
                     let className = "";
                     if (line.startsWith("+") && !line.startsWith("+++")) className = "diff-add";
                     else if (line.startsWith("-") && !line.startsWith("---")) className = "diff-del";
@@ -1006,7 +1133,7 @@ const SwarmPage = () => {
                   onClick={() => fetchDiff(taskViewData.swarmId, taskViewData.taskId)}
                   disabled={isDiffLoading}
                 >
-                  Refresh Diff
+                  {t("swarm.taskView.refreshDiff")}
                 </Button>
               </Box>
             </Box>
@@ -1037,6 +1164,7 @@ const SwarmCard = ({
   onItemContextMenu,
   theme,
 }) => {
+  const { t } = useUiTranslation();
   const tasks = swarm.tasks || [];
   const isRunning = swarm.status === "running";
   const statusCounts = swarm.tasks_by_status || {};
@@ -1071,27 +1199,38 @@ const SwarmCard = ({
         onClick={onToggleExpand}
       >
         <Box sx={{ flex: 1 }}>
-          <Stack direction="row" spacing={1} alignItems="center">
-            <Typography variant="subtitle2" fontWeight={600}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+            <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
               {swarm.swarm_id}
             </Typography>
             {swarm.flight_mode && (
               <Chip
                 icon={<FlightIcon />}
-                label="Flight Mode"
+                label={t("swarm.flightMode")}
                 size="small"
                 color="info"
                 variant="outlined"
               />
             )}
+            {swarm.repo_display && (
+              <Tooltip title={t("swarm.card.repository")}>
+                <Chip icon={<BranchIcon />} label={swarm.repo_display} size="small" variant="outlined" />
+              </Tooltip>
+            )}
+            {isRunning && swarm.waiting_on && (
+              <Chip label={t("swarm.card.waitingOn", { reason: swarm.waiting_on })}
+                    size="small" color="warning" variant="outlined" />
+            )}
             <Chip
               label={
-                swarm.status === "failed" ? "Failed" :
-                isRunning ? "Running" : "Completed"
+                swarm.status === "failed" ? t("swarm.swarmStatus.failed") :
+                swarm.status === "cancelled" ? t("swarm.taskStatus.cancelled") :
+                isRunning ? t("swarm.swarmStatus.running") : t("swarm.swarmStatus.completed")
               }
               size="small"
               color={
                 swarm.status === "failed" ? "error" :
+                swarm.status === "cancelled" ? "warning" :
                 isRunning ? "primary" : "default"
               }
               variant={isRunning ? "filled" : "outlined"}
@@ -1112,30 +1251,28 @@ const SwarmCard = ({
               value={progress}
               sx={{ flex: 1, height: 6, borderRadius: 3 }}
             />
-            <Typography variant="caption" color="text.secondary" sx={{ minWidth: 80 }}>
-              {doneCount}/{totalCount} tasks
+            <Typography variant="caption" sx={{ color: "text.secondary", minWidth: 80 }}>
+              {t("swarm.card.progress", { done: doneCount, total: totalCount })}
             </Typography>
           </Box>
 
           {/* Stats row */}
           <Stack direction="row" spacing={2} sx={{ mt: 1 }}>
             <StatChip icon={<TimeIcon />} label={elapsed} />
-            <StatChip
-              icon={<CostIcon />}
-              label={
-                swarm.total_cost_usd > 0
-                  ? `$${swarm.total_cost_usd.toFixed(2)}`
-                  : "Free"
-              }
-            />
+            {swarm.usage_reported && swarm.total_tokens > 0 && (
+              <StatChip icon={<TokensIcon />} label={formatTokens(swarm.total_tokens)} />
+            )}
+            {swarm.usage_reported && swarm.total_cost_usd > 0 && (
+              <StatChip icon={<CostIcon />} label={formatCost(swarm.total_cost_usd)} />
+            )}
             <StatChip
               icon={<SpeedIcon />}
-              label={`${swarm.running_count || 0} active`}
+              label={t("swarm.card.activeAgents", { count: swarm.running_count || 0 })}
             />
             {swarm.disk_usage_mb > 0 && (
               <StatChip
                 icon={<BranchIcon />}
-                label={`${swarm.disk_usage_mb} MB`}
+                label={t("swarm.card.diskUsage", { size: swarm.disk_usage_mb })}
               />
             )}
           </Stack>
@@ -1152,8 +1289,11 @@ const SwarmCard = ({
         <Box sx={{ p: 2 }}>
           {/* Visual DAG: the graph keeps the browser's own right-click */}
           <Box sx={{ mb: 3 }} data-native-contextmenu>
-            <Typography variant="caption" color="text.secondary" fontWeight={600} sx={{ mb: 1, display: "block" }}>
-              DEPENDENCY GRAPH
+            <Typography
+              variant="caption"
+              sx={{ color: "text.secondary", fontWeight: 600, mb: 1, display: "block" }}
+            >
+              {t("swarm.card.dependencyGraph")}
             </Typography>
             <SwarmGraph tasks={tasks} height={300} />
           </Box>
@@ -1168,7 +1308,7 @@ const SwarmCard = ({
                 startIcon={<CancelIcon />}
                 onClick={() => onCancel(swarm.swarm_id)}
               >
-                Cancel
+                {t("swarm.actions.cancel")}
               </Button>
             )}
             {!isRunning && tasks.length > 0 && (
@@ -1178,7 +1318,7 @@ const SwarmCard = ({
                 startIcon={<MergeIcon />}
                 onClick={() => onMerge(swarm.swarm_id)}
               >
-                Merge All
+                {t("swarm.actions.mergeAll")}
               </Button>
             )}
             {!isRunning && (
@@ -1188,7 +1328,7 @@ const SwarmCard = ({
                 startIcon={<CloseIcon />}
                 onClick={() => onCleanup(swarm.swarm_id)}
               >
-                Clean Up
+                {t("swarm.actions.cleanUp")}
               </Button>
             )}
           </Stack>
@@ -1196,10 +1336,11 @@ const SwarmCard = ({
           {/* Task grid */}
           <Grid container spacing={1.5}>
             {tasks.map((task) => (
-              <Grid item xs={12} sm={6} md={4} key={task.id}>
+              <Grid key={task.id} size={{ xs: 12, sm: 6, md: 4 }}>
                 <TaskCard
                   task={task}
                   swarmId={swarm.swarm_id}
+                  usageReported={swarm.usage_reported}
                   onViewTask={onViewTask}
                   onItemContextMenu={onItemContextMenu}
                   theme={theme}
@@ -1216,8 +1357,10 @@ const SwarmCard = ({
 
 // ─── Task Card Component ─────────────────────────────────────────────
 
-const TaskCard = ({ task, swarmId, onViewTask, onItemContextMenu, _theme }) => {
-  const cfg = STATUS_CONFIG[task.status] || STATUS_CONFIG.pending;
+const TaskCard = ({ task, swarmId, usageReported, onViewTask, onItemContextMenu, _theme }) => {
+  const { t } = useUiTranslation();
+  const statuses = statusConfig();
+  const cfg = statuses[task.status] || statuses.pending;
 
   return (
     <Card
@@ -1236,11 +1379,9 @@ const TaskCard = ({ task, swarmId, onViewTask, onItemContextMenu, _theme }) => {
       <CardContent sx={{ pb: 1, "&:last-child": { pb: 1 } }}>
         <Stack
           direction="row"
-          justifyContent="space-between"
-          alignItems="flex-start"
-          sx={{ mb: 0.5 }}
+          sx={{ justifyContent: "space-between", alignItems: "flex-start", mb: 0.5 }}
         >
-          <Typography variant="body2" fontWeight={600} sx={{ flex: 1 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600, flex: 1 }}>
             {task.title}
           </Typography>
           <Chip
@@ -1253,10 +1394,11 @@ const TaskCard = ({ task, swarmId, onViewTask, onItemContextMenu, _theme }) => {
         </Stack>
 
         {task.backend_name && (
-          <Typography variant="caption" color="text.secondary">
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
             {task.backend_name} | {task.elapsed || "-"}
-            {task.estimated_cost_usd > 0 &&
-              ` | $${task.estimated_cost_usd.toFixed(2)}`}
+            {usageParts(usageReported, task.token_count, task.estimated_cost_usd)
+              .map((part) => ` | ${part}`)
+              .join("")}
           </Typography>
         )}
 
@@ -1268,7 +1410,7 @@ const TaskCard = ({ task, swarmId, onViewTask, onItemContextMenu, _theme }) => {
       </CardContent>
       <CardActions sx={{ pt: 0 }}>
         {VIEWABLE_TASK_STATUSES.includes(task.status) && (
-          <Tooltip title="View task detail">
+          <Tooltip title={t("swarm.card.viewTaskDetail")}>
             <IconButton
               size="small"
               onClick={() => onViewTask(swarmId, task.id)}
@@ -1297,22 +1439,32 @@ const TaskCard = ({ task, swarmId, onViewTask, onItemContextMenu, _theme }) => {
 // ─── Helpers ─────────────────────────────────────────────────────────
 
 const StatChip = ({ icon, label }) => (
-  <Stack direction="row" spacing={0.5} alignItems="center">
+  <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
     {React.cloneElement(icon, {
       sx: { fontSize: 14, color: "text.secondary" },
     })}
-    <Typography variant="caption" color="text.secondary">
+    <Typography variant="caption" sx={{ color: "text.secondary" }}>
       {label}
     </Typography>
   </Stack>
 );
 
+// Token and cost figures are shown only when the agent CLI reported them for
+// the run; a run that reported none shows no figure.
+const formatTokens = (tokens) =>
+  translate("swarm.usage.tokens", { tokens: tokens.toLocaleString() });
+const formatCost = (usd) => (usd < 0.01 ? "<$0.01" : `$${usd.toFixed(2)}`);
+const usageParts = (reported, tokens, costUsd) =>
+  reported
+    ? [tokens > 0 && formatTokens(tokens), costUsd > 0 && formatCost(costUsd)].filter(Boolean)
+    : [];
+
 const formatElapsed = (seconds) => {
   if (!seconds || seconds < 0) return "-";
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
+  if (mins > 0) return translate("swarm.elapsed.minutesSeconds", { minutes: mins, seconds: secs });
+  return translate("swarm.elapsed.seconds", { seconds: secs });
 };
 
 

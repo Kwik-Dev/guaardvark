@@ -8,6 +8,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -16,18 +17,26 @@ import numpy as np
 import torch
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from service.auth import TOKEN_NAME, auth_token, guard, verify_token
-from service.config import UpscalingConfig, load_config
+from service.config import UpscalingConfig, load_config, resolve_default_model
+from service.downloads import DownloadBusy, ModelDownloads
 from service.health import get_health_status
 from service.jobs import JobManager
-from service.model_manager import ModelManager
-from service.upscaler import upscale_image
+from service.model_manager import FACE_ENHANCE_MODEL, ModelManager, face_enhance_status
+from service.upscaler import (
+    UnusableOutputError,
+    face_enhance_supported,
+    face_enhance_unavailable_message,
+    fit_long_edge,
+    upscale_image,
+)
 from service.video_pipeline import get_video_info, process_video
 from service.watcher import FolderWatcher
+from service.write_scope import OutsideWriteScope, confined_input, confined_output
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,6 +47,7 @@ logger = logging.getLogger("upscaling.app")
 # --- Globals (initialized on startup) ---
 _config: Optional[UpscalingConfig] = None
 _model_manager: Optional[ModelManager] = None
+_downloads: Optional[ModelDownloads] = None
 _job_manager: Optional[JobManager] = None
 _watcher: Optional[FolderWatcher] = None
 _cancel_flags: dict = {}  # job_id -> threading.Event
@@ -54,6 +64,12 @@ _job_model: Optional[str] = None
 # The job the worker is running, for /status and /evict.
 _running_job_id: Optional[str] = None
 
+# How inputs are read: always 8-bit, 3-channel BGR, which is what the model
+# conversion expects. IMREAD_UNCHANGED gave grayscale files two dimensions and
+# 16-bit files values the uint8 cast wrapped. The EXIF rotation tag is ignored,
+# as IMREAD_UNCHANGED did, so output orientation stays as before.
+_READ_FLAGS = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
+
 # Single-worker queue. The GPU is one resource — running N jobs in parallel
 # just means everyone fights for VRAM and the model swaps. So we serialize:
 # every submitted job lands in PENDING, the worker pulls one at a time.
@@ -62,11 +78,17 @@ _worker_thread: Optional[threading.Thread] = None
 
 
 # --- Pydantic models ---
+
+# ``target_width`` is the output's long edge in pixels (3840 for 4K). When set it
+# wins over ``scale``: the model runs at its native factor, then a resize lands on it.
+TARGET_WIDTH_MIN, TARGET_WIDTH_MAX = 16, 16384
+
 class ImageUpscaleRequest(BaseModel):
     input_path: str
     output_path: str
     model: Optional[str] = None
     scale: Optional[float] = None
+    target_width: Optional[int] = Field(None, ge=TARGET_WIDTH_MIN, le=TARGET_WIDTH_MAX)
     denoise_strength: Optional[float] = 0.0
     sharpen: Optional[float] = 0.3
     two_pass: Optional[bool] = False
@@ -78,6 +100,7 @@ class ImageBatchUpscaleRequest(BaseModel):
     output_dir: str
     model: Optional[str] = None
     scale: Optional[float] = None
+    target_width: Optional[int] = Field(None, ge=TARGET_WIDTH_MIN, le=TARGET_WIDTH_MAX)
     denoise_strength: Optional[float] = 0.0
     sharpen: Optional[float] = 0.3
     two_pass: Optional[bool] = False
@@ -90,6 +113,7 @@ class VideoUpscaleRequest(BaseModel):
     output_path: Optional[str] = None
     model: Optional[str] = None
     scale: Optional[float] = None
+    target_width: Optional[int] = Field(None, ge=TARGET_WIDTH_MIN, le=TARGET_WIDTH_MAX)
     denoise_strength: Optional[float] = 0.0
     sharpen: Optional[float] = 0.3
     two_pass: Optional[bool] = False
@@ -106,7 +130,7 @@ class ModelDownloadRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app):
-    global _config, _model_manager, _job_manager, _watcher, _job_queue, _worker_thread
+    global _config, _model_manager, _downloads, _job_manager, _watcher, _job_queue, _worker_thread
 
     plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _config = load_config(plugin_root)
@@ -122,6 +146,7 @@ async def lifespan(app):
         precision=_config.precision,
         compile_enabled=_config.compile_model,
     )
+    _downloads = ModelDownloads(_model_manager)
     _job_manager = JobManager(max_history=50)
     # The token file exists before the first request, so the backend has a
     # token to send.
@@ -146,6 +171,9 @@ async def lifespan(app):
 
     if _watcher:
         _watcher.stop()
+    # An install cut off by the shutdown leaves no partial file behind.
+    if _downloads is not None and _downloads.cancel():
+        _downloads.wait(timeout=5)
     # Tell the worker to wrap up — sentinel poison pill, then a short join.
     if _job_queue is not None:
         _job_queue.put(None)
@@ -155,6 +183,22 @@ async def lifespan(app):
         _model_manager.unload()
     logger.info("Upscaling service stopped")
 
+
+# The backend and the Studio poll /health and the status endpoints every few
+# seconds, which buried everything else in this service's log. Successful reads
+# are not logged; writes (the requests that did something) and every error are.
+class _QuietReadsFilter(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            try:
+                return not (args[1] in ("GET", "HEAD") and int(args[4]) < 400)
+            except (TypeError, ValueError):
+                return True
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietReadsFilter())
 
 app = FastAPI(title="Guaardvark Upscaling Service", version="1.0.0", lifespan=lifespan)
 
@@ -174,15 +218,26 @@ app.add_middleware(guard.BearerTokenASGIMiddleware, name=TOKEN_NAME)
 app.add_middleware(guard.HostCheckASGIMiddleware)
 
 
+@app.exception_handler(OutsideWriteScope)
+async def _outside_write_scope(_request: Request, exc: OutsideWriteScope):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(UnusableOutputError)
+def _unusable_output(request: Request, exc: UnusableOutputError):
+    """A still whose model output is not a picture: the caller gets the reason."""
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
 def _submit_watch_job(input_path: str):
     """Submit a job from the watch folder."""
     if not _config or not _job_manager:
         return
     basename = os.path.splitext(os.path.basename(input_path))[0]
-    output_path = os.path.join(
+    output_path = _free_output_path(os.path.join(
         _config.watch_output_dir or os.path.dirname(input_path),
         f"{basename}_upscaled.mp4",
-    )
+    ))
     _start_video_job(
         input_path=input_path,
         output_path=output_path,
@@ -202,28 +257,43 @@ def _atomic_imwrite(output_path: str, image) -> bool:
     """Write ``image`` to ``output_path`` via a sibling temp file.
 
     The temp name keeps the target extension: OpenCV chooses its encoder from
-    the final extension and refuses to write one it does not recognise.
+    the final extension and refuses to write one it does not recognise. The
+    random part means a link left at a predictable name is never written through.
     """
     output_dir = os.path.dirname(output_path)
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
     root, ext = os.path.splitext(output_path)
-    tmp_path = f"{root}.tmp{ext}"
+    tmp_path = f"{root}.{uuid.uuid4().hex[:12]}.tmp{ext}"
     if not cv2.imwrite(tmp_path, image):
         return False
     os.replace(tmp_path, output_path)
     return True
 
 
+def _free_output_path(path: str) -> str:
+    """``path``, or the same name with a short token before the extension when
+    a file is already there, so an earlier result is never replaced."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    return f"{root}_{uuid.uuid4().hex[:8]}{ext}"
+
+
+def _target_size(img, target_width: Optional[int]):
+    """The (width, height) an image's output is resized to, or None for scale."""
+    if not target_width:
+        return None
+    return fit_long_edge(img.shape[1], img.shape[0], target_width)
+
+
 def _default_model() -> str:
-    """The model a request that names none uses: the configured default when it
-    is installed, else the first installed model (the one the Upscaling page
-    preselects), else the default, so the refusal names what to install."""
+    """The model a request that names none uses (config.resolve_default_model)."""
     name = _config.default_model
     if _model_manager.is_downloaded(name):
         return name
     downloaded = _model_manager.list_models()["downloaded"]
-    return downloaded[0]["name"] if downloaded else name
+    return resolve_default_model(name, [m["name"] for m in downloaded])
 
 
 def _ensure_model(model_name: Optional[str] = None) -> str:
@@ -292,6 +362,20 @@ def _require_installed(model_name: Optional[str]) -> str:
     return name
 
 
+def _require_face_enhance(face_enhance: Optional[bool]) -> None:
+    """Refuse a Face Enhancement request with 409 when it cannot run here.
+
+    Checked before a job is queued or a model is loaded, so the caller hears
+    what to install (or that this install cannot run it) instead of getting
+    an upscale without it.
+    """
+    if not face_enhance:
+        return
+    problem = face_enhance_unavailable_message()
+    if problem:
+        raise HTTPException(409, problem)
+
+
 def _start_video_job(
     input_path: str,
     output_path: str,
@@ -302,6 +386,7 @@ def _start_video_job(
     two_pass: bool,
     face_enhance: bool,
     double_fps: bool,
+    target_width: Optional[int] = None,
 ) -> dict:
     """Create a video upscale job and drop it on the queue. The worker will
     pick it up when the GPU is free."""
@@ -316,6 +401,7 @@ def _start_video_job(
         two_pass=two_pass,
         face_enhance=face_enhance,
         double_fps=double_fps,
+        target_width=target_width,
     )
     cancel_event = threading.Event()
     _cancel_flags[job["job_id"]] = cancel_event
@@ -337,6 +423,7 @@ def _start_video_job(
         "two_pass": two_pass,
         "face_enhance": face_enhance,
         "double_fps": double_fps,
+        "target_width": target_width,
         "cancel_event": cancel_event,
     })
     return job
@@ -352,6 +439,7 @@ def _start_image_batch_job(
     two_pass: bool,
     face_enhance: bool,
     suffix: str,
+    target_width: Optional[int] = None,
 ) -> dict:
     """Create one job covering N images and drop it on the shared GPU queue.
 
@@ -371,6 +459,7 @@ def _start_image_batch_job(
         double_fps=False,
         kind="image_batch",
         item_count=len(inputs),
+        target_width=target_width,
     )
     cancel_event = threading.Event()
     _cancel_flags[job["job_id"]] = cancel_event
@@ -391,6 +480,7 @@ def _start_image_batch_job(
         "two_pass": two_pass,
         "face_enhance": face_enhance,
         "suffix": suffix,
+        "target_width": target_width,
         "cancel_event": cancel_event,
     })
     return job
@@ -412,14 +502,14 @@ def _job_worker():
                     job_id, task["inputs"], task["output_dir"], task["model_name"],
                     task["scale"], task["denoise_strength"], task["sharpen"],
                     task["two_pass"], task["face_enhance"], task["suffix"],
-                    task["cancel_event"],
+                    task["cancel_event"], target_width=task.get("target_width"),
                 )
             else:
                 _run_video_job(
                     job_id, task["input_path"], task["output_path"], task["model_name"],
                     task["scale"], task["denoise_strength"], task["sharpen"],
                     task["two_pass"], task["face_enhance"], task["double_fps"],
-                    task["cancel_event"],
+                    task["cancel_event"], target_width=task.get("target_width"),
                 )
         except Exception as e:
             # The runners already record failure into the job manager; this is a
@@ -441,6 +531,7 @@ def _run_video_job(
     face_enhance: bool,
     double_fps: bool,
     cancel_event: threading.Event,
+    target_width: Optional[int] = None,
 ):
     """Background worker for video upscale job."""
     try:
@@ -464,13 +555,17 @@ def _run_video_job(
         model, model_scale = _claim_job_model(model_name)
 
         outscale = scale if scale else float(model_scale)
-        out_w = int(in_w * outscale)
-        out_h = int(in_h * outscale)
+        if target_width:
+            out_w, out_h = fit_long_edge(in_w, in_h, target_width)
+        else:
+            out_w = int(in_w * outscale)
+            out_h = int(in_h * outscale)
         # NVENC / H.264 require even dimensions
         if out_w % 2:
             out_w += 1
         if out_h % 2:
             out_h += 1
+        frame_size = (out_w, out_h) if target_width else None
 
         tile_size = 400
         if _config.max_tile_size != "auto":
@@ -500,9 +595,9 @@ def _run_video_job(
             result = upscale_image(
                 frame, model, model_scale,
                 outscale=outscale, tile_size=tile_size,
-                device=device, precision=_config.precision,
+                device=device, precision=_model_manager.current_precision,
                 sharpen=sharpen, denoise_strength=denoise_strength, two_pass=two_pass,
-                face_enhance=face_enhance,
+                face_enhance=face_enhance, target_size=frame_size,
             )
             frame_count[0] += 1
             elapsed = time.time() - start_time
@@ -573,6 +668,7 @@ def _run_image_batch_job(
     face_enhance: bool,
     suffix: str,
     cancel_event: threading.Event,
+    target_width: Optional[int] = None,
 ):
     """Background worker for an image-batch upscale job.
 
@@ -615,7 +711,7 @@ def _run_image_batch_job(
             if cancel_event.is_set():
                 raise InterruptedError("Job cancelled")
 
-            img = cv2.imread(input_path, cv2.IMREAD_UNCHANGED)
+            img = cv2.imread(input_path, _READ_FLAGS)
             if img is None:
                 failures.append(f"{os.path.basename(input_path)}: unreadable")
                 done += 1
@@ -628,13 +724,22 @@ def _run_image_batch_job(
                 output = upscale_image(
                     img, model, model_scale,
                     outscale=scale, tile_size=tile_size,
-                    device=device, precision=_config.precision,
+                    device=device, precision=_model_manager.current_precision,
                     sharpen=sharpen, denoise_strength=denoise_strength,
                     two_pass=two_pass, face_enhance=face_enhance,
+                    target_size=_target_size(img, target_width),
                 )
 
             stem = os.path.splitext(os.path.basename(input_path))[0]
-            output_path = os.path.join(output_dir, f"{stem}_{suffix}.png")
+            try:
+                # The folder was checked when the job was made; a name already
+                # in it may be a link that leads somewhere else.
+                output_path = confined_output(os.path.join(output_dir, f"{stem}_{suffix}.png"))
+            except OutsideWriteScope as exc:
+                failures.append(f"{os.path.basename(input_path)}: {exc}")
+                done += 1
+                _job_manager.update_progress(job_id, done, 0.0)
+                continue
             if not _atomic_imwrite(output_path, output):
                 failures.append(f"{os.path.basename(input_path)}: write failed")
                 done += 1
@@ -707,33 +812,74 @@ def health():
 def list_models():
     if not _model_manager:
         raise HTTPException(503, "Service not initialized")
-    # default_model: what a request without a model uses, so the page can
-    # offer Install for it when nothing is installed.
-    return {**_model_manager.list_models(), "default_model": _config.default_model if _config else None}
+    # default_model: the configured default, so the page can offer Install for
+    # it when nothing is installed. request_default: the installed model a
+    # request without a model runs on, which the page preselects and the
+    # backend books VRAM for; None when nothing is installed.
+    listing = _model_manager.list_models()
+    configured = _config.default_model if _config else None
+    installed = [m["name"] for m in listing["downloaded"]]
+    request_default = resolve_default_model(configured, installed) if installed else None
+    return {
+        **listing,
+        "default_model": configured,
+        "request_default": request_default,
+        # Whether Face Enhancement can run here and what its Install still fetches.
+        "face_enhance": face_enhance_status(face_enhance_supported()),
+    }
 
 
+# Starts the Install in the background and answers at once: 202 with
+# {"status": "started"}, or 200 with {"already_installed": true}. 409 while
+# another install runs. Progress is at GET /models/download/status.
 @app.post("/models/download")
 def download_model(req: ModelDownloadRequest, request: Request):
     verify_token(request)
-    if not _model_manager:
+    if not _model_manager or not _downloads:
         raise HTTPException(503, "Service not initialized")
+    if req.model == FACE_ENHANCE_MODEL and not face_enhance_supported():
+        # Its weights would sit unused.
+        raise HTTPException(409, face_enhance_unavailable_message())
     try:
-        path = _model_manager.download_model(req.model)
-        return {"status": "downloaded", "model": req.model, "path": path}
+        started = _downloads.start(req.model)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except DownloadBusy as e:
+        raise HTTPException(409, str(e))
+    if started.get("already_installed"):
+        return started
+    return JSONResponse(status_code=202, content=started)
+
+
+@app.get("/models/download/status")
+def download_status(request: Request):
+    verify_token(request)
+    if not _downloads:
+        raise HTTPException(503, "Service not initialized")
+    return _downloads.status()
+
+
+@app.post("/models/download/cancel")
+def cancel_download(request: Request):
+    verify_token(request)
+    if not _downloads:
+        raise HTTPException(503, "Service not initialized")
+    return {"cancelled": _downloads.cancel()}
 
 
 @app.post("/upscale/image")
 def upscale_image_endpoint(req: ImageUpscaleRequest, request: Request):
     verify_token(request)
-    if not os.path.isfile(req.input_path):
+    output_path = confined_output(req.output_path)
+    input_path = confined_input(req.input_path)
+    if not os.path.isfile(input_path):
         raise HTTPException(400, f"Input file not found: {req.input_path}")
 
-    img = cv2.imread(req.input_path, cv2.IMREAD_UNCHANGED)
+    img = cv2.imread(input_path, _READ_FLAGS)
     if img is None:
         raise HTTPException(400, f"Could not read image: {req.input_path}")
     _require_installed(req.model)
+    _require_face_enhance(req.face_enhance)
 
     # Serialise model swap + upscale together — see `_image_upscale_lock`
     # comment near the globals for the race we're avoiding.
@@ -750,17 +896,18 @@ def upscale_image_endpoint(req: ImageUpscaleRequest, request: Request):
         output = upscale_image(
             img, model, model_scale,
             outscale=req.scale, tile_size=tile_size,
-            device=device, precision=_config.precision,
+            device=device, precision=_model_manager.current_precision,
             sharpen=req.sharpen if req.sharpen is not None else 0.3,
             denoise_strength=req.denoise_strength if req.denoise_strength is not None else 0.0,
             two_pass=req.two_pass if req.two_pass is not None else False,
             face_enhance=req.face_enhance if req.face_enhance is not None else False,
+            target_size=_target_size(img, req.target_width),
         )
     _free_cache_unless_job()
 
-    if not _atomic_imwrite(req.output_path, output):
+    if not _atomic_imwrite(output_path, output):
         raise HTTPException(500, f"Could not write image: {req.output_path}")
-    return {"status": "completed", "output_path": req.output_path}
+    return {"status": "completed", "output_path": output_path}
 
 
 # Fix 4: Multipart image upload endpoint
@@ -778,10 +925,11 @@ async def upscale_image_upload(
     verify_token(request)
     contents = await file.read()
     arr = np.frombuffer(contents, np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+    img = cv2.imdecode(arr, _READ_FLAGS)
     if img is None:
         raise HTTPException(400, "Could not decode image")
     _require_installed(model)
+    _require_face_enhance(face_enhance)
 
     # See `_image_upscale_lock` comment — same race as /upscale/image.
     with _image_upscale_lock:
@@ -797,7 +945,7 @@ async def upscale_image_upload(
         output = upscale_image(
             img, mdl, model_scale,
             outscale=scale, tile_size=tile_size,
-            device=device, precision=_config.precision,
+            device=device, precision=_model_manager.current_precision,
             sharpen=sharpen, denoise_strength=denoise_strength, two_pass=two_pass,
             face_enhance=face_enhance,
         )
@@ -823,15 +971,21 @@ def upscale_images_endpoint(req: ImageBatchUpscaleRequest, request: Request):
     verify_token(request)
     if not req.inputs:
         raise HTTPException(400, "inputs must not be empty")
+    output_dir = confined_output(req.output_dir)
+    # The suffix becomes part of each file name inside that folder.
+    if "/" in req.suffix or "\\" in req.suffix or "\x00" in req.suffix:
+        raise HTTPException(400, "suffix must not contain a path separator")
 
-    missing = [p for p in req.inputs if not os.path.isfile(p)]
+    inputs = [confined_input(p) for p in req.inputs]
+    missing = [p for p in inputs if not os.path.isfile(p)]
     if missing:
         raise HTTPException(400, f"Input file not found: {missing[0]}")
     _require_installed(req.model)
+    _require_face_enhance(req.face_enhance)
 
     job = _start_image_batch_job(
-        inputs=req.inputs,
-        output_dir=req.output_dir,
+        inputs=inputs,
+        output_dir=output_dir,
         model_name=req.model,
         scale=req.scale,
         denoise_strength=req.denoise_strength if req.denoise_strength is not None else 0.0,
@@ -839,6 +993,7 @@ def upscale_images_endpoint(req: ImageBatchUpscaleRequest, request: Request):
         two_pass=req.two_pass if req.two_pass is not None else False,
         face_enhance=req.face_enhance if req.face_enhance is not None else False,
         suffix=req.suffix,
+        target_width=req.target_width,
     )
     return job
 
@@ -846,21 +1001,23 @@ def upscale_images_endpoint(req: ImageBatchUpscaleRequest, request: Request):
 @app.post("/upscale/video", status_code=202)
 def upscale_video_endpoint(req: VideoUpscaleRequest, request: Request):
     verify_token(request)
-    if not os.path.isfile(req.input_path):
+    input_path = confined_input(req.input_path)
+    if not os.path.isfile(input_path):
         raise HTTPException(400, f"Input file not found: {req.input_path}")
+    if req.output_path:
+        output_path = confined_output(req.output_path)
+    else:
+        base = os.path.splitext(input_path)[0]
+        output_path = _free_output_path(confined_output(f"{base}_{req.suffix}.mp4"))
     _require_installed(req.model)
+    _require_face_enhance(req.face_enhance)
 
     # Note: VRAM is checked at job-start time (inside the worker), not here.
     # When jobs are queued, free VRAM at submission time is irrelevant — by
     # the time this job's turn comes up, the previous one has released it.
 
-    output_path = req.output_path
-    if not output_path:
-        base = os.path.splitext(req.input_path)[0]
-        output_path = f"{base}_{req.suffix}.mp4"
-
     job = _start_video_job(
-        input_path=req.input_path,
+        input_path=input_path,
         output_path=output_path,
         model_name=req.model,
         scale=req.scale,
@@ -869,6 +1026,7 @@ def upscale_video_endpoint(req: VideoUpscaleRequest, request: Request):
         two_pass=req.two_pass if req.two_pass is not None else False,
         face_enhance=req.face_enhance if req.face_enhance is not None else False,
         double_fps=req.double_fps if req.double_fps is not None else False,
+        target_width=req.target_width,
     )
     return job
 

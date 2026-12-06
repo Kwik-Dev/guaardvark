@@ -222,6 +222,7 @@ def test_audio_down_and_start_off_is_the_old_503(audio, services):
 
 def test_audio_generate_starts_audio_foundry(audio, services, monkeypatch):
     _on(monkeypatch)
+    monkeypatch.setattr("backend.services.audio_foundry_models.installed_default_music_model", lambda: "ace-step")
     client, posted = audio
     r = client.post("/api/audio-foundry/generate/music", json={"style_prompt": "lofi"})
     assert r.status_code == 202
@@ -286,6 +287,8 @@ def upscaler(services, monkeypatch):
         RequestException=requests.RequestException,
     ))
     monkeypatch.setattr(upa, "_cached_token", None, raising=False)
+    # Where a source may sit is test_upscaling_target_width.py's subject.
+    monkeypatch.setattr(upa, "_stored_path", lambda path: path)
     app = Flask(__name__)
     app.register_blueprint(upa.upscaling_bp)
     return app.test_client(), posted

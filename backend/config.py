@@ -123,6 +123,9 @@ GOOGLE_INDEXING_KEY_PATH = _resolve_path(
 GOOGLE_INDEXING_DAILY_CAP = int(os.environ.get("GOOGLE_INDEXING_DAILY_CAP", "190"))
 
 _config_logger = logging.getLogger(__name__)
+# The embedding model is looked up on every index and query; say which one
+# once, and again only when the selection changes.
+_last_logged_embedding_model = None
 _config_logger.info(f"Config initialized - GUAARDVARK_ROOT: {GUAARDVARK_ROOT}")
 _config_logger.info(f"Config initialized - STORAGE_DIR: {STORAGE_DIR}")
 
@@ -192,7 +195,7 @@ MCP_AUTOCONNECT = os.environ.get("GUAARDVARK_MCP_AUTOCONNECT", "true").lower() =
 
 # Uncle Claude configuration
 CLAUDE_API_ENABLED = os.environ.get("GUAARDVARK_CLAUDE_API_ENABLED", "true").lower() == "true"
-CLAUDE_DEFAULT_MODEL = os.environ.get("GUAARDVARK_CLAUDE_MODEL", "claude-sonnet-4-20250514")
+CLAUDE_DEFAULT_MODEL = os.environ.get("GUAARDVARK_CLAUDE_MODEL", "claude-sonnet-5-5")
 CLAUDE_MAX_OUTPUT_TOKENS = int(os.environ.get("GUAARDVARK_CLAUDE_MAX_TOKENS", "4096"))
 CLAUDE_MONTHLY_TOKEN_BUDGET = int(os.environ.get("GUAARDVARK_CLAUDE_TOKEN_BUDGET", "1000000"))
 CLAUDE_ESCALATION_MODE = os.environ.get("GUAARDVARK_CLAUDE_ESCALATION_MODE", "manual")  # manual, smart, always
@@ -249,6 +252,123 @@ def get_dedup_threshold(model_name: str) -> float:
         if key in name:
             return val
     return CHUNK_SIMILARITY_THRESHOLD
+
+
+# Without a cross-encoder score (the reranker is installed separately), a retrieved
+# passage counts as unrelated to the message when the vector leg's cosine for it is
+# below this floor and it shares no word that few passages in the index contain.
+# Per model, matched on a substring of the active model name, longest key first; a
+# model not listed gets no floor.
+#
+# Measured 2026-11-08 on a single 400-byte note and on 8,664 passages (mission
+# reports, product docs, short notes): 34 questions the documents answer, 30 messages
+# they do not (a haiku, the capital of France, a recipe, ...), and the 78 answering
+# passages of the chat passage-check set. nomic-embed-text, which every install pulls:
+# the unrelated messages scored 0.39-0.56 against the note, except "three fruits that
+# grow in an orchard" (0.73); answering passages without a shared rare word scored
+# 0.68 or more, except two broad questions ("Tell me about Apollo 13." 0.59, "so what
+# does this app actually do?" 0.52). At 0.60, 29 of the 30 lost the note; on the large
+# index 105 of 170 unrelated top-5 passages stay, where only the cross-encoder
+# separates well. embeddinggemma and embeddinggemma-2 were measured the same way.
+VECTOR_RELEVANCE_FLOORS = {
+    "nomic-embed-text": 0.60,
+    "embeddinggemma-2": 0.62,
+    "embeddinggemma": 0.30,
+}
+
+
+def get_vector_relevance_floor(model_name: str):
+    """The vector-leg cosine a passage needs to count as related, or None.
+
+    GUAARDVARK_RAG_MIN_VECTOR_SCORE overrides the measured value; 0 turns the
+    floor off.
+    """
+    raw = os.environ.get("GUAARDVARK_RAG_MIN_VECTOR_SCORE", "").strip()
+    if raw:
+        try:
+            return float(raw) or None
+        except ValueError:
+            pass
+    name = (model_name or "").lower()
+    for key in sorted(VECTOR_RELEVANCE_FLOORS, key=len, reverse=True):
+        if key in name:
+            return VECTOR_RELEVANCE_FLOORS[key]
+    return None
+
+
+# The retrieval prompts each embedding model was trained with: "query" goes before a
+# search query, "document" before every passage at index time. Matched on a substring
+# of the model name, longest key first; a model not listed gets no prompt.
+#
+# Strings as published, from each model's config_sentence_transformers.json
+# ("prompts") or, where that has none, its model card. They are stored without the
+# trailing space: OllamaEmbedding joins prompt and text with one space, which gives
+# the published form for every entry except Qwen3, whose card writes "Query:" with
+# no space before the query.
+#
+# "index": whether a new index embeds with these prompts. On only where a run
+# through search_with_llamaindex measured a gain; off leaves both sides unprompted,
+# as before. Each index records the prompts its vectors were embedded with
+# (backend/services/embedding_prompts.py), so an index keeps what it was built with
+# until it is re-indexed.
+#
+# Measured 2026-11-09: 8,663 passages (mission reports, product docs, notes), 45
+# hand-written questions with a known answering passage, keyword leg on, no
+# cross-encoder; MRR@10 of the returned list (and of the vector leg alone),
+# unprompted -> prompted. "Unrelated kept": of the top-5 passages for 30 messages
+# the documents do not answer, how many stay above VECTOR_RELEVANCE_FLOORS.
+#   embeddinggemma-2    0.309 -> 0.397  (vector 0.392 -> 0.510)  unrelated kept 106 -> 71
+#   embeddinggemma      0.412 -> 0.493  (vector 0.542 -> 0.662)  unrelated kept  48 -> 42
+#   nomic-embed-text    0.381 -> 0.374  (vector 0.521 -> 0.506)  unrelated kept  47 -> 64
+#   qwen3-embedding:4b  0.438 -> 0.433  (vector 0.555 -> 0.492)  query prompt only, no floor
+# No answering passage fell below a floor either way. The other entries were not measured.
+EMBEDDING_PROMPTS = {
+    # ai.google.dev/gemma/docs/embeddinggemma/model_card (retrieval query / document)
+    "embeddinggemma": {"query": "task: search result | query:", "document": "title: none | text:",
+                       "index": True},
+    # huggingface.co/google/embeddinggemma-2 config_sentence_transformers.json
+    "embeddinggemma-2": {"query": "task: search result | query:", "document": "title: none | text:",
+                         "index": True},
+    # huggingface.co/nomic-ai/nomic-embed-text-v1.5 README
+    "nomic-embed-text": {"query": "search_query:", "document": "search_document:", "index": False},
+    # huggingface.co/Qwen/Qwen3-Embedding-4B config_sentence_transformers.json
+    "qwen3-embedding": {
+        "query": "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        "document": None,
+        "index": False,
+    },
+    # huggingface.co/mixedbread-ai/mxbai-embed-large-v1 config_sentence_transformers.json
+    "mxbai-embed-large": {"query": "Represent this sentence for searching relevant passages:", "document": None,
+                          "index": False},
+    # huggingface.co/BAAI/bge-m3 README: no instruction on queries or passages
+    "bge-m3": {"query": None, "document": None, "index": False},
+    # huggingface.co/BAAI/bge-large-en-v1.5 README (bge-*-en-v1.5)
+    "bge": {"query": "Represent this sentence for searching relevant passages:", "document": None,
+            "index": False},
+    # huggingface.co/Snowflake/snowflake-arctic-embed-l-v2.0 config_sentence_transformers.json
+    "arctic-embed2": {"query": "query:", "document": None, "index": False},
+    # huggingface.co/Snowflake/snowflake-arctic-embed-l config_sentence_transformers.json
+    "arctic-embed": {"query": "Represent this sentence for searching relevant passages:", "document": None,
+                     "index": False},
+    # huggingface.co/intfloat/e5-large-v2 README
+    "e5": {"query": "query:", "document": "passage:", "index": False},
+}
+
+
+def get_embedding_prompts(model_name: str, for_index: bool = False) -> tuple:
+    """(query_prompt, document_prompt) declared for an embedding model; None for none.
+
+    ``for_index`` gives the pair a new index embeds with: the declared one where the
+    entry's "index" is on, else none.
+    """
+    name = (model_name or "").lower()
+    for key in sorted(EMBEDDING_PROMPTS, key=len, reverse=True):
+        if key in name:
+            entry = EMBEDDING_PROMPTS[key]
+            if for_index and not entry.get("index"):
+                return None, None
+            return entry.get("query") or None, entry.get("document") or None
+    return None, None
 
 # RAG Autoresearch configuration
 AUTORESEARCH_ENABLED = os.environ.get("GUAARDVARK_AUTORESEARCH_ENABLED", "true").lower() == "true"
@@ -354,6 +474,11 @@ if GUAARDVARK_MODE == "test":
     LOG_DIR = str(tmp_root / "logs")
     BACKUP_DIR = str(tmp_root / "backups")
 
+# The package __init__ chose the NLTK data folder before .env was read; use the
+# cache root resolved here in case .env put it somewhere else.
+from backend.nltk_data import install as _install_nltk_data
+_install_nltk_data(CACHE_DIR)
+
 INDEX_ROOT = STORAGE_DIR
 
 DEFAULT_INDEX_PROJECT_ID = None
@@ -441,20 +566,63 @@ def _read_saved_model_name():
     return None
 
 
+_probed_tier: dict = {}
+
+
+def _probed_tier_chat_model() -> "str | None":
+    """The tier's chat model from a live GPU and RAM probe, once per process.
+
+    A container has no cached hardware profile, and under WSL2 (Docker Desktop
+    on Windows) the NVIDIA driver leaves no /proc/driver/nvidia, so the marker
+    check below sees no GPU. The detector's own probe asks nvidia-smi, which
+    works there. Returns None when the probe finds nothing to go on.
+    """
+    if "chat" not in _probed_tier:
+        chat = None
+        try:
+            import platform
+            from backend.services import hardware_policy as hp
+            from backend.services.hardware_detector import HardwareDetector
+
+            det = HardwareDetector()
+            gpu = det._probe_gpu() or {}
+            ram = (det._probe_ram() or {}).get("total_gb", 0)
+            if gpu or ram:
+                chat = hp.model_tier(ram, gpu, platform.machine())["chat"]
+        except Exception:
+            chat = None
+        _probed_tier["chat"] = chat
+    return _probed_tier["chat"]
+
+
 def _hardware_default_llm() -> str:
     """Hardware-aware hard fallback for the default chat model.
 
-    Mirrors the get_chat_keep_alive / default_advanced_rag hardware-detection pattern
-    in this file: on a small box (≤8GB RAM) or an ARM board without an NVIDIA GPU, a
-    fresh install should default to a 1-3B tag so first-run chat actually loads
-    (hardware_policy.model_tier is the source of truth); otherwise the
-    standard vision-capable Gemma4 default (gemma4:e2b — the model the agentic
-    system is validated against). GUAARDVARK_DEFAULT_LLM always overrides.
-    Detection failure stays defensive and never crashes.
+    hardware_policy.model_tier decides, from the cached hardware profile when
+    there is one. Without it: a small box (≤8GB RAM) or an ARM board without an
+    NVIDIA GPU gets the small model, anything else the standard one only when an
+    NVIDIA driver is present (the GPU's memory is not known here).
+    GUAARDVARK_DEFAULT_LLM always overrides. Detection failure stays defensive
+    and never crashes.
     """
     env = os.environ.get("GUAARDVARK_DEFAULT_LLM")
     if env:
         return env
+    try:
+        from backend.services import hardware_policy as hp
+        from backend.services.hardware_detector import HardwareDetector
+
+        path = os.environ.get("GUAARDVARK_HARDWARE_JSON",
+                              os.path.expanduser("~/.guaardvark/hardware.json"))
+        profile = HardwareDetector().read_profile(path)
+        if profile:
+            ram = (profile.get("ram", {}) or {}).get("total_gb", 0)
+            return hp.model_tier(ram, profile.get("gpu", {}) or {}, profile.get("arch", ""))["chat"]
+    except Exception:
+        pass
+    live = _probed_tier_chat_model()
+    if live:
+        return live
     try:
         import platform
         arch = platform.machine().lower()
@@ -469,10 +637,12 @@ def _hardware_default_llm() -> str:
             ram_gb = 0
         nvidia = os.path.exists("/proc/driver/nvidia/version")
         if (arch in ("aarch64", "arm64") and not nvidia) or (0 < ram_gb <= 8):
-            return "llama3.2:1b"
+            return "qwen3.5:2b" if 0 < ram_gb <= 5 else "qwen3.5:4b"
+        if not nvidia:
+            return "qwen3.5:4b"
     except Exception:
         pass
-    return "gemma4:e2b"
+    return "gemma4:12b"
 
 
 _saved_model_warned: set = set()
@@ -739,7 +909,10 @@ def get_active_embedding_model() -> str:
             if db and Setting:
                 setting = db.session.get(Setting, "active_embedding_model")
                 if setting and setting.value:
-                    _config_logger.info(f"Using user-selected embedding model: {setting.value}")
+                    global _last_logged_embedding_model
+                    if setting.value != _last_logged_embedding_model:
+                        _last_logged_embedding_model = setting.value
+                        _config_logger.info(f"Using user-selected embedding model: {setting.value}")
                     return setting.value
         except Exception as e:
             _config_logger.debug(f"DB not available for embedding model lookup: {e}")
@@ -872,8 +1045,10 @@ if not SECRET_KEY:
     if GUAARDVARK_MODE == "production":
         raise ValueError("SECRET_KEY environment variable must be set in production mode")
     else:
+        # Not logged here: every `python -m backend...` one-shot imports this
+        # module. The server reports a default key in its startup security
+        # checks (backend/app.py).
         SECRET_KEY = "dev-secret-key-change-in-production"
-        logging.warning("Using default SECRET_KEY for development. Set SECRET_KEY environment variable for production.")
 
 METRICS_LOG_LEVEL = os.environ.get("GUAARDVARK_METRICS_LOG_LEVEL", "WARNING").upper()
 
@@ -898,7 +1073,8 @@ CHAT_MEMORY_TOKEN_LIMIT = (
 
 PROJECT_INDEX_MODE = os.environ.get("GUAARDVARK_PROJECT_INDEX_MODE", "global").lower()
 
-DISABLE_CELERY = os.environ.get("DISABLE_CELERY", "false").lower() == "true"
+# Honoured by backend/celery_app.py, which reads the variable itself.
+DISABLE_CELERY = os.environ.get("DISABLE_CELERY", "").strip().lower() in ("1", "true", "yes")
 
 # ---- Cluster Foundation (spec §6.2) ------------------------------------
 CLUSTER_ENABLED = os.getenv("CLUSTER_ENABLED", "false").lower() in ("1", "true", "yes")
@@ -909,14 +1085,15 @@ CLUSTER_MASTER_NODE_ID = os.getenv("CLUSTER_MASTER_NODE_ID", "")
 CLUSTER_SWEEP_INTERVAL_S = int(os.getenv("CLUSTER_SWEEP_INTERVAL_S", "5"))
 CLUSTER_HEARTBEAT_TIMEOUT_S = int(os.getenv("CLUSTER_HEARTBEAT_TIMEOUT_S", "15"))
 
-# GPU embedding plugin was removed — the EmbeddingRouter now handles
-# GPU/CPU routing natively via Ollama num_gpu=0 for the CPU path.
-# Legacy stubs kept for backward compatibility with any remaining imports.
+# The EmbeddingRouter sends work to the GPU Embedding plugin itself; see
+# backend/utils/gpu_embedding_plugin.py for when it does and why it falls back.
 def is_gpu_embedding_plugin_enabled() -> bool:
-    return False
+    from backend.utils.gpu_embedding_plugin import plugin_enabled
+    return plugin_enabled()
 
 def is_gpu_embedding_service_available() -> bool:
-    return False
+    from backend.utils.embedding_router import get_embedding_router
+    return get_embedding_router().plugin_gate().status()["in_use"]
 
 GPU_EMBEDDING_SERVICE_URL = ""
 GPU_EMBEDDING_TIMEOUT = 30

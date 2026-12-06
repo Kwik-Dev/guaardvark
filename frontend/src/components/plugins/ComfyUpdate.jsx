@@ -11,24 +11,34 @@ import { ActionButton, ConfirmActionDialog, Hint, Line, StatusPill } from '../se
 import {
   checkComfyUpdate,
   getComfyUpdateStatus,
+  installComfy,
   repairComfyUpdate,
   restoreComfyPrevious,
   startComfyUpdate,
 } from '../../api/pluginsService';
+import { translate, useUiTranslation } from '../../i18n';
 
 const POLL_MS = 1000;
 
 const RESULT = {
-  succeeded: { tone: 'ok', label: 'Updated' },
-  rolled_back: { tone: 'warn', label: 'Switched back' },
-  failed: { tone: 'error', label: 'Failed' },
+  succeeded: {
+    tone: 'ok',
+    label: (status) =>
+      translate(status?.kind === 'install' ? 'plugins.comfyUpdate.resultInstalled' : 'plugins.comfyUpdate.resultUpdated'),
+  },
+  rolled_back: { tone: 'warn', label: () => translate('plugins.comfyUpdate.resultSwitchedBack') },
+  failed: { tone: 'error', label: () => translate('plugins.comfyUpdate.resultFailed') },
 };
 
 const versionArrow = (from, to) => `${from || '?'} → ${to || '?'}`;
 
 const packageChange = ({ name, from, to }) => ({
   label: name,
-  value: !from ? `new, ${to}` : !to ? `${from}, removed` : versionArrow(from, to),
+  value: !from
+    ? translate('plugins.comfyUpdate.packageNew', { version: to })
+    : !to
+      ? translate('plugins.comfyUpdate.packageRemoved', { version: from })
+      : versionArrow(from, to),
 });
 
 const resultKey = (status) => `${status.state}:${status.finished_at || status.started_at || ''}`;
@@ -97,15 +107,24 @@ export const useComfyUpdate = (plugin, showMessage) => {
   }, [running, refreshCheck]);
 
   const confirm = useCallback(async () => {
-    const start = { update: startComfyUpdate, restore: restoreComfyPrevious, repair: repairComfyUpdate }[dialog];
+    const start = {
+      install: installComfy,
+      update: startComfyUpdate,
+      restore: restoreComfyPrevious,
+      repair: repairComfyUpdate,
+    }[dialog];
     if (!start) return;
     setBusy(true);
     try {
       const started = await start();
-      setStatus(started?.state ? started : { state: 'running', percent: 0, phase_label: 'Starting' });
+      setStatus(
+        started?.state
+          ? started
+          : { state: 'running', percent: 0, phase_label: translate('plugins.comfyUpdate.starting') },
+      );
       setDialog(null);
     } catch (err) {
-      showMessage?.(err?.message || 'The update could not start.', 'error');
+      showMessage?.(err?.message || translate('plugins.comfyUpdate.couldNotStart'), 'error');
       setDialog(null);
       refreshCheck();
     } finally {
@@ -115,12 +134,18 @@ export const useComfyUpdate = (plugin, showMessage) => {
 
   const result = status && RESULT[status.state] && resultKey(status) !== dismissed ? status : null;
 
+  // With "I run ComfyUI myself" on, this checkout's tree is not the ComfyUI in
+  // use and the backend refuses every job on it, so none is offered.
+  const external = Boolean(check?.external);
+
   // A crash mid-update left ComfyUI half switched; only Repair is offered until it is put back.
-  const needsRepair = !running && (Boolean(check?.needs_repair) || status?.state === 'needs_repair');
+  const needsRepair =
+    !running && !external && (Boolean(check?.needs_repair) || status?.state === 'needs_repair');
   const repair = needsRepair
     ? {
         paths: check?.repair?.paths || [],
-        message: check?.repair?.message || status?.message || 'The last update did not finish; ComfyUI needs to be put back.',
+        message:
+          check?.repair?.message || status?.message || translate('plugins.comfyUpdate.repairNeeded'),
       }
     : null;
 
@@ -132,11 +157,14 @@ export const useComfyUpdate = (plugin, showMessage) => {
     result,
     dialog,
     busy,
-    installed: check?.installed || null,
-    available: Boolean(check?.available) && !running && !needsRepair,
-    previous: (!running && !needsRepair && check?.previous) || null,
+    installed: (!external && check?.installed) || null,
+    installable: Boolean(check?.installable) && !running && !needsRepair && !external,
+    available: Boolean(check?.available) && !running && !needsRepair && !external,
+    previous: (!running && !needsRepair && !external && check?.previous) || null,
     blocked: check?.busy || null,
     repair,
+    refresh: refreshCheck,
+    openInstall: () => setDialog('install'),
     openUpdate: () => setDialog('update'),
     openRestore: () => setDialog('restore'),
     openRepair: () => setDialog('repair'),
@@ -147,12 +175,13 @@ export const useComfyUpdate = (plugin, showMessage) => {
 };
 
 const LogTail = ({ lines }) => {
+  const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
   if (!lines?.length) return null;
   return (
     <>
       <ActionButton kind="link" onClick={() => setOpen((v) => !v)} sx={{ alignSelf: 'flex-start' }}>
-        {open ? 'Hide details' : 'Show details'}
+        {open ? t('plugins.comfyUpdate.hideDetails') : t('plugins.comfyUpdate.showDetails')}
       </ActionButton>
       <Collapse in={open}>
         <Box
@@ -184,18 +213,23 @@ const Paths = ({ paths }) => (
 );
 
 const RepairDialog = ({ comfy }) => {
+  const { t } = useUiTranslation();
   const { check, repair, dialog, busy, closeDialog, confirm } = comfy;
   const facts = [];
-  if (check?.previous) facts.push({ label: 'Version', value: versionArrow(check.installed, check.previous) });
-  if (repair?.paths?.length) facts.push({ label: 'Moves back', value: <Paths paths={repair.paths} /> });
+  if (check?.previous) {
+    facts.push({ label: t('plugins.comfyUpdate.factVersion'), value: versionArrow(check.installed, check.previous) });
+  }
+  if (repair?.paths?.length) {
+    facts.push({ label: t('plugins.comfyUpdate.factMovesBack'), value: <Paths paths={repair.paths} /> });
+  }
   return (
     <ConfirmActionDialog
       open={dialog === 'repair'}
-      title="Put ComfyUI back the way it was"
-      description="Moves your models and settings back to the previous copy of ComfyUI and restarts that version. It takes a few minutes."
+      title={t('plugins.comfyUpdate.repairTitle')}
+      description={t('plugins.comfyUpdate.repairDescription')}
       facts={facts}
       keeps={check?.keeps?.length ? check.keeps.join(', ') : undefined}
-      confirmLabel="Repair now"
+      confirmLabel={t('plugins.comfyUpdate.repairNow')}
       busy={busy}
       reversible
       onConfirm={confirm}
@@ -205,30 +239,52 @@ const RepairDialog = ({ comfy }) => {
 };
 
 const UpdateDialog = ({ comfy }) => {
+  const { t } = useUiTranslation();
   const { check, dialog, busy, closeDialog, confirm } = comfy;
   if (dialog === 'repair') return <RepairDialog comfy={comfy} />;
   if (!check) return null;
+  const install = dialog === 'install';
   const restore = dialog === 'restore';
   const target = restore ? check.previous : check.target;
-  const facts = [{ label: 'Version', value: versionArrow(check.installed, target) }];
+  const facts = [
+    {
+      label: t('plugins.comfyUpdate.factVersion'),
+      value: install ? target : versionArrow(check.installed, target),
+    },
+  ];
   if (!restore) {
-    facts.push(...(check.package_changes || []).map(packageChange));
-    if (check.download) facts.push({ label: 'Download', value: check.download });
+    if (!install) facts.push(...(check.package_changes || []).map(packageChange));
+    if (check.download) facts.push({ label: t('plugins.comfyUpdate.factDownload'), value: check.download });
   }
   if (typeof check.disk_free_gb === 'number') {
-    facts.push({ label: 'Free disk', value: `${check.disk_free_gb.toFixed(1)} GB` });
+    facts.push({
+      label: t('plugins.comfyUpdate.factFreeDisk'),
+      value: t('plugins.comfyUpdate.freeDiskValue', { size: check.disk_free_gb.toFixed(1) }),
+    });
   }
-  const description = restore
-    ? `Puts the kept copy of ComfyUI ${target} back in place of ${check.installed}. ComfyUI stops for a few minutes while it switches over.`
-    : `Downloads ComfyUI ${target} from GitHub and its Python packages from PyPI. ComfyUI stops for a few minutes while it switches over. If anything fails, it switches back to ${check.installed} by itself.`;
+  const description = install
+    ? t('plugins.comfyUpdate.installDescription', { target })
+    : restore
+      ? t('plugins.comfyUpdate.restoreDescription', { target, installed: check.installed })
+      : t('plugins.comfyUpdate.updateDescription', { target, installed: check.installed });
+  const title = install
+    ? t('plugins.comfyUpdate.installTitle', { target })
+    : restore
+      ? t('plugins.comfyUpdate.restoreTitle', { target })
+      : t('plugins.comfyUpdate.updateTitle', { target });
+  const confirmLabel = install
+    ? t('plugins.comfyUpdate.installNow')
+    : restore
+      ? t('plugins.comfyUpdate.restoreNow')
+      : t('plugins.comfyUpdate.updateNow');
   return (
     <ConfirmActionDialog
       open={dialog !== null}
-      title={restore ? `Restore ComfyUI ${target}` : `Update ComfyUI to ${target}`}
+      title={title}
       description={description}
       facts={facts}
-      keeps={check.keeps?.length ? check.keeps.join(', ') : undefined}
-      confirmLabel={restore ? 'Restore now' : 'Update now'}
+      keeps={!install && check.keeps?.length ? check.keeps.join(', ') : undefined}
+      confirmLabel={confirmLabel}
       busy={busy}
       reversible
       onConfirm={confirm}
@@ -243,7 +299,8 @@ const UpdateDialog = ({ comfy }) => {
  * @param {ReturnType<typeof useComfyUpdate>} comfy
  */
 export const ComfyUpdateSection = ({ comfy }) => {
-  const { active, check, status, running, result, available, previous, blocked, repair } = comfy;
+  const { t } = useUiTranslation();
+  const { active, check, status, running, result, installable, available, previous, blocked, repair } = comfy;
   if (!active || (!check && !running && !result && !repair)) return null;
 
   const percent = Math.max(0, Math.min(100, Number(status?.percent) || 0));
@@ -258,9 +315,24 @@ export const ComfyUpdateSection = ({ comfy }) => {
             <ActionButton
               onClick={comfy.openRepair}
               disabled={Boolean(blocked)}
-              tooltip={blocked || 'Put the previous copy of ComfyUI back and restart it'}
+              tooltip={blocked || t('plugins.comfyUpdate.repairTooltip')}
             >
-              Repair
+              {t('plugins.comfyUpdate.repair')}
+            </ActionButton>
+          </Line>
+        </Box>
+      )}
+
+      {installable && (
+        <Box data-testid="comfyui-install" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+          <Hint>{t('plugins.comfyUpdate.notInstalled')}</Hint>
+          <Line>
+            <ActionButton
+              onClick={comfy.openInstall}
+              disabled={Boolean(blocked)}
+              tooltip={blocked || t('plugins.comfyUpdate.installTooltip', { version: check.target })}
+            >
+              {t('plugins.comfyUpdate.installVersion', { version: check.target })}
             </ActionButton>
           </Line>
         </Box>
@@ -272,9 +344,9 @@ export const ComfyUpdateSection = ({ comfy }) => {
             <ActionButton
               onClick={comfy.openUpdate}
               disabled={Boolean(blocked)}
-              tooltip={blocked || `Download ComfyUI ${check.target} and switch to it`}
+              tooltip={blocked || t('plugins.comfyUpdate.updateTooltip', { version: check.target })}
             >
-              Update to {check.target}
+              {t('plugins.comfyUpdate.updateTo', { version: check.target })}
             </ActionButton>
           )}
           {previous && (
@@ -282,9 +354,9 @@ export const ComfyUpdateSection = ({ comfy }) => {
               kind="link"
               onClick={comfy.openRestore}
               disabled={Boolean(blocked)}
-              tooltip={blocked || `Put the kept copy of ComfyUI ${previous} back`}
+              tooltip={blocked || t('plugins.comfyUpdate.restoreTooltip', { version: previous })}
             >
-              Restore {previous}
+              {t('plugins.comfyUpdate.restore', { version: previous })}
             </ActionButton>
           )}
         </Line>
@@ -292,8 +364,12 @@ export const ComfyUpdateSection = ({ comfy }) => {
 
       {running && (
         <Box data-testid="comfyui-update-progress" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
-          <Typography variant="caption" color="text.secondary">
-            {`ComfyUI ${versionArrow(status.from, status.to)}: ${status.phase_label || 'working'} (${percent}%)`}
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t('plugins.comfyUpdate.progress', {
+              versions: versionArrow(status.from, status.to),
+              phase: status.phase_label || t('plugins.comfyUpdate.working'),
+              percent,
+            })}
           </Typography>
           <LinearProgress variant={percent > 0 ? 'determinate' : 'indeterminate'} value={percent} />
           <LogTail lines={status.log_tail} />
@@ -303,10 +379,10 @@ export const ComfyUpdateSection = ({ comfy }) => {
       {!running && result && (
         <Box data-testid="comfyui-update-result" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
           <Line>
-            <StatusPill label={RESULT[result.state].label} tone={RESULT[result.state].tone} />
+            <StatusPill label={RESULT[result.state].label(result)} tone={RESULT[result.state].tone} />
             {result.message && <Hint>{result.message}</Hint>}
             <ActionButton kind="link" onClick={comfy.dismissResult}>
-              Dismiss
+              {t('plugins.comfyUpdate.dismiss')}
             </ActionButton>
           </Line>
           <LogTail lines={result.log_tail} />

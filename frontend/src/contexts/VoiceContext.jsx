@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from "react";
+import { currentTurn, markTurn } from "../utils/turnTimeline";
 import voiceService, {
   speechToText,
   textToSpeech,
@@ -8,12 +9,16 @@ import voiceService, {
 } from "../api/voiceService";
 import { BACKEND_URL, handleResponse } from "../api/apiClient";
 import { useHealth } from "./HealthContext";
-import { chunkForSpeech, describeSpeakError, speakInChunks } from "../utils/replySpeech";
+import { chunkForSpeech, createStreamingSpeech, describeSpeakError, speakInChunks } from "../utils/replySpeech";
+import extractSpeakableText from "../utils/extractSpeakableText";
 import {
   VOICE_SETTINGS_EVENT,
   VOICE_SETTINGS_KEY,
+  groupReplyVoices,
+  isSavedVoiceId,
   readVoiceSettings,
 } from "../config/voiceDefaults";
+import { translate } from "../i18n";
 
 const VoiceContext = createContext();
 export const useVoice = () => useContext(VoiceContext);
@@ -180,6 +185,7 @@ export const VoiceProvider = ({ children }) => {
    */
   const speak = useCallback(async (text, options = {}) => {
     if (!text || !ttsEnabled) return { spoken: 0, total: 0, cancelled: false, error: null };
+    const turn = currentTurn();
     // A stopPlayback() while the audio is still being made cancels this one too.
     const epoch = voiceService.playbackEpoch;
     const isCancelled = () => voiceService.playbackEpoch !== epoch;
@@ -196,7 +202,10 @@ export const VoiceProvider = ({ children }) => {
 
       const result = await speakInChunks(chunks, {
         synthesize: (chunk) => synthesizeChunk(chunk, options),
-        play: playAudio,
+        play: (url, ...rest) => {
+          markTurn("firstAudio", undefined, turn);
+          return playAudio(url, ...rest);
+        },
         isCancelled,
       });
       if (result.error) {
@@ -208,6 +217,39 @@ export const VoiceProvider = ({ children }) => {
       decrementActiveTTS();
     }
   }, [ttsEnabled, incrementActiveTTS, decrementActiveTTS, cleanTextForSpeech, synthesizeChunk]);
+
+  /**
+   * Speak a reply while it streams (createStreamingSpeech): feed it the text
+   * so far with update(), then finish() with the reply's speakable text.
+   * Returns null while spoken replies are off.
+   */
+  const startReplySpeech = useCallback((options = {}) => {
+    if (!ttsEnabled) return null;
+    const epoch = voiceService.playbackEpoch;
+    const turn = currentTurn();
+    if (isMountedRef.current) setSpeakError(null);
+    const speech = createStreamingSpeech({
+      synthesize: (chunk) => synthesizeChunk(chunk, options),
+      play: (url, ...rest) => {
+        markTurn("firstAudio", undefined, turn);
+        return playAudio(url, ...rest);
+      },
+      isCancelled: () => voiceService.playbackEpoch !== epoch,
+      prepare: (sentence) => {
+        const speakable = extractSpeakableText(sentence, []);
+        return speakable ? cleanTextForSpeech(speakable) : "";
+      },
+      onStart: incrementActiveTTS,
+      onEnd: decrementActiveTTS,
+    });
+    speech.done.then((result) => {
+      if (result.error) {
+        console.error("TTS failed:", result.error);
+        if (isMountedRef.current) setSpeakError(describeSpeakError(result.error, result));
+      }
+    });
+    return speech;
+  }, [ttsEnabled, synthesizeChunk, cleanTextForSpeech, incrementActiveTTS, decrementActiveTTS]);
 
   const clearSpeakError = useCallback(() => setSpeakError(null), []);
 
@@ -254,8 +296,8 @@ export const VoiceProvider = ({ children }) => {
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         const errorMsg = window.isSecureContext === false
-          ? "Mic needs HTTPS or localhost"
-          : "Your browser doesn't support microphone access.";
+          ? translate("messages.voice.micNeedsSecureContext")
+          : translate("messages.voice.micUnsupported");
         setMicPermissionError(errorMsg);
         setMicPermissionState('unavailable');
         return;
@@ -276,7 +318,7 @@ export const VoiceProvider = ({ children }) => {
     } catch (error) {
       if (!isMountedRef.current) return;
       
-      setMicPermissionError("Failed to check microphone permissions.");
+      setMicPermissionError(translate("messages.voice.permissionCheckFailed"));
       setMicPermissionState('denied');
       setMicEnabled(false);
     } finally {
@@ -311,7 +353,7 @@ export const VoiceProvider = ({ children }) => {
     } catch (error) {
       if (!isMountedRef.current) return false;
       
-      setMicPermissionError("Failed to get microphone permission.");
+      setMicPermissionError(translate("messages.voice.permissionRequestFailed"));
       setMicPermissionState('denied');
       setMicEnabled(false);
       
@@ -350,12 +392,17 @@ export const VoiceProvider = ({ children }) => {
       if (voices.voices && voices.voices.length > 0) {
         if (!isMountedRef.current) return;
 
-        // The saved voice may belong to the other engine (a Piper id while
+        // The stored voice may belong to the other engine (a Piper id while
         // Kokoro speaks, or the reverse): speak with this engine's default.
+        // A person's own saved voice is never swapped: while it cannot speak,
+        // the reply fails with the reason (speakError).
         const isCurrentVoiceAvailable = voices.voices.some(v => v.id === selectedVoice && v.available !== false);
-        if (!isCurrentVoiceAvailable) {
-          const fallback = voices.voices.find(v => v.id === voices.default_voice)
-            || voices.voices.find(v => v.available !== false);
+        if (!isCurrentVoiceAvailable && !isSavedVoiceId(selectedVoice)) {
+          // The fallback is a built-in voice; a saved voice is only ever
+          // spoken with because the person chose it.
+          const { builtIn } = groupReplyVoices(voices.voices);
+          const fallback = builtIn.find(v => v.id === voices.default_voice)
+            || builtIn.find(v => v.available !== false);
           if (fallback) {
             if (!isMountedRef.current) return;
             setSelectedVoice(fallback.id);
@@ -414,7 +461,7 @@ export const VoiceProvider = ({ children }) => {
     
     if (!micEnabled) {
       if (micPermissionState === 'denied') {
-        setRecordingError("Microphone access denied. Please enable permissions.");
+        setRecordingError(translate("messages.voice.micAccessDenied"));
         return;
       }
       
@@ -448,16 +495,16 @@ export const VoiceProvider = ({ children }) => {
       
     } catch (error) {
       if (isMountedRef.current) {
-        let errorMessage = "Failed to start recording. ";
+        let errorMessage;
         
         if (error.name === 'NotAllowedError') {
-          errorMessage += "Microphone permission denied.";
+          errorMessage = translate("messages.voice.startFailedPermission");
           setMicPermissionState('denied');
           setMicEnabled(false);
         } else if (error.name === 'NotFoundError') {
-          errorMessage += "No microphone found.";
+          errorMessage = translate("messages.voice.startFailedNoMic");
         } else {
-          errorMessage += "Please try again.";
+          errorMessage = translate("messages.voice.startFailedRetry");
         }
         
         setRecordingError(errorMessage);
@@ -486,16 +533,16 @@ export const VoiceProvider = ({ children }) => {
             if (transcription.text && transcription.text.trim()) {
               setTranscribedText(transcription.text);
             } else {
-              setRecordingError("No speech detected.");
+              setRecordingError(translate("messages.voice.noSpeech"));
             }
           }
         } else {
-          setRecordingError("No audio data recorded.");
+          setRecordingError(translate("messages.voice.noAudio"));
         }
         
       } catch (error) {
         console.warn("Error stopping recording:", error);
-        setRecordingError("Recording failed.");
+        setRecordingError(translate("messages.voice.recordingFailed"));
       }
       
       cleanupTimeoutRef.current = setTimeout(() => {
@@ -530,6 +577,7 @@ export const VoiceProvider = ({ children }) => {
     startRecording,
     stopRecording,
     speak,
+    startReplySpeech,
     clearSpeakError,
     refreshVoices,
     clearTranscription,

@@ -17,12 +17,21 @@ from backend.services.music_video_service import (
     MusicVideoService,
     clean_settings,
     clip_needs_render,
+    default_keyframe_model,
+    explicit_lora_problem,
     held_cuts,
+    keyframe_model_rows,
     restored_clips,
     snapshot_of,
+    stills_keyframe_model,
 )
+from backend.services import music_video_photos as mv_photos
+from backend.services.music_video_performance import SINGER_PRONOUNS
 from backend.services.pipeline_service import dispatch_report
-from backend.services.gpu_resource_policy import gpu_session, free_comfyui_vram
+from backend.services.gpu_resource_policy import gpu_session_when_free, free_comfyui_vram
+
+# Longest a single storyboard redraw (an open HTTP request) waits for the GPU.
+_REDRAW_GPU_WAIT_S = 60.0
 from backend.services.job_types import JobKind
 from backend.services.job_operation_gate import GpuBusyError
 from backend.services.plugin_bridge import ensure_plugin_running
@@ -39,9 +48,141 @@ STORYBOARD_FLAG_TTL_S = 1800
 # writes for native-audio models run to a few thousand characters.
 MAX_PROMPT_CHARS = 8000
 
-# Rough per-clip wall-clock for the approval-gate estimate: FLUX still (~20s) +
-# WAN i2v (~45s) + gate cooldown (~8s) + ffmpeg fill (~2s). Display-only.
-_SECONDS_PER_CLIP = 75
+# Finished-cut timings are read from every video at most this often; the list
+# view builds an estimate per video and the page polls progress.
+CUT_HISTORY_TTL_S = 60.0
+_cut_history_cache: dict = {"at": 0.0, "rows": None}
+
+
+def _shown_i2v_model(s: dict) -> str:
+    """The i2v model a video's settings name, as the page shows it."""
+    from backend.services.video_model_registry import DEFAULT_I2V_MODEL
+    return s.get("i2v_model") or (
+        "cogvideox-5b-i2v" if s.get("i2v_engine") == "cogvideox" else DEFAULT_I2V_MODEL
+    )
+
+
+def _render_key(s: dict) -> tuple:
+    """What one cut's wall-clock depends on: model, steps (None: the default)
+    and i2v size."""
+    from backend.tasks.music_video_tasks import DEFAULT_I2V_WIDTH, DEFAULT_I2V_HEIGHT
+    try:
+        steps = int(s["i2v_steps"]) if s.get("i2v_steps") else None
+        width = int(s.get("i2v_width") or DEFAULT_I2V_WIDTH)
+        height = int(s.get("i2v_height") or DEFAULT_I2V_HEIGHT)
+    except (TypeError, ValueError):
+        steps, width, height = None, DEFAULT_I2V_WIDTH, DEFAULT_I2V_HEIGHT
+    return (_shown_i2v_model(s), steps, width, height)
+
+
+def _sings(clip: dict, s: dict) -> bool:
+    return clip.get("kind") == "performance" and bool(s.get("performance_enabled"))
+
+
+def _singing_render_key(s: dict) -> tuple:
+    """What one singing cut's wall-clock depends on (music_video_performance)."""
+    from backend.services.music_video_performance import PERFORMANCE_DEFAULTS as d
+    try:
+        return (s.get("performance_model") or d["performance_model"],
+                int(s.get("performance_steps") or d["performance_steps"]),
+                int(s.get("performance_width") or d["performance_width"]),
+                int(s.get("performance_height") or d["performance_height"]))
+    except (TypeError, ValueError):
+        return (d["performance_model"], d["performance_steps"], d["performance_width"], d["performance_height"])
+
+
+def _seconds_per_singing_clip(s: dict) -> tuple[float, str]:
+    from backend.services.music_video_progress import FALLBACK_SECONDS_PER_CLIP, estimate_seconds_per_clip
+    try:
+        from backend.services.video_model_registry import music_video_cut_seconds
+        key = _singing_render_key(s)
+        model, steps, width, height = key
+        return estimate_seconds_per_clip(history=_cut_history().get(key), measured=music_video_cut_seconds(model),
+                                         steps=steps, width=width, height=height)
+    except Exception as e:  # noqa: BLE001 - an estimate never breaks the video's record
+        log.warning("music video singing estimate unavailable: %s", e)
+        return FALLBACK_SECONDS_PER_CLIP, "fallback"
+
+
+def _singer_install_problem(settings: dict) -> str | None:
+    """Why Singer on camera cannot be switched on here, or None."""
+    if not settings.get("performance_enabled"):
+        return None
+    from backend.services.music_video_performance import PERFORMANCE_MODEL
+    from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY, is_plan_installed
+    model = settings.get("performance_model") or PERFORMANCE_MODEL
+    if model not in VIDEO_MODEL_REGISTRY or VIDEO_MODEL_REGISTRY[model].get("type") != "wan_s2v":
+        return f"{model} is not a singer model"
+    if not is_plan_installed(model):
+        name = VIDEO_MODEL_REGISTRY[model].get("name") or model
+        return (f"Singer on camera needs {name}. Install it from Manage Video Models "
+                "(Install on the Music Video page does the same), then try again.")
+    return None
+
+
+def _cut_history() -> dict:
+    """{render key: [elapsed_s of every cut finished on this box]}."""
+    now = time.monotonic()
+    cached = _cut_history_cache["rows"]
+    if cached is not None and now - _cut_history_cache["at"] < CUT_HISTORY_TTL_S:
+        return cached
+    rows: dict = {}
+    try:
+        with db.session.no_autoflush:
+            found = db.session.query(MusicVideo.settings_json, MusicVideo.clips).all()
+        for settings, clips in found:
+            for c in clips or []:
+                if not (isinstance(c, dict) and c.get("status") == "done"
+                        and isinstance(c.get("elapsed_s"), (int, float)) and c["elapsed_s"] > 0):
+                    continue
+                key = _singing_render_key(settings or {}) if _sings(c, settings or {}) else _render_key(settings or {})
+                rows.setdefault(key, []).append(float(c["elapsed_s"]))
+    except Exception as e:  # noqa: BLE001 - the estimate falls back to the model's figure
+        log.warning("music video cut history unavailable: %s", e)
+        return {}
+    _cut_history_cache.update(at=now, rows=rows)
+    return rows
+
+
+def _seconds_per_clip(s: dict) -> tuple[float, str]:
+    """(seconds one cut takes, basis) for a video's settings: this box's
+    finished cuts at the same model and settings, else the model's measured
+    figure, else a generic fallback (music_video_progress)."""
+    from backend.services.music_video_progress import (
+        FALLBACK_SECONDS_PER_CLIP, estimate_seconds_per_clip,
+    )
+    try:
+        from backend.services.video_model_registry import music_video_cut_seconds
+        key = _render_key(s)
+        model, steps, width, height = key
+        return estimate_seconds_per_clip(
+            history=_cut_history().get(key),
+            measured=music_video_cut_seconds(model),
+            steps=steps, width=width, height=height,
+        )
+    except Exception as e:  # noqa: BLE001 - an estimate never breaks the video's record
+        log.warning("music video estimate unavailable: %s", e)
+        return FALLBACK_SECONDS_PER_CLIP, "fallback"
+
+
+def _assembly_blocked(then: str) -> tuple | None:
+    """A 409 when the plugin that assembles the final cut could not be started
+    for it, else None.
+
+    Assembly runs last, after every clip has rendered; a plugin the person
+    turned off is never started for a job, so without this the render runs
+    for hours and only then fails. Their setting is left as it is.
+    """
+    from backend.services.plugin_bridge import job_plugin_blocker, plugins_for_stage
+    for pid in plugins_for_stage("music-video", "assembling"):
+        blocker = job_plugin_blocker(pid)
+        if blocker:
+            reason, remedy = blocker
+            return jsonify({
+                "error": f"{reason}, and it assembles the finished music video. {remedy}, then {then}.",
+                "plugin_id": pid,
+            }), 409
+    return None
 
 
 def _resolve_song(song_document_id) -> str | None:
@@ -99,7 +240,7 @@ def _progress_for(mv: MusicVideo) -> dict:
             clips=mv.clips,
             settings=mv.settings_json,
             live=_live_clip_job(mv),
-            seconds_per_clip=_SECONDS_PER_CLIP,
+            seconds_per_clip=_seconds_per_clip(mv.settings_json or {})[0],
         )
     except Exception as e:  # noqa: BLE001 — never break the detail view over the meter
         log.warning("music_video %s: progress unavailable: %s", mv.id, e)
@@ -139,13 +280,23 @@ def _mv_dict(mv: MusicVideo) -> dict:
     to_render = sum(
         1 for c in clips if clip_needs_render(c, raw_settings, mv.style_prompt)
     ) if clips else cut_count
+    singing_to_render = sum(
+        1 for c in clips if _sings(c, raw_settings) and clip_needs_render(c, raw_settings, mv.style_prompt)
+    )
     out["cuts_to_render"] = to_render
     # Surface the cost estimate once the plan exists (i.e. at the approval gate).
     if cut_count:
-        est = to_render * _SECONDS_PER_CLIP
+        per_clip, basis = _seconds_per_clip(raw_settings)
+        est = int(round((to_render - singing_to_render) * per_clip))
+        if singing_to_render:
+            per_singing, _ = _seconds_per_singing_clip(raw_settings)
+            est += int(round(singing_to_render * per_singing))
         out["estimate"] = {
             "clips_to_generate": to_render,
-            "seconds_per_clip": _SECONDS_PER_CLIP,
+            "seconds_per_clip": round(per_clip, 1),
+            # "history" (this box's finished cuts), "model" (the registry's
+            # measured figure) or "fallback".
+            "basis": basis,
             "estimated_seconds": est,
             "estimated_human": f"~{est // 3600}h {(est % 3600) // 60}m" if est >= 3600 else f"~{est // 60}m",
         }
@@ -162,6 +313,15 @@ def _mv_dict(mv: MusicVideo) -> dict:
     out["director_model"] = dm
     out["use_lora_consistency"] = s.get("use_lora_consistency", False)
     out["keyframe_model"] = s.get("keyframe_model", "flux-schnell")
+    out["i2v_model"] = _shown_i2v_model(s)
+    if s.get("performance_enabled"):
+        out["performance_enabled"] = True
+        out["performance_share"] = s.get("performance_share") or "some"
+        out["vocal_stem"] = bool((s.get("vocal_stem") or {}).get("path"))
+        out["singing_cuts"] = sum(1 for c in clips if c.get("kind") == "performance")
+        if singing_to_render and "estimate" in out:
+            out["estimate"]["singing_clips_to_generate"] = singing_to_render
+            out["estimate"]["seconds_per_singing_clip"] = round(_seconds_per_singing_clip(raw_settings)[0], 1)
     # Issue #8: the inputs a caller needs to reproduce this run. Without them the render is
     # visible but the treatment and the cast that produced it are not, so `--reproduce`
     # (and a person reading `status`) would have to guess. `settings` carries the rest of
@@ -171,10 +331,6 @@ def _mv_dict(mv: MusicVideo) -> dict:
     out["settings"] = {
         k: v for k, v in s.items() if k not in ("director_treatment", "user_treatment")
     }
-    from backend.services.video_model_registry import DEFAULT_I2V_MODEL
-    out["i2v_model"] = s.get("i2v_model") or (
-        "cogvideox-5b-i2v" if s.get("i2v_engine") == "cogvideox" else DEFAULT_I2V_MODEL
-    )
     try:
         from backend.services.video_model_registry import model_capabilities
         out["i2v_native_audio"] = bool((model_capabilities(out["i2v_model"]) or {}).get("audio_out"))
@@ -194,6 +350,11 @@ def _mv_dict(mv: MusicVideo) -> dict:
     # The UI (PlanViewer) can show a warning badge so the operator knows the arc is not fully active.
     if isinstance(s, dict) and s.get("director_diagnostics"):
         out["director_diagnostics"] = s.get("director_diagnostics")
+    if s.get("source_photos"):
+        out["source_photos"] = [n for n in s.get("source_photos") if mv_photos.resolve(n)]
+        out["photo_person"] = s.get("photo_person")
+        out["photo_description"] = s.get("photo_description")
+    out["singer_pronoun"] = s.get("singer_pronoun")
     if s.get("song_analysis"):
         out["song_analysis"] = s.get("song_analysis")
     out["notes"] = s.get("notes") or ""
@@ -206,6 +367,37 @@ def _mv_dict(mv: MusicVideo) -> dict:
     return out
 
 
+
+@bp.post("/photos")
+def upload_photo():
+    """Store one photo of the person a video will star; answers with the name
+    to send as ``settings.source_photos`` when the video is created."""
+    upload = request.files.get("file")
+    if upload is None:
+        return jsonify({"error": "Send the picture as a form file named 'file'."}), 400
+    try:
+        saved = mv_photos.save_upload(upload.stream)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({**saved, "url": f"/api/music-video/photos/{saved['name']}",
+                    "engine": mv_photos.installed_engine()}), 201
+
+
+@bp.get("/photos/<name>")
+def get_photo(name):
+    path = mv_photos.resolve(name)
+    if not path:
+        return jsonify({"error": "photo not found"}), 404
+    return send_file(path, mimetype="image/png")
+
+
+@bp.get("/keyframe-models")
+def keyframe_models():
+    """The keyframe models, whether each is installed here, and the one a new
+    project opens on: the first installed one, in the order they are listed."""
+    rows = keyframe_model_rows()
+    return jsonify({"success": True, "models": rows, "default": default_keyframe_model(rows)})
+
 @bp.post("")
 def create():
     body = request.get_json(silent=True) or {}
@@ -214,13 +406,39 @@ def create():
     style_prompt = (body.get("style_prompt") or "").strip()
     project_id = body.get("project_id")
     settings = body.get("settings") or {}
+    if not isinstance(settings, dict):
+        return jsonify({"error": "settings must be an object"}), 400
     # User-provided treatment / short story takes precedence as the creative source
     if body.get("user_treatment"):
+        if not isinstance(body["user_treatment"], str):
+            return jsonify({"error": "user_treatment must be text"}), 400
         settings["user_treatment"] = body.get("user_treatment").strip()
         settings["director_treatment"] = body.get("user_treatment").strip()  # seed the visible treatment
 
     if not name or not style_prompt or not song_document_id:
         return jsonify({"error": "name, song_document_id and style_prompt are required"}), 400
+    lora_problem = explicit_lora_problem(settings)
+    if lora_problem:
+        return jsonify({"error": lora_problem}), 400
+    singer_problem = _singer_install_problem(settings)
+    if singer_problem:
+        return jsonify({"error": singer_problem}), 400
+    if "source_photos" in settings:
+        if not isinstance(settings["source_photos"], list):
+            return jsonify({"error": "source_photos must be a list of uploaded photo names"}), 400
+        settings["source_photos"] = mv_photos.clean_names(settings["source_photos"])
+        if not settings["source_photos"]:
+            return jsonify({"error": "The photos are no longer on this machine; add them again."}), 400
+        photo_problem = mv_photos.install_problem(settings)
+        if photo_problem:
+            return jsonify({"error": photo_problem}), 400
+        if settings.get("performance_enabled"):
+            # The photo is of the singer: they sing most of the song, in takes as
+            # long as the phrases, unless the request says otherwise.
+            settings.setdefault("performance_share", "most")
+            settings.setdefault("performance_long_takes", True)
+    if settings.get("singer_pronoun") not in (None, *SINGER_PRONOUNS):
+        return jsonify({"error": f"singer_pronoun must be one of {', '.join(SINGER_PRONOUNS)}"}), 400
 
     from backend.services.video_model_registry import resolve_active_video_model
     explicit_i2v = (settings.get("i2v_model") or "").strip() or None
@@ -344,6 +562,9 @@ def approve(mv_id):
         return jsonify({
             "error": "Song analysis is not complete yet — use Continue & Analyze first."
         }), 409
+    blocked = _assembly_blocked("approve again")
+    if blocked:
+        return blocked
 
     # LoRA/Comfy preflight+clamp resumed (P1-5/P3-12 media items from team audit; was WIP
     # after phase-map/flux wiring). Now consistent with clip path + generator helper.
@@ -480,6 +701,9 @@ def reassemble(mv_id):
         return jsonify({"error": f"cuts {missing} have no rendered clip on disk; re-plan to render them"}), 409
     if held_cuts(clips):
         return jsonify({"error": "a cut is held for review"}), 409
+    blocked = _assembly_blocked("assemble again")
+    if blocked:
+        return blocked
     _save_revision(mv, reason="reassemble", label="Before re-assembly")
     mv.current_stage = "assembling"
     mv.status = "assembling"
@@ -714,8 +938,9 @@ def cancel_music_video(mv_id):
 
     if was_generating:
         try:
+            from backend.services.comfyui_prompt_owner import job_owner
             from backend.services.video_generation_router import get_video_router
-            interrupted = get_video_router().interrupt()
+            interrupted = get_video_router().interrupt(owner=job_owner("music_video", mv_id))
             log.info(
                 "Music video %s cancel: ComfyUI interrupt sent (ack=%s)",
                 mv_id,
@@ -738,10 +963,11 @@ def get_mv_storyboard(mv_id, idx):
     mv = db.session.get(MusicVideo, mv_id)
     if not mv or not mv.clips:
         return jsonify({"error": "not found"}), 404
+    from backend.services.document_path_resolver import servable_file
     for c in (mv.clips or []):
         if int(c.get("index", -1)) == int(idx):
-            sp = c.get("storyboard_path")
-            if sp and os.path.exists(sp):
+            sp = servable_file(c["storyboard_path"]) if c.get("storyboard_path") else None
+            if sp is not None:
                 return send_file(sp, mimetype="image/png")
     return jsonify({"error": "storyboard not found for this cut"}), 404
 
@@ -753,10 +979,11 @@ def get_mv_clip(mv_id, idx):
     mv = db.session.get(MusicVideo, mv_id)
     if not mv or not mv.clips:
         return jsonify({"error": "not found"}), 404
+    from backend.services.document_path_resolver import servable_file
     for c in (mv.clips or []):
         if int(c.get("index", -1)) == int(idx):
-            cp = c.get("clip_path")
-            if cp and os.path.exists(cp):
+            cp = servable_file(c["clip_path"]) if c.get("clip_path") else None
+            if cp is not None:
                 return send_file(cp, mimetype="video/mp4", conditional=True)
     return jsonify({"error": "no rendered clip for this cut"}), 404
 
@@ -836,7 +1063,8 @@ def regen_mv_storyboard(mv_id, idx):
     s = _settings_for_mv(mv)
     from backend.services.comfyui_image_generator import ComfyUIImageGenerator
     from backend.tasks.music_video_tasks import (
-        _clip_dir, _keyframe_cast_context, _keyframe_lora_strength, _zimage_keyframes,
+        _clip_dir, _keyframe_cast_context, _keyframe_lora_strength, _keyframe_vram_mb,
+        _render_stills_keyframe, _storyboard_gpu_wait_s, _zimage_keyframes,
     )
     import copy
 
@@ -868,13 +1096,27 @@ def regen_mv_storyboard(mv_id, idx):
 
     # Cast: raw scene prompt + subject_ids; identity core applied in render_character_still.
     kf_lora_strength = _keyframe_lora_strength(s)
-    kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, prompt)
+    try:
+        kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, prompt, cut=target)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     still_path = str(out_dir / f"storyboard_{idx}.png")
     try:
-        with gpu_session(JobKind.VIDEO_RENDER, f"mv_storyboard_{mv_id}_{idx}", evict_ollama=True,
-                         free_comfyui=True, vram_estimate_mb=11000, require_fit=True):
-            if kf_loras or _zimage_keyframes(s):
+        # A redraw answers an open request, so it waits for the GPU only briefly
+        # before the busy answer below.
+        with gpu_session_when_free(
+                JobKind.VIDEO_RENDER, f"mv_storyboard_{mv_id}_{idx}",
+                wait_s=min(_REDRAW_GPU_WAIT_S, _storyboard_gpu_wait_s()),
+                evict_ollama=True, free_comfyui=True,
+                vram_estimate_mb=_keyframe_vram_mb(s, 11000),
+                require_fit=True, cross_process=True):
+            if mv_photos.source_photos(s):
+                mv_photos.keyframe(
+                    s, target, prompt, still_path, seed=3000 + int(idx) + variation,
+                    width=s.get("still_width", 1024), height=s.get("still_height", 576),
+                )
+            elif kf_loras or _zimage_keyframes(s):
                 from backend.services.character_still_pipeline import render_character_still
                 still = render_character_still(
                     kf_prompt,
@@ -886,11 +1128,15 @@ def regen_mv_storyboard(mv_id, idx):
                     height=s.get("still_height", 576),
                     seed=3000 + int(idx) + variation,
                     output_path=still_path,
-                    lora_strength=kf_lora_strength,
+                    lora_strength=s.get("keyframe_lora_strength"),  # unset: shared out when stacked
                     keep_pipeline=False,
                 )
                 if not still.success:
                     raise RuntimeError(still.error or "storyboard regen failed")
+            elif stills_keyframe_model(s.get("keyframe_model")):
+                _render_stills_keyframe(
+                    mv, s, kf_prompt, output_path=still_path, seed=3000 + int(idx) + variation,
+                )
             else:
                 ComfyUIImageGenerator(
                     lora_strength=kf_lora_strength,
@@ -1207,6 +1453,10 @@ def duplicate_music_video(mv_id):
     if keep_clips:
         clips = restored_clips(clips)
 
+    lora_problem = explicit_lora_problem(settings)
+    if lora_problem:
+        return jsonify({"error": lora_problem}), 400
+
     name = (body.get("name") or "").strip() or f"{src.name} (copy)"
     svc = MusicVideoService(db.session)
     new = svc.create(
@@ -1257,9 +1507,57 @@ def revise_music_video(mv_id):
     return jsonify(_mv_dict(mv))
 
 
+@bp.post("/<int:mv_id>/split-sung-cuts")
+def split_sung_cuts(mv_id):
+    """Split cuts too long to sing whole, in a video with Singer on camera.
+
+    At the approval gate (revise a finished video first). Each long cut that is
+    partly sung becomes bar-aligned parts the singer can cover; the parts take
+    singing under the video's share and the rest stay visual. Every other cut
+    keeps its clip, so approving renders only the new parts. A version is
+    saved first. Body (optional): {"share": "few"|"some"|"most"}, stored as the
+    video's singing share and used for this split."""
+    from backend.services.music_video_performance import PERFORMANCE_SHARES
+    from backend.tasks.music_video_tasks import split_sung_cuts_of
+    mv = db.session.get(MusicVideo, mv_id)
+    if mv is None:
+        return jsonify({"error": "not_found"}), 404
+    if mv.current_stage != "awaiting_approval" or (mv.status or "").startswith(("failed", "cancelled")):
+        return jsonify({"error": f"music_video is at stage '{mv.current_stage}'; split sung cuts at the approval "
+                                 f"gate (use revise first)"}), 409
+    s = mv.settings_json or {}
+    if not s.get("performance_enabled") or not (s.get("vocal_stem") or {}).get("path") or not s.get("vocal_spans"):
+        return jsonify({"error": "this video was made without Singer on camera, so no cut can sing"}), 409
+    if _storyboards_rendering(mv):
+        return jsonify({"error": "storyboards are rendering; split the cuts when they are done"}), 409
+    share = (request.get_json(silent=True) or {}).get("share")
+    if share is not None and share not in PERFORMANCE_SHARES:
+        return jsonify({"error": f"share must be one of {', '.join(PERFORMANCE_SHARES)}"}), 400
+    _save_revision(mv, reason="manual", label="Before splitting sung cuts")
+    try:
+        result = split_sung_cuts_of(mv, share=share)
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        return jsonify({"error": f"could not read the song's bars: {e}"}), 502
+    if share is not None:
+        s = dict(mv.settings_json or {})
+        s["performance_share"] = share
+        mv.settings_json = s
+    db.session.commit()
+    db.session.refresh(mv)
+    return jsonify({**_mv_dict(mv), "split_sung_cuts": result})
+
+
 @bp.post("/<int:mv_id>/cut/<int:idx>")
 def edit_cut(mv_id, idx):
-    """Edit one cut: {prompt?, seed? (int|null), locked? (bool)}.
+    """Edit one cut: {prompt?, seed? (int|null), locked? (bool), subject_ids? (list|null),
+    kind? ("performance"|"visual")}.
+
+    ``kind`` makes a cut a singing cut or a plain one, in a video with Singer
+    on camera; a change clears the storyboard so the framing is drawn again.
+
+    ``subject_ids`` names the Cast subjects this cut's keyframe carries (null goes
+    back to the video's own list).
 
     At the approval gate: changes the plan (a changed prompt clears that cut's
     storyboard). While generating, a changed prompt/seed sends just this cut
@@ -1308,6 +1606,46 @@ def edit_cut(mv_id, idx):
             changed_render = True
     if "locked" in body:
         cut["locked"] = bool(body.get("locked"))
+    if "subject_ids" in body:
+        raw = body.get("subject_ids")
+        if raw is None:
+            new_ids = None
+        elif isinstance(raw, list) and all(
+            isinstance(x, int) and not isinstance(x, bool) for x in raw
+        ):
+            new_ids = list(dict.fromkeys(raw))
+            from backend.models import Subject
+            unknown = [x for x in new_ids if db.session.get(Subject, x) is None]
+            if unknown:
+                return jsonify({"error": f"no Cast subject with id {unknown[0]}"}), 400
+        else:
+            return jsonify({"error": "subject_ids must be a list of Cast subject ids or null"}), 400
+        if new_ids != cut.get("subject_ids"):
+            if new_ids is None:
+                cut.pop("subject_ids", None)
+            else:
+                cut["subject_ids"] = new_ids
+            cut["storyboard_path"] = None
+            cut.pop("storyboard_variation", None)
+            changed_render = True
+
+    if "kind" in body:
+        kind = body.get("kind")
+        if kind not in ("performance", "visual"):
+            return jsonify({"error": 'kind must be "performance" or "visual"'}), 400
+        if kind == "performance":
+            s = mv.settings_json or {}
+            if not s.get("performance_enabled") or not (s.get("vocal_stem") or {}).get("path"):
+                return jsonify({"error": "this video was made without Singer on camera, so no cut can sing; "
+                                         "make a new one with it switched on"}), 409
+        if (cut.get("kind") or "visual") != kind:
+            if kind == "performance":
+                cut["kind"] = "performance"
+            else:
+                cut.pop("kind", None)
+            cut["storyboard_path"] = None
+            cut.pop("storyboard_variation", None)
+            changed_render = True
 
     was_idle = _generator_idle(mv)
     if changed_render and cut.get("status") in ("done", "failed"):
@@ -1372,6 +1710,9 @@ def restore_revision(mv_id, rev_id):
     snap = rev.snapshot or {}
     if not snap.get("cut_plan"):
         return jsonify({"error": "this version has no cut plan to restore"}), 409
+    lora_problem = explicit_lora_problem(snap.get("settings"))
+    if lora_problem:
+        return jsonify({"error": lora_problem}), 400
 
     _save_revision(mv, reason="restore", label=f"Before restoring version #{rev.id}")
     import copy

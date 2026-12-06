@@ -4,7 +4,7 @@ Full-song generation with vocals + instrumental from a style prompt + lyrics.
 ~3.5B params, ~10 GB VRAM at fp16 — the heaviest backend in the plugin.
 
 ACE-Step pins transformers==4.50.0 and accelerate==1.6.0, which conflicts
-with chatterbox-tts (transformers==5.2.0) in the main audio_foundry venv.
+with the voice backends (transformers 5.x) in the main audio_foundry venv.
 The two cannot coexist in one Python environment, so ACE-Step lives in a
 sibling venv (`plugins/audio_foundry/venv-music/`) and we drive it via a
 long-lived subprocess.
@@ -25,7 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backends.base import AudioBackend, GenerationResult
+from backends.base import AudioBackend, GenerationResult, chosen_seed
 from backends.hub_weights import require_hub_files
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,8 @@ class ACEStepBackend(AudioBackend):
     requires_exclusive_vram = True
 
     MODEL_ID = "ACE-Step/ACE-Step-v1-3.5B"
+    # Names the daemon in log lines and errors; subclasses driving another runner set their own.
+    daemon_label = "ACE-Step"
 
     def __init__(
         self,
@@ -122,7 +124,7 @@ class ACEStepBackend(AudioBackend):
             # release VRAM cleanly before we pull the rug.
             self._send({"op": "shutdown"}, timeout_s=15)
         except Exception as e:
-            logger.warning("ACE-Step graceful shutdown failed (%s); killing", e)
+            logger.warning("%s graceful shutdown failed (%s); killing", self.daemon_label, e)
 
         try:
             self._proc.wait(timeout=10)  # type: ignore[union-attr]
@@ -130,7 +132,7 @@ class ACEStepBackend(AudioBackend):
             self._kill_proc()
 
         self._proc = None
-        logger.info("ACE-Step daemon stopped")
+        logger.info("%s daemon stopped", self.daemon_label)
 
     def generate(self, **params: Any) -> GenerationResult:
         if not self.is_loaded:
@@ -144,7 +146,8 @@ class ACEStepBackend(AudioBackend):
         lyrics: str | None = params.get("lyrics")
         instrumental_only = bool(params.get("instrumental_only", False))
         duration_s = min(float(params.get("duration_s", 60.0)), self._max_duration_s)
-        seed = params.get("seed")
+        requested_seed = params.get("seed")
+        seed = chosen_seed(requested_seed)
         requested_format = params.get("output_format", "wav")
 
         self._output_root.mkdir(parents=True, exist_ok=True)
@@ -213,6 +216,7 @@ class ACEStepBackend(AudioBackend):
                 "steps": self._steps,
                 "guidance_scale": self._guidance_scale,
                 "seed": seed,
+                "requested_seed": requested_seed,
                 "requested_output_format": requested_format,
                 "actual_output_format": actual_format,
                 "generation_seconds": round(gen_seconds, 2),
@@ -226,7 +230,7 @@ class ACEStepBackend(AudioBackend):
 
         ``env`` replaces the inherited environment when given.
         """
-        logger.info("Spawning ACE-Step daemon: %s %s", python, script)
+        logger.info("Spawning %s daemon: %s %s", self.daemon_label, python, script)
         # encoding pinned: the service often runs without a locale (LANG
         # unset), where text-mode pipes default to ascii — ACE-Step's tqdm
         # progress bars emit UTF-8 box characters, which killed the stderr
@@ -256,7 +260,7 @@ class ACEStepBackend(AudioBackend):
         pong = self._send({"op": "ping"})
         if not pong.get("ok"):
             self._kill_proc()
-            raise RuntimeError(f"ACE-Step daemon ping failed: {pong}")
+            raise RuntimeError(f"{self.daemon_label} daemon ping failed: {pong}")
 
     def _send(self, command: dict[str, Any], timeout_s: float = 30,
               progress_cb=None) -> dict[str, Any]:
@@ -269,14 +273,14 @@ class ACEStepBackend(AudioBackend):
         `{"ok": ...}` response line.
         """
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
-            raise RuntimeError("ACE-Step daemon not running")
+            raise RuntimeError(f"{self.daemon_label} daemon not running")
 
         line = json.dumps(command) + "\n"
         try:
             self._proc.stdin.write(line)
             self._proc.stdin.flush()
         except (BrokenPipeError, OSError) as e:
-            raise RuntimeError(f"ACE-Step daemon stdin closed: {e}") from e
+            raise RuntimeError(f"{self.daemon_label} daemon stdin closed: {e}") from e
 
         # Read one line back, with a timeout to avoid hangs if the daemon
         # silently dies. readline() doesn't accept a timeout on its own, so
@@ -289,7 +293,7 @@ class ACEStepBackend(AudioBackend):
         def _watchdog() -> None:
             time.sleep(timeout_s)
             if not received_anything[0]:
-                logger.error("ACE-Step daemon timed out after %ss; killing", timeout_s)
+                logger.error("%s daemon timed out after %ss; killing", self.daemon_label, timeout_s)
                 self._kill_proc()
 
         wd = threading.Thread(target=_watchdog, daemon=True)
@@ -299,13 +303,15 @@ class ACEStepBackend(AudioBackend):
             response_line = self._proc.stdout.readline()
             received_anything[0] = True  # got SOMETHING — the daemon is alive
             if not response_line:
-                raise RuntimeError("ACE-Step daemon closed stdout (likely crashed or timed out)")
+                raise RuntimeError(
+                    f"{self.daemon_label} daemon closed stdout (likely crashed or timed out)"
+                )
 
             try:
                 obj = json.loads(response_line)
             except json.JSONDecodeError as e:
                 raise RuntimeError(
-                    f"ACE-Step daemon returned non-JSON: {response_line!r} ({e})")
+                    f"{self.daemon_label} daemon returned non-JSON: {response_line!r} ({e})")
 
             # Interim progress event — forward to the job's progress callback
             # and keep reading for the final result line.
@@ -332,7 +338,7 @@ class ACEStepBackend(AudioBackend):
         for line in self._proc.stderr:
             line = line.rstrip()
             if line:
-                logger.info("acestep: %s", line)
+                logger.info("%s: %s", self.daemon_label, line)
 
     def _kill_proc(self) -> None:
         if self._proc is None:

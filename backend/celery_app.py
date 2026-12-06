@@ -56,6 +56,13 @@ def create_celery_app():
     
     broker_url = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
     result_backend = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
+    if os.environ.get("DISABLE_CELERY", "").strip().lower() in ("1", "true", "yes"):
+        # Tests and isolated checks: a task sent stays in this process and no
+        # worker runs it. Celery reads these variables ahead of its own
+        # settings, so they are replaced too.
+        broker_url, result_backend = "memory://", "cache+memory://"
+        os.environ["CELERY_BROKER_URL"] = broker_url
+        os.environ["CELERY_RESULT_BACKEND"] = result_backend
 
     celery_app = GuaardvarkCelery(
         __name__,
@@ -107,6 +114,8 @@ def create_celery_app():
             # Custom-named like production.* — explicit route so the per-clip
             # tail-call dispatch can't fall to the unconsumed 'celery' queue.
             'music_video.*': {'queue': 'default'},
+            'video_style.*': {'queue': 'default'},
+            'long_shot.*': {'queue': 'default'},
             # video_render_tasks.* were dispatched to an unconsumed 'renders' queue;
             # route explicitly so send_task(..., queue=...) overrides still land on main.
             'video_render_tasks.*': {'queue': 'default'},
@@ -150,6 +159,12 @@ def create_celery_app():
             'daily-backup': {
                 'task': 'maintenance.daily_backup',
                 'schedule': 86400.0,  # 24 hours
+                'options': {'queue': 'default'},
+            },
+            # Progress-store entries of jobs that died without finishing.
+            'cleanup-stuck-progress-jobs': {
+                'task': 'maintenance.cleanup_stuck_progress_jobs',
+                'schedule': 21600.0,  # 6 hours
                 'options': {'queue': 'default'},
             },
             # Documents left PENDING by an interrupted run — a reboot, a killed
@@ -309,11 +324,15 @@ def create_celery_app():
                         MODE_CELERY_TASK,
                     )
                     tracker = get_tracker()
+                    # The module that defines the task: a task named
+                    # "runtime_audit.flush_hits" lives in backend.tasks.runtime_audit_tasks.
+                    run = getattr(self, "run", None)
+                    module = getattr(run, "__module__", None) or type(self).__module__ or ""
                     tracker.record_hit(
                         f"task:{self.name}",
                         "task",
                         self.name,
-                        self.name.rsplit('.', 1)[0] if self.name and '.' in self.name else self.name,
+                        module,
                         mode_bit=MODE_CELERY_TASK,
                     )
                     # Time-based flush so a steady worker doesn't grow the
@@ -355,6 +374,23 @@ def create_celery_app():
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not register worker result-retry setup: {e}")
 
+    # Network Access: a worker's sockets follow the mode like the backend's
+    # (backend/utils/network_access_guard.py); the pool's children inherit it.
+    try:
+        from celery.signals import celeryd_init as _celeryd_init
+
+        @_celeryd_init.connect(weak=False)
+        def _network_access_guard(**_ignored):
+            try:
+                from backend.utils import network_access, network_access_guard
+
+                network_access_guard.install()
+                logger.info(f"Network Access: {network_access.ensure_mode_recorded()}")
+            except Exception as e:  # noqa: BLE001 - the mode is read again on first use
+                logger.warning(f"Network Access setup in the worker failed: {e}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Could not register the Network Access guard: {e}")
+
     # Flush the runtime-liveness buffer when a worker child recycles
     # (max_tasks_per_child=50) or the worker shuts down, so a recycling child
     # doesn't drop its buffered hits. Solo/concurrency=1 means count-based
@@ -372,7 +408,20 @@ def create_celery_app():
                 pass
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not register runtime-audit shutdown flush: {e}")
-    
+
+    # Beat logs every dispatch at INFO (one line a minute for the scheduler
+    # tick alone) and httpx logs every embedding request; both bury the lines
+    # that matter. Their warnings and errors still come through.
+    try:
+        from celery.signals import after_setup_logger
+
+        @after_setup_logger.connect(weak=False)
+        def _quiet_routine_loggers(**_ignored):
+            for name in ("celery.beat", "httpx"):
+                logging.getLogger(name).setLevel(logging.WARNING)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Could not register the routine-logger levels: {e}")
+
     try:
         from backend.celery_tasks_isolated import ping, index_document_task, generate_bulk_csv_v2_task, bulk_import_documents_task
 
@@ -441,6 +490,20 @@ def create_celery_app():
         logger.info("Music video tasks registered successfully")
     except ImportError as e:
         logger.warning(f"Could not import music video tasks: {e}")
+
+    try:
+        from backend.tasks.long_shot_tasks import create_long_shot_tasks
+        create_long_shot_tasks(celery_app)
+        logger.info("Long shot tasks registered successfully")
+    except ImportError as e:
+        logger.warning(f"Could not import long shot tasks: {e}")
+
+    try:
+        from backend.tasks.video_style_tasks import create_video_style_tasks
+        create_video_style_tasks(celery_app)
+        logger.info("Video style analysis tasks registered successfully")
+    except ImportError as e:
+        logger.warning(f"Could not import video style tasks: {e}")
 
     try:
         from backend.tasks.character_generation_tasks import create_character_generation_tasks
@@ -521,8 +584,15 @@ def create_celery_app():
         logger.warning(f"Could not import video render tasks: {e}")
 
     try:
+        from backend.tasks.progress_cleanup_tasks import cleanup_stuck_progress_jobs  # noqa: F401
+        logger.info("Stuck progress-job cleanup task imported successfully")
+    except ImportError as e:
+        logger.warning(f"Could not import progress cleanup task: {e}")
+
+    try:
         from backend.tasks.backup_tasks import daily_backup  # noqa: F401
         logger.info("Backup tasks imported successfully")
+        gate_beat_entries(celery_app, {'daily-backup': 'daily_backup'})
     except ImportError as e:
         logger.warning(f"Could not import backup tasks: {e}")
 

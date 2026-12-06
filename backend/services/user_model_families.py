@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
+from backend.utils import network_access as na
+
 # Weight names the inspector will list. GGUF is a ComfyUI UNET, not a
 # diffusers snapshot, so it is in the union used for both domains.
 WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin")
@@ -66,6 +68,13 @@ _QWEN21_TOKENS = (
     "qwen image 2.1",
 )
 
+# FLUX 3 Image Klein spellings. "klein" alone also names FLUX.2 Klein, a
+# different model, so every token carries the 3.
+_FLUX3_TOKENS = ("flux3", "flux-3", "flux_3", "flux.3", "flux 3")
+
+# MOSS-Image spellings seen in repo ids and file names.
+_MOSS_TOKENS = ("moss-image", "moss_image", "mossimage", "moss image")
+
 IMAGE_FAMILIES = (
     {
         "id": "zimage",
@@ -89,10 +98,10 @@ IMAGE_FAMILIES = (
         "label": "Krea 2",
         "engine": "offline",
         "like": "krea2-turbo",
-        "roles": ("generation",),
+        "roles": ("generation", "lora"),
         "layout": "snapshot",
         "single_file": False,
-        "lora_engine": None,
+        "lora_engine": "offline",
         "tokens": ("krea",),
         "pipeline_tags": (),
         "index_classes": ("Krea2Pipeline",),
@@ -136,13 +145,38 @@ IMAGE_FAMILIES = (
         ),
     },
     {
+        # Ahead of FLUX.1: its "flux" token is in every FLUX 3 id and file name.
+        "id": "flux3-klein",
+        "domain": "image",
+        "wired": True,
+        "label": "FLUX 3 Image Klein",
+        "engine": "comfy",
+        "like": "flux3-klein",
+        "roles": ("generation",),
+        "layout": "comfy_files",
+        "single_file": True,
+        "lora_engine": None,
+        "local_subdir": "diffusion_models",
+        "comfy_graph": "flux3-klein",
+        "weight_suffixes": (".safetensors",),
+        "refused_name_tokens": {
+            **_MLX_REFUSAL,
+            "nvfp4": "is an NVFP4 build, which needs a Blackwell (RTX 50) card. Pick the int8 convrot file.",
+            "base": "is the undistilled base checkpoint, for training; the graph here samples the "
+                    "distilled checkpoint at 15 steps. Pick flux3-image-klein-int8-convrot.",
+        },
+        "tokens": _FLUX3_TOKENS,
+        "pipeline_tags": (),
+        "index_classes": (),
+    },
+    {
         "id": "flux",
         "domain": "image",
         "wired": True,
         "label": "FLUX.1",
         "engine": "comfy",
         "like": "flux-dev",
-        "roles": ("generation", "lora"),
+        "roles": ("generation", "lora", "encoder"),
         "layout": "comfy_files",
         "single_file": True,
         "lora_engine": "comfy",
@@ -150,6 +184,25 @@ IMAGE_FAMILIES = (
         # A .gguf UNET renders on the schnell graph (UnetLoaderGGUF, fp8 T5);
         # any other file on the dev graph (`like`). Companions follow the graph.
         "graph_models": {".gguf": "flux-schnell"},
+        # The text encoders a user file can stand in for: the two DualCLIPLoader
+        # slots of both FLUX graphs, the architecture each reads
+        # (text_encoder_check), and the shipped companion it replaces on each
+        # graph. DualCLIPLoader reads .safetensors; a .gguf encoder would need
+        # the GGUF CLIP loader, which these graphs do not use.
+        "encoder_slots": {
+            "t5": {
+                "label": "T5-XXL",
+                "arch": "t5-xxl",
+                "replaces": {"flux-dev": "flux-t5-fp16", "flux-schnell": "flux-t5-fp8"},
+            },
+            "clip_l": {
+                "label": "CLIP-L",
+                "arch": "clip-l",
+                "replaces": {"flux-dev": "flux-clip-l", "flux-schnell": "flux-clip-l"},
+            },
+        },
+        "encoder_subdir": "clip",
+        "encoder_suffixes": (".safetensors",),
         "refused_name_tokens": _MLX_REFUSAL,
         "tokens": ("flux", "flux.1", "flux1"),
         "pipeline_tags": ("flux",),
@@ -162,13 +215,15 @@ IMAGE_FAMILIES = (
         "label": "Qwen-Image-Edit",
         "engine": "comfy",
         "like": "qwen-image-edit",
-        "roles": ("generation",),
+        # LoRAs stack on the Image Edit page's Qwen-Image-Edit graph (edit and
+        # expand); the family has no text-to-image graph for them to stack on.
+        "roles": ("generation", "lora"),
         "layout": "comfy_files",
         "single_file": True,
-        "lora_engine": None,
+        "lora_engine": "comfy",
         "local_subdir": "diffusion_models",
         "refused_name_tokens": _MLX_REFUSAL,
-        "tokens": ("qwen-image-edit", "qwenimage-edit", "qwen_image_edit"),
+        "tokens": ("qwen-image-edit", "qwenimage-edit", "qwen_image_edit", "qwen-edit", "qwen_edit"),
         "pipeline_tags": ("qwen-image-edit",),
         "index_classes": ("QwenImageEditPipeline", "QwenImageEditPlusPipeline"),
     },
@@ -195,6 +250,56 @@ IMAGE_FAMILIES = (
         },
         "refused_name_tokens": _MLX_REFUSAL,
         "tokens": _QWEN21_TOKENS,
+        "pipeline_tags": (),
+        "index_classes": (),
+    },
+    {
+        "id": "moss-image",
+        "domain": "image",
+        "wired": True,
+        "label": "MOSS-Image",
+        "engine": "comfy",
+        "like": "moss-image",
+        "roles": ("generation", "lora"),
+        "layout": "comfy_files",
+        "single_file": True,
+        "lora_engine": "comfy",
+        "local_subdir": "diffusion_models",
+        "comfy_graph": "moss-image",
+        # UNETLoader reads single-file .safetensors. OpenMOSS's own repos are
+        # sharded diffusers snapshots ComfyUI cannot load; Look up says so.
+        "weight_suffixes": (".safetensors",),
+        "refused_suffixes": {
+            ".gguf": "is a GGUF; the MOSS-Image graph here loads .safetensors with UNETLoader. "
+                     "Pick a .safetensors file instead.",
+        },
+        "refused_name_tokens": {
+            **_MLX_REFUSAL,
+            "-of-": "is one shard of a diffusers snapshot, which ComfyUI cannot load. "
+                    "Use the single-file builds in Comfy-Org/MOSS-Image instead.",
+        },
+        "tokens": _MOSS_TOKENS,
+        "pipeline_tags": (),
+        "index_classes": ("MOSSImagePipeline",),
+    },
+    {
+        # MiniMax H3 stills: the shipped ids only. The files are the H3 video
+        # model's, so a pasted H3 file belongs to the video catalog, and no role
+        # is offered here; the row exists so comfy_t2i_family routes the ids.
+        "id": "minimax-h3-t2i",
+        "domain": "image",
+        "wired": True,
+        "label": "MiniMax H3 Stills",
+        "engine": "comfy",
+        "like": "minimax-h3-t2i",
+        "roles": (),
+        "layout": "comfy_files",
+        "single_file": True,
+        "lora_engine": None,
+        "local_subdir": "diffusion_models",
+        "comfy_graph": "minimax-h3-t2i",
+        "weight_suffixes": (".safetensors",),
+        "tokens": ("minimax-h3-t2i",),
         "pipeline_tags": (),
         "index_classes": (),
     },
@@ -365,7 +470,8 @@ def image_generation_families() -> dict:
     """Shape consumed by user_image_models.build_user_entry."""
     out = {}
     for row in IMAGE_FAMILIES:
-        if not row["wired"]:
+        # A row with no role takes no user files (MiniMax H3 stills).
+        if not row["wired"] or not row["roles"]:
             continue
         out[row["id"]] = {
             "label": row["label"],
@@ -374,12 +480,56 @@ def image_generation_families() -> dict:
             "engine": row["engine"],
             "lora": "lora" in row["roles"],
             "lora_engine": row.get("lora_engine"),
+            "encoder": "encoder" in row["roles"],
             "layout": row["layout"],
             "local_subdir": row.get("local_subdir"),
             "comfy_graph": row.get("comfy_graph"),
             "graph_models": dict(row.get("graph_models") or {}),
         }
     return out
+
+
+def encoder_slots(family_id: str) -> dict:
+    """``{slot: {label, arch, replaces}}`` for a family that takes user text
+    encoders; empty for the rest."""
+    row = _image_family_row(family_id) or {}
+    if "encoder" not in (row.get("roles") or ()):
+        return {}
+    return {k: dict(v) for k, v in (row.get("encoder_slots") or {}).items()}
+
+
+def encoder_slot_for_arch(family_id: str, arch: str | None) -> str | None:
+    """The slot of ``family_id`` that reads ``arch``, or None."""
+    for slot, spec in encoder_slots(family_id).items():
+        if spec.get("arch") == arch:
+            return slot
+    return None
+
+
+def encoder_families_for_arch(arch: str | None) -> list:
+    """Wired image families with a slot that reads ``arch``."""
+    return [
+        row["id"] for row in IMAGE_FAMILIES
+        if row["wired"] and encoder_slot_for_arch(row["id"], arch)
+    ]
+
+
+def encoder_file_problem(family_id: str, filename: str | None) -> str | None:
+    """Why a family's text-encoder loader cannot read ``filename``, or None."""
+    row = _image_family_row(family_id) or {}
+    name = Path(filename or "").name
+    accepted = row.get("encoder_suffixes")
+    if name and accepted and not name.lower().endswith(tuple(accepted)):
+        return (
+            f"{name} is not a text encoder {row.get('label', family_id)} loads here; "
+            f"pick a {' or '.join(accepted)} file."
+        )
+    return None
+
+
+def encoder_subdir(family_id: str) -> str:
+    """The ComfyUI models/ folder a family's user text encoders install into."""
+    return (_image_family_row(family_id) or {}).get("encoder_subdir") or "clip"
 
 
 def comfy_graph_model(family_id: str, unet: str | None) -> str | None:
@@ -472,6 +622,11 @@ def family_choices(domain: str = "image") -> list:
             "like": row["like"],
             "single_file": bool(row["single_file"]),
             "lora": "lora" in row["roles"],
+            "encoder": "encoder" in row["roles"],
+            "encoder_slots": [
+                {"id": slot, "label": spec["label"], "arch": spec["arch"]}
+                for slot, spec in encoder_slots(row["id"]).items()
+            ],
             "engine": row["engine"],
         }
         for row in IMAGE_FAMILIES
@@ -605,11 +760,19 @@ def _base_model_from_info(info) -> list:
     return [str(value)]
 
 
+def _card_trigger_words_from_info(info) -> list:
+    """Trigger words the card declares (lora_trigger_words.CARD_FIELDS)."""
+    from backend.services.lora_trigger_words import card_trigger_words
+
+    return card_trigger_words(getattr(info, "card_data", None) or getattr(info, "cardData", None))
+
+
 def inspect_hf_repo(url: str) -> dict:
     """Parse a paste and read the repo. Does not download weights."""
     from huggingface_hub import HfApi
 
     parsed = parse_hf_url(url)
+    na.require(na.hugging_face_url(), "model-lookup")
     repo, revision = parsed["hf_repo"], parsed.get("revision") or "main"
     files, gated, truncated = list_hf_weight_files(repo, revision)
     src = parsed.get("src")
@@ -619,12 +782,14 @@ def inspect_hf_repo(url: str) -> dict:
     pipeline_tag = None
     license_id = None
     base_model: list = []
+    trigger_words: list = []
     try:
         api = HfApi()
         info = api.model_info(repo, revision=revision)
         pipeline_tag = getattr(info, "pipeline_tag", None) or None
         license_id = _license_from_info(info)
         base_model = _base_model_from_info(info)
+        trigger_words = _card_trigger_words_from_info(info)
         gated = gated or bool(getattr(info, "gated", False))
     except Exception:  # noqa: BLE001 — listing already succeeded
         info = None
@@ -646,6 +811,8 @@ def inspect_hf_repo(url: str) -> dict:
         "index_class": index_class,
         "license": license_id,
         "base_model": base_model,
+        # Declared on the card; a LoRA's file header can add more (preview_hf_url).
+        "trigger_words": trigger_words,
         "token_present": hf_token_present(),
         "warnings": _inspect_warnings(files, has_model_index),
     }
@@ -794,7 +961,7 @@ def _shipped_generation_match(hf_repo: str, src: str | None) -> dict | None:
 def _guess_role(blob: str, domain: str) -> str:
     if any(k in blob for k in _LORA_HINTS):
         return "lora"
-    if domain == "video" and any(k in blob for k in _ENCODER_HINTS):
+    if any(k in blob for k in _ENCODER_HINTS):
         return "encoder"
     return "generation"
 
@@ -827,6 +994,13 @@ def match_families(
     tag = (pipeline_tag or "").lower().replace("_", "-")
     cls = _class_stem(index_class)
     qwen_claim = _qwen_claim(blob, cls, base_model) if domain == "image" else None
+    # A MOSS-Image repo ships the FLUX.2 VAE beside the model; its "flux" file
+    # name must not file the paste under FLUX.1.
+    moss_claim = domain == "image" and (
+        any(tok in blob for tok in _MOSS_TOKENS) or cls == "MOSSImagePipeline"
+    )
+    # FLUX 3 names carry "flux" too; FLUX.1's row must not claim them.
+    flux3_claim = domain == "image" and not moss_claim and any(tok in blob for tok in _FLUX3_TOKENS)
     unwired = []
     for row in UNWIRED_FAMILIES:
         if row["domain"] != domain:
@@ -868,6 +1042,10 @@ def match_families(
         for row in IMAGE_FAMILIES:
             if not row["wired"]:
                 continue
+            if moss_claim and row["id"] != "moss-image":
+                continue
+            if flux3_claim and row["id"] != "flux3-klein":
+                continue
             score = 0
             reasons = []
             for tok in row["tokens"]:
@@ -889,9 +1067,23 @@ def match_families(
                 # Fallback for a diffusers repo with no family tokens.
                 score += 1
                 reasons.append("diffusers")
+            if row["id"] == "krea2":
+                # FLUX.1 Krea [dev] LoRAs carry "krea" in their names but are FLUX.1's.
+                if "flux" in blob:
+                    score, reasons = 0, []
+                # Krea 2 LoRAs are often named for their style alone; the card says.
+                base_text = _base_models_text(base_model)
+                if "krea-2" in base_text and "flux" not in base_text:
+                    score += 5
+                    reasons.append("base_model")
             if row["id"] == "zimage" and role == "lora" and score == 0:
                 score += 1
                 reasons.append("lora-default")
+            if role == "encoder" and score == 0 and row.get("encoder_slots"):
+                # Encoder files rarely name the model they serve; a family that
+                # takes one is the candidate, and the header check decides.
+                score += 1
+                reasons.append("encoder")
             if row["id"] == "qwen-image-21" and qwen_claim == "21" and score == 0:
                 score += 3
                 reasons.append("base_model")
@@ -911,6 +1103,21 @@ def match_families(
                 "engine": row["engine"],
                 "score": score,
             })
+        if not matches and moss_claim:
+            # A MOSS-Image text encoder: no graph here takes a replacement, and
+            # the Z-Image defaults below would file it under the wrong model.
+            return [{
+                "family": "moss-image",
+                "label": "MOSS-Image",
+                "role": role,
+                "like": None,
+                "wired": False,
+                "confidence": "high",
+                "reason": "MOSS-Image text encoders are not wired yet; the MOSS-Image text "
+                          "encoder installs with the model in Manage Image Models.",
+                "moe": False,
+                "engine": None,
+            }]
         if not matches and role == "generation" and has_model_index:
             sd = next(r for r in IMAGE_FAMILIES if r["id"] == "sd")
             matches.append({

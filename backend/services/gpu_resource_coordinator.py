@@ -123,12 +123,10 @@ class GPUResourceCoordinator:
             self._release_lock_file()
 
     def _is_process_alive(self, pid: int) -> bool:
-        """Check if a process with given PID is still running."""
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, ProcessLookupError):
-            return False
+        """Check if a process with given PID is still running (a zombie is not)."""
+        from backend.utils.proc_alive import pid_alive
+
+        return pid_alive(pid)
 
     @staticmethod
     def _process_started_at(pid: int) -> Optional[float]:
@@ -248,8 +246,20 @@ class GPUResourceCoordinator:
             return False
         return True
 
+    @staticmethod
+    def _ollama_in_another_container() -> bool:
+        """Under Docker, Ollama is its own container: nothing here to ask systemctl or pgrep about."""
+        return os.environ.get("GUAARDVARK_DOCKER") == "1"
+
     def _is_ollama_running(self) -> bool:
         """Check if Ollama service is running."""
+        if self._ollama_in_another_container():
+            try:
+                from backend.utils.ollama_resource_manager import get_ollama_base_url
+                return requests.get(f"{get_ollama_base_url()}/api/version", timeout=3).ok
+            except Exception as e:
+                logger.debug(f"Ollama did not answer: {e}")
+                return False
         try:
             # Check systemctl user service first
             result = subprocess.run(
@@ -432,7 +442,9 @@ class GPUResourceCoordinator:
                 }
 
             # Auto-stop Ollama if running — GPU is shared, can't run both
-            ollama_was_running = self._is_ollama_running()
+            # Under Docker there is no service here to stop; models are
+            # unloaded over HTTP by the callers that need the memory.
+            ollama_was_running = not self._ollama_in_another_container() and self._is_ollama_running()
             if ollama_was_running:
                 logger.info("Ollama is running — auto-stopping for video generation...")
                 self._stop_ollama()
@@ -616,7 +628,7 @@ class GPUResourceCoordinator:
 
     def get_available_vram(self) -> Dict[str, Any]:
         """
-        Get available VRAM. Probes Apple MPS first on macOS, then NVIDIA.
+        Get available VRAM. Probes Apple MPS first on macOS, then NVIDIA, then AMD (rocm-smi).
 
         Returns dict with:
             - available_mb: Available VRAM in MB
@@ -685,7 +697,10 @@ class GPUResourceCoordinator:
             return nv_result
         except Exception as e:
             if not getattr(GPUResourceCoordinator, '_pynvml_error_logged', False):
-                logger.warning(f"pynvml probe failed ({e}), trying nvidia-smi fallback")
+                if "Shared Library Not Found" in str(e):
+                    logger.info("No NVIDIA driver library (NVML) on this system; trying nvidia-smi")
+                else:
+                    logger.warning(f"pynvml probe failed ({e}), trying nvidia-smi fallback")
                 GPUResourceCoordinator._pynvml_error_logged = True
             nv_result = self._get_vram_via_nvidia_smi()
             if nv_result.get("success"):
@@ -695,6 +710,36 @@ class GPUResourceCoordinator:
                 GPUResourceCoordinator._no_gpu_detected = False
                 return mps_result
             return nv_result
+
+    def _get_vram_via_amd(self) -> Optional[Dict[str, Any]]:
+        """AMD/ROCm: the card with the most VRAM, read through rocm-smi.
+
+        Uses the probe the hardware profile uses (hardware_detector.probe_amd_vram_bytes),
+        not torch.cuda: it creates no GPU context, and CUDA_VISIBLE_DEVICES is set at
+        import time elsewhere (see has_gpu()), which affects ROCm builds of torch too.
+        Same shape as the NVIDIA branch.
+        """
+        try:
+            from backend.services.hardware_detector import probe_amd_vram_bytes
+            card = probe_amd_vram_bytes()
+        except Exception as e:
+            logger.debug(f"AMD VRAM probe failed: {e}")
+            return None
+        if not card:
+            return None
+        total_mb = card[0] // (1024 * 1024)
+        used_mb = card[1] // (1024 * 1024)
+        if total_mb <= 0:
+            return None
+        return {
+            "success": True,
+            "available_mb": max(0, total_mb - used_mb),
+            "total_mb": total_mb,
+            "used_mb": used_mb,
+            "gpu_name": "AMD GPU (rocm-smi)",
+            "utilization_percent": round((used_mb / total_mb) * 100, 1),
+            "accel": "rocm",
+        }
 
     def _get_vram_via_mps(self) -> Optional[Dict[str, Any]]:
         """Apple Silicon MPS fallback: report a share of unified memory as GPU budget.
@@ -778,6 +823,16 @@ class GPUResourceCoordinator:
             }
 
         except FileNotFoundError:
+            # No NVIDIA stack: ask the AMD probe before deciding there is no GPU, so the
+            # sticky flag below only means none of NVIDIA, AMD or MPS answered.
+            amd = self._get_vram_via_amd()
+            if amd:
+                return amd
+            import shutil
+            if shutil.which("rocm-smi"):
+                # rocm-smi is installed but did not answer this time (busy card,
+                # timeout): a transient failure. Do not set the sticky flag.
+                return {"success": False, "available_mb": 0, "reason": "probe_unavailable"}
             # No nvidia-smi binary AND pynvml failed earlier → no NVIDIA stack
             # present on this host. Flip the class-level flag so future calls
             # short-circuit without spamming ERROR lines.
@@ -803,18 +858,23 @@ class GPUResourceCoordinator:
                 "available_mb": 0
             }
 
-    def unload_ollama_models(self, ollama_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+    def unload_ollama_models(self, ollama_url: Optional[str] = None,
+                             keep: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Unload all models from Ollama to free GPU memory.
 
         Uses Ollama API to set keep_alive=0 for each loaded model,
         which causes Ollama to immediately unload them from GPU.
+        Models named in ``keep`` stay loaded.
 
         Returns dict with:
             - success: Whether unload succeeded
             - models_unloaded: List of models that were unloaded
             - vram_freed_mb: Approximate VRAM freed (if available)
         """
+        if ollama_url is None:
+            from backend.config import OLLAMA_BASE_URL
+            ollama_url = OLLAMA_BASE_URL
         models_unloaded = []
         initial_vram = self.get_available_vram()
 
@@ -840,9 +900,18 @@ class GPUResourceCoordinator:
                     "message": "No models were loaded"
                 }
 
+            def _full(name: str) -> str:
+                name = (name or "").strip().lower()
+                return name if not name or ":" in name else f"{name}:latest"
+
+            kept = {_full(k) for k in (keep or [])}
+
             # Unload each model by sending a minimal request with keep_alive=0
             for model_info in models:
                 model_name = model_info.get("name", model_info.get("model", "unknown"))
+                if kept & {_full(model_info.get("name", "")), _full(model_info.get("model", ""))}:
+                    logger.info(f"Keeping Ollama model loaded: {model_name}")
+                    continue
 
                 try:
                     # Send a generate request with keep_alive=0 to unload.
@@ -961,6 +1030,7 @@ def has_gpu() -> bool:
         return False
 
 
-def unload_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+def unload_ollama_models(ollama_url: Optional[str] = None,
+                         keep: Optional[List[str]] = None) -> Dict[str, Any]:
     """Unload Ollama models. Convenience wrapper for get_gpu_coordinator().unload_ollama_models()"""
-    return get_gpu_coordinator().unload_ollama_models(ollama_url)
+    return get_gpu_coordinator().unload_ollama_models(ollama_url, keep=keep)

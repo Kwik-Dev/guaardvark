@@ -42,6 +42,14 @@ def no_audio_foundry(monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def no_real_load_gate(monkeypatch):
+    """The system load gate reads this machine's RAM, swap and free VRAM. A
+    render running here must not decide whether these tests pass; the gate has
+    its own tests."""
+    monkeypatch.setattr(grp, "_load_admit_or_busy", lambda slot, **kwargs: None)
+
+
 @pytest.fixture
 def fresh_gate(monkeypatch):
     gate = JobOperationGate()
@@ -127,8 +135,8 @@ def test_in_process_reclaim_is_best_effort():
 # gpu_session: reclaim reaches in-process memory BEFORE the fit check
 # --------------------------------------------------------------------------
 def test_session_reclaims_in_process_before_the_fit_check(fresh_gate, monkeypatch):
-    """The regression. 12694MB free - 800 reserve = 11894 against a need of 12024:
-    short 130MB, with a 1210MB cross-encoder resident. Reclaiming it must let the
+    """The regression. 12694MB free - 800 reserve = 11894 against a need of 12637:
+    short 743MB against the 10% margin, with a 1210MB cross-encoder resident. Reclaiming it must let the
     job in rather than refusing over memory we ourselves are holding."""
     state = {"free": 12694}
     import backend.services.gpu_resource_coordinator as coord
@@ -173,6 +181,7 @@ def test_session_reclaims_in_process_even_without_the_http_evict_flags(fresh_gat
     monkeypatch.setattr(grp, "reclaim_in_process_vram", lambda n=0: seen.append(n) or 0)
     monkeypatch.setattr(grp, "evict_ollama_models", lambda: seen.append("ollama") or True)
     monkeypatch.setattr(grp, "free_comfyui_vram", lambda **k: seen.append("comfy") or True)
+    monkeypatch.setattr(grp.time, "sleep", lambda s: None)
 
     with pytest.raises(GpuBusyError):
         with grp.gpu_session(
@@ -308,19 +317,47 @@ def test_an_audio_foundry_slot_leaves_the_registry_when_the_plugin_evicts_it():
     assert "audio_foundry:voice" not in orch._registry
 
 
-def test_a_booking_is_never_evicted_out_from_under_its_owner():
-    """Registry-only 'unload' frees nothing but would credit the caller its whole
-    estimate, admitting a second job against VRAM still in use."""
-    orch = _bare_orch()
+def _batch_generator(monkeypatch, *, releases: bool):
+    import backend.services.batch_image_generator as big
+
+    class _Generator:
+        def release_batch_vram(self, batch_id):
+            return releases
+
+    monkeypatch.setattr(big, "_batch_generator_instance", _Generator())
+
+
+def _image_batch_booking(orch):
     slot = ModelSlot(
         slot_id="image_batch:x", model_type=ModelType.IMAGE_BATCH, vram_mb=11000,
         loaded_at=0.0, last_used=0.0, priority=50, state=SlotState.LOADED,
     )
     orch._registry["image_batch:x"] = slot
+    return slot
+
+
+def test_a_booking_is_never_evicted_out_from_under_its_owner(monkeypatch):
+    """Registry-only 'unload' frees nothing but would credit the caller its whole
+    estimate, admitting a second job against VRAM still in use. While the batch
+    runs, its generator refuses and the booking stays."""
+    _batch_generator(monkeypatch, releases=False)
+    orch = _bare_orch()
+    slot = _image_batch_booking(orch)
 
     assert orch._unload_model(slot) is False
     assert orch._registry["image_batch:x"] is slot
     assert slot.state == SlotState.LOADED
+
+
+def test_a_finished_batchs_booking_is_dropped(monkeypatch):
+    """Once the generator has released the idle pipeline the booking is stale,
+    and the next job gets the card."""
+    _batch_generator(monkeypatch, releases=True)
+    orch = _bare_orch()
+    slot = _image_batch_booking(orch)
+
+    assert orch._unload_model(slot) is True
+    assert "image_batch:x" not in orch._registry
 
 
 def test_hardware_sync_keeps_a_live_image_batch_booking():
@@ -381,6 +418,16 @@ def test_an_estimate_larger_than_the_card_is_still_terminal(monkeypatch):
     assert fit.ok is False
     assert fit.capacity is True
     assert "estimate exceeds GPU capacity" in fit.reason
+
+
+@pytest.mark.parametrize("total_mb", [8188, 12282, 16376])
+def test_the_capacity_refusal_names_the_lighter_models_declared_booking(monkeypatch, total_mb):
+    from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY, admission_vram_mb
+    _patch_vram(monkeypatch, free_mb=total_mb - 2000, total_mb=total_mb)
+    fit = grp.fit_verdict(total_mb + 2000)
+    booked = admission_vram_mb("wan22-5b", total_vram_mb=total_mb)
+    assert f"e.g. {VIDEO_MODEL_REGISTRY['wan22-5b']['name']}, booked at ~{booked}MB" in fit.reason
+    assert "16GB cards" not in fit.reason
 
 
 # --------------------------------------------------------------------------

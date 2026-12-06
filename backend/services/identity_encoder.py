@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from backend.services.identity_method_data import IDENTITY_METHODS, IMAGE_ENCODERS
+from backend.utils import network_access as na
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +105,9 @@ def installed_path(repo: Optional[str] = None) -> Optional[Path]:
         return None
     if record.get("weights_sha256") != entry["weights_sha256"]:
         return None
+    from backend.utils.model_file_integrity import file_complete
     for name in entry["files"]:
-        path = folder / name
-        if not path.is_file() or path.stat().st_size == 0:
+        if not file_complete(folder / name):
             return None
     return folder
 
@@ -138,6 +139,19 @@ def _job_snapshot() -> Dict[str, Any]:
         return {k: v for k, v in _job.items() if k != "epoch"}
 
 
+def license_entries():
+    """``(entry, name)`` for every identity image encoder, as the Commercial-safe models gates
+    hand them to model_license. model_license builds its index of licences
+    that can be acknowledged from this."""
+    for entry in IMAGE_ENCODERS.values():
+        yield entry, entry["name"]
+
+
+def _license_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
+    from backend.services import model_license
+    return model_license.license_fields(entry, entry["name"])
+
+
 def status() -> Dict[str, Any]:
     """What the Settings control shows: the entry, whether it is here, any install."""
     from backend.services.identity_method_data import proven_for_model
@@ -161,6 +175,7 @@ def status() -> Dict[str, Any]:
         "repo": repo,
         "name": entry["name"],
         "license": entry["license"],
+        **_license_fields(entry),
         "revision": entry["revision"],
         "size_bytes": entry["size_bytes"],
         "size_mb": round(entry["size_bytes"] / 1_000_000),
@@ -193,8 +208,13 @@ def start_install() -> Dict[str, Any]:
     """Fetch the encoder in a background thread. The only path that downloads it."""
     repo = encoder_repo()
     entry = encoder_entry(repo)
+    from backend.services import model_license
+    blocked = model_license.commercial_block_reason(entry, entry["name"])
+    if blocked:
+        raise Refused(blocked)
     if installed_path(repo) is not None:
         raise Refused(f"{entry['name']} is already installed.")
+    na.require(na.hugging_face_url(), "model-install")
     with _lock:
         if _job["state"] == "running":
             raise Refused(f"{entry['name']} is already installing.")

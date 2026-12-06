@@ -1,24 +1,42 @@
 from backend.services import hardware_policy as hp
 
 
-# NOTE: blackwell(12.0) and hopper(9.0) both resolve through the single
-# `major >= 9` branch in torch_channel — there is no separate >=12 path today.
-# If Blackwell ever needs a distinct channel (e.g. cu130), split that branch
-# AND give it its own assertion here.
-def test_torch_channel_blackwell_is_cu128():
-    assert hp.torch_channel({"vendor": "nvidia", "compute_cap": "12.0"}) == "cu128"
+def _nv(cap, driver=None):
+    gpu = {"vendor": "nvidia", "compute_cap": cap}
+    if driver is not None:
+        gpu["driver"] = driver
+    return gpu
 
 
-def test_torch_channel_hopper_is_cu128():
-    assert hp.torch_channel({"vendor": "nvidia", "compute_cap": "9.0"}) == "cu128"
+def test_torch_channel_cuda13_driver_takes_cu132_from_turing_up():
+    for cap in ("7.5", "8.6", "8.9", "9.0", "12.0"):
+        assert hp.torch_channel(_nv(cap, "580.65.06")) == "cu132", cap
 
 
-def test_torch_channel_ampere_ada_is_cu124():
-    assert hp.torch_channel({"vendor": "nvidia", "compute_cap": "8.9"}) == "cu124"
+def test_torch_channel_cuda12_driver_takes_cu126():
+    for cap in ("7.5", "8.9", "9.0"):
+        assert hp.torch_channel(_nv(cap, "550.120")) == "cu126", cap
 
 
-def test_torch_channel_turing_is_cu118():
-    assert hp.torch_channel({"vendor": "nvidia", "compute_cap": "7.5"}) == "cu118"
+def test_torch_channel_blackwell_without_cuda13_driver_is_cu128():
+    assert hp.torch_channel(_nv("12.0", "575.51.03")) == "cu128"
+    assert hp.torch_channel(_nv("10.0")) == "cu128"
+
+
+def test_torch_channel_pascal_volta_stay_on_cu126():
+    # CUDA 13 wheels have no sm_60/sm_70 kernels, whatever the driver.
+    assert hp.torch_channel(_nv("6.1", "595.99.02")) == "cu126"
+    assert hp.torch_channel(_nv("7.0", "595.99.02")) == "cu126"
+
+
+def test_torch_channel_old_driver_is_cu118():
+    assert hp.torch_channel(_nv("6.1", "470.256.02")) == "cu118"
+    assert hp.torch_channel(_nv("8.6", "520.61.05")) == "cu118"
+
+
+def test_torch_channel_unknown_driver_is_cu126():
+    assert hp.torch_channel(_nv("8.9")) == "cu126"
+    assert hp.torch_channel(_nv("8.9", "N/A")) == "cu126"
 
 
 def test_torch_channel_pre_pascal_is_cpu():
@@ -80,6 +98,60 @@ def test_ollama_tuning_no_gpu_disables_gpu_knobs():
     assert t["FLASH_ATTENTION"] == 0
     assert t["MAX_LOADED_MODELS"] == 1
     assert t["VULKAN"] == 0
+    assert "IGPU_ENABLE" not in t
+
+
+_INTEL_IGPU = {"vendor": "none", "integrated": {"vendor": "intel", "vulkan": True}}
+
+
+def test_ollama_tuning_intel_igpu_turns_on_vulkan():
+    t = hp.ollama_tuning(_INTEL_IGPU)
+    assert t["VULKAN"] == 1
+    assert t["IGPU_ENABLE"] == 1
+    # Everything else stays on the CPU-machine values.
+    assert t["NUM_PARALLEL"] == 1
+    assert t["FLASH_ATTENTION"] == 0
+    assert t["MAX_LOADED_MODELS"] == 1
+
+
+def test_ollama_tuning_intel_igpu_also_when_intel_gpu_top_named_it():
+    gpu = {"vendor": "intel", "vram_mb": None, "integrated": {"vendor": "intel", "vulkan": True}}
+    assert hp.ollama_tuning(gpu)["IGPU_ENABLE"] == 1
+
+
+def test_ollama_tuning_intel_igpu_without_vulkan_driver_stays_cpu():
+    t = hp.ollama_tuning({"vendor": "none", "integrated": {"vendor": "intel", "vulkan": False}})
+    assert t["VULKAN"] == 0
+    assert "IGPU_ENABLE" not in t
+
+
+def test_ollama_tuning_intel_igpu_opt_out():
+    t = hp.ollama_tuning(_INTEL_IGPU, igpu=False)
+    assert t["VULKAN"] == 0
+    assert "IGPU_ENABLE" not in t
+
+
+def test_ollama_tuning_nvidia_output_unchanged_by_igpu_support():
+    # An NVIDIA box never carries IGPU_ENABLE, even with an `integrated` entry.
+    gpu = {"vendor": "nvidia", "vram_mb": 16311, "integrated": {"vendor": "intel", "vulkan": True}}
+    assert hp.ollama_tuning(gpu) == {
+        "NUM_PARALLEL": 1, "KV_CACHE_TYPE": "f16", "FLASH_ATTENTION": 1,
+        "MAX_LOADED_MODELS": 2, "KEEP_ALIVE": "15m", "VULKAN": 0,
+    }
+
+
+def test_ollama_env_cli_honours_the_opt_out(monkeypatch, capsys):
+    monkeypatch.setattr(hp, "_load_hardware", lambda: {"gpu": dict(_INTEL_IGPU)})
+    monkeypatch.setenv("GUAARDVARK_OLLAMA_IGPU", "0")
+    assert hp.main(["ollama_env"]) == 0
+    out = capsys.readouterr().out
+    assert 'Environment="OLLAMA_VULKAN=0"' in out
+    assert "IGPU_ENABLE" not in out
+    monkeypatch.delenv("GUAARDVARK_OLLAMA_IGPU")
+    assert hp.main(["ollama_env"]) == 0
+    out = capsys.readouterr().out
+    assert 'Environment="OLLAMA_VULKAN=1"' in out
+    assert 'Environment="OLLAMA_IGPU_ENABLE=1"' in out
 
 
 def test_ollama_tuning_nvidia_zero_vram_degrades():
@@ -91,19 +163,23 @@ def test_ollama_tuning_nvidia_zero_vram_degrades():
 
 def test_model_tier_small_for_low_ram():
     t = hp.model_tier(ram_gb=6, gpu={"vendor": "none"}, arch="x86_64")
-    assert t["chat"] == "llama3.2:1b"
+    assert t["chat"] == "qwen3.5:4b"
     assert t["embed"] == "nomic-embed-text"
+
+
+def test_model_tier_tiny_for_four_gb_boards():
+    assert hp.model_tier(ram_gb=3.8, gpu={"vendor": "none"}, arch="aarch64")["chat"] == "qwen3.5:2b"
 
 
 def test_model_tier_small_for_aarch64():
     t = hp.model_tier(ram_gb=32, gpu={"vendor": "none"}, arch="aarch64")
-    assert t["chat"] == "llama3.2:1b"
+    assert t["chat"] == "qwen3.5:4b"
 
 
 def test_model_tier_arm_wins_even_with_high_ram():
     # ARM forces the small tier regardless of RAM (proves the guard is unconditional).
     t = hp.model_tier(ram_gb=128, gpu={"vendor": "none"}, arch="aarch64")
-    assert t["chat"] == "llama3.2:1b"
+    assert t["chat"] == "qwen3.5:4b"
 
 
 GB10 = {"vendor": "nvidia", "vram_mb": None, "compute_cap": "12.1", "unified_memory_gb": 119.7}
@@ -111,13 +187,13 @@ GB10 = {"vendor": "nvidia", "vram_mb": None, "compute_cap": "12.1", "unified_mem
 
 def test_model_tier_standard_for_arm_with_nvidia_gpu():
     # GB10 / DGX Spark: aarch64 with an NVIDIA GPU is not a Raspberry Pi.
-    assert hp.model_tier(ram_gb=119.7, gpu=GB10, arch="aarch64")["chat"] == "gemma4:e2b"
+    assert hp.model_tier(ram_gb=119.7, gpu=GB10, arch="aarch64")["chat"] == "gemma4:12b"
 
 
 def test_model_tier_small_arm_nvidia_board_stays_small():
-    # A Jetson-class board with 8 GB still gets the 1B model, by its memory.
+    # A Jetson-class board with 8 GB still gets the small model, by its memory.
     jetson = {"vendor": "nvidia", "vram_mb": None, "unified_memory_gb": 7.4}
-    assert hp.model_tier(ram_gb=7.4, gpu=jetson, arch="aarch64")["chat"] == "llama3.2:1b"
+    assert hp.model_tier(ram_gb=7.4, gpu=jetson, arch="aarch64")["chat"] == "qwen3.5:4b"
 
 
 def test_ollama_tuning_uses_unified_memory_when_vram_unreported():
@@ -128,10 +204,21 @@ def test_ollama_tuning_uses_unified_memory_when_vram_unreported():
 
 
 def test_model_tier_standard_for_normal_box():
-    # Pinned to start.sh's actual standard-tier id (vision-capable Gemma4 default).
     t = hp.model_tier(ram_gb=125, gpu={"vendor": "nvidia", "vram_mb": 16311}, arch="x86_64")
-    assert t["chat"] == "gemma4:e2b"
+    assert t["chat"] == "gemma4:12b"
     assert t["embed"] == "nomic-embed-text"
+
+
+def test_model_tier_small_when_the_card_has_no_room():
+    # An 8 GB card, or no GPU, on a big machine: the standard model would not fit.
+    assert hp.model_tier(ram_gb=32, gpu={"vendor": "nvidia", "vram_mb": 8188}, arch="x86_64")["chat"] == "qwen3.5:4b"
+    assert hp.model_tier(ram_gb=32, gpu={"vendor": "none"}, arch="x86_64")["chat"] == "qwen3.5:4b"
+
+
+def test_model_tier_apple_silicon_by_memory():
+    mac = {"vendor": "apple", "accel": "mps", "vram_mb": None}
+    assert hp.model_tier(ram_gb=16, gpu=mac, arch="arm64")["chat"] == "gemma4:12b"
+    assert hp.model_tier(ram_gb=8, gpu=mac, arch="arm64")["chat"] == "qwen3.5:4b"
 
 
 def test_is_stale_profile_flags_nvidia_without_compute_cap():
@@ -140,8 +227,14 @@ def test_is_stale_profile_flags_nvidia_without_compute_cap():
     assert hp._is_stale_profile(stale) is True
 
 
+def test_is_stale_profile_flags_nvidia_without_driver():
+    stale = {"gpu": {"vendor": "nvidia", "vram_mb": 16311, "compute_cap": "12.0"}}
+    assert hp._is_stale_profile(stale) is True
+
+
 def test_is_stale_profile_accepts_current_nvidia():
-    current = {"gpu": {"vendor": "nvidia", "vram_mb": 16311, "compute_cap": "12.0"}}
+    current = {"gpu": {"vendor": "nvidia", "vram_mb": 16311, "compute_cap": "12.0",
+                       "driver": "595.99.02"}}
     assert hp._is_stale_profile(current) is False
 
 
@@ -238,3 +331,37 @@ def test_training_names_the_gpu_vendor_it_is_not_set_up_for():
 
 def test_training_fit_tolerates_a_missing_gpu_dict():
     assert hp.training_fit(0, None, "")["practical"] is False
+
+
+# ---- GPUs on the machine's own memory (GB10 / DGX Spark) -------------------
+
+GB10 = {"vendor": "nvidia", "model": "NVIDIA GB10", "vram_mb": None, "unified_memory_gb": 119.7}
+
+
+def test_shares_system_memory_only_for_an_nvidia_gpu_without_vram():
+    assert hp.shares_system_memory(GB10) is True
+    assert hp.shares_system_memory({"vendor": "nvidia", "vram_mb": 16376}) is False
+    assert hp.shares_system_memory({"vendor": "nvidia", "vram_mb": None}) is False
+    assert hp.shares_system_memory({"vendor": "apple", "unified_memory_gb": 32}) is False
+
+
+def test_training_fit_reads_the_unified_pool():
+    fit = hp.training_fit(119.7, GB10, "aarch64")
+    assert fit["practical"] is True
+    assert "sharing the machine's 120 GB" in fit["reason"]
+    # A discrete card is judged exactly as before.
+    assert hp.training_fit(62, {"vendor": "nvidia", "vram_mb": 16376}, "x86_64")["reason"] == \
+        "NVIDIA GPU with 16 GB of memory."
+    assert hp.training_fit(32, {"vendor": "nvidia", "vram_mb": None}, "x86_64")["practical"] is False
+
+
+def test_unified_pool_mb_is_zero_for_a_discrete_card(monkeypatch):
+    monkeypatch.setattr(hp, "_load_hardware", lambda: {"gpu": {"vendor": "nvidia", "vram_mb": 16376}})
+    hp.unified_pool_mb.cache_clear()
+    try:
+        assert hp.unified_pool_mb() == 0
+        monkeypatch.setattr(hp, "_load_hardware", lambda: {"gpu": GB10})
+        hp.unified_pool_mb.cache_clear()
+        assert hp.unified_pool_mb() == int(119.7 * 1024)
+    finally:
+        hp.unified_pool_mb.cache_clear()

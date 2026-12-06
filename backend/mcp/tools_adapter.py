@@ -2,9 +2,9 @@
 Adapter: Guaardvark ``BaseTool`` → MCP ``Tool``.
 
 Walks the in-process ``ToolRegistry``, filters through the configured policy
-(``config.py``), emits MCP tool descriptors with proper JSON Schemas, and
+and the active toolset (``config.py``), emits MCP tool descriptors with proper JSON Schemas, and
 dispatches ``tools/call`` to the tool on a worker thread behind a
-``ToolExecutionGuard`` kept per client session.
+``ToolExecutionGuard`` kept per client connection.
 
 Targets the mcp 2.x SDK: handlers are built here and passed to the
 ``Server`` constructor (``on_list_tools`` / ``on_call_tool``) rather than
@@ -32,10 +32,21 @@ from backend.mcp.config import (
     SERVER_TIMEOUT_ENV,
     WAIT_HEADROOM_SECONDS,
     WAIT_TIMEOUT_SECONDS,
+    ALL_TOOLSET,
     MCPConfig,
+    ToolPolicy,
     tool_is_exposed,
+    toolset_members,
+    toolsets_with,
 )
-from backend.services.agent_tools import BaseTool, get_tool_registry
+from backend.mcp.resources_adapter import output_links
+from backend.services.agent_tools import (
+    BaseTool,
+    get_tool_registry,
+    tool_input_schema,
+    tool_title,
+    unknown_argument_error,
+)
 from backend.services.tool_execution_guard import ToolExecutionGuard
 
 logger = logging.getLogger(__name__)
@@ -44,32 +55,11 @@ logger = logging.getLogger(__name__)
 # the same key waits for, or returns, the first run instead of starting a
 # second one. The adapter consumes it; tools never see it.
 IDEMPOTENCY_KEY = "idempotency_key"
-# Keyed calls remembered per session, oldest dropped first.
+# Keyed calls remembered per connection, oldest dropped first.
 MAX_KEYED_CALLS = 256
 # A tool that keeps failing is paused this long, then tried once more.
 BREAKER_COOLDOWN_S = 60.0
 GUARD_HISTORY = 200
-
-
-# Map our ToolParameter.type strings → JSON Schema types.
-_JSON_SCHEMA_TYPES = {
-    "string": "string",
-    "str": "string",
-    "int": "integer",
-    "integer": "integer",
-    "float": "number",
-    "number": "number",
-    "bool": "boolean",
-    "boolean": "boolean",
-    "list": "array",
-    "array": "array",
-    "dict": "object",
-    "object": "object",
-}
-
-
-def _json_type(type_name: str | None) -> str:
-    return _JSON_SCHEMA_TYPES.get((type_name or "string").lower(), "string")
 
 
 def _tool_input_schema(
@@ -77,47 +67,20 @@ def _tool_input_schema(
     defaults: dict[str, Any] | None = None,
     accepts_idempotency_key: bool = False,
 ) -> dict[str, Any]:
-    """Build a JSON Schema object for a BaseTool's parameters.
+    """The tool's argument schema as this server publishes it.
 
     ``defaults`` are this server's argument overrides, so the published default
     is the value a call gets when the client omits the key.
     """
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    defaults = defaults or {}
-
-    for param_name, param in (tool.parameters or {}).items():
-        json_type = _json_type(param.type)
-        prop: dict[str, Any] = {"type": json_type}
-        if param.description:
-            prop["description"] = param.description
-        default = defaults.get(param_name, param.default)
-        if default is not None:
-            prop["default"] = default
-        if getattr(param, "enum", None):
-            prop["enum"] = list(param.enum)
-        if getattr(param, "minimum", None) is not None:
-            prop["minimum"] = param.minimum
-        if getattr(param, "maximum", None) is not None:
-            prop["maximum"] = param.maximum
-        if json_type == "array" and getattr(param, "items", None):
-            prop["items"] = {"type": _json_type(param.items)}
-        properties[param_name] = prop
-        if param.required:
-            required.append(param_name)
-
-    if accepts_idempotency_key and IDEMPOTENCY_KEY not in properties:
-        properties[IDEMPOTENCY_KEY] = {
+    schema = tool_input_schema(tool, defaults)
+    if accepts_idempotency_key and IDEMPOTENCY_KEY not in schema["properties"]:
+        schema["properties"][IDEMPOTENCY_KEY] = {
             "type": "string",
             "description": (
                 "Optional. Send the same key when retrying this call: the retry waits for or "
                 "returns the first run instead of starting a second one."
             ),
         }
-
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        schema["required"] = required
     return schema
 
 
@@ -128,10 +91,11 @@ def _annotations(tool: BaseTool) -> mcp_types.ToolAnnotations:
     if destructive is None and getattr(tool, "is_dangerous", False):
         destructive = True
     return mcp_types.ToolAnnotations(
-        title=tool.name,
+        title=tool_title(tool),
         read_only_hint=read_only,
         destructive_hint=None if read_only else destructive,
         idempotent_hint=True if getattr(tool, "idempotent", False) else None,
+        open_world_hint=bool(getattr(tool, "open_world", False)),
     )
 
 
@@ -184,6 +148,7 @@ def collect_exposed_tools(config: MCPConfig) -> list[tuple[BaseTool, mcp_types.T
             description += f" Over this MCP server, omitted arguments default to {rendered}."
         mcp_tool = mcp_types.Tool(
             name=tool.name,
+            title=tool_title(tool),
             description=description,
             input_schema=_tool_input_schema(tool, defaults, accepts_idempotency_key=read_only is not True),
             annotations=_annotations(tool),
@@ -192,6 +157,43 @@ def collect_exposed_tools(config: MCPConfig) -> list[tuple[BaseTool, mcp_types.T
 
     logger.info("MCP: exposing %d of %d registered tools", len(out), len(registry.list_tools()))
     return out
+
+
+def narrow_to_toolset(
+    exposed: list[tuple[BaseTool, mcp_types.Tool]], policy: ToolPolicy,
+) -> tuple[list[tuple[BaseTool, mcp_types.Tool]], dict[str, list[str]]]:
+    """Keep the exposed tools that belong to the active toolset.
+
+    Returns (kept, outside): ``outside`` maps each exposed tool the toolset
+    leaves out to the named toolsets that carry it, for the refusal message.
+    Raises ``UnknownToolset`` for a name that is not a toolset.
+    """
+    members = toolset_members(policy)
+    if members is None:
+        homeless = [mcp_tool.name for _base, mcp_tool in exposed if not toolsets_with(mcp_tool.name)]
+        if homeless:
+            logger.info("MCP: in no named toolset, served only by '%s': %s", ALL_TOOLSET, ", ".join(homeless))
+        return exposed, {}
+    kept = [pair for pair in exposed if pair[1].name in members]
+    outside = {mcp_tool.name: toolsets_with(mcp_tool.name)
+               for _base, mcp_tool in exposed if mcp_tool.name not in members}
+    logger.info("MCP: toolset '%s' serves %d of %d exposed tools", policy.toolset, len(kept), len(exposed))
+    return kept, outside
+
+
+def _outside_toolset_message(name: str, active: str, homes: list[str]) -> str:
+    if homes:
+        where = " or ".join(f"'{home}'" for home in homes)
+        switch = homes[0]
+        return (
+            f"Tool '{name}' is not in this server's toolset '{active}'. It is in the {where} "
+            f"toolset and in '{ALL_TOOLSET}': start the server with --toolset {switch} "
+            f"(or GUAARDVARK_MCP_TOOLSET={switch}) to use it."
+        )
+    return (
+        f"Tool '{name}' is not in this server's toolset '{active}'. Only the '{ALL_TOOLSET}' "
+        f"toolset carries it: start the server with --toolset {ALL_TOOLSET} to use it."
+    )
 
 
 def _image_blocks(tool_result: Any) -> list[mcp_types.ContentBlock]:
@@ -243,10 +245,10 @@ def _timeout_message(name: str, timeout: float, read_only: bool = False, key: st
     )
     if read_only:
         return head + (
-            " It changes nothing, so a retry is safe, but the first run keeps going: a retry "
-            "starts a second one behind it (model-backed tools such as analyze_code can run "
-            "for minutes). Give it time before retrying; for longer work raise "
-            f"{SERVER_TIMEOUT_ENV} or data/config/mcp.json server.timeout_seconds."
+            " It changes nothing. Calling it again with the same arguments waits for this run "
+            "instead of starting a second one (model-backed tools such as analyze_code can run "
+            f"for minutes). For longer work raise {SERVER_TIMEOUT_ENV} or data/config/mcp.json "
+            "server.timeout_seconds."
         )
     if key:
         return head + (
@@ -256,10 +258,12 @@ def _timeout_message(name: str, timeout: float, read_only: bool = False, key: st
     # A call that timed out never handed back a batch or job id, so there is
     # nothing to poll; say where the result will turn up instead.
     return head + (
-        " Calling it again would start a second run. This call returned no job id, so there "
-        "is nothing to poll with get_generation_status; anything it writes lands in Studio "
-        "and data/outputs when it completes (resources/list shows generated files). Send an "
-        f"{IDEMPOTENCY_KEY} next time so a retry waits for the first run."
+        " Calling it again with the same arguments waits for this run while it is going, but "
+        "once it has finished the same call starts a second run. This call returned no job id, "
+        "so there is nothing to poll with get_generation_status; anything it writes lands in "
+        "Studio and data/outputs when it completes (resources/list shows generated files). "
+        f"Send an {IDEMPOTENCY_KEY} next time so a retry returns the first run even after it "
+        "has finished."
     )
 
 
@@ -307,7 +311,7 @@ class _KeyedCall:
 
 
 class _SessionState:
-    """The guard and keyed calls of one client session."""
+    """The guard, keyed calls and running calls of one client connection."""
 
     def __init__(self) -> None:
         self.guard = ToolExecutionGuard(
@@ -318,6 +322,15 @@ class _SessionState:
             history_limit=GUARD_HISTORY,
         )
         self.keyed: OrderedDict[str, _KeyedCall] = OrderedDict()
+        # Runs still going, by tool and arguments. An identical call that arrives
+        # meanwhile is a retry and waits for the run; once it ends, a repeat runs anew.
+        self.running: dict[str, asyncio.Future] = {}
+
+    def track(self, args_hash: str, task: asyncio.Future) -> None:
+        self.running[args_hash] = task
+        task.add_done_callback(
+            lambda done: self.running.pop(args_hash, None) if self.running.get(args_hash) is done else None
+        )
 
     def remember(self, key: str, call: _KeyedCall) -> None:
         self.keyed[key] = call
@@ -340,8 +353,20 @@ def _record_outcome(guard: ToolExecutionGuard, name: str, arguments: dict[str, A
     guard.record_result(name, arguments, success=success, error=error, iteration=next(sequence))
 
 
+def _structured(payload: Any) -> dict[str, Any] | None:
+    """A dict result as MCP structured content, so a client reads fields
+    instead of parsing the text block. None for anything else."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return json.loads(json.dumps(payload, default=str))
+    except (TypeError, ValueError):
+        return None
+
+
 async def _await_result(task: asyncio.Future, name: str, timeout: float, read_only: bool,
-                        key: str | None, rec: dict[str, Any]) -> mcp_types.CallToolResult:
+                        key: str | None, rec: dict[str, Any],
+                        find_links: Any = None) -> mcp_types.CallToolResult:
     """Wait for a run and turn its ToolResult into an MCP result. The run itself
     is shielded: a timeout or a cancelled request leaves it going."""
     if task.cancelled():
@@ -374,19 +399,36 @@ async def _await_result(task: asyncio.Future, name: str, timeout: float, read_on
         rec["error_code"] = "tool_failed"
 
     payload = getattr(tool_result, "output", tool_result)
+    meta = None
     if not success:
         # A failed ToolResult carries its reason in ``error``; lead with it, then
         # any output the tool attached, so the client always sees why.
         error = getattr(tool_result, "error", None)
+        meta = _failure_meta(tool_result)
         if payload in (None, ""):
             payload = error or "Tool failed without a message."
         elif error and error != payload:
             blocks = [mcp_types.TextContent(type="text", text=str(error))] + _content_blocks_from_result(payload)
             rec["bytes_out"] = sum(len(getattr(b, "text", "")) for b in blocks)
-            return mcp_types.CallToolResult(content=blocks, is_error=True)
+            return mcp_types.CallToolResult(content=blocks, is_error=True, meta=meta)
     blocks = _content_blocks_from_result(payload) + (_image_blocks(tool_result) if success else [])
     rec["bytes_out"] = sum(len(getattr(b, "text", "") or getattr(b, "data", "")) for b in blocks)
-    return mcp_types.CallToolResult(content=blocks, is_error=not success)
+    if success and find_links is not None:
+        text = "\n".join(getattr(b, "text", "") or "" for b in blocks)
+        blocks += await asyncio.to_thread(find_links, text)
+    return mcp_types.CallToolResult(
+        content=blocks, is_error=not success, meta=meta,
+        structured_content=_structured(payload) if success else None,
+    )
+
+
+def _failure_meta(tool_result: Any) -> dict[str, Any] | None:
+    """``_meta`` for a failed call: the failure's kind (job_types.RenderErrorKind
+    value) when the tool named one, so a client can branch on it without
+    parsing the text."""
+    meta = getattr(tool_result, "metadata", None)
+    kind = meta.get("error_kind") if isinstance(meta, dict) else None
+    return {"error_kind": str(kind)} if kind else None
 
 
 def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
@@ -394,7 +436,7 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
     Build the ``on_list_tools`` / ``on_call_tool`` handlers for the mcp 2.x
     ``Server`` constructor. Returns (on_list_tools, on_call_tool, tool_count).
     """
-    exposed = collect_exposed_tools(config)
+    exposed, outside = narrow_to_toolset(collect_exposed_tools(config), config.tools)
     by_name = {mcp_tool.name: (base_tool, mcp_tool) for base_tool, mcp_tool in exposed}
     validators: dict[str, Draft202012Validator | None] = {}
     for name, (_base, mcp_tool) in by_name.items():
@@ -404,23 +446,22 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
             logger.warning("MCP: no argument validation for %s: %s", name, exc)
             validators[name] = None
 
-    # State belongs to a client session and goes away with its object. The guard
-    # follows the SDK's session object, which mcp 2.x builds per request, so its
-    # duplicate and failure counts cover one call. Keyed calls follow the
-    # connection that session wraps (one stdio client, or one HTTP session), so a
-    # retry with the same idempotency_key finds the first run.
+    find_links = output_links(config)
+
+    # State belongs to a client connection (one stdio client, or one HTTP
+    # session) and goes away with it. mcp 2.x builds a session object per
+    # request, so state is keyed on the connection that session wraps.
     sessions: weakref.WeakKeyDictionary[Any, _SessionState] = weakref.WeakKeyDictionary()
     sessionless = _SessionState()
     # An MCP call is one-shot: there is no ReACT loop to number it, so the guard's
     # iteration field carries call order instead.
     call_seq = count(1)
 
-    def _state_for(ctx: Any, per_connection: bool = False) -> _SessionState:
+    def _state_for(ctx: Any) -> _SessionState:
         session = getattr(ctx, "session", None)
         if session is None:
             return sessionless
-        if per_connection:
-            session = getattr(session, "_connection", None) or session
+        session = getattr(session, "_connection", None) or session
         try:
             state = sessions.get(session)
             if state is None:
@@ -445,10 +486,14 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
         # A null is an omitted argument: dropped before the published defaults
         # apply, so validation, the guard and the tool all see the same call.
         arguments = {k: v for k, v in (params.arguments or {}).items() if v is not None}
-        with audit_call(method="tools/call", target=name) as rec:
+        with audit_call(method="tools/call", target=name, ctx=ctx, arguments=arguments) as rec:
             rec["bytes_in"] = len(json.dumps(arguments, default=str))
 
             pair = by_name.get(name)
+            if pair is None and name in outside:
+                rec["outcome"] = "error"
+                rec["error_code"] = "tool_not_in_toolset"
+                return _error_result(_outside_toolset_message(name, config.tools.toolset, outside[name]))
             if pair is None:
                 rec["outcome"] = "error"
                 rec["error_code"] = "tool_not_exposed"
@@ -462,22 +507,31 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
             key = arguments.pop(IDEMPOTENCY_KEY, None)
             key = str(key) if key not in (None, "") else None
 
-            # Defaults first, so validation and the guard see the call that will run.
-            for default_key, value in (config.tools.argument_defaults or {}).get(name, {}).items():
+            # Check caller-supplied arguments before applying server-configured
+            # defaults so an adapter default never triggers an unknown-argument
+            # error against the caller; defaults still feed schema validation.
+            published = mcp_tool.input_schema.get("properties") or {}
+            problem = unknown_argument_error(base_tool, arguments, published)
+            defaults = (config.tools.argument_defaults or {}).get(name, {})
+            for default_key, value in defaults.items():
                 arguments.setdefault(default_key, value)
-            problem = _argument_error(validators.get(name), arguments)
+            if problem is None:
+                extra = set(getattr(base_tool, "extra_arguments", ()) or ())
+                undeclared_defaults = {k for k in defaults if k not in published}
+                skip_validation = extra | undeclared_defaults
+                problem = _argument_error(
+                    validators.get(name), {k: v for k, v in arguments.items() if k not in skip_validation})
             if problem:
                 rec["outcome"] = "error"
                 rec["error_code"] = "invalid_arguments"
                 return _error_result(f"Invalid arguments for '{name}': {problem}")
 
             state = _state_for(ctx)
-            keyed_state = _state_for(ctx, per_connection=True)
             timeout = _call_timeout(config, arguments, base_tool)
             args_hash = ToolExecutionGuard._hash_call(name, arguments)
 
             if key is not None:
-                earlier = keyed_state.keyed.get(key)
+                earlier = state.keyed.get(key)
                 if earlier is not None:
                     if (earlier.tool, earlier.args_hash) != (name, args_hash):
                         rec["outcome"] = "error"
@@ -485,13 +539,17 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
                         return _error_result(
                             f"{IDEMPOTENCY_KEY} '{key}' was already used for a different call."
                         )
-                    return await _await_result(earlier.task, name, timeout, read_only, key, rec)
+                    return await _await_result(earlier.task, name, timeout, read_only, key, rec, find_links)
 
-            # A status poll repeats on purpose, so idempotent tools skip duplicate
-            # detection; the circuit breaker still applies to them.
-            ok, guard_reason = state.guard.check_call(
-                name, arguments, dedupe=not getattr(base_tool, "idempotent", False),
-            )
+            # A status poll repeats on purpose, so idempotent tools always run; the
+            # circuit breaker still applies to them. A new idempotency_key marks a
+            # separate run even when the arguments match one still going.
+            if key is None and not getattr(base_tool, "idempotent", False):
+                running = state.running.get(args_hash)
+                if running is not None and not running.done():
+                    logger.info("MCP: '%s' repeats a call still running; waiting for that run", name)
+                    return await _await_result(running, name, timeout, read_only, None, rec, find_links)
+            ok, guard_reason = state.guard.check_call(name, arguments, dedupe=False)
             if not ok:
                 rec["outcome"] = "error"
                 rec["error_code"] = "guard_blocked"
@@ -506,8 +564,9 @@ def build_tool_handlers(config: MCPConfig) -> tuple[Any, Any, int]:
             base_tool.set_context({"transport": "mcp"})
             task = asyncio.ensure_future(asyncio.to_thread(base_tool.execute, **arguments))
             task.add_done_callback(partial(_record_outcome, state.guard, name, dict(arguments), call_seq))
+            state.track(args_hash, task)
             if key is not None:
-                keyed_state.remember(key, _KeyedCall(name, args_hash, task))
-            return await _await_result(task, name, timeout, read_only, key, rec)
+                state.remember(key, _KeyedCall(name, args_hash, task))
+            return await _await_result(task, name, timeout, read_only, key, rec, find_links)
 
     return on_list_tools, on_call_tool, len(by_name)

@@ -14,7 +14,7 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from backend.services.job_types import Job, JobStatus
+from backend.services.job_types import Job, JobKind, JobStatus, wire_time
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,40 @@ def list_history(
         q = q.filter(JobHistory.status == status)
 
     rows = q.offset(offset).limit(limit).all()
-    return [r.to_dict() for r in rows]
+    return [_wire_row(r) for r in rows]
+
+
+def _wire_row(row) -> dict:
+    """A job_history row with its times carrying a UTC offset. The columns are
+    naive and hold local wall time: Postgres stores an aware value in the
+    session's zone, and the rest are written with datetime.now()."""
+    d = row.to_dict()
+    for key in ("started_at", "finished_at", "recorded_at"):
+        d[key] = wire_time(getattr(row, key, None))
+    return d
+
+
+def history_job(job_id: str, *, as_kind: Optional[JobKind] = None) -> Optional[dict]:
+    """The recorded end of a job in the /api/jobs/<id> shape, or None.
+
+    ``as_kind`` relabels the record: a render is recorded as unified:<id>
+    and listed by /api/jobs as video_render:<id>.
+    """
+    try:
+        from backend.models import JobHistory, db
+        row = db.session.get(JobHistory, job_id)
+    except Exception as e:
+        logger.warning("history_job: lookup failed for %s (%s)", job_id, e)
+        return None
+    if row is None:
+        return None
+    d = _wire_row(row)
+    if as_kind is not None and as_kind.value != d["kind"]:
+        d["kind"] = as_kind.value
+        d["id"] = f"{as_kind.value}:{d['native_id']}"
+    d["cancellable"] = False
+    d.pop("recorded_at", None)
+    return d
 
 
 def clear_history(kinds: list[str]) -> int:

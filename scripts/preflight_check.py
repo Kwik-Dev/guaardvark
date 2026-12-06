@@ -142,6 +142,10 @@ def check_service_modules():
         try:
             importlib.import_module(mod_name)
             print(f"  {PASS} {mod_name}")
+        except SystemExit as e:
+            # A standalone program kept beside the services (wayland_bridge_server
+            # runs under the system Python) exits when its packages are missing.
+            warn(mod_name, f"exited on import (status {e.code}); it runs as its own program")
         except Exception as e:
             short_err = str(e).split("\n")[0][:80]
             # Some services need GPU/optional deps - downgrade to warning
@@ -204,7 +208,7 @@ def check_gpu_stack():
     print("\n\033[1m[G] GPU stack\033[0m")
     smi = shutil.which("nvidia-smi")
     if smi is None:
-        print(f"  {PASS} No nvidia-smi — CPU/ARM box, torch not required")
+        print(f"  {PASS} No NVIDIA driver found (nvidia-smi is absent) — GPU torch not required")
         return True
     try:
         result = subprocess.run([smi], capture_output=True, timeout=10)
@@ -289,10 +293,12 @@ def check_redis_broker():
         return True
 
     cmd = [redis_cli, "-p", str(port), "ping"]
+    env = None
     if password:
-        cmd = [redis_cli, "-p", str(port), "-a", password, "--no-auth-warning", "ping"]
+        # REDISCLI_AUTH, not -a: an argument shows the password in every user's ps.
+        env = {**os.environ, "REDISCLI_AUTH": password}
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env)
     except (subprocess.TimeoutExpired, OSError) as e:
         print(f"  {FAIL} Redis broker PING failed ({url}): {e}")
         errors.append(
@@ -323,6 +329,12 @@ def check_frontend():
     node_modules = os.path.join(frontend_dir, "node_modules")
     dist_dir = os.path.join(frontend_dir, "dist")
     package_json = os.path.join(frontend_dir, "package.json")
+
+    # The Docker backend image carries no frontend: the web UI is built into the
+    # frontend image and served from that container.
+    if os.environ.get("GUAARDVARK_DOCKER") == "1" and not os.path.isdir(frontend_dir):
+        print(f"  {PASS} Web UI is served by the frontend container (not part of this image)")
+        return True
 
     check("package.json exists", os.path.isfile(package_json))
 

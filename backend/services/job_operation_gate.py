@@ -24,7 +24,6 @@ same point it requests VRAM.
 from __future__ import annotations
 
 import logging
-import os
 import re
 import threading
 import time
@@ -79,6 +78,16 @@ class SystemLoadBusyError(GpuBusyError):
         self.detail = detail
 
 
+class SystemRamCapacityError(SystemLoadBusyError, GpuCapacityError):
+    """The job's RAM need plus the floor is more than all the RAM this system
+    has (system_load_gate.ram_capacity_refusal), so no wait can admit it. A
+    capacity refusal, raised before the GPU is claimed."""
+
+    def __init__(self, detail: str):
+        GpuBusyError.__init__(self, f"Not enough system RAM — {detail}")
+        self.detail = detail
+
+
 # How a queue panel names the job holding the GPU. VIDEO_RENDER is the general
 # GPU-exclusive kind (stills, edits, songs and storyboards claim it too), so the
 # kind alone does not say what is rendering; the native id does. Batch ids carry
@@ -89,6 +98,7 @@ class SystemLoadBusyError(GpuBusyError):
 _HOLDER_ID_LABELS = (
     ("VideoBatch", "Video Gen"),
     ("ImageBatch", "Image Gen"),
+    ("InfographicBatch", "an infographic"),
     ("blueprint_", "Image Gen"),
     ("upload_", "Image Gen"),
     ("stills_", "a picture"),            # stills_pipeline (chat, CLI, MCP, batch)
@@ -178,6 +188,8 @@ def classify_render_exception(exc: BaseException):
             return RenderErrorKind.CANCELLED
     except ImportError:  # pragma: no cover
         pass
+    if isinstance(exc, SystemRamCapacityError):
+        return RenderErrorKind.RAM_TOO_SMALL
     if isinstance(exc, GpuCapacityError):
         return RenderErrorKind.CARD_TOO_SMALL
     if isinstance(exc, GpuBusyError):
@@ -204,10 +216,7 @@ def _is_comfyui_url(url: str) -> bool:
     """True when ``url`` is on ComfyUI's port (config.COMFYUI_URL). The host is
     not compared: localhost and 127.0.0.1 both name this machine."""
     from urllib.parse import urlsplit
-    try:
-        from backend.config import COMFYUI_URL
-    except Exception:  # noqa: BLE001 - config needs the full backend environment
-        COMFYUI_URL = os.environ.get("GUAARDVARK_COMFYUI_URL") or "http://127.0.0.1:8188"
+    from backend.config import COMFYUI_URL
     try:
         return urlsplit(url).port == urlsplit(COMFYUI_URL).port
     except ValueError:
@@ -234,6 +243,8 @@ class JobOperationGate:
         self._holder_thread: Optional[threading.Thread] = None
         # Last-released-at timestamp for cooldown reasoning
         self._gpu_last_released: float = 0.0
+        # "kind:native_id" -> how many waits that job has open; see waiting_for_gpu.
+        self._gpu_waiters: dict[str, int] = {}
 
     # ---- claim / release ---------------------------------------------------
 
@@ -335,6 +346,30 @@ class JobOperationGate:
     # ---- contextmanager ----------------------------------------------------
 
     @contextmanager
+    def waiting_for_gpu(self, kind: JobKind, native_id: str) -> Iterator[None]:
+        """Mark a job as waiting its turn for the GPU for the ``with`` block.
+
+        Between one job's release and the next one's claim the card looks free;
+        anything that would load a model of its own then (Keep ready reloading
+        the chat model) reads ``gpu_waiting`` in the snapshot and holds off, or
+        the waiting job's fit check passes before that memory lands and the job
+        runs out of memory. Wrap only the wait, not the work: a claimed job is
+        already ``gpu_busy``.
+        """
+        key = f"{getattr(kind, 'value', kind)}:{native_id}"
+        with self._lock:
+            self._gpu_waiters[key] = self._gpu_waiters.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                left = self._gpu_waiters.get(key, 0) - 1
+                if left > 0:
+                    self._gpu_waiters[key] = left
+                else:
+                    self._gpu_waiters.pop(key, None)
+
+    @contextmanager
     def gpu_exclusive(
         self,
         kind: JobKind,
@@ -395,19 +430,20 @@ class JobOperationGate:
             import time as _t
             deadline = _t.monotonic() + max(0.0, wait_timeout)
             reported = None
-            while not acquired and _t.monotonic() < deadline:
-                if on_wait is not None and _wait_key(reason) != reported:
-                    reported = _wait_key(reason)
-                    try:
-                        on_wait(reason)
-                    except Exception:  # noqa: BLE001 — a status line must not end the wait
-                        logger.debug("gpu_exclusive on_wait callback failed", exc_info=True)
-                if cancel_event is not None and cancel_event.is_set():
-                    reason = f"cancelled while waiting for the GPU ({reason})"
-                    queued = False
-                    break
-                _t.sleep(min(1.0, max(0.05, deadline - _t.monotonic())))
-                acquired, reason = _attempt()
+            with self.waiting_for_gpu(kind, native_id):
+                while not acquired and _t.monotonic() < deadline:
+                    if on_wait is not None and _wait_key(reason) != reported:
+                        reported = _wait_key(reason)
+                        try:
+                            on_wait(reason)
+                        except Exception:  # noqa: BLE001 — a status line must not end the wait
+                            logger.debug("gpu_exclusive on_wait callback failed", exc_info=True)
+                    if cancel_event is not None and cancel_event.is_set():
+                        reason = f"cancelled while waiting for the GPU ({reason})"
+                        queued = False
+                        break
+                    _t.sleep(min(1.0, max(0.05, deadline - _t.monotonic())))
+                    acquired, reason = _attempt()
             if acquired:
                 logger.info(
                     "gpu_exclusive(%s:%s) acquired after waiting out gate busy/cooldown",
@@ -463,6 +499,7 @@ class JobOperationGate:
                 "gpu_busy": holder is not None,
                 "gpu_holder": holder,
                 "gpu_cooldown_remaining_s": round(cooldown_remaining, 2),
+                "gpu_waiting": sorted(self._gpu_waiters),
                 "gpu_exclusive_kinds": sorted(k.value for k in GPU_EXCLUSIVE_KINDS),
             }
 

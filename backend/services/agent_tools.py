@@ -4,9 +4,12 @@ Agent Tools System - Base Infrastructure
 Provides tool definition, registry, and execution patterns for agent capabilities
 """
 
+import contextvars
+import itertools
 import os
 import inspect
 import threading
+import time
 import logging
 import difflib
 import json
@@ -38,6 +41,21 @@ def _coerce_list_param(value: Any) -> list:
             pass
         return [part.strip() for part in stripped.split(",") if part.strip()]
     return [value]
+
+
+# Each tool's context for the current thread or task, by the tool's context
+# key. A context variable follows asyncio.to_thread and contextvars.copy_context,
+# so work a call hands to another thread keeps the caller's context.
+_TOOL_CONTEXTS: contextvars.ContextVar[Dict[int, Dict[str, Any]]] = contextvars.ContextVar(
+    "guaardvark_tool_contexts", default={})
+# Keys are never reused. id(tool) is, once a short-lived tool is freed, and the
+# next tool built at that address would read the dead one's context.
+_CONTEXT_KEYS = itertools.count(1)
+
+
+def _context_key(tool: Any) -> int:
+    # setdefault keeps the first key when two threads ask at once.
+    return tool.__dict__.setdefault("_tool_context_key", next(_CONTEXT_KEYS))
 
 
 @dataclass
@@ -92,6 +110,17 @@ class BaseTool:
     # undeclared, and the MCP server then advertises no hint.
     read_only: Optional[bool] = None
     destructive: Optional[bool] = None
+    # Whether plan mode may run this tool while it researches an objective,
+    # before anyone has approved a plan. None follows read_only. A read-only
+    # tool that still must wait for approval (a long generation whose output
+    # is the deliverable, a call into a third party's server) says False.
+    plan_research: Optional[bool] = None
+    # The outside content a call's result brings into a run, in the words the
+    # approval card uses ("a web page", "the clipboard"). None: the result
+    # holds nothing written by a third party. With run-level taint on
+    # (run_taint), a run that has read any of it asks before every later call
+    # whose tool is not read_only.
+    reads_outside: Optional[str] = None
     # How much of this tool's result the chat model gets to read before the
     # next turn. 500 keeps a chatty tool from crowding the context; a search
     # tool whose whole point is the text it returns declares more.
@@ -101,6 +130,17 @@ class BaseTool:
     # depends on them; a tool that needs more sets this (keep it under ~250).
     # MCP clients always get the full description.
     chat_summary: str = ""
+    # The name a person reads in a client's tool list. Empty derives one from
+    # `name` (tool_title).
+    title: str = ""
+    # True for a tool that reaches beyond this machine: the web, a social
+    # platform, another MCP server. Clients treat an undeclared tool as
+    # open-world, so the MCP server always publishes this.
+    open_world: bool = False
+    # Arguments execute() reads that the tool does not publish in `parameters`:
+    # aliases and options Guaardvark's own callers pass. Any other undeclared
+    # name is refused as a misspelling.
+    extra_arguments: tuple = ()
     requires_confirmation: bool = False
     required_context: List[str] = []  # e.g., ['project_id', 'user_id'] (read-only; never mutate)
     
@@ -113,11 +153,21 @@ class BaseTool:
         if self.parameters is None:
             self.parameters = {}
         
-        self._context: Dict[str, Any] = {}
-            
-    def set_context(self, context: Dict[str, Any]):
-        """Inject execution context (user, project, session)"""
-        self._context = context
+    def set_context(self, context: Optional[Dict[str, Any]]):
+        """Give this call its execution context (user, project, session).
+
+        A registered tool is one instance shared by every chat and client, so
+        the context belongs to the calling thread or task, not to the tool: a
+        second caller cannot replace it mid-call, and a call that brings none
+        does not inherit the last caller's.
+        """
+        contexts = dict(_TOOL_CONTEXTS.get())
+        contexts[_context_key(self)] = dict(context or {})
+        _TOOL_CONTEXTS.set(contexts)
+
+    @property
+    def _context(self) -> Dict[str, Any]:
+        return _TOOL_CONTEXTS.get().get(_context_key(self)) or {}
     
     def can_execute(self, **kwargs) -> bool:
         """
@@ -138,6 +188,18 @@ class BaseTool:
             return False
         return True
     
+    # Two optional declarations, read by the registry around every call:
+    #
+    # file_effects(params) -> [{"op": "write" | "delete" | "move", "path": ...,
+    #   "dest": ...}]: the files this call may write over, delete or move.
+    #   What they hold is kept first so the change can be undone (file_undo),
+    #   and each effect is checked afterwards.
+    #
+    # outcome_checks(params, result) -> [{"kind": ..., ...}]: what must be
+    #   true once the call has returned (outcome_verifier lists the kinds).
+    file_effects = None
+    outcome_checks = None
+
     def execute(self, **kwargs) -> ToolResult:
         """
         Execute the tool
@@ -174,6 +236,110 @@ class BaseTool:
                 for param_name, param in self.parameters.items()
             }
         }
+
+
+# ToolParameter.type → JSON Schema type. Every emitter (MCP, Ollama native
+# tool calls, LlamaIndex, the chat tool list) reads types through this.
+JSON_SCHEMA_TYPES = {
+    "string": "string", "str": "string",
+    "int": "integer", "integer": "integer",
+    "float": "number", "number": "number",
+    "bool": "boolean", "boolean": "boolean",
+    "list": "array", "array": "array",
+    "dict": "object", "object": "object",
+}
+
+_PYTHON_TYPES = {"string": str, "integer": int, "number": float, "boolean": bool,
+                 "array": list, "object": dict}
+
+# Tools offered for vision-based screen automation.
+_VISION_TOOL_NAMES = frozenset({
+    "agent_mode_start", "agent_mode_stop", "agent_task_execute",
+    "agent_screen_capture", "agent_status", "web_search",
+})
+
+_TITLE_WORDS = {"gui": "GUI", "csv": "CSV", "gpu": "GPU", "ast": "AST", "url": "URL",
+                "wordpress": "WordPress", "mcp": "MCP", "html": "HTML", "js": "JS"}
+
+
+def json_schema_type(type_name: Optional[str]) -> str:
+    return JSON_SCHEMA_TYPES.get((type_name or "string").lower(), "string")
+
+
+def tool_title(tool: "BaseTool") -> str:
+    """The tool's display name: its `title`, or one made from `name`
+    (generate_bulk_csv → "Generate bulk CSV")."""
+    declared = getattr(tool, "title", "")
+    if declared:
+        return declared
+    words = [_TITLE_WORDS.get(word, word) for word in tool.name.split("_") if word]
+    if words and words[0].islower():
+        words[0] = words[0].capitalize()
+    return " ".join(words) or tool.name
+
+
+def tool_input_schema(tool: "BaseTool", defaults: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The JSON Schema of a tool's arguments, built from its ToolParameters.
+
+    The one schema every caller sees: MCP clients, native tool calling and the
+    argument check before a call. ``defaults`` replace a parameter's declared
+    default with the value the caller's surface applies when the key is omitted.
+    """
+    properties: Dict[str, Any] = {}
+    required: List[str] = []
+    defaults = defaults or {}
+    for param_name, param in (tool.parameters or {}).items():
+        json_type = json_schema_type(param.type)
+        prop: Dict[str, Any] = {"type": json_type}
+        if param.description:
+            prop["description"] = param.description
+        default = defaults.get(param_name, param.default)
+        if default is not None:
+            prop["default"] = default
+        if getattr(param, "enum", None):
+            prop["enum"] = list(param.enum)
+        if getattr(param, "minimum", None) is not None:
+            prop["minimum"] = param.minimum
+        if getattr(param, "maximum", None) is not None:
+            prop["maximum"] = param.maximum
+        if json_type == "array" and getattr(param, "items", None):
+            prop["items"] = {"type": json_schema_type(param.items)}
+        properties[param_name] = prop
+        if param.required:
+            required.append(param_name)
+    schema: Dict[str, Any] = {"type": "object", "properties": properties,
+                              "additionalProperties": False}
+    if required:
+        schema["required"] = required
+    return schema
+
+
+def unknown_argument_error(tool: "BaseTool", arguments: Dict[str, Any],
+                           published: Optional[Any] = None) -> Optional[str]:
+    """Why ``arguments`` names something the tool does not take, or None.
+
+    ``published`` is the set of names the caller's schema offers (default: the
+    tool's parameters). Names in ``extra_arguments`` and keys starting with
+    ``_`` pass. The message names the closest real argument, so a misspelling
+    is corrected rather than dropped and the call run on defaults.
+    """
+    known = set(published if published is not None else (tool.parameters or {}))
+    allowed = known | set(getattr(tool, "extra_arguments", ()) or ())
+    unknown = sorted(str(key) for key in arguments
+                     if key not in allowed and not str(key).startswith("_"))
+    if not unknown:
+        return None
+    parts = []
+    for name in unknown:
+        close = difflib.get_close_matches(name, sorted(known), n=1, cutoff=0.6)
+        parts.append(f"'{name}' (did you mean '{close[0]}'?)" if close else f"'{name}'")
+    plural = "s" if len(unknown) > 1 else ""
+    takes = ", ".join(sorted(known)) or "no arguments"
+    return f"unknown argument{plural} {', '.join(parts)}. '{tool.name}' takes: {takes}."
+
+
+def _vision_tools(tools) -> List["BaseTool"]:
+    return [t for t in tools if t.name in _VISION_TOOL_NAMES or t.name.startswith("agent_")]
 
 
 class ToolRegistry:
@@ -248,14 +414,7 @@ class ToolRegistry:
         tools = self.tools.values()
 
         if tool_filter == 'vision':
-            # Only tools relevant to vision-based screen automation
-            VISION_TOOL_PREFIXES = ('agent_', 'web_search')
-            VISION_TOOL_NAMES = {
-                'agent_mode_start', 'agent_mode_stop', 'agent_task_execute',
-                'agent_screen_capture', 'agent_status', 'web_search',
-            }
-            tools = [t for t in tools if t.name in VISION_TOOL_NAMES
-                     or t.name.startswith('agent_')]
+            tools = _vision_tools(tools)
 
         if format == 'xml':
             schemas = []
@@ -294,30 +453,16 @@ class ToolRegistry:
         from pydantic import BaseModel, Field as PydanticField, create_model
         from llama_index.core.tools import FunctionTool
 
-        TYPE_MAP = {
-            'string': str, 'str': str,
-            'int': int, 'integer': int,
-            'float': float, 'number': float,
-            'bool': bool, 'boolean': bool,
-            'list': list, 'array': list,
-            'dict': dict, 'object': dict,
-        }
-
         tools = list(self.tools.values())
         if tool_filter == 'vision':
-            VISION_TOOL_NAMES = {
-                'agent_mode_start', 'agent_mode_stop', 'agent_task_execute',
-                'agent_screen_capture', 'agent_status', 'web_search',
-            }
-            tools = [t for t in tools if t.name in VISION_TOOL_NAMES
-                     or t.name.startswith('agent_')]
+            tools = _vision_tools(tools)
 
         li_tools = []
         for tool in tools:
             # Build a Pydantic model for the parameter schema
             fields = {}
             for pname, param in tool.parameters.items():
-                py_type = TYPE_MAP.get(param.type, str)
+                py_type = _PYTHON_TYPES[json_schema_type(param.type)]
                 if param.required:
                     if param.default is not None:
                         fields[pname] = (py_type, PydanticField(default=param.default, description=param.description))
@@ -366,54 +511,28 @@ class ToolRegistry:
         ``tool_calls`` referencing these names, and the caller routes them
         through ``execute_tool()`` exactly like the XML path.
         """
-        # JSON-Schema type strings (Ollama forwards these to the model's
-        # function-calling template, which expects standard JSON-schema types).
-        JSON_TYPE_MAP = {
-            'string': 'string', 'str': 'string',
-            'int': 'integer', 'integer': 'integer',
-            'float': 'number', 'number': 'number',
-            'bool': 'boolean', 'boolean': 'boolean',
-            'list': 'array', 'array': 'array',
-            'dict': 'object', 'object': 'object',
-        }
-
         if tool_names is not None:
             tools = [self.tools[n] for n in tool_names if n in self.tools]
         else:
             tools = list(self.tools.values())
 
         if tool_filter == 'vision':
-            VISION_TOOL_NAMES = {
-                'agent_mode_start', 'agent_mode_stop', 'agent_task_execute',
-                'agent_screen_capture', 'agent_status', 'web_search',
-            }
-            tools = [t for t in tools if t.name in VISION_TOOL_NAMES
-                     or t.name.startswith('agent_')]
+            tools = _vision_tools(tools)
 
         ollama_tools = []
         for tool in tools:
-            properties = {}
-            required = []
-            for pname, param in tool.parameters.items():
-                json_type = JSON_TYPE_MAP.get(param.type, 'string')
-                prop: Dict[str, Any] = {
-                    'type': json_type,
-                    'description': param.description or '',
-                }
-                properties[pname] = prop
-                if param.required:
-                    required.append(pname)
-
+            schema = getattr(tool, "input_schema", None) or tool_input_schema(tool)
+            parameters = {
+                'type': 'object',
+                'properties': schema.get('properties') or {},
+                'required': list(schema.get('required') or []),
+            }
             ollama_tools.append({
                 'type': 'function',
                 'function': {
                     'name': tool.name,
                     'description': tool.description,
-                    'parameters': {
-                        'type': 'object',
-                        'properties': properties,
-                        'required': required,
-                    },
+                    'parameters': parameters,
                 },
             })
 
@@ -627,7 +746,11 @@ class ToolRegistry:
                 error=f"Tool '{tool_name}' validation failed - missing required parameters: {expected_params}. Received: {received_params}"
             )
 
-        schema_error = tool_argument_error(tool, kwargs)
+        # A call the model wrote is also refused for an argument the tool does
+        # not take. Guaardvark's own callers build their arguments in code and
+        # may pass more than a tool reads, so that rule is not theirs.
+        from_model = bool((agent_context or {}).get(MODEL_CALL_KEY))
+        schema_error = tool_argument_error(tool, kwargs, refuse_unknown=from_model)
         if schema_error:
             if strict_tool_args_enabled():
                 logger.warning(f"Tool {tool_name} refused: invalid arguments: {schema_error}")
@@ -640,17 +763,18 @@ class ToolRegistry:
                     ),
                     metadata={"invalid_arguments": schema_error},
                 )
-            # Off by default: these calls ran before schema checks existed, so
-            # report what strict mode would refuse without changing the outcome.
-            logger.info(f"Tool {tool_name} arguments fail its schema (not enforced): {schema_error}")
+            # Switched off: report what the check would refuse without
+            # changing the outcome. A warning, because the backend's log keeps
+            # nothing below one.
+            logger.warning(f"Tool {tool_name} arguments fail its schema (not enforced): {schema_error}")
 
+        watch = self._before_run(tool, tool_name, kwargs, agent_context)
         try:
             logger.info(f"Executing tool: {tool_name}")
             
-            # Inject context if available
-            if agent_context:
-                tool.set_context(agent_context)
-                
+            # Always set, so a call without context does not see the previous one's.
+            tool.set_context(agent_context)
+
             # Pass agent_context as a dedicated kwarg — tools opt in by
             # accepting **kwargs or an explicit _agent_context parameter
             if agent_context:
@@ -691,18 +815,79 @@ class ToolRegistry:
                     final_result.output = "".join(accumulated_output)
                 
                 logger.info(f"Tool {tool_name} (streaming) finished successfully: {final_result.success}")
-                return final_result
+                return self._after_run(tool, tool_name, kwargs, final_result, watch)
             else:
                 # Normal tool: return ToolResult directly
                 logger.info(f"Tool {tool_name} executed successfully: {result_obj.success}")
-                return result_obj
+                return self._after_run(tool, tool_name, kwargs, result_obj, watch)
 
         except Exception as e:
+            from backend.utils.network_access import blocked_from
+
+            blocked = blocked_from(e)
+            if blocked is not None:
+                # Network Access refused the connection: the sentence says what
+                # to change, and the payload lets the UI offer to change it.
+                logger.info(f"Tool {tool_name} refused by Network Access: {blocked.message}")
+                return ToolResult(
+                    success=False,
+                    error=blocked.message,
+                    metadata={"network_access": blocked.to_dict()},
+                )
             logger.error(f"Tool {tool_name} execution failed: {e}", exc_info=True)
-            return ToolResult(
+            return self._after_run(tool, tool_name, kwargs, ToolResult(
                 success=False,
                 error=f"Tool execution failed: {str(e)}"
-            )
+            ), watch)
+
+    @staticmethod
+    def _before_run(tool: BaseTool, tool_name: str, kwargs: Dict[str, Any],
+                    agent_context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Keep what the call's declared file effects would destroy, so the
+        change can be undone. A failure here never stops the call."""
+        watch: Dict[str, Any] = {"started": time.time(), "effects": [], "pending": None}
+        declared = getattr(tool, "file_effects", None)
+        if not callable(declared):
+            return watch
+        try:
+            params = {k: v for k, v in kwargs.items() if k != "_agent_context"}
+            watch["effects"] = [e for e in (declared(params) or []) if isinstance(e, dict)]
+            if watch["effects"]:
+                from backend.services import file_undo
+                context = agent_context or {}
+                watch["pending"] = file_undo.begin(
+                    tool_name, watch["effects"],
+                    run_id=context.get("request_id"),
+                    session_id=context.get("chat_session_id"),
+                )
+        except Exception:
+            logger.warning("Could not keep an undo copy before %s", tool_name, exc_info=True)
+        return watch
+
+    @staticmethod
+    def _after_run(tool: BaseTool, tool_name: str, kwargs: Dict[str, Any], result: ToolResult,
+                   watch: Dict[str, Any]) -> ToolResult:
+        """Record what the call changed (``metadata["undo"]``) and check that
+        a reported success happened (``metadata["verification"]``)."""
+        if not isinstance(result, ToolResult):
+            return result
+        try:
+            from backend.services import file_undo
+            kept = file_undo.finish(watch.get("pending"))
+            if kept:
+                if result.metadata is None:
+                    result.metadata = {}
+                result.metadata["undo"] = kept
+        except Exception:
+            logger.warning("Could not record the undo copy for %s", tool_name, exc_info=True)
+        try:
+            from backend.services import outcome_verifier
+            params = {k: v for k, v in kwargs.items() if k != "_agent_context"}
+            outcome_verifier.apply(tool_name, result, outcome_verifier.verify(
+                tool, params, result, effects=watch.get("effects"), started=watch.get("started")))
+        except Exception:
+            logger.warning("Outcome check for %s could not run", tool_name, exc_info=True)
+        return result
     
     def __len__(self) -> int:
         """Return number of registered tools"""
@@ -816,17 +1001,24 @@ def consent_reference(tool, params: Dict[str, Any]) -> Optional[str]:
 
 
 # Chat tool calls are checked against the same JSON Schema an MCP client sees
-# (backend/mcp/tools_adapter.py). Enforced only when this is on: a stricter
-# check refuses some calls (out-of-range numbers, values outside an enum) that
-# run today after type coercion.
+# (backend/mcp/tools_adapter.py), and a call that fails is answered with what
+# was wrong and the tool's parameters instead of being run. On unless this is
+# set to 0/false/off. Replaying the 1,708 chat tool calls recorded from
+# 2026-09-02 to 11-30 through the check refused 80 that ran before (4.7%; 3 of
+# the 268 since 11-01), most of them calls that ran while ignoring the argument
+# the model sent, such as find_records(query=...).
 STRICT_TOOL_ARGS_ENV = "GUAARDVARK_STRICT_TOOL_ARGS"
 
 
 def strict_tool_args_enabled() -> bool:
-    return os.environ.get(STRICT_TOOL_ARGS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get(STRICT_TOOL_ARGS_ENV, "").strip().lower() not in ("0", "false", "no", "off")
 
 
-def tool_argument_error(tool, arguments: Dict[str, Any]) -> Optional[str]:
+# agent_context key a caller sets to True when the model chose the arguments.
+MODEL_CALL_KEY = "model_call"
+
+
+def tool_argument_error(tool, arguments: Dict[str, Any], refuse_unknown: bool = True) -> Optional[str]:
     """The schema violation in ``arguments`` for ``tool``, or None.
 
     Uses the MCP server's schema builder and validator, so chat and MCP judge a
@@ -836,17 +1028,29 @@ def tool_argument_error(tool, arguments: Dict[str, Any]) -> Optional[str]:
     """
     try:
         from jsonschema import Draft202012Validator
-        from backend.mcp.tools_adapter import _argument_error, _tool_input_schema
+        from backend.mcp.tools_adapter import _argument_error
     except Exception as exc:  # noqa: BLE001 - jsonschema / mcp missing: no check
         logger.debug("tool argument schema check unavailable: %s", exc)
         return None
-    schema = getattr(tool, "input_schema", None) or _tool_input_schema(tool)
+    own_schema = getattr(tool, "input_schema", None)
+    present = {k: v for k, v in arguments.items() if not str(k).startswith("_")}
+    if not own_schema:
+        unknown = unknown_argument_error(tool, present)
+        if unknown and refuse_unknown:
+            return unknown
+        extra = set(getattr(tool, "extra_arguments", ()) or ()) | (set(present) - set(tool.parameters or {}))
+        # A value equal to the parameter's own default is what an omitted
+        # argument becomes (_coerce_params), whatever the enum or range says.
+        declared = tool.parameters or {}
+        present = {k: v for k, v in present.items()
+                   if k not in extra and not (k in declared and not declared[k].required
+                                              and v == declared[k].default)}
+    schema = own_schema or tool_input_schema(tool)
     try:
         validator = Draft202012Validator(schema)
     except Exception as exc:  # noqa: BLE001 - a bad schema must not block the tool
         logger.warning("no argument validation for %s: %s", getattr(tool, "name", "?"), exc)
         return None
-    present = {k: v for k, v in arguments.items() if not str(k).startswith("_")}
     return _argument_error(validator, present)
 
 
@@ -865,13 +1069,52 @@ def describe_tool_parameters(tool) -> str:
     return "; ".join(parts) or "none"
 
 
+def always_ask_reason(tool, params: Dict[str, Any]) -> Optional[str]:
+    """Why this call asks even when its tool was approved ahead of time, or None.
+
+    A tool opts in with ``always_ask(params)``, returning the reason for the
+    calls that must always reach a person (edit_code: a change to Guaardvark's
+    own code that adds a network call). A check that fails asks.
+    """
+    check = getattr(tool, "always_ask", None)
+    if not callable(check):
+        return None
+    try:
+        return check(params or {}) or None
+    except Exception:
+        logger.debug("always_ask check failed for %s; asking", getattr(tool, "name", tool), exc_info=True)
+        return "This call could not be checked, so it asks first."
+
+
+def call_refusal_reason(tool, params: Dict[str, Any]) -> Optional[str]:
+    """Why this call would do nothing, when the tool can tell before running.
+
+    A tool opts in with ``refusal_reason(params)``. The chat answers such a
+    call with the reason instead of running it, and before any approval card:
+    a person is not asked to approve an action that was never going to happen.
+    A check that fails lets the call go on as usual.
+    """
+    check = getattr(tool, "refusal_reason", None)
+    if not callable(check):
+        return None
+    try:
+        return check(params or {}) or None
+    except Exception:
+        logger.debug("refusal_reason check failed for %s; running as usual",
+                     getattr(tool, "name", tool), exc_info=True)
+        return None
+
+
 def tool_needs_approval_card(tool, tool_name: str, params: Dict[str, Any], preapproved: set) -> bool:
     """Whether this call must pause for a person's approval card.
 
     Chat shows the card; a caller with no card to show refuses the call.
     A consent-gated tool whose reference image already has a consent record
-    does not ask again: the record is the durable answer.
+    does not ask again: the record is the durable answer. A call with an
+    always_ask reason asks even when its tool was approved ahead of time.
     """
+    if tool and always_ask_reason(tool, params):
+        return True
     if not tool or not getattr(tool, "requires_approval", False) or tool_name in preapproved:
         return False
     # A tool can narrow its own approval to the calls that need it, e.g.
@@ -905,6 +1148,20 @@ def get_tool_registry() -> ToolRegistry:
 
 
 # Convenience function
+def is_plan_research_tool(tool: Optional[BaseTool]) -> bool:
+    """True when plan mode may run ``tool`` before a plan is approved.
+
+    An undeclared tool counts as an action, so a tool nobody classified can
+    never run during research.
+    """
+    if tool is None:
+        return False
+    declared = getattr(tool, "plan_research", None)
+    if declared is not None:
+        return bool(declared)
+    return getattr(tool, "read_only", None) is True
+
+
 def register_tool(tool: BaseTool):
     """Register a tool in the global registry"""
     registry = get_tool_registry()

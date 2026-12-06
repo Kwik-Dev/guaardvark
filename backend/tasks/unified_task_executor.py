@@ -19,9 +19,12 @@ import time
 import re
 import csv
 from celery import shared_task, current_task
+from celery.exceptions import Retry
 from typing import Optional, Dict, Any
 from sqlalchemy import create_engine, text as sa_text
 from sqlalchemy.orm import sessionmaker
+
+from backend.services.task_scheduler import system_with_rule, task_prompt, task_rule_text, with_rule
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -60,7 +63,7 @@ def get_task_by_id(task_id: int) -> Optional[Dict[str, Any]]:
             SELECT id, name, description, status, type, priority, prompt_text,
                    model_name, output_filename, job_id, project_id, workflow_config,
                    client_name, target_website, competitor_url, retry_count,
-                   created_at, updated_at, due_date
+                   created_at, updated_at, due_date, max_retries
             FROM tasks
             WHERE id = :task_id
         """), {"task_id": task_id})
@@ -85,9 +88,24 @@ def get_task_by_id(task_id: int) -> Optional[Dict[str, Any]]:
                 'retry_count': row[15] or 0,
                 'created_at': row[16],
                 'updated_at': row[17],
-                'due_date': row[18]
+                'due_date': row[18],
+                'max_retries': row[19],
             }
         return None
+    finally:
+        session.close()
+
+
+def save_task_handoff(task_id: int, handoff: Dict[str, Any]) -> None:
+    """Record which backend batch a handed-off row is following."""
+    session = get_db_session()
+    try:
+        session.execute(
+            sa_text("UPDATE tasks SET handler_config = CAST(:config AS JSON), updated_at = :now WHERE id = :task_id"),
+            {"config": json.dumps(handoff), "now": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+             "task_id": task_id},
+        )
+        session.commit()
     finally:
         session.close()
 
@@ -201,7 +219,7 @@ def execute_generic_llm_task(task: Dict[str, Any], progress_callback) -> str:
         if not model_name:
             raise ValueError("No LLM model available. Pull a model with 'ollama pull <model>' or choose a default model in Settings.")
 
-        prompt = task.get('prompt_text') or task.get('name') or ''
+        prompt = task_prompt(task)
         if not prompt:
             return "Error: No prompt provided for task"
 
@@ -228,6 +246,15 @@ def execute_generic_llm_task(task: Dict[str, Any], progress_callback) -> str:
     except Exception as e:
         logger.error(f"Generic LLM task failed for {task['id']}: {e}", exc_info=True)
         raise
+
+
+def _rule_text(task: Dict[str, Any]) -> str:
+    """The job's Prompt Rule text, read on this worker's own session."""
+    session = get_db_session()
+    try:
+        return task_rule_text(task, session)
+    finally:
+        session.close()
 
 
 def _detect_code_file_request(task: Dict[str, Any]) -> bool:
@@ -267,7 +294,7 @@ def _generate_llm_content(task: Dict[str, Any], model_name: str, progress_callba
 
         llm = build_ollama(model_name, base_url=ollama_base_url, request_timeout=min(timeout, 300.0))
 
-        prompt = task.get('prompt_text') or task.get('name')
+        prompt = with_rule(task_prompt(task), _rule_text(task))
 
         progress_callback(50, f"LLM generating content...")
 
@@ -296,7 +323,7 @@ def _generate_code_file(task: Dict[str, Any], model_name: str, progress_callback
 
         llm = build_ollama(model_name, base_url=ollama_base_url, request_timeout=min(timeout, 600.0))
 
-        prompt = task.get('prompt_text') or task.get('name')
+        prompt = task_prompt(task)
         output_filename = task.get('output_filename', '')
 
         # Build enhanced prompt based on file type
@@ -305,7 +332,10 @@ def _generate_code_file(task: Dict[str, Any], model_name: str, progress_callback
         progress_callback(50, f"Generating code file...")
 
         messages = [
-            ChatMessage(role=MessageRole.SYSTEM, content="You are an expert software developer. Generate complete, working code files exactly as requested. Do not include explanations or markdown formatting."),
+            ChatMessage(role=MessageRole.SYSTEM, content=system_with_rule(
+                "You are an expert software developer. Generate complete, working code files exactly as requested. Do not include explanations or markdown formatting.",
+                _rule_text(task),
+            )),
             ChatMessage(role=MessageRole.USER, content=enhanced_prompt),
         ]
 
@@ -465,6 +495,10 @@ def execute_unified_task(self, task_id: int):
         # Also update task progress in database
         update_task_status(task_id, 'in-progress', progress=progress)
 
+    # A row saved with max_retries 0 (a night-shift job) is never re-run by
+    # itself; every other row keeps this task's own limit.
+    retry_limit = self.max_retries
+
     try:
         # Load task from database
         update_progress(5, "Loading task from database...")
@@ -478,6 +512,14 @@ def execute_unified_task(self, task_id: int):
             return {'error': error_msg, 'task_id': task_id}
 
         logger.info(f"Loaded task: {task['name']} (type: {task['type']}, status: {task['status']})")
+        if task.get('max_retries') == 0:
+            retry_limit = 0
+
+        # A retried or redelivered start finds the writer already running the row.
+        from backend.services import csv_job
+        if csv_job.writer_holds(task):
+            logger.info(f"Task {task_id} is already with the CSV writer: {task['job_id']}")
+            return {'task_id': task_id, 'status': 'handed_off', 'csv_job': task['job_id']}
 
         # Update task status to in-progress with celery job ID
         update_task_status(task_id, 'in-progress', job_id=f"task_{task_id}")
@@ -497,26 +539,60 @@ def execute_unified_task(self, task_id: int):
             except Exception as e:
                 logger.warning(f"Could not switch progress tracking to Outreach: {e}")
 
-        # Try to find a specific handler for the task type
+        # Try to find a specific handler for the task type. A type added to
+        # this chain is added to backend/services/task_routing.py as well, so
+        # the in-process loop leaves its rows to this executor.
         output = None
         handler_used = None
+
+        # A long job (a render batch) is started on the backend's own queue
+        # and followed by the scheduler beat; this worker does not wait for it.
+        from backend.services import job_handoff
+        if job_handoff.is_handoff(task_type):
+            update_progress(10, f"Starting {task['name']}")
+            started = job_handoff.start(task)
+            if started.get("handoff"):
+                save_task_handoff(task_id, started)
+                if progress_system and process_id:
+                    progress_system.complete_process(process_id, f"Started: {task['name']}")
+                logger.info(f"Task {task_id} handed off: {started['handoff']}")
+                return {'task_id': task_id, 'status': 'handed_off', 'handoff': started['handoff']}
+            # Nothing to follow: the job is under way and the row ends here.
+            output = started.get("output") or started
+            handler_used = task_type
 
         # Handlers an extension registered for its own task types run first,
         # so a vertical never edits this chain (backend/services/task_handler_registry.py).
         from backend.services.task_handler_registry import get_task_handler
         ext_handler = get_task_handler(task_type)
-        if ext_handler is not None:
+        if output is None and ext_handler is not None:
             update_progress(10, f"Running {task_type}")
             output = ext_handler(task, update_progress)
             handler_used = task_type
 
-        # Check for CSV generation handler
-        if task_type in ['file_generation', 'csv_generation'] and task.get('workflow_config'):
-            try:
-                output = _execute_csv_generation(task, update_progress)
-                handler_used = 'csv_generation'
-            except Exception as e:
-                logger.warning(f"CSV handler failed, falling back to generic: {e}")
+        # A CSV file job goes to the structured CSV writer, which runs in the
+        # backend and finishes the row itself (backend/services/csv_job.py).
+        if output is None and csv_job.is_csv_job(task_type, task.get('workflow_config')):
+            update_progress(10, f"Starting {task['name']}")
+            started = csv_job.start(task)
+            if started.get("error") and not started.get("refused"):
+                # A start that timed out may still have reached the writer.
+                current = get_task_by_id(task_id)
+                if current and csv_job.writer_holds(current):
+                    started = {"job_id": current["job_id"]}
+            if started.get("refused"):
+                error_msg = f"The CSV writer refused the job: {started['error']}"
+                update_task_status(task_id, 'failed', error_message=error_msg)
+                if progress_system and process_id:
+                    progress_system.error_process(process_id, error_msg)
+                return {'error': error_msg, 'task_id': task_id}
+            if not started.get("error"):
+                if progress_system and process_id:
+                    progress_system.complete_process(process_id, f"Started: {task['name']}")
+                logger.info(f"Task {task_id} handed to the CSV writer: {started.get('job_id')}")
+                return {'task_id': task_id, 'status': 'handed_off', 'csv_job': started.get('job_id')}
+            output = {"error": f"Could not start the CSV writer: {started['error']}"}
+            handler_used = 'csv_generation'
 
         # Social outreach tasks — discover + draft + (maybe) post on a platform.
         if output is None and task_type and task_type.startswith('social_outreach_'):
@@ -574,24 +650,122 @@ def execute_unified_task(self, task_id: int):
                             task_id=task_id,
                         )
                 elif task_type == 'social_outreach_recon':
+                    from backend.services.social_outreach import audit as outreach_audit
+                    from backend.services.social_outreach.recon import (
+                        DEFAULT_CANDIDATES_PER_PASS,
+                        RecondAgent,
+                    )
                     subreddit = (wf.get('subreddit') or '').strip()
                     topic_filters = list(wf.get("keyword_profiles") or [])
-                    if not subreddit:
-                        from backend.tasks.social_outreach_tasks import _load_targets, _next_target
-                        from backend.services.social_outreach.recon import prefer_subreddit_for_topics
-                        targets = _load_targets()
-                        subs = (targets.get("reddit") or {}).get("outreach_subs") or []
-                        preferred = prefer_subreddit_for_topics(subs, topic_filters)
-                        subreddit = preferred or _next_target("reddit_recon", subs) or ''
-                    if not subreddit:
-                        output = {"skipped": True, "reason": "no_targets"}
-                    else:
-                        update_progress(35, f"Scouting Outreach candidates in r/{subreddit}")
-                        from backend.services.social_outreach.recon import RecondAgent
-                        output = RecondAgent().scout_reddit(
-                            subreddit,
-                            topic_filters=topic_filters or None,
+                    searches = list(wf.get("search_queries") or [])
+                    try:
+                        wanted = int(wf.get('batch_size') or DEFAULT_CANDIDATES_PER_PASS)
+                    except (TypeError, ValueError):
+                        wanted = DEFAULT_CANDIDATES_PER_PASS
+                    # Rows this pass adds have a higher id; a chained draft
+                    # step drafts those and leaves older candidates alone.
+                    before_id = outreach_audit.latest_id()
+                    if searches:
+                        update_progress(35, f"Searching Reddit for {', '.join(searches[:3])}")
+                        output = RecondAgent().scout_reddit_search(
+                            searches, subreddit=subreddit or None, max_candidates=wanted,
                         )
+                    else:
+                        if not subreddit:
+                            from backend.tasks.social_outreach_tasks import _load_targets, _next_target
+                            from backend.services.social_outreach.recon import prefer_subreddit_for_topics
+                            targets = _load_targets()
+                            subs = (targets.get("reddit") or {}).get("outreach_subs") or []
+                            preferred = prefer_subreddit_for_topics(subs, topic_filters)
+                            subreddit = preferred or _next_target("reddit_recon", subs) or ''
+                        if not subreddit:
+                            output = {"skipped": True, "reason": "no_targets"}
+                        else:
+                            update_progress(35, f"Scouting Outreach candidates in r/{subreddit}")
+                            output = RecondAgent().scout_reddit(
+                                subreddit,
+                                max_candidates=wanted,
+                                topic_filters=topic_filters or None,
+                            )
+                    if wf.get("chain_draft") and output.get("candidates"):
+                        update_progress(80, "Drafting replies")
+                        from backend.services.social_outreach.content_agent import ContentAgent
+                        output["draft"] = ContentAgent().draft_batch(wanted, after_id=before_id)
+                elif task_type == 'social_outreach_facebook':
+                    from backend.services.social_outreach import audit as outreach_audit
+                    from backend.services.social_outreach.recon import (
+                        DEFAULT_CANDIDATES_PER_PASS,
+                        RecondAgent,
+                    )
+                    try:
+                        wanted = int(wf.get('batch_size') or DEFAULT_CANDIDATES_PER_PASS)
+                    except (TypeError, ValueError):
+                        wanted = DEFAULT_CANDIDATES_PER_PASS
+                    before_id = outreach_audit.latest_id()
+                    post_url = (wf.get('post_url') or '').strip()
+                    if post_url:
+                        update_progress(35, "Reading the Facebook post")
+                        output = RecondAgent().scout_facebook_post(post_url)
+                    else:
+                        groups = list(wf.get("groups") or [])
+                        if not groups:
+                            from backend.tasks.social_outreach_tasks import _load_targets
+                            groups = list((_load_targets().get("facebook") or {}).get("groups") or [])
+                        update_progress(35, "Reading your Facebook groups")
+                        output = RecondAgent().scout_facebook_groups(
+                            groups or None,
+                            max_candidates=wanted,
+                            topic_filters=list(wf.get("keyword_profiles") or []) or None,
+                        )
+                    if wf.get("chain_draft") and output.get("candidates"):
+                        update_progress(80, "Drafting replies")
+                        from backend.services.social_outreach.content_agent import ContentAgent
+                        output["draft"] = ContentAgent().draft_batch(wanted, after_id=before_id)
+                elif task_type == 'social_outreach_make_infographic':
+                    from backend.services.social_outreach import infographic_maker
+                    update_progress(20, "Writing the infographic from the pitch sheet")
+                    output = infographic_maker.make(str(wf.get("topic") or ""))
+                elif task_type == 'social_outreach_own_posts':
+                    from backend.services.social_outreach import audit as outreach_audit
+                    from backend.services.social_outreach import own_posts
+                    try:
+                        wanted = int(wf.get('batch_size') or own_posts.DEFAULT_POSTS_PER_PASS)
+                    except (TypeError, ValueError):
+                        wanted = own_posts.DEFAULT_POSTS_PER_PASS
+                    post_on = (wf.get("post_on") or "facebook").strip().lower()
+                    communities = list(wf.get("communities") or [])
+                    if not communities:
+                        from backend.tasks.social_outreach_tasks import _load_targets
+                        saved = _load_targets()
+                        communities = list(
+                            (saved.get("reddit") or {}).get("share_subs") or []
+                            if post_on == "reddit"
+                            else (saved.get("facebook") or {}).get("groups") or []
+                        )
+                    before_id = outreach_audit.latest_id()
+                    update_progress(35, "Choosing an infographic for each community")
+                    output = own_posts.plan(post_on, communities, max_posts=wanted)
+                    if output.get("candidates"):
+                        update_progress(80, "Writing the posts")
+                        from backend.services.social_outreach.content_agent import ContentAgent
+                        output["draft"] = ContentAgent().draft_batch(wanted, after_id=before_id)
+                elif task_type == 'social_outreach_youtube_replies':
+                    from backend.services.social_outreach import audit as outreach_audit
+                    from backend.services.social_outreach.recon import (
+                        DEFAULT_CANDIDATES_PER_PASS,
+                        scout_youtube_channel_comments,
+                    )
+                    try:
+                        wanted = int(wf.get('batch_size') or DEFAULT_CANDIDATES_PER_PASS)
+                    except (TypeError, ValueError):
+                        wanted = DEFAULT_CANDIDATES_PER_PASS
+                    before_id = outreach_audit.latest_id()
+                    update_progress(35, "Reading the comments on your YouTube videos")
+                    output = scout_youtube_channel_comments(max_candidates=wanted)
+                    if wf.get("chain_draft") and output.get("candidates"):
+                        update_progress(80, "Drafting replies")
+                        from backend.services.social_outreach.content_agent import ContentAgent
+                        output["draft"] = ContentAgent().draft_batch(wanted, after_id=before_id)
                 elif task_type == 'social_outreach_youtube':
                     from backend.services.social_outreach.recon import RecondAgent
                     from backend.tasks.social_outreach_tasks import _load_targets, _next_target
@@ -742,7 +916,10 @@ def execute_unified_task(self, task_id: int):
                     body = {
                         "repo_path": local_path,
                         "self_code": False,  # external website folder, never the Guaardvark repo
-                        "instructions": wf.get("instructions") or "",
+                        # The launch reads the request as "goal" and writes a
+                        # one-task plan from it; under "instructions" it was
+                        # refused as having no plan.
+                        "goal": wf.get("instructions") or "",
                         "acknowledge_dirty_tree": True,
                     }
                     try:
@@ -780,14 +957,13 @@ def execute_unified_task(self, task_id: int):
             # The previous code set status to 'pending' then raised self.retry() which
             # would be caught by the outer except block, setting status to 'failed'.
             # Now we use Celery's retry mechanism properly.
-            if self.request.retries < self.max_retries:
+            if self.request.retries < retry_limit:
                 # Update task with retry info but keep status as 'queued' for retry
                 update_task_status(task_id, 'queued',
                                    retry_count=self.request.retries + 1,
                                    error_message=f"Attempt {self.request.retries + 1} failed: {error_msg}")
                 logger.info(f"Scheduling Celery retry {self.request.retries + 1}/{self.max_retries} for task {task_id}")
-                # Raise Retry exception - this will NOT be caught by the outer except
-                # because Celery handles it specially
+                # Retry is an Exception; the outer handler re-raises it untouched.
                 raise self.retry(countdown=60 * (self.request.retries + 1), exc=Exception(error_msg))
             else:
                 update_task_status(task_id, 'failed', error_message=error_msg)
@@ -817,12 +993,16 @@ def execute_unified_task(self, task_id: int):
             'output_length': len(str(output)) if output else 0
         }
 
+    except Retry:
+        # A retry scheduled above is already queued; the handler below would
+        # queue a second one for the same attempt.
+        raise
     except Exception as e:
         error_msg = f"Task execution failed: {str(e)}"
         logger.error(f"Task {task_id} failed: {e}", exc_info=True)
 
         # Check if we should retry BEFORE marking as failed
-        if self.request.retries < self.max_retries:
+        if self.request.retries < retry_limit:
             update_task_status(task_id, 'queued',
                                retry_count=self.request.retries + 1,
                                error_message=f"Attempt {self.request.retries + 1} failed: {error_msg}")

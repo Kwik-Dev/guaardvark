@@ -16,7 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional
@@ -68,10 +68,20 @@ GLOBAL_IGNORE_PATTERNS = [
     # 2026-08-29 code release came out at 451 MB; 475 MB of it (compressed)
     # was one plugin's pcaps, DB-IP .mmdb files and a google-chrome.deb.
     '*.pcap', '*.pcapng', '*.mmdb', '*.mmdb.gz', '*.deb', '*.rpm',
+    # A plugin's previous install kept after an upgrade (half of a 98 MB code
+    # release on 2026-10-22), plugin run caches (logs, request-state keys),
+    # install stamps and the single-slot .backup copies edits leave beside a
+    # file. No source file is named "cache".
+    'ComfyUI.prev*', 'cache', '*.key', '*.backup',
+    '.requirements_installed', '.custom_nodes_installed',
 ]
 
 # Same as GLOBAL_IGNORE_PATTERNS but WITHOUT database file exclusions (*.db, *.sqlite, *.sqlite3)
 # Used when copying data directories.
+# pg_restore runs in one transaction, so a run stopped by either limit changes nothing.
+RESTORE_LOCK_TIMEOUT = "60s"
+RESTORE_TIMEOUT_S = 3600
+
 DATA_IGNORE_PATTERNS = [
     '__pycache__', '*.pyc', '*.pyo', 'node_modules', 'dist', 'build',
     '.git',
@@ -84,7 +94,74 @@ DATA_IGNORE_PATTERNS = [
     # AI model files — never include in backups
     '*.safetensors', '*.ckpt', '*.pt', '*.pth', '*.bin', '*.onnx',
     '*.gguf', '*.ggml',
+    # The agent browser's profiles: saved sign-ins, cookies and their key.
+    'firefox_profile', 'chromium_profile',
 ]
+
+# Folders whose weight files a backup keeps even though weights are ignored
+# everywhere else: these are the person's own work (LoRAs they trained), a
+# few tens of MB each, not downloadable models.
+KEEP_WEIGHTS_UNDER = ("data/training/loras",)
+_WEIGHT_SUFFIXES = ('.safetensors', '.ckpt', '.pt', '.pth', '.bin')
+
+# Backups a person pinned stay out of every automatic deletion. The list
+# lives beside the zips so it travels with them.
+PINNED_FILE = "pinned.json"
+
+
+class BackupPinned(Exception):
+    """Raised when a pinned backup would be deleted."""
+
+
+def _data_ignore(project_root) -> callable:
+    """shutil ignore function: DATA_IGNORE_PATTERNS, except weights under KEEP_WEIGHTS_UNDER."""
+    base = shutil.ignore_patterns(*DATA_IGNORE_PATTERNS, '*.tmp')
+    root = Path(project_root).resolve()
+    keep_dirs = [(root / k).resolve() for k in KEEP_WEIGHTS_UNDER]
+
+    def ignore(dirname, names):
+        ignored = set(base(dirname, names))
+        try:
+            here = Path(dirname).resolve()
+        except OSError:
+            return ignored
+        if any(here == k or k in here.parents for k in keep_dirs):
+            for n in list(ignored):
+                if n.lower().endswith(_WEIGHT_SUFFIXES):
+                    ignored.discard(n)
+        return ignored
+
+    return ignore
+
+
+def _staging_dir() -> str:
+    """Where a backup is assembled before it is zipped.
+
+    The system temp dir is a RAM disk on many Linux installs, so a multi-GB
+    backup staged there costs that much memory; staging next to the zips
+    keeps it on the same disk as the result."""
+    path = os.path.join(config.BACKUP_DIR, ".staging")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def _private_backup_dir() -> None:
+    """Create BACKUP_DIR if needed and keep it to its owner."""
+    os.makedirs(config.BACKUP_DIR, exist_ok=True)
+    try:
+        os.chmod(config.BACKUP_DIR, 0o700)
+    except OSError as e:
+        logger.warning("Could not restrict %s to its owner: %s", config.BACKUP_DIR, e)
+
+
+def _private_zip(zip_path) -> ZipFile:
+    """A new backup zip that only its owner can read, from the first byte."""
+    os.close(os.open(zip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+    try:
+        os.chmod(zip_path, 0o600)
+    except OSError as e:
+        logger.warning("Could not restrict %s to its owner: %s", zip_path, e)
+    return ZipFile(zip_path, "w", ZIP_DEFLATED)
 
 
 _ALL_COMPONENTS = [
@@ -571,6 +648,40 @@ def _verify_pg_dump(dump_path: Path) -> bool:
     return True
 
 
+def _end_other_sessions(params: Dict[str, str]) -> None:
+    """Release every lock on this database so pg_restore can take its own.
+
+    --clean needs an exclusive lock on each table, and a session left idle in a
+    transaction holds a lock on whatever it last read, so with the app running
+    pg_restore otherwise waits on it until it is killed. Workers reconnect on
+    their next query (pool_pre_ping).
+    """
+    if has_app_context():
+        try:
+            models.db.session.remove()
+            models.db.engine.dispose()
+        except Exception as e:  # noqa: BLE001 — pg_restore's lock timeout still bounds the wait
+            logger.warning("Could not release this process's database sessions: %s", e)
+    try:
+        import psycopg2
+
+        conn = psycopg2.connect(
+            host=params["host"], port=params["port"], user=params["user"],
+            password=params["password"], dbname=params["dbname"],
+        )
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND usename = current_user "
+                "AND pid <> pg_backend_pid()"
+            )
+            logger.info("Ended %d session(s) before pg_restore", cur.rowcount)
+        conn.close()
+    except Exception as e:  # noqa: BLE001 — pg_restore's lock timeout still bounds the wait
+        logger.warning("Could not end other database sessions before restore: %s", e)
+
+
 def _restore_pg_dump(dump_path: Path, sanity_check=None) -> bool:
     """Restore a PostgreSQL dump file using pg_restore.
 
@@ -625,8 +736,11 @@ def _restore_pg_dump(dump_path: Path, sanity_check=None) -> bool:
     toc_path = dump_path.with_suffix(".toc")
     if not _write_restore_toc(dump_path, toc_path):
         return False
+    _end_other_sessions(params)
     env = os.environ.copy()
     env["PGPASSWORD"] = params["password"]
+    # A session that comes back mid-restore makes it wait, never hang.
+    env["PGOPTIONS"] = f"-c lock_timeout={RESTORE_LOCK_TIMEOUT}"
 
     try:
         result = subprocess.run(
@@ -640,14 +754,17 @@ def _restore_pg_dump(dump_path: Path, sanity_check=None) -> bool:
                 "--no-acl",
                 "--clean",
                 "--if-exists",
-                "--exit-on-error",  # stop on the first real restore error
+                # All of it or none of it, and stops at the first error. --clean
+                # runs first, so without this a restore that stops part-way leaves
+                # the database without its foreign keys and indexes.
+                "--single-transaction",
                 "-L", str(toc_path),
                 str(dump_path),
             ],
             env=env,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=RESTORE_TIMEOUT_S,
         )
 
         restore_ok = False
@@ -655,7 +772,7 @@ def _restore_pg_dump(dump_path: Path, sanity_check=None) -> bool:
             logger.info("PostgreSQL restore completed successfully")
             restore_ok = True
         else:
-            # With --exit-on-error a non-zero rc is a genuine failure. We no
+            # With --single-transaction a non-zero rc is a genuine failure. We no
             # longer treat "stderr merely mentions a warning" as success — that
             # heuristic let partial/failed restores report success. The only
             # benign non-zero case we still tolerate is the post-restore summary
@@ -721,7 +838,7 @@ def _restore_pg_dump(dump_path: Path, sanity_check=None) -> bool:
         logger.error("pg_restore command not found. Install postgresql-client.")
         return False
     except subprocess.TimeoutExpired:
-        logger.error("pg_restore timed out after 300 seconds")
+        logger.error("pg_restore timed out after %d seconds", RESTORE_TIMEOUT_S)
         return False
     except Exception as e:
         logger.error("pg_restore failed: %s", e)
@@ -828,7 +945,7 @@ def create_data_backup(components: List[str] | None = None, name: str | None = N
             data["system_settings"] = settings
             file_map.update(files)
 
-        os.makedirs(config.BACKUP_DIR, exist_ok=True)
+        _private_backup_dir()
         backup_name = _generate_backup_filename("data", name)
         zip_path = contained(config.BACKUP_DIR, f"{backup_name}.zip")
 
@@ -863,9 +980,10 @@ def create_data_backup(components: List[str] | None = None, name: str | None = N
             "data/training/servo_logs/",
             "data/memory/",
             "data/agent/",
+            "data/training/loras/",
         ]
 
-        with TemporaryDirectory() as tmpdir:
+        with TemporaryDirectory(dir=_staging_dir()) as tmpdir:
             tmp = Path(tmpdir)
             json_path = tmp / "guaardvark_backup.json"
             with open(json_path, "w", encoding="utf-8") as f:
@@ -897,7 +1015,8 @@ def create_data_backup(components: List[str] | None = None, name: str | None = N
                     try:
                         shutil.copytree(
                             src_path, dest_dir,
-                            ignore=shutil.ignore_patterns(*DATA_IGNORE_PATTERNS, '*.tmp'),
+                            ignore=_data_ignore(project_root),
+                            dirs_exist_ok=True,
                         )
                     except Exception as e:
                         logger.warning("Failed to copy data directory %s: %s", data_dir, e)
@@ -946,7 +1065,7 @@ def create_data_backup(components: List[str] | None = None, name: str | None = N
             with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 
-            with ZipFile(zip_path, "w", ZIP_DEFLATED) as zf:
+            with _private_zip(zip_path) as zf:
                 for root, _dirs, filenames in os.walk(tmp):
                     for fn in filenames:
                         file_path = Path(root) / fn
@@ -1058,9 +1177,9 @@ def create_full_backup(name: str | None = None) -> str:
         # Extract timestamp for installation instructions
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
-        os.makedirs(config.BACKUP_DIR, exist_ok=True)
+        _private_backup_dir()
         
-        with TemporaryDirectory() as tmpdir:
+        with TemporaryDirectory(dir=_staging_dir()) as tmpdir:
             tmp = Path(tmpdir)
             
             # Create JSON manifest
@@ -1176,7 +1295,7 @@ def create_full_backup(name: str | None = None) -> str:
                 # Root level plugins directory
                 "plugins/",
 
-                # CLI tool (llx command)
+                # CLI tool (guaardvark command)
                 "cli/",
 
                 # Frontend source code (excluding node_modules and dist)
@@ -1203,6 +1322,7 @@ def create_full_backup(name: str | None = None) -> str:
                 "data/training/failures/",    # Servo failure logs (forensics + future training)
                 "data/training/knowledge/",   # Learned calibration data, feedback, servo archive
                 "data/training/servo_logs/",  # Interaction logs for future fine-tuning
+                "data/training/loras/",       # LoRAs the person trained
                 "data/memory/",        # User-saved memories (memories.jsonl)
                 "data/agent/",         # Agent self-knowledge, recipes, files
                 "data/cluster/",       # Cluster config
@@ -1241,6 +1361,17 @@ def create_full_backup(name: str | None = None) -> str:
                 "backend/tools/voice/whisper.cpp",
                 "backend/tools/voice/piper"
             ]
+
+            # Everything the Interconnector syncs is what a running install
+            # needs; its list is kept complete by a test, where this hand
+            # list missed backend files the app imports at start.
+            try:
+                from backend.services.interconnector_file_sync_service import InterconnectorFileSyncService
+                for synced in InterconnectorFileSyncService().default_sync_paths:
+                    if synced not in critical_files:
+                        critical_files.append(synced)
+            except Exception as e:
+                logger.warning("Code release: the Interconnector's file list was not read: %s", e)
 
             # Copy critical files and directories
             for file_path in critical_files:
@@ -1308,10 +1439,8 @@ def create_full_backup(name: str | None = None) -> str:
                         shutil.copytree(
                             src_path,
                             dest_dir,
-                            ignore=shutil.ignore_patterns(
-                                *DATA_IGNORE_PATTERNS,
-                                '*.tmp'
-                            )
+                            ignore=_data_ignore(project_root),
+                            dirs_exist_ok=True,
                         )
                         logger.info("Copied data directory: %s", data_path)
                     except Exception as e:
@@ -1395,7 +1524,7 @@ The startup script handles everything: dependencies, database, frontend build, a
                 logger.info("Created empty directory with README: %s", dir_name)
             
             # Create ZIP archive
-            with ZipFile(zip_path, "w", ZIP_DEFLATED) as zf:
+            with _private_zip(zip_path) as zf:
                 for root, _dirs, filenames in os.walk(tmp):
                     for name in filenames:
                         file_path = Path(root) / name
@@ -1461,9 +1590,9 @@ def create_code_release(name: str | None = None) -> str:
         # Extract timestamp for installation instructions
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
-        os.makedirs(config.BACKUP_DIR, exist_ok=True)
+        _private_backup_dir()
         
-        with TemporaryDirectory() as tmpdir:
+        with TemporaryDirectory(dir=_staging_dir()) as tmpdir:
             tmp = Path(tmpdir)
             
             # Metadata about the backup (no data included)
@@ -1584,7 +1713,7 @@ def create_code_release(name: str | None = None) -> str:
                 # Root level plugins directory (code only)
                 "plugins/",
 
-                # CLI tool (llx command)
+                # CLI tool (guaardvark command)
                 "cli/",
 
                 # Agent recipes (deterministic action library — not user data)
@@ -1754,7 +1883,7 @@ curl -fsSL https://guaardvark.com/install.sh | bash
 
 The startup script handles everything: Python 3.12 (auto-installed if needed), dependencies, database, frontend build, and all services.
 
-**Ubuntu 26.04 and other distros with Python 3.13+:** Your system `python3` may be 3.14 — that is fine. `./start.sh` installs Python 3.12 automatically via apt (deadsnakes PPA) or uv when sudo is unavailable.
+**Ubuntu 26.04 and other distros with Python 3.13+:** Your system `python3` may be 3.14 — that is fine. `./start.sh` installs Python 3.12 automatically with uv, inside your home folder, without adding a package source to your system.
 
 | Service | URL |
 |---------|-----|
@@ -1764,14 +1893,14 @@ The startup script handles everything: Python 3.12 (auto-installed if needed), d
 
 First run may ask for your password once (PostgreSQL, Node.js, or Python packages via apt).
 
-## Alternative: Docker (Linux, core stack only)
+## Alternative: Docker (Linux)
 
 ```bash
 ./start-docker.sh          # CPU
 ./start-docker.sh --gpu    # NVIDIA GPU (requires nvidia-container-toolkit)
 ```
 
-Docker runs the **core stack** (API, UI, PostgreSQL, Redis, Ollama). It does not include plugins, ComfyUI, or the virtual agent display. For the full experience, use `./start.sh`.
+Docker runs the API, UI, PostgreSQL, Redis and Ollama in containers; ComfyUI, Audio Foundry and Upscaling install and start from the Plugins page. Ollama starts empty: pull a chat model and `nomic-embed-text` with `docker compose exec ollama ollama pull <model>`. INSTALL.md (Docker) has the details.
 
 Stop: `docker compose down`
 
@@ -1814,7 +1943,7 @@ To restore existing data, use a separate Guaardvark data backup.
                 logger.info("Created empty directory with README: %s", dir_name)
             
             # Create ZIP archive
-            with ZipFile(zip_path, "w", ZIP_DEFLATED) as zf:
+            with _private_zip(zip_path) as zf:
                 for root, _dirs, filenames in os.walk(tmp):
                     for name in filenames:
                         file_path = Path(root) / name
@@ -1844,6 +1973,11 @@ def _safe_extract(zf: ZipFile, member: str, dest_root: Path) -> Path | None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zf.open(member) as src, open(dest, "wb") as dst:
         dst.write(src.read())
+    # The archive records each file's mode. Without it every script loses its
+    # execute bit, so ./start.sh cannot run after a restore, and .env turns readable.
+    mode = (zf.getinfo(member).external_attr >> 16) & 0o777
+    if mode:
+        os.chmod(dest, mode)
     return dest
 
 
@@ -1940,22 +2074,22 @@ def _restore_clients(data: list[dict]) -> int:
             project_root = Path(config.GUAARDVARK_ROOT)
             extracted_logo = project_root / logo_path
 
-        if extracted_logo.is_file():
-            try:
-                if extracted_logo.resolve().is_relative_to(upload_base.resolve()):
-                    rel_path = extracted_logo.resolve().relative_to(upload_base.resolve())
-                    client.logo_path = rel_path.as_posix()
-                else:
-                    # Legacy backup path – place under logos/ using original name
-                    rel_path = Path("logos") / extracted_logo.name
-                    dest_file = upload_base / rel_path
-                    dest_file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(extracted_logo, dest_file)
-                    client.logo_path = rel_path.as_posix()
-                logger.info("Restored logo for client %s: %s", name, client.logo_path)
-            except Exception as e:
-                logger.warning("Failed to restore logo for client %s: %s", name, e)
-                client.logo_path = None
+            if extracted_logo.is_file():
+                try:
+                    if extracted_logo.resolve().is_relative_to(upload_base.resolve()):
+                        rel_path = extracted_logo.resolve().relative_to(upload_base.resolve())
+                        client.logo_path = rel_path.as_posix()
+                    else:
+                        # Legacy backup path – place under logos/ using original name
+                        rel_path = Path("logos") / extracted_logo.name
+                        dest_file = upload_base / rel_path
+                        dest_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(extracted_logo, dest_file)
+                        client.logo_path = rel_path.as_posix()
+                    logger.info("Restored logo for client %s: %s", name, client.logo_path)
+                except Exception as e:
+                    logger.warning("Failed to restore logo for client %s: %s", name, e)
+                    client.logo_path = None
             else:
                 logger.warning("Logo file not found for client %s: %s", name, extracted_logo)
                 client.logo_path = None
@@ -2152,6 +2286,51 @@ def _restore_system_settings(data: list[dict]) -> int:
     return count
 
 
+# What a code release writes for a fresh machine: a sanitized .env (no
+# database URL, no secret key), generated install notes and README stand-ins
+# for empty folders. Restored over an install that already has them, the .env
+# breaks the next start and the stand-ins replace real files, so a code
+# release restore leaves the existing ones in place. A full backup writes the same
+# stand-ins, so its restore keeps them too, but its .env is the real one.
+_RELEASE_STAND_INS = frozenset({
+    ".env", "INSTALL.md", "logs/README.md", "pids/README.md", "docs/README.md",
+    "data/outputs/README.md", "data/models/README.md", "data/context/README.md",
+    "data/conversations/README.md", "backend/tools/voice/whisper.cpp/README.md",
+    "backend/tools/voice/piper/README.md",
+})
+
+
+def _restore_symlinks(symlinks: dict, project_root: Path, summary: dict) -> None:
+    """Recreate the symlinks a backup manifest records (link name -> target,
+    both relative to the checkout)."""
+    for link_name, link_target in symlinks.items():
+        # Both ends stay inside the checkout, the same limit restore_backup
+        # keeps for the archive's files. The target is resolved from the
+        # link's own folder, which is where the link will resolve it.
+        try:
+            if os.path.isabs(link_target):
+                raise PathEscapesRoot(link_target)
+            link_path = contained(project_root, link_name)
+            if link_path == Path(os.path.abspath(project_root)):
+                raise PathEscapesRoot(link_name)
+            target_path = contained(project_root, link_path.parent / link_target)
+        except (PathEscapesRoot, TypeError):
+            logger.warning("Skipping suspicious restore symlink: %s -> %s", link_name, link_target)
+            continue
+        if target_path.exists():
+            try:
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink()
+                os.symlink(link_target, link_path)
+                logger.info("Recreated symlink: %s -> %s", link_name, link_target)
+                summary.setdefault("symlinks_restored", 0)
+                summary["symlinks_restored"] += 1
+            except Exception as e:
+                logger.warning("Failed to create symlink %s -> %s: %s", link_name, link_target, e)
+        else:
+            logger.warning("Symlink target not found: %s -> %s", link_name, link_target)
+
+
 def restore_backup(zip_file: str) -> Dict[str, int]:
     """Restore a backup from ``zip_file``.
 
@@ -2170,7 +2349,7 @@ def restore_backup(zip_file: str) -> Dict[str, int]:
     try:
         _ensure_document_folder_column()
         with ZipFile(zip_file, "r") as zf:
-            tmpdir = TemporaryDirectory()
+            tmpdir = TemporaryDirectory(dir=_staging_dir())
             tmp_path = Path(tmpdir.name)
             meta_path = None
 
@@ -2204,8 +2383,13 @@ def restore_backup(zip_file: str) -> Dict[str, int]:
                 except inbound_guard.InboundRefused as refused:
                     raise ValueError(f"Restore refused: {refused}") from refused
 
+            code_release = data.get("backup_type") == "code_release"
+            stand_ins = _RELEASE_STAND_INS if code_release else _RELEASE_STAND_INS - {".env"}
             for member in zf.namelist():
                 if member.endswith("/") or member == "guaardvark_backup.json":
+                    continue
+                if member in stand_ins and (project_root / member).exists():
+                    summary.setdefault("kept_existing", []).append(member)
                     continue
 
                 # Extract to temporary location first
@@ -2225,22 +2409,7 @@ def restore_backup(zip_file: str) -> Dict[str, int]:
                     except Exception as e:
                         logger.warning("Failed to restore file %s: %s", member, e)
             # Recreate symlinks recorded in the manifest
-            symlinks = data.get("symlinks", {})
-            for link_name, link_target in symlinks.items():
-                link_path = project_root / link_name
-                target_path = project_root / link_target
-                if target_path.exists():
-                    try:
-                        if link_path.exists() or link_path.is_symlink():
-                            link_path.unlink()
-                        os.symlink(link_target, link_path)
-                        logger.info("Recreated symlink: %s -> %s", link_name, link_target)
-                        summary.setdefault("symlinks_restored", 0)
-                        summary["symlinks_restored"] += 1
-                    except Exception as e:
-                        logger.warning("Failed to create symlink %s -> %s: %s", link_name, link_target, e)
-                else:
-                    logger.warning("Symlink target not found: %s -> %s", link_name, link_target)
+            _restore_symlinks(data.get("symlinks", {}), project_root, summary)
 
             # Restore PostgreSQL dump if present
             if data.get("pg_dump_included"):
@@ -2288,6 +2457,7 @@ def list_backups() -> list:
     if not os.path.isdir(config.BACKUP_DIR):
         return []
     entries = []
+    pinned = list_pinned()
     for f in sorted(os.listdir(config.BACKUP_DIR)):
         if not f.endswith(".zip"):
             continue
@@ -2315,19 +2485,141 @@ def list_backups() -> list:
             "size": size,
             "type": btype,
             "modified": mtime,
+            "pinned": f in pinned,
         })
     # Sort newest first
     entries.sort(key=lambda e: e["modified"], reverse=True)
     return entries
 
 
-def delete_backup(filename: str) -> bool:
-    """Delete a backup file."""
+def _pinned_path() -> str:
+    return os.path.join(config.BACKUP_DIR, PINNED_FILE)
+
+
+def list_pinned() -> set:
+    """Names of the pinned backups."""
+    try:
+        with open(_pinned_path(), "r", encoding="utf-8") as f:
+            names = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+
+
+def set_pinned(filename: str, pinned: bool) -> bool:
+    """Pin or unpin one backup. False when the file is not a backup here."""
     try:
         path = contained_path(config.BACKUP_DIR, filename)
     except PathEscapesRoot:
         return False
+    if not filename.endswith(".zip") or not os.path.isfile(path):
+        return False
+    names = list_pinned()
+    if pinned:
+        names.add(filename)
+    else:
+        names.discard(filename)
+    _private_backup_dir()
+    tmp = _pinned_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(names), f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, _pinned_path())
+    return True
+
+
+def delete_backup(filename: str, force: bool = False) -> bool:
+    """Delete a backup file. A pinned backup raises BackupPinned unless force."""
+    try:
+        path = contained_path(config.BACKUP_DIR, filename)
+    except PathEscapesRoot:
+        return False
+    if not force and filename in list_pinned():
+        raise BackupPinned(filename)
     if os.path.exists(path):
         os.remove(path)
+        names = list_pinned()
+        if filename in names:
+            set_pinned_names(names - {filename})
         return True
     return False
+
+
+def set_pinned_names(names) -> None:
+    """Replace the pinned list (used after a pinned file is removed by hand)."""
+    _private_backup_dir()
+    tmp = _pinned_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(set(names)), f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, _pinned_path())
+
+
+# Automatic-backup retention. Only backups the daily job made ("auto") are
+# ever removed; a backup a person named is theirs until they delete it.
+DEFAULT_KEEP_LAST = 7
+DEFAULT_MAX_AGE_DAYS = 30
+DEFAULT_MAX_TOTAL_GB = 0        # 0 = no size cap
+DEFAULT_MIN_FREE_GB = 5
+
+
+def prune_auto_backups(keep_last: int = DEFAULT_KEEP_LAST,
+                       max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+                       max_total_bytes: int = 0,
+                       now: Optional[datetime] = None) -> list:
+    """Remove automatic backups past the limits. Returns the names removed.
+
+    The newest ``keep_last`` automatic backups always stay, pinned ones
+    always stay, and a backup goes only when it is older than
+    ``max_age_days`` or the automatic backups together exceed
+    ``max_total_bytes`` (0 = no cap)."""
+    now = now or datetime.now()
+    keep_last = max(0, int(keep_last))
+    pinned = list_pinned()
+    autos = [e for e in list_backups() if e["type"] == "auto"]   # newest first
+    removed = []
+
+    def _remove(entry):
+        try:
+            if delete_backup(entry["name"], force=False):
+                removed.append(entry["name"])
+        except BackupPinned:
+            pass
+
+    candidates = autos[keep_last:]
+    if max_age_days and max_age_days > 0:
+        cutoff = now - timedelta(days=int(max_age_days))
+        for e in list(candidates):
+            if e["name"] in pinned:
+                continue
+            if datetime.fromtimestamp(e["modified"]) < cutoff:
+                _remove(e)
+                candidates.remove(e)
+    if max_total_bytes and max_total_bytes > 0:
+        total = sum(e["size"] for e in autos if e["name"] not in removed)
+        for e in reversed(candidates):          # oldest first
+            if total <= max_total_bytes:
+                break
+            if e["name"] in pinned:
+                continue
+            _remove(e)
+            total -= e["size"]
+    return removed
+
+
+def backup_disk_check(min_free_bytes: int) -> dict:
+    """Is there room for another automatic backup?
+
+    Needs the size of the newest automatic backup (a fair guess of the next
+    one) plus ``min_free_bytes`` left over afterwards."""
+    _private_backup_dir()
+    usage = shutil.disk_usage(config.BACKUP_DIR)
+    autos = [e for e in list_backups() if e["type"] == "auto"]
+    expected = autos[0]["size"] if autos else 0
+    needed = expected + max(0, int(min_free_bytes))
+    return {
+        "ok": usage.free >= needed,
+        "free": usage.free,
+        "needed": needed,
+        "expected_backup_size": expected,
+    }

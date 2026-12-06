@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import or_
 
 from backend.models import db, TrainingJob, DeviceProfile, TrainingDataset
+from backend.utils import network_access as na
 from backend.utils.response_utils import success_response, error_response
 from backend.utils.db_utils import ensure_db_session_cleanup
 from pathlib import Path
@@ -95,6 +96,21 @@ def _job_dict(job) -> dict:
     return {**job.to_dict(), "export_verified": verified, "export_blocked": blocked,
             "export_blocked_code": code,
             "export_levels": training_gguf_converter.levels() if verified else []}
+
+
+def _output_name_problem(name) -> Optional[str]:
+    """Why a trained model may not take this name, or None. The trainer makes
+    a folder of that name under the training models folder, so it must stay
+    a relative name without ``..`` (an Ollama name such as "me/model:tag" is
+    fine)."""
+    if name is None or name == "":
+        return None
+    if not isinstance(name, str):
+        return "The output model name must be text."
+    if (os.path.isabs(name) or "\\" in name or "\x00" in name
+            or any(part in ("", ".", "..") for part in name.split("/"))):
+        return "The output model name cannot be a path."
+    return None
 
 
 def _export_refused(job):
@@ -261,6 +277,8 @@ def install_training_libraries():
         return success_response(result, "Install started", status_code=202)
     except training_libraries.Refused as e:
         return error_response(str(e), e.status, e.code)
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Error starting the training libraries install: {e}", exc_info=True)
         return error_response(str(e), 500)
@@ -318,6 +336,8 @@ def install_gguf_converter():
         return success_response(result, "Install started", status_code=202)
     except training_gguf_converter.Refused as e:
         return error_response(str(e), e.status, e.code)
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Error starting the GGUF converter install: {e}", exc_info=True)
         return error_response(str(e), 500)
@@ -454,6 +474,10 @@ def create_job():
             return error_response("Base model is required", 400)
         if not data.get("dataset_id"):
             return error_response("Dataset ID is required", 400)
+
+        name_problem = _output_name_problem(data.get("output_model_name"))
+        if name_problem:
+            return error_response(name_problem, 400)
 
         device_profile_id = data.get("device_profile_id")
         refusal = _start_refusal(data["base_model"], data["dataset_id"], data.get("config") or {},
@@ -834,6 +858,8 @@ def install_base_model():
         return success_response(result, "Download started", status_code=202)
     except training_base_models.Refused as e:
         return error_response(str(e), e.status, e.code)
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Error starting a base model download: {e}", exc_info=True)
         return error_response(str(e), 500)
@@ -1322,6 +1348,9 @@ def export_to_ollama(job_id):
 
         data = request.get_json() or {}
         model_name = data.get("model_name") or job.output_model_name or f"guaardvark-{job.name.lower().replace(' ', '-')}"
+        name_problem = _output_name_problem(model_name)
+        if name_problem:
+            return error_response(name_problem, 400)
         requested = str(data.get("quantization") or "").lower()
 
         # A GGUF already exported at the level asked for (or with none asked

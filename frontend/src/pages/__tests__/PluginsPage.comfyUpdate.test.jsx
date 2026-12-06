@@ -12,6 +12,7 @@ const api = {
 
 vi.mock("../../api/pluginsService", () => ({
   listPlugins: vi.fn(),
+  pluginGateRefusal: vi.fn(() => null),
   startPlugin: vi.fn(),
   stopPlugin: vi.fn(),
   enablePlugin: vi.fn(),
@@ -27,8 +28,10 @@ vi.mock("../../api/pluginsService", () => ({
   getComfyUpdateStatus: (...args) => api.status(...args),
   restoreComfyPrevious: (...args) => api.restore(...args),
   repairComfyUpdate: (...args) => api.repair(...args),
+  installComfy: vi.fn(),
 }));
 vi.mock("../../components/settings/OllamaLifecycleSection", () => ({ default: () => null }));
+vi.mock("../../components/settings/ComfyUILifecycleSection", () => ({ default: () => null }));
 vi.mock("../../components/layout/PageLayout", () => ({ default: ({ children }) => <div>{children}</div> }));
 
 import { PluginCard } from "../PluginsPage";

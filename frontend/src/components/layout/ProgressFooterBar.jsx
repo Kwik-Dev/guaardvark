@@ -7,18 +7,24 @@ import { Box, LinearProgress, Popover, Typography, Divider, useTheme } from '@mu
 import { useUnifiedProgress } from '../../contexts/UnifiedProgressContext';
 import TaskQueueIndicator from './TaskQueueIndicator';
 import { useAppStore } from '../../stores/useAppStore';
+import { downloadModelOf, useModelDownloadsStore } from '../../stores/useModelDownloadsStore';
 import { navChromeWidth } from '../../config/navCatalog';
 import { listActiveJobs } from '../../api/jobsService';
 import {
     activeVideoJobs,
     buildFooterEntries,
+    downloadEntries,
     footerView,
     processType,
     statusLine,
     typeLabel,
 } from './progressFooterModel';
+import { useUiTranslation } from '../../i18n';
+import ScheduledFooterChip from './ScheduledFooterChip';
+import useNightShift, { scheduledCount } from '../../hooks/useNightShift';
 
 const VIDEO_SEED_REFRESH_MS = 30000;
+const VIDEO_SEED_FINAL_READ_MS = 3000;
 
 /**
  * Video batches in flight from /api/jobs/active: read on connect so a batch that
@@ -39,8 +45,18 @@ function useVideoJobSeed(connectionState, refreshWhile) {
     useEffect(() => {
         if (connectionState === 'connected') load();
     }, [connectionState, load]);
+    // Read once more a few seconds after the last batch leaves the bar: its
+    // finishing event is dropped from the progress state after a while, and a
+    // seed from while it ran would then show it running again.
+    const wasRefreshingRef = useRef(false);
     useEffect(() => {
-        if (!refreshWhile) return undefined;
+        if (!refreshWhile) {
+            if (!wasRefreshingRef.current) return undefined;
+            wasRefreshingRef.current = false;
+            const id = setTimeout(load, VIDEO_SEED_FINAL_READ_MS);
+            return () => clearTimeout(id);
+        }
+        wasRefreshingRef.current = true;
         const id = setInterval(load, VIDEO_SEED_REFRESH_MS);
         return () => clearInterval(id);
     }, [refreshWhile, load]);
@@ -48,6 +64,7 @@ function useVideoJobSeed(connectionState, refreshWhile) {
 }
 
 const ProgressFooterBar = () => {
+    const { t, language } = useUiTranslation();
     const theme = useTheme();
     const { activeProcesses, unifiedJobs, connectionState } = useUnifiedProgress();
 
@@ -56,9 +73,17 @@ const ProgressFooterBar = () => {
     const videoJobs = useMemo(() => activeVideoJobs(unifiedJobs, seed), [unifiedJobs, seed]);
     useEffect(() => setVideoSeedWanted(videoJobs.length > 0), [videoJobs.length]);
 
+    // Model downloads keep running after their dialog closes; they show here.
+    const downloadStatuses = useModelDownloadsStore((s) => s.statuses);
+    const downloadNames = useModelDownloadsStore((s) => s.names);
+    const videoMirrored = useModelDownloadsStore((s) => s.videoMirrored);
     const entries = useMemo(
-        () => buildFooterEntries(activeProcesses.values(), videoJobs),
-        [activeProcesses, videoJobs],
+        () => buildFooterEntries(
+            activeProcesses.values(),
+            videoJobs,
+            downloadEntries(downloadStatuses, downloadNames, videoMirrored, downloadModelOf),
+        ),
+        [activeProcesses, videoJobs, downloadStatuses, downloadNames, videoMirrored, language],
     );
     const view = footerView(entries);
 
@@ -95,16 +120,18 @@ const ProgressFooterBar = () => {
 
         let grace = 3000;
         const last = lastViewRef.current;
-        let next = { progress: last?.progress ?? 0, text: last?.statusText || 'Idle', failed: false };
+        let next = { progress: last?.progress ?? 0, text: last?.statusText || t('layout.progressFooter.idle'), failed: false };
         if (errored) {
             next = {
                 progress: 0,
                 failed: true,
-                text: `${typeLabel(processType(errored))}: Failed — ${errored.message || 'no reason given'}`,
+                text: errored.message
+                    ? t('layout.progressFooter.failedWithReason', { label: typeLabel(processType(errored)), reason: errored.message })
+                    : t('layout.progressFooter.failedNoReason', { label: typeLabel(processType(errored)) }),
             };
             grace = 15000;
         } else if (completed) {
-            next = { progress: 100, failed: false, text: `${typeLabel(processType(completed))}: Complete` };
+            next = { progress: 100, failed: false, text: t('layout.progressFooter.complete', { label: typeLabel(processType(completed)) }) };
         }
         setLingering(next);
 
@@ -122,6 +149,7 @@ const ProgressFooterBar = () => {
     // Hover shows every job in flight; a click keeps the list open until dismissed.
     // It closes once nothing is in flight, so the next job never reopens it unanchored.
     const jobsRef = useRef(null);
+    const scheduled = scheduledCount(useNightShift(60000).status);
     const [listOpen, setListOpen] = useState(false);
     const [listPinned, setListPinned] = useState(false);
     const closeList = () => {
@@ -141,7 +169,28 @@ const ProgressFooterBar = () => {
     const drawerWidth = navChromeWidth(navChrome, sidebarExpanded);
 
     if (!view && !lingering) {
-        return null;
+        // Nothing in flight: the bar shows only when jobs are scheduled for later.
+        if (!scheduled) return null;
+        return (
+            <Box
+                sx={{
+                    position: 'fixed',
+                    bottom: 0,
+                    left: drawerWidth,
+                    right: 0,
+                    height: '24px',
+                    zIndex: 9999,
+                    backgroundColor: theme.palette.background.paper,
+                    borderTop: `1px solid ${theme.palette.divider}`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'flex-end',
+                    px: 2,
+                }}
+            >
+                <ScheduledFooterChip count={scheduled} />
+            </Box>
+        );
     }
 
     const failed = !view && Boolean(lingering?.failed);
@@ -149,6 +198,13 @@ const ProgressFooterBar = () => {
     const statusText = view ? view.statusText : lingering.text;
     const itemCount = view ? view.itemCount : null;
     const chips = view ? view.chips : [];
+
+    // "Video Gen · batch name — waiting"
+    const entryHeading = (entry) => {
+        const label = typeLabel(entry.type);
+        const named = entry.name ? t('layout.progressFooter.entryNamed', { label, name: entry.name }) : label;
+        return entry.waiting ? t('layout.progressFooter.entryWaiting', { entry: named }) : named;
+    };
 
     try {
         return (
@@ -194,7 +250,7 @@ const ProgressFooterBar = () => {
                     }}
                 >
                     {itemCount
-                        ? `${itemCount.current} of ${itemCount.total} (${Math.round(progress)}%)`
+                        ? t('layout.progressFooter.itemCount', { current: itemCount.current, total: itemCount.total, percent: Math.round(progress) })
                         : `${Math.round(progress)}%`}
                 </Typography>
                 <Box
@@ -202,7 +258,7 @@ const ProgressFooterBar = () => {
                     data-testid="footer-jobs"
                     role={view ? 'button' : undefined}
                     tabIndex={view ? 0 : undefined}
-                    aria-label={view ? 'Show every job in progress' : undefined}
+                    aria-label={view ? t('layout.progressFooter.showJobs') : undefined}
                     onMouseEnter={() => { if (view) setListOpen(true); }}
                     onMouseLeave={() => { if (!listPinned) setListOpen(false); }}
                     onClick={() => {
@@ -253,6 +309,12 @@ const ProgressFooterBar = () => {
                     ))}
                 </Box>
 
+                {scheduled > 0 && (
+                    <>
+                        <Divider orientation="vertical" flexItem sx={{ mx: 1, height: 16, alignSelf: 'center' }} />
+                        <ScheduledFooterChip count={scheduled} />
+                    </>
+                )}
                 <Divider orientation="vertical" flexItem sx={{ mx: 1, height: 16, alignSelf: 'center' }} />
                 <TaskQueueIndicator compact={true} />
 
@@ -272,10 +334,12 @@ const ProgressFooterBar = () => {
                         {(view?.entries || []).map((entry) => (
                             <Box key={entry.key} sx={{ mb: 1, '&:last-child': { mb: 0 } }}>
                                 <Typography variant="caption" sx={{ fontWeight: 600, display: 'block' }}>
-                                    {typeLabel(entry.type)}{entry.name ? ` · ${entry.name}` : ''}
-                                    {entry.waiting ? ' — waiting' : ''}
+                                    {entryHeading(entry)}
                                 </Typography>
-                                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                                <Typography
+                                  variant="caption"
+                                  sx={{ color: "text.secondary", display: 'block' }}
+                                >
                                     {statusLine(entry)}
                                     {!entry.waiting && entry.progress != null ? ` (${Math.round(entry.progress)}%)` : ''}
                                 </Typography>
@@ -302,8 +366,8 @@ const ProgressFooterBar = () => {
                     zIndex: 9999,
                 }}
             >
-                <Typography variant="caption" color="white">
-                    Progress bar error - check console
+                <Typography variant="caption" sx={{ color: "white" }}>
+                    {t('layout.progressFooter.renderError')}
                 </Typography>
             </Box>
         );

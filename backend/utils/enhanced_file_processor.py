@@ -154,6 +154,9 @@ class ProcessedContent:
     extraction_results: Optional[Dict[str, Any]] = None
     # Tables extracted from documents (CSV, DOCX, Excel)
     tables: Optional[List[List[List[str]]]] = None
+    # PDF only: the text of each page in order (index 0 is page 1), for callers
+    # that need to say which page a passage is on. text_content is these joined.
+    page_texts: Optional[List[str]] = None
 
 class FileProcessor(ABC):
     """Abstract base class for file processors"""
@@ -268,9 +271,8 @@ class PDFProcessor(FileProcessor):
                 page_count = len(pdf_reader.pages)
                 
                 # Extract text from all pages
-                text_content = ""
-                for page in pdf_reader.pages:
-                    text_content += page.extract_text() + "\n"
+                page_texts = [page.extract_text() for page in pdf_reader.pages]
+                text_content = "".join(text + "\n" for text in page_texts)
                 
                 metadata = FileMetadata(
                     format=FileFormat.PDF,
@@ -285,7 +287,8 @@ class PDFProcessor(FileProcessor):
                 
                 return ProcessedContent(
                     text_content=text_content.strip(),
-                    metadata=metadata
+                    metadata=metadata,
+                    page_texts=page_texts,
                 )
                 
         except ImportError:
@@ -547,7 +550,7 @@ class ImageProcessor(FileProcessor):
             from backend.services.image_content_service import image_extractor
             self.image_extractor = image_extractor
             self.service_available = True
-            logger.info("Image content service loaded successfully")
+            logger.debug("Image content service loaded successfully")
         except ImportError as e:
             logger.warning(f"Image content service not available: {e}")
             logger.info("Image files will be processed with basic descriptions only")
@@ -665,7 +668,7 @@ class ExcelProcessor(FileProcessor):
             from backend.services.excel_content_service import excel_extractor
             self.excel_extractor = excel_extractor
             self.service_available = True
-            logger.info("Excel content service loaded successfully")
+            logger.debug("Excel content service loaded successfully")
         except ImportError as e:
             logger.warning(f"Excel content service not available: {e}")
             logger.info("Excel files will be processed with basic descriptions only")

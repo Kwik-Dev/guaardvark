@@ -6,6 +6,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$PLUGIN_ROOT/../.." && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$PROJECT_ROOT/scripts/lib/proc_owner.sh"   # proc_alive
 SERVICE_PORT=8207
 
 if [ -f "$PROJECT_ROOT/.env" ]; then
@@ -14,9 +16,25 @@ fi
 export GUAARDVARK_ROOT="$PROJECT_ROOT"
 
 PID_FILE="$PROJECT_ROOT/pids/video_editor.pid"
+# True when PID $1 is alive and its command line contains $2. A PID file
+# outlives a reboot or a crash, and by then the number can belong to another
+# process: one this script must neither report as the service nor signal.
+pid_is_service() {
+    proc_alive "$1" || return 1
+    local args=""
+    if [ -r "/proc/$1/cmdline" ]; then
+        args=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || args=""
+    else
+        args=$(ps -o args= -p "$1" 2>/dev/null) || args=""
+    fi
+    [ -n "$args" ] || return 0  # command line unreadable: trust the PID file
+    case "$args" in *"$2"*) return 0 ;; esac
+    return 1
+}
+
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE")
-    if kill -0 "$OLD_PID" 2>/dev/null; then
+    if pid_is_service "$OLD_PID" "--port $SERVICE_PORT"; then
         echo "Video Editor already running (PID: $OLD_PID)"
         exit 0
     fi
@@ -32,7 +50,15 @@ fi
 # the backend's pins. Same reason audio_foundry runs its own venv.
 PLUGIN_VENV="$PLUGIN_ROOT/venv"
 
-bash "$SCRIPT_DIR/setup_venv.sh" || { echo "Error: setup_venv.sh failed"; exit 1; }
+# Network Access (scripts/lib/network_access.sh): in Off or Local, setup_venv.sh's
+# pip uses only what is installed; a venv that needs downloads fails with the reason.
+# shellcheck source=../../../scripts/lib/network_access.sh
+. "$PROJECT_ROOT/scripts/lib/network_access.sh"
+if ! gv_network_run bash "$SCRIPT_DIR/setup_venv.sh"; then
+    gv_network_allows internet || echo "Error: $(gv_network_refusal "$GV_NETWORK_MODE" internet "install the Video Editor's packages")" >&2
+    echo "Error: setup_venv.sh failed" >&2
+    exit 1
+fi
 
 # Cache the resolved melt path with cross-platform support.
 # Priority: explicit env > snap wrapper (Linux) > PATH > platform candidates.

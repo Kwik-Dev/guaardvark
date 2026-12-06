@@ -1,7 +1,9 @@
 bot:
   token: "${DISCORD_BOT_TOKEN}"
-  # Guaardvark Discord server — enables instant slash-command sync on boot
-  guild_id: "1540529554991354017"
+  # Your Discord server's id (DISCORD_GUILD_ID in .env). Set, slash commands
+  # sync to that server at once; empty, they sync to every server the bot has
+  # joined, then globally (which Discord can take up to an hour to show).
+  guild_id: "${DISCORD_GUILD_ID:-}"
 
 api:
   base_url: "http://localhost:${FLASK_PORT:-5000}/api"
@@ -12,6 +14,10 @@ security:
   admin_roles: ["Admin", "Bot Admin"]
   allowed_channels: []
   allow_dms: true
+  # Strangers can reach an install with private data: /imagine only, in these
+  # channels, no Cast characters. See core/public_mode.py.
+  public_mode: "${DISCORD_PUBLIC_MODE:-}"
+  public_channels: "${DISCORD_PUBLIC_CHANNELS:-}"
   max_prompt_length: 2000
   max_image_prompt_length: 2000
 
@@ -34,8 +40,11 @@ voice:
   router_url: "http://localhost:8081"  # only used when backend: pi-omni
   silence_threshold_ms: 1500
   max_listen_duration_s: 30
-  tts_voice: "ryan"  # a Piper voice id such as "libritts"; empty uses Guaardvark's default
-  router_tts_voice: "af_heart"  # pi-omni/Kokoro voice
+  # A voice id: Piper ("libritts"), Kokoro ("af_heart") or a saved voice
+  # ("clone:<clip file>"). Empty speaks with the system voice chosen in
+  # Settings > Chat > Voice chat, or Guaardvark's default when none is chosen.
+  tts_voice: ""
+  router_tts_voice: "af_heart"  # pi-omni/Kokoro voice, when the router backend is selected
   join_greeting: ""  # spoken welcome on /voice join (empty = silent)
   interrupt_on_speech: true  # barge-in not implemented yet (reserved)
   min_utterance_ms: 400  # discard blips shorter than this (coughs, key clicks)

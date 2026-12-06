@@ -1,11 +1,16 @@
-import os
+import sys
+from pathlib import Path
+
 import typer
+from typer.core import TyperGroup
 
 from llx import __version__
 from llx import output
-from llx.global_opts import set_global_opts
+from llx.global_opts import get_global_json, set_global_opts
 from llx.commands.system import health, status, doctor, start, stop, init as setup_wizard, models_app
 from llx.commands.chat import chat
+from llx.commands.update import update
+from llx.commands.report import report as report_command
 from llx.commands.search import search
 from llx.commands.dashboard import dashboard
 from llx.commands.files import files_app
@@ -26,7 +31,10 @@ from llx.commands.tasks import tasks_app
 from llx.commands.images import images_app
 from llx.commands.videos import videos_app
 from llx.commands.music_video import music_video_app
+from llx.commands.style import style_app
 from llx.commands.film_crew import film_crew_app
+from llx.commands.varkvid import varkvid_app
+from llx.commands.gif import gif
 from llx.commands.launch import launch
 from llx.commands.quality import quality_app
 from llx.commands.outreach import outreach_app
@@ -42,8 +50,30 @@ from llx.commands.lessons import lessons_app
 # See cli/llx/commands/_fork/registry.py.
 from llx.commands._fork import registry as _fork_registry
 
+# Help-screen sections, in the order the help screen shows them.
+_CHAT = "Chat"
+_CREATE = "Create"
+_KNOWLEDGE = "Knowledge"
+_AGENTS = "Agents and automation"
+_SYSTEM = "System"
+_PANEL_ORDER = (_CHAT, _CREATE, _KNOWLEDGE, _AGENTS, _SYSTEM)
+
+
+class _SectionedGroup(TyperGroup):
+    """Lists commands section by section, so the help panels come out in
+    _PANEL_ORDER rather than in the order the commands happen to be registered."""
+
+    def list_commands(self, ctx):
+        def rank(name: str) -> int:
+            panel = getattr(self.commands[name], "rich_help_panel", None)
+            return _PANEL_ORDER.index(panel) if panel in _PANEL_ORDER else len(_PANEL_ORDER)
+
+        return sorted(self.commands, key=rank)
+
+
 app = typer.Typer(
     name="guaardvark",
+    cls=_SectionedGroup,
     help="[#a29bfe]Guaardvark CLI[/#a29bfe] — chat, search, manage files, and more from the terminal.",
     no_args_is_help=False,
     rich_markup_mode="rich",
@@ -51,32 +81,61 @@ app = typer.Typer(
 
 # Top-level analyze and init for headless / natural use (e.g. guaardvark analyze /path )
 # These delegate to the REPL logic but run non-interactively when --non-interactive or no REPL needed.
+def _headless_router():
+    from llx.slash import SlashRouter
+    from llx.working_memory import empty_working_memory
+    state = {"server": None, "session_id": "headless", "cwd": None, "working_memory": empty_working_memory()}
+    return SlashRouter(state)
+
+
 def _run_analyze(
     project: str = typer.Argument(None, help="Folder to analyze (default: the current one)"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Report what was found and written as JSON"),
 ):
     """Analyze a project folder: languages, structure, entry points.
 
     Writes GUAARDVARK.md into the folder when it has none; an existing one is
     never overwritten (guaardvark init --force rewrites it)."""
-    from llx.slash import SlashRouter
-    from llx.working_memory import empty_working_memory
-    state = {"server": None, "session_id": "headless", "cwd": None, "working_memory": empty_working_memory()}
-    router = SlashRouter(state)
-    router.dispatch(f"analyze {project}" if project else "analyze")
+    router = _headless_router()
+    if not (json_out or get_global_json()):
+        if project and not Path(project).expanduser().is_dir():
+            output.print_error(f"Not a folder: {project}", code="PATH_NOT_FOUND")
+            raise typer.Exit(output.EXIT_NOT_FOUND)
+        router.dispatch_parsed("analyze", [project] if project else [])
+        return
+    output.set_json_mode(True)
+    target = project or "."
+    if not Path(target).expanduser().is_dir():
+        output.print_json({"status": "error", "error": {
+            "code": "PATH_NOT_FOUND", "message": f"Not a folder: {target}"}})
+        raise typer.Exit(1)
+    try:
+        report = router.analyze_project(str(Path(target).expanduser()))
+    except Exception as e:
+        output.print_json({"status": "error", "error": {"code": "ANALYZE_FAILED", "message": str(e)}})
+        raise typer.Exit(1)
+    output.print_json({"status": "success", "data": report})
 
-app.command("analyze")(_run_analyze)
+app.command("analyze", rich_help_panel=_CHAT)(_run_analyze)
 
 def _run_init(
     force: bool = typer.Option(False, "--force", help="Overwrite an existing GUAARDVARK.md"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Report what was written as JSON"),
 ):
     """Scan this project and write GUAARDVARK.md, the instructions chat and /suggest follow."""
-    from llx.slash import SlashRouter
-    from llx.working_memory import empty_working_memory
-    state = {"server": None, "session_id": "headless", "cwd": None, "working_memory": empty_working_memory()}
-    router = SlashRouter(state)
-    router.dispatch("init --force" if force else "init")
+    router = _headless_router()
+    if not (json_out or get_global_json()):
+        router.dispatch_parsed("init", ["--force"] if force else [])
+        return
+    output.set_json_mode(True)
+    try:
+        result = router.init_project(force)
+    except Exception as e:
+        output.print_json({"status": "error", "error": {"code": "INIT_FAILED", "message": str(e)}})
+        raise typer.Exit(1)
+    output.print_json({"status": "success", "data": {**result, "written": result.get("status") == "created"}})
 
-app.command("init")(_run_init)
+app.command("init", rich_help_panel=_CHAT)(_run_init)
 
 
 def _maybe_bootstrap_backend() -> None:
@@ -107,29 +166,33 @@ def _maybe_bootstrap_backend() -> None:
             pass
         if console:
             console.print(f"[llx.warning]Could not auto-start backend: {e}[/llx.warning]")
-            console.print("[llx.dim]Try: guaardvark start --backend-only or ./start.sh[/llx.dim]")
+            # A Docker install's message already says how to start it.
+            if "start-docker.sh" not in str(e):
+                console.print("[llx.dim]Try: guaardvark start or ./start.sh[/llx.dim]")
 
 
-app.command("health")(health)
-app.command("status")(status)
+app.command("health", rich_help_panel=_SYSTEM)(health)
+app.command("status", rich_help_panel=_SYSTEM)(status)
 # app.command("init")(init)  # overridden by project init below for GUAARDVARK/agentic use
-app.command("doctor")(doctor)
-app.command("start")(start)
-app.command("stop")(stop)
-app.command("chat")(chat)
-app.command("search")(search)
-app.command("dashboard")(dashboard)
-app.command("launch")(launch)
+app.command("doctor", rich_help_panel=_SYSTEM)(doctor)
+app.command("start", rich_help_panel=_SYSTEM)(start)
+app.command("stop", rich_help_panel=_SYSTEM)(stop)
+app.command("update", rich_help_panel=_SYSTEM)(update)
+app.command("report", rich_help_panel=_SYSTEM)(report_command)
+app.command("chat", rich_help_panel=_CHAT)(chat)
+app.command("search", rich_help_panel=_CHAT)(search)
+app.command("dashboard", rich_help_panel=_SYSTEM)(dashboard)
+app.command("launch", rich_help_panel=_SYSTEM)(launch)
 
 
 def ask(
     message: str = typer.Argument(..., help="Natural language message to send to chat"),
-    server: str | None = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
-    no_rag: bool = typer.Option(False, "--no-rag"),
-    stream: bool = typer.Option(False, "--stream"),
+    server: str | None = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
+    no_rag: bool = typer.Option(False, "--no-rag", help="Answer without searching your documents"),
+    stream: bool = typer.Option(False, "--stream", help="Stream the reply live through the agent path, where tools and web search are available"),
 ):
-    """Send a one-shot chat message (replaces bare guaardvark \"query\" syntax)."""
+    """Ask one question and print the answer. `guaardvark "a question"` is the same."""
     from llx.global_opts import get_global_json as _gj, get_global_server as _gs
 
     chat(
@@ -147,38 +210,41 @@ def ask(
     )
 
 
-app.command("ask")(ask)
-app.command("setup")(setup_wizard)
+app.command("ask", rich_help_panel=_CHAT)(ask)
+app.command("setup", rich_help_panel=_SYSTEM)(setup_wizard)
 
-app.add_typer(models_app, name="models")
-app.add_typer(files_app, name="files")
-app.add_typer(projects_app, name="projects")
-app.add_typer(rules_app, name="rules")
-app.add_typer(agents_app, name="agents")
-app.add_typer(generate_app, name="generate")
-app.add_typer(jobs_app, name="jobs")
-app.add_typer(settings_app, name="settings")
-app.add_typer(index_app, name="index")
-app.add_typer(backup_app, name="backup")
-app.add_typer(family_app, name="family")
-app.add_typer(logs_app, name="logs")
-app.add_typer(rag_app, name="rag")
-app.add_typer(clients_app, name="clients")
-app.add_typer(websites_app, name="websites")
-app.add_typer(tasks_app, name="tasks")
-app.add_typer(images_app, name="images")
-app.add_typer(videos_app, name="videos")
-app.add_typer(music_video_app, name="music-video")
-app.add_typer(film_crew_app, name="film-crew")
-app.add_typer(quality_app, name="quality")
-app.add_typer(outreach_app, name="outreach")
-app.add_typer(recipes_app, name="recipes")
-app.add_typer(plugins_app, name="plugins")
-app.add_typer(gpu_app, name="gpu")
-app.add_typer(mcp_app, name="mcp")
-app.add_typer(audio_app, name="audio")
-app.add_typer(swarm_app, name="swarm")
-app.add_typer(lessons_app, name="lessons")
+app.add_typer(models_app, name="models", rich_help_panel=_SYSTEM)
+app.add_typer(files_app, name="files", rich_help_panel=_KNOWLEDGE)
+app.add_typer(projects_app, name="projects", rich_help_panel=_KNOWLEDGE)
+app.add_typer(rules_app, name="rules", rich_help_panel=_KNOWLEDGE)
+app.add_typer(agents_app, name="agents", rich_help_panel=_AGENTS)
+app.add_typer(generate_app, name="generate", rich_help_panel=_CREATE)
+app.add_typer(jobs_app, name="jobs", rich_help_panel=_AGENTS)
+app.add_typer(settings_app, name="settings", rich_help_panel=_SYSTEM)
+app.add_typer(index_app, name="index", rich_help_panel=_KNOWLEDGE)
+app.add_typer(backup_app, name="backup", rich_help_panel=_SYSTEM)
+app.add_typer(family_app, name="family", rich_help_panel=_SYSTEM)
+app.add_typer(logs_app, name="logs", rich_help_panel=_SYSTEM)
+app.add_typer(rag_app, name="rag", rich_help_panel=_KNOWLEDGE)
+app.add_typer(clients_app, name="clients", rich_help_panel=_KNOWLEDGE)
+app.add_typer(websites_app, name="websites", rich_help_panel=_KNOWLEDGE)
+app.add_typer(tasks_app, name="tasks", rich_help_panel=_AGENTS)
+app.add_typer(images_app, name="images", rich_help_panel=_CREATE)
+app.add_typer(videos_app, name="videos", rich_help_panel=_CREATE)
+app.add_typer(music_video_app, name="music-video", rich_help_panel=_CREATE)
+app.add_typer(style_app, name="style", rich_help_panel=_CREATE)
+app.add_typer(film_crew_app, name="film-crew", rich_help_panel=_CREATE)
+app.add_typer(varkvid_app, name="varkvid", rich_help_panel=_CREATE)
+app.command("gif", rich_help_panel=_CREATE)(gif)
+app.add_typer(quality_app, name="quality", rich_help_panel=_SYSTEM)
+app.add_typer(outreach_app, name="outreach", rich_help_panel=_AGENTS)
+app.add_typer(recipes_app, name="recipes", rich_help_panel=_KNOWLEDGE)
+app.add_typer(plugins_app, name="plugins", rich_help_panel=_SYSTEM)
+app.add_typer(gpu_app, name="gpu", rich_help_panel=_SYSTEM)
+app.add_typer(mcp_app, name="mcp", rich_help_panel=_AGENTS)
+app.add_typer(audio_app, name="audio", rich_help_panel=_CREATE)
+app.add_typer(swarm_app, name="swarm", rich_help_panel=_AGENTS)
+app.add_typer(lessons_app, name="lessons", rich_help_panel=_KNOWLEDGE)
 
 for _fork_app, _fork_name in _fork_registry.typer_apps():
     app.add_typer(_fork_app, name=_fork_name)
@@ -200,7 +266,7 @@ def completion(
     print(script)
 
 
-app.command("completion")(completion)
+app.command("completion", rich_help_panel=_SYSTEM)(completion)
 
 
 def version_callback(value: bool):
@@ -212,13 +278,14 @@ def version_callback(value: bool):
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    version: bool = typer.Option(False, "--version", "-v", callback=version_callback, is_eager=True),
+    version: bool = typer.Option(False, "--version", "-v", callback=version_callback, is_eager=True,
+                                 help="Print the version and exit"),
     json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON (for scripting)"),
     server: str | None = typer.Option(None, "--server", "-s", help="Override server URL"),
     timeout: float | None = typer.Option(None, "--timeout", "-t", help="Request timeout in seconds"),
     theme: str | None = typer.Option(None, "--theme", help="Color theme (default, teal, musk, hacker, vader, guaardvark, day, auto)"),
-    verbose: bool = typer.Option(False, "--verbose", "-V", help="Verbose output"),
-    quiet: bool = typer.Option(False, "--quiet", "-q", help="Suppress non-essential output"),
+    verbose: bool = typer.Option(False, "--verbose", "-V", help="Show each step chat takes while it works"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Results and errors only: no confirmations or tips"),
     non_interactive: bool = typer.Option(
         False,
         "--non-interactive",
@@ -227,9 +294,12 @@ def main(
 ):
     set_global_opts(server=server, json_out=json_out, timeout=timeout, verbose=verbose, quiet=quiet)
     if theme:
-        from llx.theme import set_active_theme, THEMES
-        if theme in THEMES:
-            set_active_theme(theme)
+        from llx.theme import set_active_theme, THEMES, _VIRTUAL_THEMES
+        if not set_active_theme(theme):
+            names = ", ".join(sorted(set(THEMES) | set(_VIRTUAL_THEMES)))
+            typer.echo(f"Unknown theme '{theme}'. Choose one of: {names}", err=True)
+            raise typer.Exit(2)
+        output.refresh_theme()
 
     if ctx.invoked_subcommand is None:
         if non_interactive:
@@ -253,11 +323,36 @@ def main(
         launch_repl()
 
 
+# Root options that take a value, so the word after one is not read as the command.
+_VALUE_OPTIONS = frozenset({"-s", "--server", "-t", "--timeout", "--theme"})
+
+
+def _route_bare_question(argv: list[str]) -> list[str]:
+    """`guaardvark "why is the sky blue"` is `guaardvark ask "..."`.
+
+    Only a first word that holds a space and names no command is taken for a
+    question: a single unknown word is still an error, so a mistyped command
+    ("fiels list") gets its "Did you mean" instead of being sent to the model.
+    """
+    from typer.main import get_command
+
+    commands = set(get_command(app).commands)
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            return argv
+        if word.startswith("-"):
+            i += 2 if (word in _VALUE_OPTIONS and "=" not in word) else 1
+            continue
+        if word not in commands and any(ch.isspace() for ch in word.strip()):
+            return argv[:i] + ["ask"] + argv[i:]
+        return argv
+    return argv
+
+
 def run():
-    import sys as _sys
-    if _sys.argv and os.path.basename(_sys.argv[0]) == "llx":
-        print("Warning: 'llx' is deprecated. Use 'guaardvark' instead.", file=_sys.stderr)
-    app()
+    app(args=_route_bare_question(sys.argv[1:]))
 
 
 if __name__ == "__main__":

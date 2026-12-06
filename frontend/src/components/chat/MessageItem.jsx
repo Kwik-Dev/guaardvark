@@ -6,6 +6,10 @@ import React, { useState, useCallback, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import { Box, Paper, Avatar, CardMedia, Chip, CircularProgress, Typography } from "@mui/material";
 import ReactMarkdown from "react-markdown";
+import PlanCard from "./PlanCard";
+import OutreachDraftCards from "./OutreachDraftCards";
+import SelfAnalysisSources from "./SelfAnalysisSources";
+import { usePlanActions } from "./planActions";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { a11yDark } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -28,12 +32,12 @@ import AgentResultDisplay from "./AgentResultDisplay";
 import { StatusChip } from "../../utils/familyColors";
 import ToolCallCard from "./ToolCallCard";
 import GeneratedMedia from "./GeneratedMedia";
+import { pendingMediaOf } from "./pendingMedia";
 import ThinkingCard from "./ThinkingCard";
 import SynthesizedAnswerChip from "./SynthesizedAnswerChip";
 import { isSynthesizedMessage, isSynthesizedStep } from "./synthesizedAnswer";
-import WebSearchOfferChip from "./WebSearchOfferChip";
-import { webSearchOfferOf } from "./webSearchOffer";
 import AgentThinkingTrail from "./AgentThinkingTrail";
+import { STEP_COLORS, stepBodySx } from "./stepText";
 import OrchestratorPlanView from "../orchestrator/OrchestratorPlanView";
 import ImageLightbox from "../images/ImageLightbox";
 import NarrateButton from "../common/NarrateButton";
@@ -41,6 +45,7 @@ import EntityContextMenu from "../common/EntityContextMenu";
 import useContextMenu from "../../hooks/useContextMenu";
 import copyText from "../../utils/copyText";
 import { agentNoteCaption } from "./agentNoteCaptions";
+import { useUiTranslation, uiLocale } from "../../i18n";
 
 
 const UPLOAD_BASE_URL = BASE_URL + "/uploads";
@@ -54,11 +59,11 @@ const formatTime = (timestamp) => {
     const now = new Date();
     const isToday = date.toDateString() === now.toDateString();
     
-    const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = date.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' });
     if (isToday) {
       return timeStr;
     } else {
-      const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const dateStr = date.toLocaleDateString(uiLocale(), { month: 'short', day: 'numeric' });
       return `${dateStr}, ${timeStr}`;
     }
   } catch (e) {
@@ -66,16 +71,19 @@ const formatTime = (timestamp) => {
   }
 };
 
-const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, onSearchWeb }) => {
+const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate }) => {
+  const { t } = useUiTranslation();
   const isUser = message.role === "user";
   // Per-message sessionId takes precedence, fall through to the list-level
   // prop so feedback on assistant turns (which often lack message.sessionId)
   // still carries the active chat session.
   const effectiveSessionId = message.sessionId || sessionIdProp || null;
+  const planActions = usePlanActions();
 
   // Read narrate visibility + selected voice from voice settings (localStorage).
-  // The voice picked in Settings flows through to NarrateButton's Fast (Piper)
-  // path; Expressive ignores it (audio_foundry's dispatcher picks Chatterbox/Kokoro).
+  // The voice picked in Settings flows through to NarrateButton: a Piper id
+  // narrates on Fast, an Audio Foundry voice on Expressive, a saved voice on
+  // either engine.
   const readVoiceSettings = () => {
     try {
       const vs = localStorage.getItem('guaardvark_voiceSettings');
@@ -110,6 +118,11 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
   }, []);
   const isCommand = message.type === "command";
   const isProgress = message.type === "progress";
+  // Plan mode: a proposed plan shows as a card; a step's instruction (saved as
+  // a user row while the plan ran) shows as a step heading, not as a message
+  // the person typed.
+  const isPlanMessage = message.messageType === "plan" && Boolean(message.plan);
+  const isPlanStep = message.messageType === "plan_step";
   // Every picture the user attached to this turn (several), by position: an
   // entry is null where the server could not save that picture, so the file
   // names stay aligned with the pictures. The single-picture case keeps
@@ -219,6 +232,18 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
   // Construct the full logo URL if logo path exists
   const logoUrl = logo ? `${UPLOAD_BASE_URL}/${logo}` : undefined;
 
+  if (isPlanStep) {
+    return (
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, my: 1, px: 1 }} data-testid="plan-step-heading">
+        <Box sx={{ flex: 1, borderTop: 1, borderColor: "divider" }} />
+        <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
+          {t("chat.plan.stepHeading", { index: message.planStep, title: message.planStepTitle || "" })}
+        </Typography>
+        <Box sx={{ flex: 1, borderTop: 1, borderColor: "divider" }} />
+      </Box>
+    );
+  }
+
   // Handle agent loop messages specially
   if (isAgentLoop) {
     const isThinking = message.agentLoopStatus === "thinking";
@@ -277,8 +302,8 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
             {isThinking ? (
               <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                 <CircularProgress size={16} color="warning" />
-                <Typography variant="body2" color="text.secondary">
-                  {message.content || "Agent is reasoning..."}
+                <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                  {message.content || t("chat.message.agentReasoning")}
                 </Typography>
               </Box>
             ) : (
@@ -356,8 +381,8 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
           >
             <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
               <CircularProgress size={14} color="warning" />
-              <Typography variant="body2" color="text.secondary">
-                {message.content || "Processing..."}
+              <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                {message.content || t("chat.message.processing")}
               </Typography>
             </Box>
           </Paper>
@@ -381,7 +406,6 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
   }
 
   const formattedTime = formatTime(message.timestamp);
-  const webSearchOffer = webSearchOfferOf(message);
 
   // Same condition as the thumbs row under assistant replies.
   const canRate =
@@ -419,12 +443,12 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
       {/* User messages get a hover-revealed copy button beside the bubble.
           AI messages already carry copy in their action row. */}
       {isUser && (
-        <Tooltip title={copied ? "Copied" : "Copy"}>
+        <Tooltip title={copied ? t("chat.message.copied") : t("chat.message.copy")}>
           <IconButton
             className="msg-user-copy"
             size="small"
             onClick={handleCopy}
-            aria-label="Copy message"
+            aria-label={t("chat.message.copyMessage")}
             sx={{ p: 0.25, alignSelf: "center", opacity: 0, transition: "opacity 0.15s" }}
           >
             {copied ? (
@@ -486,7 +510,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
       >
         {/* Command badge */}
         {isCommand && (
-          <Chip label="command" size="small" variant="outlined" color="info"
+          <Chip label={t("chat.message.commandBadge")} size="small" variant="outlined" color="info"
             sx={{ height: 18, fontSize: "0.65rem", mb: 0.5, fontFamily: "monospace" }} />
         )}
         {/* Display the attached pictures if present: all of them when the
@@ -508,7 +532,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                     objectFit: 'contain'
                   }}
                   image={guardedMediaSrc(url)}
-                  alt={message.imageFileNames?.[idx] || `Uploaded image ${idx + 1}`}
+                  alt={message.imageFileNames?.[idx] || t("chat.message.uploadedImageNumbered", { number: idx + 1 })}
                 />
                 {message.imageFileNames?.[idx] && (
                   <Chip
@@ -537,7 +561,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                 objectFit: 'contain'
               }}
               image={guardedMediaSrc(message.imageUrl || message.relatedImageUrl)}
-              alt={message.imageFileName || "Uploaded image"}
+              alt={message.imageFileName || t("chat.message.uploadedImage")}
             />
             {message.imageFileName && (
               <Chip
@@ -554,6 +578,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
         {/* Generated images and videos (from agent tool calls) */}
         <GeneratedMedia
           items={message.generatedImages}
+          pending={pendingMediaOf(message)}
           onOpenPicture={(pictures, index) =>
             openLightbox(pictures[index].url, pictures[index].name, pictures, index)
           }
@@ -563,7 +588,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
         {message.thinkingText && message.toolCalls?.length > 0 && (
           <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1, mt: 0.5 }}>
             <CircularProgress size={14} color="warning" sx={{ opacity: 0.6 }} />
-            <Typography variant="body2" color="text.secondary" sx={{ fontStyle: "italic" }}>
+            <Typography variant="body2" sx={{ color: "text.secondary", fontStyle: "italic" }}>
               {message.thinkingText}
             </Typography>
           </Box>
@@ -608,16 +633,11 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                     gap: 1,
                     mb: 0.75,
                     mt: stepIdx === 0 ? 0 : 0.5,
-                    pl: 1,
-                    borderLeft: 2,
-                    borderColor: "divider",
-                    opacity: 0.9,
                   }}
                 >
                   <Typography
                     variant="caption"
-                    color="text.secondary"
-                    sx={{ fontStyle: "italic", whiteSpace: "pre-wrap", fontSize: "0.7rem" }}
+                    sx={{ color: "text.secondary", fontStyle: "italic", whiteSpace: "pre-wrap", fontSize: "0.7rem" }}
                   >
                     {step.thoughts?.trim() || ""}
                   </Typography>
@@ -633,19 +653,14 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                       gap: 1,
                       mb: 0.75,
                       mt: stepIdx === 0 ? 0 : 0.5,
-                      pl: 1,
-                      borderLeft: 2,
-                      borderColor: "warning.main",
-                      opacity: 0.85,
                     }}
                   >
                     <Typography
-                      variant="caption"
-                      color="text.secondary"
-                      sx={{ fontStyle: "italic", whiteSpace: "pre-wrap", fontSize: "0.7rem" }}
+                      component="div"
+                      sx={{ ...stepBodySx, minWidth: 0 }}
                     >
-                      <Box component="span" sx={{ color: "warning.main", fontWeight: 600, mr: 0.5 }}>
-                        Step {step.iteration ?? stepIdx + 1}:
+                      <Box component="span" sx={{ color: STEP_COLORS.step, fontWeight: 600, mr: 0.5 }}>
+                        {t("chat.thinkingTrail.step", { step: step.iteration ?? stepIdx + 1 })}:
                       </Box>
                       {step.thoughts.trim()}
                     </Typography>
@@ -661,6 +676,10 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                       output: tc.output_preview,
                       error: tc.success ? null : tc.output_preview,
                       artifact: tc.artifact || null,
+                      self_edit: tc.self_edit || null,
+                      verification: tc.verification || null,
+                      undo: tc.undo || null,
+                      card: tc.card || null,
                     } : null}
                     durationMs={tc.duration_ms}
                     isPending={false}
@@ -747,9 +766,36 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
               },
             }}
           >
-            {typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2)}
+            {isPlanMessage
+              ? (message.findings || "")
+              : typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2)}
           </ReactMarkdown>
         </Box>
+        )}
+
+        {!isUser && message.selfAnalysis && (
+          <SelfAnalysisSources analysis={message.selfAnalysis} sessionId={effectiveSessionId} />
+        )}
+
+        {/* The plan comes after the research that led to it. */}
+        {isPlanMessage && (
+          <PlanCard
+            plan={message.plan}
+            onRunStarted={planActions?.onRunStarted}
+            onKeepPlanning={planActions?.onKeepPlanning}
+            onStop={planActions?.onStop}
+            onPlanChanged={planActions?.onPlanChanged}
+          />
+        )}
+        {message.outreach && <OutreachDraftCards run={message.outreach} />}
+        {isUser && message.cameraSeenAt && (
+          <Typography
+            variant="caption"
+            data-testid="camera-seen-at"
+            sx={{ display: "block", mt: 0.25, opacity: 0.85 }}
+          >
+            {t("chat.camera.seenAt", { time: new Date(message.cameraSeenAt).toLocaleTimeString() })}
+          </Typography>
         )}
         {isUser && message.agentNote && (
           <Typography
@@ -762,10 +808,9 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
         {message.truncated === true && (
           <Typography
             variant="caption"
-            color="text.secondary"
-            sx={{ display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
+            sx={{ color: "text.secondary", display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
           >
-            Response reached the output limit.
+            {t("chat.message.outputLimit")}
           </Typography>
         )}
         {/* An agent answer the facts check could not match to its tool
@@ -773,22 +818,18 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
         {message.role === "assistant" && message.verified === false && (
           <Typography
             variant="caption"
-            color="text.secondary"
             data-testid="unverified-note"
-            sx={{ display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
+            sx={{ color: "text.secondary", display: "block", mt: 0.5, fontStyle: "italic", opacity: 0.8 }}
           >
-            Some of this answer was not checked against the tool results.
+            {t("chat.message.unverified")}
           </Typography>
-        )}
-        {!isCommand && webSearchOffer && (
-          <WebSearchOfferChip offer={webSearchOffer} onSearch={onSearchWeb} />
         )}
         {/* Feedback + narrate for assistant replies (not system/command rows) */}
         {message.role === "assistant" && !isCommand && !isProgress && message.content && typeof message.content === 'string' && message.content.length > 10 && (
           <>
           <Box sx={{ mt: 0.5, display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 0.25 }}>
             {message.toolCalls && message.toolCalls.some(tc => tc.tool_name === "search_memory") && (
-              <Tooltip title="Recalled from memory">
+              <Tooltip title={t("chat.message.recalledTooltip")}>
                 <Box sx={{ 
                   display: "flex", 
                   alignItems: "center", 
@@ -803,12 +844,12 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                 }}>
                   <MemoryIcon sx={{ fontSize: 12, color: "primary.main" }} />
                   <Typography variant="caption" sx={{ fontSize: "0.65rem", color: "text.secondary" }}>
-                    Recalled
+                    {t("chat.message.recalled")}
                   </Typography>
                 </Box>
               </Tooltip>
             )}
-            <Tooltip title={copied ? "Copied" : "Copy"}>
+            <Tooltip title={copied ? t("chat.message.copied") : t("chat.message.copy")}>
               <IconButton size="small" onClick={handleCopy} sx={{ p: 0.25 }}>
                 {copied ? (
                   <CheckIcon sx={{ fontSize: 14, color: "success.main" }} />
@@ -817,7 +858,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                 )}
               </IconButton>
             </Tooltip>
-            <Tooltip title="Good response">
+            <Tooltip title={t("chat.message.goodResponse")}>
               <IconButton size="small" onClick={() => handleFeedback(true)} sx={{ p: 0.25 }}>
                 {feedback === "up" ? (
                   <ThumbUpIcon sx={{ fontSize: 14, color: "success.main" }} />
@@ -826,7 +867,7 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
                 )}
               </IconButton>
             </Tooltip>
-            <Tooltip title="Bad response">
+            <Tooltip title={t("chat.message.badResponse")}>
               <IconButton size="small" onClick={() => handleFeedback(false)} sx={{ p: 0.25 }}>
                 {feedback === "down" ? (
                   <ThumbDownIcon sx={{ fontSize: 14, color: "error.main" }} />
@@ -880,14 +921,14 @@ const MessageItem = ({ message, sessionId: sessionIdProp, onOrchestratorUpdate, 
       actions={
         bubbleMenu.isOpen
           ? [
-              { label: "Copy", onClick: handleCopy },
+              { label: t("chat.message.copy"), onClick: handleCopy },
               canRate && {
-                label: "Good response",
+                label: t("chat.message.goodResponse"),
                 checked: feedback === "up",
                 onClick: () => handleFeedback(true),
                 dividerBefore: true,
               },
-              canRate && { label: "Bad response", checked: feedback === "down", onClick: () => handleFeedback(false) },
+              canRate && { label: t("chat.message.badResponse"), checked: feedback === "down", onClick: () => handleFeedback(false) },
             ]
           : []
       }
@@ -917,6 +958,7 @@ MessageItem.propTypes = {
     agentResult: PropTypes.object,
     imageUrl: PropTypes.string,
     imageUrls: PropTypes.arrayOf(PropTypes.string),
+    cameraSeenAt: PropTypes.number,
     relatedImageUrl: PropTypes.string,
     imageFileName: PropTypes.string,
     imageFileNames: PropTypes.arrayOf(PropTypes.string),
@@ -926,6 +968,11 @@ MessageItem.propTypes = {
     badge: PropTypes.string,
     source: PropTypes.string,
     orchestratorPlan: PropTypes.object,
+    plan: PropTypes.object,
+    selfAnalysis: PropTypes.object,
+    findings: PropTypes.string,
+    planStep: PropTypes.number,
+    planStepTitle: PropTypes.string,
     orchestratorPlanId: PropTypes.string,
     messageType: PropTypes.string,
     thinking: PropTypes.string,
@@ -935,11 +982,9 @@ MessageItem.propTypes = {
     extra_data: PropTypes.object,
     message_id: PropTypes.number,
     request_id: PropTypes.string,
-    web_search_offer: PropTypes.object,
   }).isRequired,
   sessionId: PropTypes.string,
   onOrchestratorUpdate: PropTypes.func,
-  onSearchWeb: PropTypes.func,
 };
 
 export default React.memo(MessageItem);

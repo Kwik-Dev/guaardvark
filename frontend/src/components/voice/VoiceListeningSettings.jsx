@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import {
-  Alert,
+
   Box,
   Button,
   FormControlLabel,
@@ -11,6 +11,7 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { useShallow } from "zustand/react/shallow";
 import { useVoiceSession, useVoiceSessionState } from "../../contexts/VoiceSessionContext";
 import { useAppStore } from "../../stores/useAppStore";
@@ -23,6 +24,7 @@ import {
   VOICE_LIMITS,
   updateVoiceSettings,
 } from "../../config/voiceDefaults";
+import { useUiTranslation } from "../../i18n";
 
 const METER_RANGE = VOICE_LIMITS.silenceThreshold.max;
 
@@ -32,6 +34,7 @@ const METER_RANGE = VOICE_LIMITS.silenceThreshold.max;
  * fights the mic buttons for the device.
  */
 export const MicLevelMeter = ({ threshold }) => {
+  const { t } = useUiTranslation();
   const voice = useVoiceSession();
   const { level, micOpen, error } = useVoiceSessionState(
     useShallow((s) => ({ level: s.level, micOpen: s.micOpen, error: s.error }))
@@ -57,16 +60,16 @@ export const MicLevelMeter = ({ threshold }) => {
   return (
     <Box sx={{ mt: 1, mb: 2 }}>
       <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1 }}>
-        <Typography variant="caption" color="text.secondary">
-          Microphone level (red line: speech starts above it)
+        <Typography variant="caption" sx={{ color: "text.secondary" }}>
+          {t("voice.listening.meterCaption")}
         </Typography>
         <Button size="small" variant="outlined" onClick={toggleTest}>
-          {testing ? "Stop test" : "Test mic"}
+          {testing ? t("voice.listening.stopTest") : t("voice.listening.testMic")}
         </Button>
       </Box>
       <Box
         role="meter"
-        aria-label="Microphone level"
+        aria-label={t("voice.listening.meterLabel")}
         aria-valuemin={0}
         aria-valuemax={METER_RANGE}
         aria-valuenow={Number(shown.toFixed(3))}
@@ -94,12 +97,12 @@ export const MicLevelMeter = ({ threshold }) => {
         <Box sx={{ position: "absolute", left: pct(threshold), top: 0, bottom: 0, width: 2, bgcolor: "error.main" }} />
       </Box>
       {testing && error && (
-        <Alert severity="warning" sx={{ mt: 1, py: 0 }}>
+        <CollapsibleAlert severity="warning" sx={{ mt: 1, py: 0 }}>
           {error}
-        </Alert>
+        </CollapsibleAlert>
       )}
       {!testing && error && (
-        <Typography variant="caption" color="warning.main">
+        <Typography variant="caption" sx={{ color: "warning.main" }}>
           {error}
         </Typography>
       )}
@@ -109,24 +112,27 @@ export const MicLevelMeter = ({ threshold }) => {
 
 MicLevelMeter.propTypes = { threshold: PropTypes.number.isRequired };
 
-const SliderRow = ({ label, value, limits, format, onChange }) => (
-  <Box sx={{ mb: 1.5 }}>
-    <Typography variant="body2" color="text.secondary" sx={{ fontSize: "0.75rem", mb: 0.5 }}>
-      {label}: {format(value)}
-    </Typography>
-    <Slider
-      value={value}
-      min={limits.min}
-      max={limits.max}
-      step={limits.step}
-      onChange={(_e, v) => onChange(v)}
-      valueLabelDisplay="auto"
-      valueLabelFormat={format}
-      size="small"
-      aria-label={label}
-    />
-  </Box>
-);
+const SliderRow = ({ label, value, limits, format, onChange }) => {
+  const { t } = useUiTranslation();
+  return (
+    <Box sx={{ mb: 1.5 }}>
+      <Typography variant="body2" sx={{ color: "text.secondary", fontSize: "0.75rem", mb: 0.5 }}>
+        {t("voice.listening.sliderValue", { label, amount: format(value) })}
+      </Typography>
+      <Slider
+        value={value}
+        min={limits.min}
+        max={limits.max}
+        step={limits.step}
+        onChange={(_e, v) => onChange(v)}
+        valueLabelDisplay="auto"
+        valueLabelFormat={format}
+        size="small"
+        aria-label={label}
+      />
+    </Box>
+  );
+};
 
 SliderRow.propTypes = {
   label: PropTypes.string.isRequired,
@@ -147,6 +153,7 @@ const seconds = (ms) => `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)}s`;
  *   Without `settings`/`onChange` it reads and writes the stored voice settings itself.
  */
 const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: systemNameProp }) => {
+  const { t } = useUiTranslation();
   const stored = useVoiceSettings();
   const settings = settingsProp ? { ...stored, ...settingsProp } : stored;
   const change = onChange || ((key, value) => updateVoiceSettings({ [key]: value }));
@@ -158,14 +165,14 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
   return (
     <Box>
       <Typography variant="subtitle2" sx={{ mb: 1, fontSize: "0.85rem" }}>
-        Mic button
+        {t("voice.listening.micButton")}
       </Typography>
       <ToggleButtonGroup
         exclusive
         size="small"
         value={mode}
         onChange={(_e, next) => next && setMode(next)}
-        aria-label="What a click on the mic does"
+        aria-label={t("voice.listening.modeGroupLabel")}
       >
         {ACTIVATION_MODES.map((m) => (
           <ToggleButton key={m} value={m} sx={{ textTransform: "none", fontSize: "0.8rem" }}>
@@ -173,15 +180,15 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
           </ToggleButton>
         ))}
       </ToggleButtonGroup>
-      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5, mb: 2 }}>
-        {ACTIVATION_MODE_HELP[mode]} Holding the mic always talks. Shortcut: Ctrl+Shift+Space.
+      <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.5, mb: 2 }}>
+        {ACTIVATION_MODE_HELP[mode]} {t("voice.listening.holdHint")}
       </Typography>
 
       <Typography variant="subtitle2" sx={{ mb: 1, fontSize: "0.85rem" }}>
-        Speech detection
+        {t("voice.listening.speechDetection")}
       </Typography>
       <SliderRow
-        label="Speech threshold"
+        label={t("voice.listening.threshold")}
         value={settings.silenceThreshold}
         limits={VOICE_LIMITS.silenceThreshold}
         format={(v) => v.toFixed(2)}
@@ -189,14 +196,14 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
       />
       <MicLevelMeter threshold={settings.silenceThreshold} />
       <SliderRow
-        label="Pause that ends a message"
+        label={t("voice.listening.silenceTimeout")}
         value={settings.silenceTimeout}
         limits={VOICE_LIMITS.silenceTimeout}
         format={seconds}
         onChange={(v) => change("silenceTimeout", v)}
       />
       <SliderRow
-        label="Longest single message"
+        label={t("voice.listening.maxSegment")}
         value={settings.maxSegmentDuration}
         limits={VOICE_LIMITS.maxSegmentDuration}
         format={seconds}
@@ -204,7 +211,7 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
       />
 
       <Typography variant="subtitle2" sx={{ mt: 2, mb: 0.5, fontSize: "0.85rem" }}>
-        Wake phrase
+        {t("voice.listening.wakePhrase")}
       </Typography>
       <FormControlLabel
         control={
@@ -212,20 +219,21 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
             size="small"
             checked={settings.wakeWordEnabled}
             onChange={(e) => change("wakeWordEnabled", e.target.checked)}
+            slotProps={{ input: { "aria-label": t("voice.listening.wakeToggle", { systemName }) } }}
           />
         }
         label={
-          <Typography variant="body2" color="text.secondary" sx={{ fontSize: "0.8rem" }}>
-            In hands-free, wait for “Hey {systemName}” before sending
+          <Typography variant="body2" sx={{ color: "text.secondary", fontSize: "0.8rem" }}>
+            {t("voice.listening.wakeToggle", { systemName })}
           </Typography>
         }
       />
-      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1 }}>
-        The name follows Settings → Branding. Everything the mic hears is transcribed on this machine to look for it.
+      <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 1 }}>
+        {t("voice.listening.wakeHelp")}
       </Typography>
       {settings.wakeWordEnabled && (
         <SliderRow
-          label="Stays awake after the phrase for"
+          label={t("voice.listening.awakeFor")}
           value={settings.activeListeningDuration}
           limits={VOICE_LIMITS.activeListeningDuration}
           format={seconds}
@@ -238,13 +246,13 @@ const VoiceListeningSettings = ({ settings: settingsProp, onChange, systemName: 
           <Switch size="small" checked={settings.bargeIn} onChange={(e) => change("bargeIn", e.target.checked)} />
         }
         label={
-          <Typography variant="body2" color="text.secondary" sx={{ fontSize: "0.8rem" }}>
-            Talking over a spoken reply stops it
+          <Typography variant="body2" sx={{ color: "text.secondary", fontSize: "0.8rem" }}>
+            {t("voice.listening.bargeIn")}
           </Typography>
         }
       />
-      <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
-        Off: the mic pauses while a reply is spoken. On needs headphones or good echo cancellation, or the reply can interrupt itself.
+      <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
+        {t("voice.listening.bargeInHelp")}
       </Typography>
     </Box>
   );

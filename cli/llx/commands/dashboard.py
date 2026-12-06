@@ -7,6 +7,7 @@ from rich.panel import Panel
 
 from llx.client import get_client, LlxError, LlxConnectionError
 from llx.global_opts import get_global_server
+from llx import output
 from llx.theme import make_console, ICON_ONLINE, ICON_OFFLINE
 
 console = make_console()
@@ -14,7 +15,7 @@ console = make_console()
 
 def dashboard(
     interval: float = typer.Option(3.0, "--interval", "-i", help="Refresh interval in seconds"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Live system dashboard with auto-refreshing metrics. Press Ctrl+C to exit."""
     # When called directly (not via Typer CLI), Options remain as OptionInfo objects
@@ -28,7 +29,7 @@ def dashboard(
         client.get("/api/health")
     except (LlxConnectionError, LlxError) as e:
         console.print(f"[llx.error]Cannot connect: {e}[/llx.error]")
-        raise typer.Exit(1)
+        raise typer.Exit(output.EXIT_UNREACHABLE)
 
     console.print("[llx.dim]Dashboard starting... Press Ctrl+C to exit.[/llx.dim]\n")
 
@@ -89,7 +90,7 @@ def _build_dashboard(client) -> Panel:
     gpu_pct = metrics.get("gpu_percent")
     gpu_temp = metrics.get("gpu_temp")
     gpu_mem = metrics.get("gpu_mem")
-    gpu_owner = gpu.get("owner", "none")
+    gpu_owner = (gpu.get("data") or gpu).get("owner") or "none"
     if gpu_pct is not None:
         gpu_color = "llx.success" if gpu_pct < 50 else ("llx.warning" if gpu_pct < 80 else "llx.error")
         gpu_line = f"  [llx.accent]GPU[/llx.accent]        [{gpu_color}]{gpu_pct:.0f}% util[/{gpu_color}]"
@@ -121,9 +122,9 @@ def _build_dashboard(client) -> Panel:
         lines.append("")
         lines.append(f"  [llx.brand_bright]Active Jobs ({len(active_jobs)})[/llx.brand_bright]")
         for job in active_jobs[:5]:
-            name = job.get("description", job.get("command", job.get("id", "?")))[:30]
-            progress = job.get("progress", 0)
-            total = job.get("total", 100)
+            name = str(job.get("description") or job.get("command") or job.get("id") or "?")[:30]
+            progress = job.get("progress") or 0
+            total = job.get("total") or 100
             pct = (progress / total * 100) if total > 0 else 0
             status_str = job.get("status", "?")
             pct_color = "llx.success" if pct >= 100 else "llx.accent"

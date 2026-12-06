@@ -1,0 +1,144 @@
+{
+  "filter": {
+    "status": "Estado",
+    "all": "Todo",
+    "active": "Activo",
+    "completed": "Completado",
+    "failed": "Fallido",
+    "project": "Proyecto: {{name}}",
+    "client": "Cliente: {{name}}",
+    "website": "Sitio web: {{url}}"
+  },
+  "lookup": {
+    "projectsFailed": "No se pudieron cargar los proyectos: {{error}}",
+    "modelsFailed": "No se pudieron cargar los modelos: {{error}}",
+    "requestFailed": "la solicitud falló"
+  },
+  "video": {
+    "loadFailed": "Error al cargar tareas de lote de video",
+    "cancelled": "Tarea de lote de video cancelada",
+    "cancelRefused": "No se pudo cancelar la tarea de VideoGen",
+    "cancelFailed": "Cancelación fallida",
+    "title": "Tareas de lote de video",
+    "intro": "Lotes en cola, en ejecución y en pausa de Video y Video por lotes.",
+    "cancelTitle": "Cancelar {{label}}",
+    "cancelDescription": "Este lote se detiene. Se interrumpe el clip que se esté renderizando ahora.",
+    "cancelKeeps": "los clips ya escritos",
+    "refresh": "Actualizar tareas de lote de video",
+    "empty": "No hay tareas de lote de video pendientes.",
+    "label": "Etiqueta",
+    "status": "Estado",
+    "progress": "Progreso",
+    "actions": "Acciones",
+    "cancel": "Cancelar",
+    "pause": "Pausar",
+    "resume": "Reanudar",
+    "keepGoing": "Continuar",
+    "paused": "Lote de video en pausa",
+    "pausing": "El lote se pausa después del clip en curso",
+    "resumed": "Lote de video reanudado. Está al final de la cola.",
+    "pauseRefused": "No se pudo pausar ni reanudar este lote",
+    "pauseHelp": "Cede su lugar en la cola hasta que lo reanudes. No se pierde nada.",
+    "pauseRunningHelp": "Se detiene después del clip en curso y libera la GPU. Los clips terminados se conservan.",
+    "resumeHelp": "Pasa al final de la cola y renderiza los clips que no ha terminado.",
+    "keepGoingHelp": "Cancela la pausa; el lote sigue adelante."
+  },
+  "notFound": "La tarea {{id}} no fue encontrada",
+  "queue": {
+    "started": "Iniciado el procesamiento de la cola de tareas",
+    "failed": "Error al procesar la cola: {{error}}"
+  },
+  "created": "Tarea creada con éxito",
+  "updated": "Tarea actualizada con éxito",
+  "saveFailed": "Error al guardar la tarea: {{error}}",
+  "deleted": "Tarea eliminada con éxito",
+  "duplicatedWithId": "Tarea duplicada con éxito (ID: {{id}})",
+  "duplicated": "Tarea duplicada con éxito",
+  "duplicateFailed": "Error al duplicar tarea: {{error}}",
+  "delete": {
+    "title": "Eliminar esta tarea",
+    "description": "\"{{name}}\" ha sido eliminada.",
+    "thisTask": "esta tarea",
+    "confirm": "Eliminar tarea",
+    "keeps": "el archivo de salida ya escrito"
+  },
+  "deleteFailed": "Error al eliminar tarea: {{error}}",
+  "start": {
+    "invalid": "Datos de tarea no válidos",
+    "starting": "Iniciando tarea: {{name}}",
+    "unnamed": "Tarea sin nombre",
+    "failed": "Error al iniciar tarea: {{error}}",
+    "started": "Tarea \"{{name}}\" iniciada con éxito"
+  },
+  "clear": {
+    "none": "No hay tareas para borrar",
+    "title": "Eliminar todas las tareas",
+    "description": "Se eliminan todas las tareas, incluidas las que oculta un filtro.",
+    "keeps": "los archivos de salida ya escritos",
+    "tasksFact": "Tareas",
+    "onScreen": "En pantalla",
+    "confirm": "Eliminar todo",
+    "clearing": "Borrando todas las tareas...",
+    "done": "Se han eliminado {{count}} tareas",
+    "failed": "Error al borrar tareas: {{error}}"
+  },
+  "title": "Tareas",
+  "counts": {
+    "pending": "{{count}} Pendiente",
+    "queued": "{{count}} En cola",
+    "running": "{{count}} Ejecutando"
+  },
+  "runQueue_one": "Ejecutar {{count}} Tarea",
+  "runQueue_other": "Ejecutar {{count}} Tareas",
+  "clearAll": "Limpiar todo",
+  "newJob": "Nueva Tarea",
+  "newMenu": {
+    "code": "Generación de Código",
+    "csv": "Archivo CSV",
+    "content": "Generación de Contenido",
+    "analysis": "Análisis de Datos",
+    "custom": "Tarea Personalizada"
+  },
+  "typeFilter": {
+    "label": "Tipo",
+    "all": "Todos los tipos",
+    "code": "Gen. de Código",
+    "csv": "Archivo CSV",
+    "content": "Contenido",
+    "analysis": "Análisis",
+    "bulk": "Contenido masivo",
+    "website": "Sitio web",
+    "custom": "Personalizada"
+  },
+  "types": {
+    "file_generation": "Archivo CSV",
+    "code_generation": "Código",
+    "content_generation": "Contenido",
+    "bulk_content_generation": "Contenido masivo",
+    "data_analysis": "Análisis",
+    "website_analysis": "Sitio web",
+    "custom": "Personalizada"
+  },
+  "loading": "Cargando tareas...",
+  "emptyTitle": "Aún no hay tareas",
+  "emptyDescription": "Usa Nueva Tarea para añadir una.",
+  "emptyFilteredTitle": "Ninguna tarea coincide",
+  "emptyFilteredDescription": "El filtro de estado o de tipo las está ocultando.",
+  "clearFilters": "Mostrar todas",
+  "stop": {
+    "noJob": "Esta tarea no ha empezado, así que no hay nada que cancelar.",
+    "stopped": "Se detuvo «{{name}}».",
+    "failed": "No se pudo detener la tarea: {{error}}"
+  },
+  "menu": {
+    "start": "Iniciar",
+    "cancel": "Cancelar",
+    "edit": "Editar",
+    "duplicate": "Duplicar",
+    "newCode": "Nueva generación de código",
+    "newCsv": "Nuevo archivo CSV",
+    "newContent": "Nueva generación de contenido",
+    "newAnalysis": "Nuevo análisis de datos",
+    "newCustom": "Nueva tarea personalizada"
+  }
+}

@@ -7,7 +7,7 @@ import {
   Paper,
   TextField,
   List,
-  ListItem,
+  ListItemButton,
   ListItemIcon,
   ListItemText,
   ListItemSecondaryAction,
@@ -21,6 +21,7 @@ import {
   Search as SearchIcon,
   KeyboardArrowRight as ArrowIcon,
 } from '@mui/icons-material';
+import { useUiTranslation } from '../../i18n';
 
 const AICommandPalette = ({
   commands = {},
@@ -29,6 +30,7 @@ const AICommandPalette = ({
   onCommandSelect,
   currentContext = null,
 }) => {
+  const { t } = useUiTranslation();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
 
@@ -146,21 +148,14 @@ const AICommandPalette = ({
           {/* Header */}
           <Box sx={{ p: 2, bgcolor: 'primary.main', color: 'primary.contrastText' }}>
             <Typography variant="h6" sx={{ mb: 1 }}>
-              AI Command Palette
+              {t('codeAssistant.palette.title')}
             </Typography>
             <TextField
               fullWidth
               size="small"
-              placeholder="Search commands..."
+              placeholder={t('codeAssistant.palette.searchPlaceholder')}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              InputProps={{
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <SearchIcon sx={{ color: 'text.secondary' }} />
-                  </InputAdornment>
-                ),
-              }}
               sx={{
                 '& .MuiOutlinedInput-root': {
                   bgcolor: 'background.paper',
@@ -170,14 +165,26 @@ const AICommandPalette = ({
                 },
               }}
               autoFocus
+              slotProps={{
+                input: {
+                  startAdornment: (
+                    <InputAdornment position="start">
+                      <SearchIcon sx={{ color: 'text.secondary' }} />
+                    </InputAdornment>
+                  ),
+                }
+              }}
             />
           </Box>
 
           {/* Context Info */}
           {currentContext && (
             <Box sx={{ px: 2, py: 1, bgcolor: 'action.hover' }}>
-              <Typography variant="caption" color="text.secondary">
-                Current file: {currentContext.filePath || 'untitled'} ({currentContext.language || 'text'})
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                {t('codeAssistant.palette.currentFile', {
+                  file: currentContext.filePath || t('codeAssistant.untitled'),
+                  language: currentContext.language || 'text',
+                })}
               </Typography>
             </Box>
           )}
@@ -186,8 +193,8 @@ const AICommandPalette = ({
           <Box sx={{ flex: 1, overflow: 'auto' }}>
             {filteredCommands.length === 0 ? (
               <Box sx={{ p: 3, textAlign: 'center' }}>
-                <Typography color="text.secondary">
-                  No commands found matching "{searchTerm}"
+                <Typography sx={{ color: "text.secondary" }}>
+                  {t('codeAssistant.palette.noMatches', { search: searchTerm })}
                 </Typography>
               </Box>
             ) : (
@@ -198,8 +205,7 @@ const AICommandPalette = ({
 
                   return (
                     <React.Fragment key={commandKey}>
-                      <ListItem
-                        button
+                      <ListItemButton
                         selected={isSelected}
                         onClick={() => handleCommandClick(commandKey)}
                         sx={{
@@ -217,8 +223,7 @@ const AICommandPalette = ({
                               bgcolor: 'primary.main',
                             },
                           },
-                        }}
-                      >
+                        }}>
                         <ListItemIcon
                           sx={{
                             color: isSelected ? 'inherit' : command.color + '.main',
@@ -284,7 +289,7 @@ const AICommandPalette = ({
                             )}
                           </Box>
                         </ListItemSecondaryAction>
-                      </ListItem>
+                      </ListItemButton>
                       {index < filteredCommands.length - 1 && (
                         <Divider variant="inset" component="li" />
                       )}
@@ -297,8 +302,8 @@ const AICommandPalette = ({
 
           {/* Footer */}
           <Box sx={{ px: 2, py: 1, bgcolor: 'action.hover', borderTop: 1, borderColor: 'divider' }}>
-            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-              Use ↑↓ to navigate, Enter to select, Esc to close
+            <Typography variant="caption" sx={{ color: "text.secondary", display: 'block' }}>
+              {t('codeAssistant.palette.keyboardHelp')}
             </Typography>
           </Box>
         </Paper>

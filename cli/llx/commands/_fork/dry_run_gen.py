@@ -370,6 +370,11 @@ def audio_sfx(
 @audio_app.command("tts")
 def audio_tts(
     text: str = typer.Argument(..., help="Text to speak"),
+    # Upstream's tts grew --voice (a built-in id or a saved voice) and, with no
+    # voice named, speaks in the system voice; the shim has to carry it through
+    # or the re-registered command loses the option.
+    voice: str = typer.Option(None, "--voice", help="A voice id from 'guaardvark audio voices'; "
+                              "default: the system voice, when one is set"),
     no_play: bool = typer.Option(False, "--no-play"),
     dry_run: bool = _DRY,
     server: str = typer.Option(None, "--server", "-s"),
@@ -377,9 +382,9 @@ def audio_tts(
 ):
     """Generate speech from text (Audio Foundry, falls back to /api/voice)."""
     if not dry_run:
-        return _audio.audio_tts(text=text, no_play=no_play, server=server, json_out=json_out)
+        return _audio.audio_tts(text=text, voice=voice, no_play=no_play, server=server, json_out=json_out)
     preview("audio tts",
-            lambda: _audio.audio_tts(text=text, no_play=True, server=server, json_out=True),
+            lambda: _audio.audio_tts(text=text, voice=voice, no_play=True, server=server, json_out=True),
             inputs=("text",),
             explicit={"text"},
             json_out=json_out)

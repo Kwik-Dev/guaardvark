@@ -1,0 +1,171 @@
+{
+  "notAvailable": "Nicht verfügbar",
+  "modelStatus": {
+    "loaded": "Geladen",
+    "notLoaded": "Nicht geladen",
+    "textModel": "Textmodell: {{model}}",
+    "textNotAvailable": "Text: N/V",
+    "visionModel": "Vision-Modell: {{model}} ({{status}})",
+    "vision": "Vision",
+    "imageGenModel": "Bildgenerierungs-Modell: {{model}} ({{status}})",
+    "imageGen": "Bildgenerierung"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "Produktion",
+      "lora_train": "Trainingsgegenstand",
+      "indexing": "Indexierung",
+      "image_generation": "Bildgenerierung",
+      "video_gen": "Videogenerierung",
+      "video_render": "Videogenerierung",
+      "upscale": "Hochskalierung",
+      "model_download": "Modell-Download",
+      "csv_processing": "CSV-Gen",
+      "file_generation": "Datei-Gen",
+      "analysis": "Analyse",
+      "upload": "Hochladen",
+      "llm_processing": "LLM",
+      "web_scraping": "Web-Scraping",
+      "backup": "Backup",
+      "training": "Training",
+      "task_processing": "Aufgabe",
+      "voice_processing": "Sprache",
+      "document_processing": "Dokumente",
+      "wordpress_pull": "WP Pull",
+      "wordpress_push": "WP Push",
+      "wordpress_processing": "WordPress",
+      "outreach": "Kontaktaufnahme",
+      "code": "Code",
+      "processing": "Verarbeitung",
+      "unknown": "In Arbeit"
+    },
+    "chips": {
+      "image": "Bild",
+      "video": "Video",
+      "upscale": "Hochskalierung"
+    },
+    "rendering": "Rendering",
+    "waitingForGpu": "Warten auf GPU",
+    "queued": "In der Warteschlange",
+    "processing": "Wird verarbeitet …",
+    "indexingRunning": "{{text}} ({{running}} laufen, {{waiting}} warten)",
+    "documentsWaiting": "{{count}} Dokumente warten auf Start",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: wartet auf GPU",
+    "chipWaitingSystem": "{{label}}: wartet auf das System",
+    "chipQueued": "{{label}}: in der Warteschlange",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "Inaktiv",
+    "failedWithReason": "{{label}}: Fehlgeschlagen — {{reason}}",
+    "failedNoReason": "{{label}}: Fehlgeschlagen — kein Grund angegeben",
+    "complete": "{{label}}: Abgeschlossen",
+    "itemCount": "{{current}} von {{total}} ({{percent}}%)",
+    "showJobs": "Alle laufenden Aufträge anzeigen",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — wartet",
+    "downloadProgress": "{{name}} · {{done}} von {{total}}",
+    "downloadStarting": "{{name}} · startet",
+    "downloadInstalling": "{{name}} · wird eingerichtet",
+    "renderError": "Fortschrittsbalken-Fehler - Konsole prüfen"
+  },
+  "systemMetrics": {
+    "fetchFailed": "Fehler beim Abrufen der Systemmetriken: {{message}}",
+    "connecting": "VERBINDUNG...",
+    "memory": "MEM",
+    "utilization": "UTL",
+    "temperature": "TMP",
+    "noGpuTools": "KEINE GPU-WERKZEUGE"
+  },
+  "taskQueue": {
+    "fetchFailed": "Fehler beim Abrufen der Warteschlangendaten",
+    "summary": "Aufgabenwarteschlange: {{running}} laufen, {{pending}} ausstehend",
+    "runningCount": "{{count}} laufen",
+    "title": "Aufgabenwarteschlange",
+    "runningChip": "{{count}} Laufen",
+    "pendingChip": "{{count}} Ausstehend",
+    "todayChip": "{{count}} Heute",
+    "failedChip": "{{count}} Fehlgeschlagen",
+    "activeTasks": "Aktive Aufgaben",
+    "nextScheduled": "Nächste geplant: {{handler}} um {{time}}",
+    "byHandler": "Nach Handler",
+    "empty": "Keine aktiven Aufgaben in der Warteschlange"
+  },
+  "windowControls": {
+    "closeHint": "Um die Anwendung zu schließen, drücke Alt+F4 oder nutze die Fenstersteuerung deines Systems.",
+    "restore": "Klicken zum Wiederherstellen des Fensters",
+    "exitKiosk": "Kiosk-Modus verlassen (F11)",
+    "minimize": "Fenster minimieren (Inhalt ausblenden)",
+    "close": "Anwendung schließen (Strg+Q oder Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "Kartenlayout zurücksetzen",
+    "layout": "Layout",
+    "cards": {
+      "prompt": "Prompt",
+      "settings": "Einstellungen",
+      "queue": "Warteschlange",
+      "results": "Ergebnisse",
+      "status": "Status"
+    },
+    "queueEmpty": "Nichts in der Warteschlange oder wird nicht gerendert.",
+    "useLayout": "Layout: {{name}}",
+    "layouts": {
+      "columns": "Spalten",
+      "library": "Breite Bibliothek",
+      "compose": "Komposition",
+      "tiles": "Kacheln",
+      "stacked": "Gestapelt"
+    },
+    "status": {
+      "model": "Modell",
+      "size": "Größe",
+      "steps": "Schritte",
+      "queue": "Warteschlange",
+      "idle": "Leerlauf",
+      "active": "{{count}} aktiv",
+      "running": "Läuft",
+      "queued": "In Warteschlange",
+      "none": "Keines ausgewählt"
+    },
+    "fullScreen": "Vollbild",
+    "exitFullScreen": "Vollbild beenden"
+  },
+  "power": {
+    "button": "Ein/Aus",
+    "runningNow": "Läuft gerade",
+    "gpuJob": "Ein Auftrag nutzt die GPU",
+    "failed": "Das hat nicht geklappt",
+    "keeps": "Dokumente, Chats, Medien, Regeln und Einstellungen.",
+    "shutdown": {
+      "label": "Herunterfahren",
+      "hint": "Alle Dienste stoppen",
+      "title": "Guaardvark herunterfahren",
+      "description": "Stoppt das Backend, die Worker, ComfyUI und diese Oberfläche. Jede laufende Generierung, jeder Indexierungsauftrag und jede Chat-Antwort geht verloren. Guaardvark bleibt aus, bis es wieder über ein Terminal gestartet wird.",
+      "confirm": "Jetzt herunterfahren"
+    },
+    "restart": {
+      "label": "Neu starten",
+      "hint": "Vollständiger Neustart: prüft Pakete und baut die Oberfläche neu",
+      "title": "Guaardvark neu starten",
+      "description": "Startet das Backend, die Worker und ComfyUI neu, prüft dabei die Pakete und baut die Oberfläche neu. Jede laufende Generierung, jeder Indexierungsauftrag und jede Chat-Antwort geht verloren, und diese Seite ist getrennt, bis die Dienste wieder laufen.",
+      "confirm": "Jetzt neu starten"
+    },
+    "fast": {
+      "label": "Schneller Neustart",
+      "hint": "Überspringt Paketprüfung und Neubau der Oberfläche",
+      "title": "Schneller Neustart",
+      "description": "Startet das Backend, die Worker und ComfyUI mit den installierten Paketen unverändert und ohne Neubau der Oberfläche neu. Jede laufende Generierung, jeder Indexierungsauftrag und jede Chat-Antwort geht verloren, und diese Seite ist getrennt, bis die Dienste wieder laufen.",
+      "confirm": "Jetzt neu starten"
+    },
+    "stopped": {
+      "title": "Guaardvark ist heruntergefahren",
+      "description": "Alle Dienste wurden gestoppt. Um es wieder zu starten, führe dies in einem Terminal auf dem Rechner aus, auf dem es läuft:",
+      "reload": "Lade diese Seite neu, sobald es läuft."
+    }
+  },
+  "savedSettings": {
+    "reset": "Einstellungen zurücksetzen",
+    "resetHint": "Die Einstellungen dieser Seite auf die Standardwerte zurücksetzen. Deine Auswahl hier wird gespeichert, bis du das tust.",
+    "resetDone": "Die Einstellungen sind wieder auf den Standardwerten."
+  }
+}

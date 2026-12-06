@@ -1,9 +1,11 @@
-// Add a Hugging Face image model or LoRA to the user image catalog, then Install.
-// Role is required: a new generation model of a shipped family (a diffusers repo,
-// a single SD / SDXL checkpoint, or a FLUX or Qwen-Image 2.1 UNET) or a LoRA
-// stacked on one.
+// Add a Hugging Face image model, LoRA or text encoder to the user image catalog,
+// then Install. Role is required: a new generation model of a shipped family (a
+// diffusers repo, a single SD / SDXL checkpoint, or a FLUX, Qwen-Image 2.1 or
+// MOSS-Image UNET), a LoRA stacked on one, or a text encoder that stands in for one a family
+// ships with, in a slot its family declares (FLUX: T5-XXL or CLIP-L). Look up
+// reads each file's header, so the list says what each file is.
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Dialog,
   DialogTitle,
@@ -26,31 +28,43 @@ import axios from "axios";
 import { ActionButton, ChoiceChips, Hint } from "../settings/ui";
 import useHfModelLookup from "../../hooks/useHfModelLookup";
 import { formatWeightSize, selectedBytes } from "../../utils/hfUrl";
+import { lookupTriggerWords } from "../../utils/loraTriggerWords";
+import { translate, useUiTranslation } from "../../i18n";
 
-const ROLE_OPTIONS = [
-  { value: "generation", label: "New generation model" },
-  { value: "lora", label: "LoRA on a model" },
+const roleOptions = () => [
+  { value: "generation", label: translate("models.addModel.roleGeneration") },
+  { value: "lora", label: translate("models.addModel.roleLora") },
+  { value: "encoder", label: translate("models.addImageModel.roleEncoder") },
 ];
 
 const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
+  const { t } = useUiTranslation();
   const { url, onUrlChange, looking, preview, error, setError, handleLookup } = useHfModelLookup({
     endpoint: "/api/batch-image/models/from-hf",
     open,
   });
+  // Commercial-safe models: a non-commercial repo cannot be added. One whose
+  // licence can be confirmed is added, and its row asks before it installs.
+  const licenceBlocked = Boolean(preview?.commercial_blocked && !preview.commercial_ack);
   const [role, setRole] = useState("generation");
   const [family, setFamily] = useState("");
+  const [slot, setSlot] = useState("");
   const [selected, setSelected] = useState([]);
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
   const [fileFilter, setFileFilter] = useState("");
+  const errorRef = useRef(null);
 
   const families = preview?.families || [];
   const familyChoices = useMemo(() => {
     if (role === "lora") return families.filter((f) => f.lora);
+    if (role === "encoder") return families.filter((f) => f.encoder);
     if (preview && !preview.has_model_index) return families.filter((f) => f.single_file);
     return families;
   }, [families, role, preview]);
   const familySpec = familyChoices.find((f) => f.id === family);
+  const slotChoices = role === "encoder" ? familySpec?.encoder_slots || [] : [];
+  const slotOk = role !== "encoder" || slotChoices.some((s) => s.id === slot);
   // FLUX stills are one ComfyUI UNET, even when the repo has model_index.json.
   const snapshot = Boolean(
     preview?.has_model_index && role === "generation" && familySpec?.engine !== "comfy",
@@ -62,6 +76,7 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
     if (!open) {
       setRole("generation");
       setFamily("");
+      setSlot("");
       setSelected([]);
       setName("");
       setSaving(false);
@@ -71,7 +86,9 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
 
   useEffect(() => {
     if (preview?.suggested_role) setRole(preview.suggested_role);
-    if (preview?.suggested_family) setFamily(preview.suggested_family);
+    // A new lookup with no suggestion must not keep the last repo's family picked.
+    setFamily(preview?.suggested_family || "");
+    setSlot(preview?.suggested_slot || "");
     if (preview?.src) {
       setSelected([preview.src]);
       setName(preview.src.split("/").pop().replace(/\.[^.]+$/, ""));
@@ -86,6 +103,14 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
   const toggleFile = (src) => {
     if (singleFile) {
       setSelected([src]);
+      // A file whose header names a slot's architecture fills that slot.
+      const arch = (preview?.files || []).find((f) => f.src === src)?.arch;
+      const match = slotChoices.find((s) => s.arch === arch);
+      if (match) setSlot(match.id);
+      // A name still at the repo's default follows the file picked, so two
+      // files added from one repo do not arrive with the same name.
+      const repoName = (preview?.hf_repo || "").split("/").pop();
+      setName((prev) => (!prev.trim() || prev === repoName ? src.split("/").pop().replace(/\.[^.]+$/, "") : prev));
       return;
     }
     setSelected((prev) => (prev.includes(src) ? prev.filter((s) => s !== src) : [...prev, src]));
@@ -93,8 +118,14 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
 
   const familyOk = familyChoices.some((f) => f.id === family);
   const pending = Boolean(
-    preview && !unwired && familyOk && !saving && (snapshot || selected.length === 1),
+    preview && !unwired && !licenceBlocked && familyOk && slotOk && !saving && (snapshot || selected.length === 1),
   );
+
+  // A refusal from Add arrives while the file list may be scrolled past the top,
+  // where the message is shown.
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
 
   const handleAdd = async (install) => {
     if (!pending) return;
@@ -113,30 +144,31 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
         revision: preview.revision,
         role,
         family,
+        ...(role === "encoder" ? { slot } : {}),
         files,
         name: name.trim() || undefined,
         install,
       });
       if (!res.data.success) {
-        setError(res.data.error?.message || res.data.message || "Could not add");
+        setError(res.data.error?.message || res.data.message || t("models.addModel.couldNotAdd"));
         setSaving(false);
         return;
       }
       const dl = res.data.data?.download;
       if (dl?.error) {
         showMessage?.(
-          `Added ${res.data.data?.entry?.name || name}. Install did not start: ${dl.error}`,
+          t("models.addModel.addedInstallFailed", { name: res.data.data?.entry?.name || name, error: dl.error }),
           "warning",
         );
       } else if (install) {
-        showMessage?.(`Added ${res.data.data?.entry?.name || name}. Installing…`, "info");
+        showMessage?.(t("models.addModel.addedInstalling", { name: res.data.data?.entry?.name || name }), "info");
       } else {
-        showMessage?.(`Added ${res.data.data?.entry?.name || name}. Install when you are ready.`, "info");
+        showMessage?.(t("models.addModel.addedInstallLater", { name: res.data.data?.entry?.name || name }), "info");
       }
       onAdded?.(res.data.data?.id);
       onClose();
     } catch (err) {
-      setError(err.response?.data?.error?.message || err.message || "Could not add");
+      setError(err.response?.data?.error?.message || err.message || t("models.addModel.couldNotAdd"));
     } finally {
       setSaving(false);
     }
@@ -148,21 +180,27 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
     : files;
   const bytes = snapshot ? 0 : selectedBytes(files, selected);
   const repoUrl = preview?.hf_repo ? `https://huggingface.co/${preview.hf_repo}` : "";
+  const roleLabel = roleOptions().find((o) => o.value === role)?.label || role;
+  const triggerWords = role === "lora" ? lookupTriggerWords(preview, selected.length === 1 ? selected[0] : null) : [];
+  const familyLabel =
+    role === "lora"
+      ? t("models.addModel.appliesTo")
+      : role === "encoder"
+        ? t("models.addImageModel.replacesEncoder")
+        : t("models.addImageModel.family");
 
   return (
     <Dialog open={open} onClose={saving ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Add new model</DialogTitle>
+      <DialogTitle>{t("models.shared.addNewModel")}</DialogTitle>
       <DialogContent sx={{ display: "flex", flexDirection: "column", gap: 1.5, pt: 1 }}>
         <Hint>
-          Paste a Hugging Face URL or org/repo. A diffusers repo installs whole; a single
-          .safetensors is a checkpoint (SD, SDXL) or a LoRA. FLUX and Qwen-Image 2.1 stills are
-          one UNET in ComfyUI.
+          {t("models.addImageModel.hint")}
         </Hint>
         <Box sx={{ display: "flex", gap: 1, alignItems: "flex-start" }}>
           <TextField
             size="small"
             fullWidth
-            label="Hugging Face URL"
+            label={t("models.addModel.hfUrl")}
             placeholder="https://huggingface.co/org/repo"
             value={url}
             onChange={(e) => onUrlChange(e.target.value)}
@@ -170,12 +208,12 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
             disabled={looking || saving}
           />
           <ActionButton onClick={handleLookup} loading={looking} disabled={!url.trim()}>
-            Look up
+            {t("models.addModel.lookUp")}
           </ActionButton>
         </Box>
         {looking && <LinearProgress />}
         {error && (
-          <Typography variant="body2" color="error">
+          <Typography ref={errorRef} variant="body2" color="error">
             {error}
           </Typography>
         )}
@@ -184,30 +222,39 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
             {unwired.reason}
           </Typography>
         )}
+        {preview?.commercial_blocked && (
+          <Typography
+            variant="body2"
+            color={licenceBlocked ? "error" : "warning.main"}
+            data-testid="commercial-blocked-reason"
+          >
+            {preview.commercial_block_reason}
+          </Typography>
+        )}
         {preview && !unwired && (
           <>
-            <Typography variant="caption" color="text.secondary">
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
               {preview.hf_repo}
-              {preview.has_model_index ? " · diffusers repo" : " · files only"}
+              {preview.has_model_index ? " · " + t("models.addImageModel.diffusersRepo") : " · " + t("models.addImageModel.filesOnly")}
               {preview.license ? ` · ${preview.license}` : ""}
               {preview.gated
                 ? preview.token_present
-                  ? " · gated (agree on the model page with your HF_TOKEN account)"
-                  : " · gated (set HF_TOKEN in .env and restart)"
+                  ? " · " + t("models.addModel.gatedAgree")
+                  : " · " + t("models.addModel.gatedSetToken")
                 : ""}
-              {preview.truncated ? " · file list truncated" : ""}
+              {preview.truncated ? " · " + t("models.addModel.fileListTruncated") : ""}
             </Typography>
             {(preview.warnings || []).map((w) => (
-              <Typography key={w} variant="caption" color="warning.main">
+              <Typography key={w} variant="caption" sx={{ color: "warning.main" }}>
                 {w}
               </Typography>
             ))}
-            <ChoiceChips ariaLabel="Role" value={role} onChange={setRole} options={ROLE_OPTIONS} />
+            <ChoiceChips ariaLabel={t("models.addModel.role")} value={role} onChange={setRole} options={roleOptions()} />
             <FormControl size="small" fullWidth>
-              <InputLabel>{role === "lora" ? "Applies to" : "Family"}</InputLabel>
+              <InputLabel>{familyLabel}</InputLabel>
               <Select
                 value={familyOk ? family : ""}
-                label={role === "lora" ? "Applies to" : "Family"}
+                label={familyLabel}
                 onChange={(e) => setFamily(e.target.value)}
               >
                 {familyChoices.map((f) => (
@@ -220,30 +267,51 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
             {familyChoices.length === 0 && (
               <Typography variant="body2" color="error">
                 {role === "lora"
-                  ? "No family in this list stacks that LoRA."
-                  : "No wired family fits this repo. Paste a checkpoint, a FLUX or Qwen-Image 2.1 UNET, or a diffusers repo this product already runs."}
+                  ? t("models.addImageModel.noLoraFamily")
+                  : role === "encoder"
+                    ? t("models.addImageModel.noEncoderFamily")
+                    : t("models.addImageModel.noWiredFamily")}
               </Typography>
             )}
-            <TextField size="small" label="Name" value={name} onChange={(e) => setName(e.target.value)} />
+            {role === "encoder" && slotChoices.length > 0 && (
+              <>
+                <FormControl size="small" fullWidth>
+                  <InputLabel>{t("models.addImageModel.encoderSlot")}</InputLabel>
+                  <Select
+                    value={slotOk ? slot : ""}
+                    label={t("models.addImageModel.encoderSlot")}
+                    onChange={(e) => setSlot(e.target.value)}
+                  >
+                    {slotChoices.map((s) => (
+                      <MenuItem key={s.id} value={s.id}>
+                        {s.label}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+                <Hint>{t("models.addImageModel.encoderHint")}</Hint>
+              </>
+            )}
+            <TextField size="small" label={t("models.addModel.name")} value={name} onChange={(e) => setName(e.target.value)} />
             {snapshot ? (
-              <Hint>The whole repo installs, the same way the shipped models do.</Hint>
+              <Hint>{t("models.addImageModel.wholeRepo")}</Hint>
             ) : (
               <>
-                <Typography variant="overline" color="text.secondary">
-                  Files (pick one)
+                <Typography variant="overline" sx={{ color: "text.secondary" }}>
+                  {t("models.addModel.filesPickOne")}
                 </Typography>
                 {files.length > 8 && (
                   <TextField
                     size="small"
-                    label="Filter files"
+                    label={t("models.addModel.filterFiles")}
                     value={fileFilter}
                     onChange={(e) => setFileFilter(e.target.value)}
                   />
                 )}
                 <Box sx={{ maxHeight: 240, overflow: "auto", border: 1, borderColor: "divider", borderRadius: 1, px: 1 }}>
                   {files.length === 0 && (
-                    <Typography variant="body2" color="text.secondary" sx={{ py: 1 }}>
-                      No weight files listed. Paste a URL that includes the filename.
+                    <Typography variant="body2" sx={{ color: "text.secondary", py: 1 }}>
+                      {t("models.addModel.noWeightFiles")}
                     </Typography>
                   )}
                   {singleFile ? (
@@ -258,6 +326,7 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
                             <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
                               {f.src}
                               {formatWeightSize(f.size)}
+                              {f.arch_label ? ` · ${t("models.addImageModel.fileArch", { arch: f.arch_label })}` : ""}
                             </Typography>
                           }
                         />
@@ -275,6 +344,7 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
                           <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
                             {f.src}
                             {formatWeightSize(f.size)}
+                            {f.arch_label ? ` · ${t("models.addImageModel.fileArch", { arch: f.arch_label })}` : ""}
                           </Typography>
                         }
                       />
@@ -284,30 +354,35 @@ const AddImageModelDialog = ({ open, onClose, showMessage, onAdded }) => {
               </>
             )}
             <Hint>
-              {name.trim() || "Unnamed"} · {familySpec?.label || family || "family"} · {role}
+              {name.trim() || t("models.addModel.unnamed")} · {familySpec?.label || family || t("models.addImageModel.familyFallback")} · {roleLabel}
               {bytes > 0 ? ` · ${(bytes / 1024 ** 3).toFixed(2)} GB` : ""}
-              {preview.license ? ` · licence ${preview.license}` : ""}
+              {preview.license ? " · " + t("models.addModel.licence", { licence: preview.license }) : ""}
               {preview.gated && repoUrl && (
                 <>
                   {" · "}
                   <a href={repoUrl} target="_blank" rel="noreferrer noopener">
-                    Agree and access
+                    {t("models.addModel.agreeAndAccess")}
                   </a>
                 </>
               )}
             </Hint>
+            {triggerWords.length > 0 && (
+              <Typography variant="body2" sx={{ color: "text.secondary", wordBreak: "break-word" }}>
+                {t("models.imageModels.triggerWords", { words: triggerWords.join(", ") })}
+              </Typography>
+            )}
           </>
         )}
       </DialogContent>
       <DialogActions>
         <ActionButton onClick={onClose} disabled={saving}>
-          Cancel
+          {t("dialogs.shared.cancel")}
         </ActionButton>
         <ActionButton onClick={() => handleAdd(false)} disabled={!pending}>
-          Add only
+          {t("models.addModel.addOnly")}
         </ActionButton>
         <ActionButton kind="primary" onClick={() => handleAdd(true)} loading={saving} disabled={!pending}>
-          Add and install
+          {t("models.addModel.addAndInstall")}
         </ActionButton>
       </DialogActions>
     </Dialog>

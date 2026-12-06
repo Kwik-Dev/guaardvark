@@ -5,18 +5,16 @@
 // links, occasional pulses) but the data is real: system_mapper analyzes
 // ~715 modules + their import edges + findings, the canvas paints them.
 //
-// Right-side panel toggles between:
-//   - Activity log (default): shows live tool calls flowing through chat
-//   - Detail view: when hovering or selecting a node
-//
-// Section-color legend lives in the top HUD strip.
-// Bottom-left card has a one-line cheat sheet for the mouse controls.
+// The map, the ranked findings and the live tool activity are cards on the
+// shared board. A hovered or selected module shows over the map's corner.
+// The section legend and the search sit above the canvas in the map card;
+// the page header carries the counts and the rebuild buttons.
 
 /* eslint-env browser */
 import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import {
   Box,
-  Paper,
+  Snackbar,
   Typography,
   Chip,
   IconButton,
@@ -31,15 +29,18 @@ import CollapsibleAlert from "../components/common/CollapsibleAlert";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import SearchIcon from "@mui/icons-material/Search";
 import CloseIcon from "@mui/icons-material/Close";
-import BubbleChartIcon from "@mui/icons-material/BubbleChart";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import BoltIcon from "@mui/icons-material/Bolt";
 import WarningAmberIcon from "@mui/icons-material/WarningAmber";
 import SendIcon from "@mui/icons-material/Send";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
-import { io } from "socket.io-client";
+import ManageSearchIcon from "@mui/icons-material/ManageSearch";
+import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutlineOutlined";
+import { openSocket } from "../api/sharedSocket";
 
 import PageLayout from "../components/layout/PageLayout";
+import PageStatus, { StatusChip } from "../components/layout/PageStatus";
+import { CardWorkspace } from "../components/board";
 import { SystemMapCanvas } from "../components/systemmap";
 import { pathToSection, moduleNameToPath } from "../components/systemmap/pathUtils";
 import { useMapPalette } from "../components/systemmap/palette";
@@ -48,25 +49,67 @@ import {
   fetchFindings,
   dispatchFinding,
   dismissFinding,
+  refreshSystemMap,
+  fetchCodeIndexStatus,
+  buildCodeIndex,
 } from "../api/systemMapService";
-import { SOCKET_URL } from "../api/apiClient";
+import ChecklistIcon from "@mui/icons-material/Checklist";
+import { useFloatingChatStore } from "../stores/useFloatingChatStore";
+import { useAppStore } from "../stores/useAppStore";
+import { setPlanMode } from "../api/planModeService";
+import { useUiTranslation, translate, Trans } from "../i18n";
 
 // Mirror of the SECTION_HUE in SystemMapCanvas — keep these in sync.
 // `prefix` is what the canvas matches each node's section against
 // (startsWith). Click toggles the prefix in the highlightedPrefixes Set.
-const LEGEND = [
-  { label: "API", prefix: "backend/api", hue: 195 },
-  { label: "Services", prefix: "backend/services", hue: 207 },
-  { label: "Utils", prefix: "backend/utils", hue: 215 },
-  { label: "Tools", prefix: "backend/tools", hue: 187 },
-  { label: "Tasks", prefix: "backend/tasks", hue: 224 },
-  { label: "Frontend", prefix: "frontend/", hue: 209 },
-  { label: "Plugins", prefix: "plugins", hue: 230 },
+const legend = () => [
+  { label: translate("systemMap.legend.api"), prefix: "backend/api", hue: 195 },
+  { label: translate("systemMap.legend.services"), prefix: "backend/services", hue: 207 },
+  { label: translate("systemMap.legend.utils"), prefix: "backend/utils", hue: 215 },
+  { label: translate("systemMap.legend.tools"), prefix: "backend/tools", hue: 187 },
+  { label: translate("systemMap.legend.tasks"), prefix: "backend/tasks", hue: 224 },
+  { label: translate("systemMap.legend.frontend"), prefix: "frontend/", hue: 209 },
+  { label: translate("systemMap.legend.plugins"), prefix: "plugins", hue: 230 },
 ];
 
+// load() keeps the server's error text in state; this stands for "failed
+// without saying why" and is translated where the alert renders.
+const SNAPSHOT_FAILED = "__snapshot_failed__";
+
+// The dispatch toast is kept as { kind, reason } and worded at render time.
+function dispatchToastText(toast) {
+  if (toast.kind === "queued") return toast.reason || translate("systemMap.dispatch.queued");
+  if (toast.kind === "proposed") return toast.reason || translate("systemMap.dispatch.proposed");
+  if (toast.kind === "notRun") {
+    return toast.reason
+      ? translate("systemMap.dispatch.notRun", { reason: toast.reason })
+      : translate("systemMap.dispatch.notRunNoReason");
+  }
+  return translate("systemMap.dispatch.failed", { error: toast.reason });
+}
+
+// The map's node ids: dotted names for Python, paths for JavaScript.
+function moduleIdsOf(map) {
+  return Object.keys(map?.node_meta || map?.dependency_graph || {});
+}
+
+// path -> node id, so findings (which name files) can find their node.
+function pathIndexOf(map) {
+  const out = {};
+  for (const [id, meta] of Object.entries(map?.node_meta || {})) {
+    if (meta?.path) out[meta.path] = id;
+  }
+  return out;
+}
+
+// How often the page asks again while the map is being built.
+const POLL_MS = 4000;
+
+// Counts the findings the panel lists: a dismissed one is left out.
 function severityCounts(map) {
   const c = { high: 0, medium: 0, low: 0, info: 0 };
   for (const f of map?.findings || []) {
+    if (f.dismissed) continue;
     if (c[f.severity] !== undefined) c[f.severity]++;
   }
   return c;
@@ -158,6 +201,7 @@ function OverlayChip({ label, active, activeColor, onToggle }) {
 }
 
 export default function SystemMapPage() {
+  const { t } = useUiTranslation();
   const P = useMapPalette();
   const SEVERITY_COLOR = P.severity;
   const [map, setMap] = useState(null);
@@ -185,10 +229,13 @@ export default function SystemMapPage() {
 
   // Findings panel state
   const [findings, setFindings] = useState([]);
-  const [panelTab, setPanelTab] = useState("findings"); // 'findings' | 'activity'
   const [sevFilter, setSevFilter] = useState("high,medium"); // default to actionable
   const [dispatchingId, setDispatchingId] = useState(null);
   const [toast, setToast] = useState(null);
+  const [computing, setComputing] = useState(false);
+  const [codeIndex, setCodeIndex] = useState(null);
+  const [codeIndexError, setCodeIndexError] = useState(null);
+  const enqueueChatTurn = useFloatingChatStore((s) => s.enqueueTurn);
 
   const loadFindings = useCallback(async () => {
     try {
@@ -199,28 +246,104 @@ export default function SystemMapPage() {
     }
   }, [sevFilter]);
 
-  const load = useCallback(async (refresh = false) => {
-    setLoading(true);
-    setError(null);
+  // A read never rebuilds on the server: it returns the stored map, marked
+  // stale while a rebuild runs, or "computing" before the first map exists.
+  // quiet: a poll, which leaves the spinner and the error alone.
+  const load = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
-      const data = await fetchSystemMap({ refresh });
+      const data = await fetchSystemMap();
       if (data && data.file_count != null) {
         setMap(data);
+        setComputing(false);
+      } else if (data && data.status === "computing") {
+        setComputing(true);
       } else if (data && data.success === false) {
-        setError(data.error || "Snapshot failed");
+        setError(data.error || data.reason || SNAPSHOT_FAILED);
       } else {
         setMap(data);
       }
     } catch (e) {
-      setError(String(e?.message || e));
+      if (!quiet) setError(String(e?.message || e));
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load(false);
+    load();
   }, [load]);
+
+  // Ask again while the first map or a rebuild is running.
+  const rebuilding = computing || Boolean(map?._cache?.refreshing);
+  useEffect(() => {
+    if (!rebuilding) return undefined;
+    const id = setTimeout(() => {
+      load({ quiet: true });
+      loadFindings();
+    }, POLL_MS);
+    return () => clearTimeout(id);
+  }, [rebuilding, map, load, loadFindings]);
+
+  const handleRefresh = useCallback(async () => {
+    try {
+      await refreshSystemMap();
+      setMap((prev) => (prev ? { ...prev, _cache: { ...(prev._cache || {}), refreshing: true } } : prev));
+      if (!map) setComputing(true);
+    } catch (e) {
+      setError(String(e?.message || e));
+    }
+  }, [map]);
+
+  const loadCodeIndex = useCallback(async () => {
+    try {
+      setCodeIndex(await fetchCodeIndexStatus());
+    } catch {
+      setCodeIndex(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCodeIndex();
+  }, [loadCodeIndex]);
+
+  useEffect(() => {
+    if (!codeIndex?.running) return undefined;
+    const id = setTimeout(loadCodeIndex, POLL_MS);
+    return () => clearTimeout(id);
+  }, [codeIndex, loadCodeIndex]);
+
+  const handleBuildCodeIndex = useCallback(async () => {
+    setCodeIndexError(null);
+    try {
+      const res = await buildCodeIndex();
+      if (res?.success === false) setCodeIndexError(res.reason || res.error || "");
+      loadCodeIndex();
+    } catch (e) {
+      setCodeIndexError(String(e?.message || e));
+    }
+  }, [loadCodeIndex]);
+
+  // Open the floating chat with a question about one module.
+  const askAboutNode = useCallback(
+    (nodeId) => {
+      const path = map?.node_meta?.[nodeId]?.path || moduleNameToPath(nodeId);
+      const args = `module ${path}`;
+      enqueueChatTurn({
+        text: `/sysmap ${args}`,
+        options: {
+          direct_tool: "system_map_query",
+          direct_tool_params: { mode: "module", q: path },
+          slash_command: "sysmap",
+          slash_args: args,
+        },
+      });
+    },
+    [map, enqueueChatTurn],
+  );
 
   useEffect(() => {
     loadFindings();
@@ -229,14 +352,37 @@ export default function SystemMapPage() {
   // Jump the camera to the module a finding points at (first .py path).
   const flyToFinding = useCallback(
     (finding) => {
-      const pyPath = (finding.paths || []).find((p) => p.endsWith(".py"));
-      if (!pyPath) return;
-      const mod = pyPath.slice(0, -3).replace(/\//g, ".");
+      const index = pathIndexOf(map);
+      const mod = (finding.paths || []).map((p) => index[p]).find(Boolean);
+      if (!mod) return;
       if (canvasRef.current) canvasRef.current.flyTo(mod);
       setSelected(mod);
     },
-    [],
+    [map],
   );
+
+  // A finding is fixed through plan mode: the floating chat opens with plan
+  // mode on and the finding as the objective, so the change is researched,
+  // shown as a plan and made only once approved (with a restore point).
+  const floatingSessionId = useFloatingChatStore((s) => s.sessionId);
+  const handlePlanFix = useCallback(async (finding) => {
+    setDispatchingId(finding.id);
+    try {
+      const data = await setPlanMode(floatingSessionId, true);
+      useAppStore.getState().setSessionPlanMode(floatingSessionId, Boolean(data?.plan_mode));
+      enqueueChatTurn({
+        text: t("systemMap.findings.planFixPrompt", {
+          summary: finding.summary,
+          kind: finding.kind,
+          files: (finding.paths || []).join(", "),
+        }),
+      });
+    } catch (e) {
+      setToast({ kind: "failed", reason: String(e?.message || e) });
+    } finally {
+      setDispatchingId(null);
+    }
+  }, [floatingSessionId, enqueueChatTurn, t]);
 
   const handleDispatch = useCallback(async (finding) => {
     setDispatchingId(finding.id);
@@ -246,14 +392,14 @@ export default function SystemMapPage() {
       // gated (locked/disabled/running), not-dispatchable, or enqueue failure.
       const reason = res?.reason || res?.result?.reason;
       if (res?.queued) {
-        setToast(reason || "Dispatched to the self-improvement agent — running in the background.");
+        setToast({ kind: "queued", reason });
       } else if (res?.success) {
-        setToast(reason || "Dispatched to the self-improvement agent — review the proposed fix in Settings.");
+        setToast({ kind: "proposed", reason });
       } else {
-        setToast(`Dispatch didn't run — ${reason || "no reason given"}`);
+        setToast({ kind: "notRun", reason });
       }
     } catch (e) {
-      setToast(`Dispatch failed: ${e?.message || e}`);
+      setToast({ kind: "failed", reason: String(e?.message || e) });
     } finally {
       setDispatchingId(null);
     }
@@ -261,11 +407,16 @@ export default function SystemMapPage() {
 
   const handleDismiss = useCallback(
     async (finding) => {
-      // optimistic remove
+      // Optimistic: off the panel, and out of the header counts.
+      const markDismissed = (dismissed) => setMap((prev) => prev?.findings
+        ? { ...prev, findings: prev.findings.map((f) => (f.id === finding.id ? { ...f, dismissed } : f)) }
+        : prev);
       setFindings((prev) => prev.filter((f) => f.id !== finding.id));
+      markDismissed(true);
       try {
         await dismissFinding(finding.id);
       } catch {
+        markDismissed(false);
         loadFindings(); // restore truth on failure
       }
     },
@@ -275,13 +426,8 @@ export default function SystemMapPage() {
   // Socket.IO subscription — pulse nodes when chat tools fire.
   useEffect(() => {
     if (!map) return;
-    const moduleNames = Object.keys(map.dependency_graph || {});
-    const socket = io(SOCKET_URL, {
-      reconnection: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1000,
-      transports: ["polling", "websocket"],
-    });
+    const moduleNames = moduleIdsOf(map);
+    const socket = openSocket();
 
     function pushEvent(kind, data) {
       const toolName = data?.tool || data?.tool_name || data?.name;
@@ -301,14 +447,12 @@ export default function SystemMapPage() {
       }
     }
 
-    // Chat events are scoped to the asking session's room, which this page
-    // never joins; the backend mirrors them machine-wide as map:tool_activity
-    // (tool name and session only). The chat:* handlers stay for a socket
-    // that does share a room.
+    // Chat events go to the asking session's room; the backend mirrors them
+    // machine-wide as map:tool_activity (tool name and session only). The
+    // tab's connection may be in a chat room too, so listening to chat:*
+    // as well would show that session's calls twice.
     const handlers = {
       "map:tool_activity": (d) => pushEvent(d?.kind === "result" ? "result" : "call", d),
-      "chat:tool_call": (d) => pushEvent("call", d),
-      "chat:tool_result": (d) => pushEvent("result", d),
     };
     for (const [evt, fn] of Object.entries(handlers)) socket.on(evt, fn);
     return () => {
@@ -348,7 +492,7 @@ export default function SystemMapPage() {
       e.preventDefault();
       if (!search || !map) return;
       const q = search.toLowerCase();
-      const moduleNames = Object.keys(map.dependency_graph || {});
+      const moduleNames = moduleIdsOf(map);
       const match = moduleNames.find((m) => m.toLowerCase().includes(q));
       if (match && canvasRef.current) {
         canvasRef.current.flyTo(match);
@@ -376,9 +520,11 @@ export default function SystemMapPage() {
   const findingsByModule = useMemo(() => {
     const out = new Map();
     if (!map?.findings) return out;
+    const index = pathIndexOf(map);
     for (const f of map.findings) {
+      if (f.dismissed) continue;
       for (const p of f.paths || []) {
-        const m = p.endsWith(".py") ? p.slice(0, -3).replace(/\//g, ".") : null;
+        const m = index[p] || (p.endsWith(".py") ? p.slice(0, -3).replace(/\//g, ".") : null);
         if (!m) continue;
         if (!out.has(m)) out.set(m, []);
         out.get(m).push(f);
@@ -408,362 +554,217 @@ export default function SystemMapPage() {
   const activeNodeId = activeNode?.id;
   const activeFindings = activeNodeId ? findingsByModule.get(activeNodeId) || [] : [];
 
-  // Right panel content — detail view if hovering/selecting, otherwise activity log
-  const showDetailPanel = !!activeNode;
+  const findingCounts = [
+    sev.high > 0 && t("systemMap.severity.critical", { count: sev.high }),
+    sev.medium > 0 && t("systemMap.severity.medium", { count: sev.medium }),
+    t("systemMap.severity.hygiene", { count: sev.low }),
+  ].filter(Boolean);
 
-  return (
-    <PageLayout>
-      <Box
-        sx={{
-          height: "calc(100vh - 64px)",
-          display: "flex",
-          flexDirection: "column",
-          // The System Map is a dark "constellation" visualization — every node/
-          // edge/panel color is pale blue tuned for a dark surface, and the canvas
-          // is transparent (page bg shows through). On a light-mode background
-          // those pale-blue pixels wash out to near-invisible. Fix: give the map
-          // its own fixed dark navy backdrop in BOTH themes, so the palette is
-          // always readable. This is on-brand for an X-ray/dependency map and
-          // avoids re-tuning dozens of hardcoded light-blue-on-dark values.
-          position: "relative",
-          overflow: "hidden",
-          background:
-            "radial-gradient(1200px 600px at 50% 20%, #132033 0%, #0b1420 45%, #060b14 100%)",
-        }}
-      >
-        {/* Top HUD strip */}
-        <Box
-          sx={{
-            position: "absolute",
-            top: 16,
-            left: 16,
-            right: 16,
-            zIndex: 10,
-            display: "flex",
-            alignItems: "center",
-            gap: 2,
-            pointerEvents: "none",
-            flexWrap: "wrap",
-          }}
-        >
-          <Stack direction="row" spacing={1} alignItems="center" sx={{ pointerEvents: "auto" }}>
-            <BubbleChartIcon sx={{ color: P.ink(0.85), fontSize: 28 }} />
-            <Typography
-              variant="h6"
-              sx={{
-                color: P.ink(0.95),
-                fontWeight: 300,
-                letterSpacing: 1.5,
-              }}
-            >
-              System Map
-            </Typography>
-            {map && (
-              <Typography variant="caption" sx={{ color: P.ink(0.55), ml: 1 }}>
-                {map.file_count} modules ·{" "}
-                {map.dependency_graph
-                  ? Object.values(map.dependency_graph).reduce(
-                      (a, b) => a + (b?.length || 0),
-                      0,
-                    )
-                  : 0}{" "}
-                edges
-              </Typography>
-            )}
-          </Stack>
-          <Box sx={{ flex: 1 }} />
-          {/* Severity HUD */}
-          {map && (
-            <Stack direction="row" spacing={1} alignItems="center" sx={{ pointerEvents: "auto" }}>
-              {sev.high > 0 && (
-                <Chip
-                  size="small"
-                  label={`${sev.high} critical`}
-                  sx={{
-                    bgcolor: P.danger(0.18),
-                    color: SEVERITY_COLOR.high,
-                    border: `1px solid ${P.danger(0.4)}`,
-                  }}
-                />
-              )}
-              {sev.medium > 0 && (
-                <Chip
-                  size="small"
-                  label={`${sev.medium} medium`}
-                  sx={{
-                    bgcolor: P.warn(0.15),
-                    color: SEVERITY_COLOR.medium,
-                    border: `1px solid ${P.warn(0.35)}`,
-                  }}
-                />
-              )}
-              <Chip
-                size="small"
-                label={`${sev.low} hygiene`}
-                sx={{
-                  bgcolor: P.ink(0.10),
-                  color: SEVERITY_COLOR.low,
-                  border: `1px solid ${P.ink(0.25)}`,
-                }}
-              />
-            </Stack>
-          )}
-          {/* Search */}
-          <Box
-            component="form"
-            onSubmit={onSearchSubmit}
-            sx={{ pointerEvents: "auto", width: 240 }}
-          >
-            <TextField
-              size="small"
-              placeholder="Search ( / )"
-              fullWidth
-              value={search}
-              inputRef={searchRef}
-              onChange={(e) => setSearch(e.target.value)}
-              InputProps={{
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <SearchIcon sx={{ color: P.ink(0.5), fontSize: 18 }} />
-                  </InputAdornment>
-                ),
-                endAdornment: search && (
-                  <InputAdornment position="end">
-                    <IconButton size="small" onClick={() => setSearch("")}>
-                      <CloseIcon sx={{ color: P.ink(0.5), fontSize: 16 }} />
-                    </IconButton>
-                  </InputAdornment>
-                ),
-                sx: {
-                  bgcolor: P.fieldBg,
-                  color: P.ink(0.85),
-                  "& fieldset": { borderColor: P.ink(0.2) },
-                  "&:hover fieldset": { borderColor: P.ink(0.4) },
-                  fontFamily: "monospace",
-                  fontSize: "0.8rem",
-                },
-              }}
-            />
-          </Box>
-          {/* Reset view (R) */}
-          <Tooltip title="Reset view (R)">
-            <IconButton
-              onClick={() => canvasRef.current?.resetView()}
-              sx={{
-                color: P.ink(0.7),
-                pointerEvents: "auto",
-                "&:hover": { color: P.ink(1) },
-              }}
-            >
-              <RestartAltIcon />
-            </IconButton>
-          </Tooltip>
-          {/* Refresh */}
-          <Tooltip
-            title={
-              cacheInfo?.hit
-                ? `Cached ${cacheInfo.age_seconds}s ago — click to re-compute`
-                : `Just computed in ${cacheInfo?.computed_in_seconds || "?"}s`
-            }
-          >
-            <span>
-              <IconButton
-                onClick={() => {
-                  load(true);
-                  loadFindings();
-                }}
-                disabled={loading}
-                sx={{
-                  color: P.ink(0.7),
-                  pointerEvents: "auto",
-                  "&:hover": { color: P.ink(1) },
-                }}
-              >
-                {loading ? (
-                  <CircularProgress size={20} sx={{ color: P.ink(0.7) }} />
-                ) : (
-                  <RefreshIcon />
-                )}
-              </IconButton>
-            </span>
-          </Tooltip>
-        </Box>
-
-        {/* Section legend — clickable. Each chip toggles a prefix in
-            highlightedPrefixes. When at least one prefix is active, matching
-            nodes glow + non-matching nodes fade in the canvas. Multiple chips
-            stay active simultaneously. Click again to remove from selection. */}
-        <Box
-          sx={{
-            position: "absolute",
-            top: 64,
-            left: 16,
-            right: 16,
-            zIndex: 9,
-            display: "flex",
-            gap: 1,
-            flexWrap: "wrap",
-          }}
-        >
-          {LEGEND.map((s) => {
-            const active = highlightedPrefixes.has(s.prefix);
-            return (
-              <Box
-                key={s.prefix}
-                role="button"
-                tabIndex={0}
-                onClick={() => toggleSectionHighlight(s.prefix)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    toggleSectionHighlight(s.prefix);
-                  }
-                }}
-                sx={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 0.7,
-                  px: 0.9,
-                  py: 0.4,
-                  borderRadius: "999px",
-                  cursor: "pointer",
-                  userSelect: "none",
-                  border: active
-                    ? `1px solid ${P.hue(s.hue, 80, 78, 0.85)}`
-                    : `1px solid ${P.ink(0.12)}`,
-                  bgcolor: active
-                    ? P.hue(s.hue, 70, 70, 0.18)
-                    : P.ink(0.04),
-                  transition: "all 160ms ease",
-                  "&:hover": {
-                    bgcolor: active
-                      ? P.hue(s.hue, 70, 72, 0.26)
-                      : P.ink(0.10),
-                    borderColor: P.hue(s.hue, 80, 78, 0.55),
-                  },
-                }}
-              >
-                <Box
-                  sx={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: "50%",
-                    bgcolor: P.hue(s.hue, 75, 78, active ? 1 : 0.85),
-                    boxShadow: `0 0 ${active ? 12 : 8}px ${P.hue(
-                      s.hue, 75, 78, active ? 0.7 : 0.45,
-                    )}`,
-                  }}
-                />
-                <Typography
-                  variant="caption"
-                  sx={{
-                    color: active
-                      ? P.hue(s.hue, 90, 90, 0.95)
-                      : P.ink(0.55),
-                    fontSize: "0.65rem",
-                    letterSpacing: 0.5,
-                    textTransform: "uppercase",
-                  }}
-                >
-                  {s.label}
-                </Typography>
-              </Box>
-            );
-          })}
-          {highlightedPrefixes.size > 0 && (
+  const mapCard = (
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        minHeight: 0,
+        // The System Map is a dark "constellation" visualization — every node/
+        // edge/panel color is pale blue tuned for a dark surface, and the canvas
+        // is transparent (page bg shows through). On a light-mode background
+        // those pale-blue pixels wash out to near-invisible. Fix: give the map
+        // its own fixed dark navy backdrop in BOTH themes, so the palette is
+        // always readable. (fork-local: dff5e3fd4)
+        overflow: "hidden",
+        background:
+          "radial-gradient(1200px 600px at 50% 20%, #132033 0%, #0b1420 45%, #060b14 100%)",
+      }}
+    >
+      {/* Section legend: each chip toggles a prefix in highlightedPrefixes.
+          With any active, matching nodes glow and the rest fade; several can
+          be active at once. The overlay toggles follow, then the search. */}
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", p: 1.5, flexShrink: 0 }}>
+        {legend().map((s) => {
+          const active = highlightedPrefixes.has(s.prefix);
+          return (
             <Box
+              key={s.prefix}
               role="button"
               tabIndex={0}
-              onClick={() => setHighlightedPrefixes(new Set())}
+              onClick={() => toggleSectionHighlight(s.prefix)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  toggleSectionHighlight(s.prefix);
+                }
+              }}
               sx={{
                 display: "inline-flex",
                 alignItems: "center",
+                gap: 0.7,
                 px: 0.9,
                 py: 0.4,
                 borderRadius: "999px",
                 cursor: "pointer",
                 userSelect: "none",
-                color: P.ink(0.55),
-                fontSize: "0.65rem",
-                letterSpacing: 0.5,
-                textTransform: "uppercase",
-                "&:hover": { color: P.ink(0.9) },
+                border: active
+                  ? `1px solid ${P.hue(s.hue, 80, 78, 0.85)}`
+                  : `1px solid ${P.ink(0.12)}`,
+                bgcolor: active
+                  ? P.hue(s.hue, 70, 70, 0.18)
+                  : P.ink(0.04),
+                transition: "all 160ms ease",
+                "&:hover": {
+                  bgcolor: active
+                    ? P.hue(s.hue, 70, 72, 0.26)
+                    : P.ink(0.10),
+                  borderColor: P.hue(s.hue, 80, 78, 0.55),
+                },
               }}
             >
-              clear
-            </Box>
-          )}
-
-          {/* Overlay toggles — distinct from the section chips. Both default OFF
-              so the baseline constellation is unchanged until the user opts in.
-              Reuses the same chip primitive as the section legend above. */}
-          {map && (
-            <>
               <Box
                 sx={{
-                  width: "1px",
-                  alignSelf: "stretch",
-                  bgcolor: P.ink(0.15),
-                  mx: 0.5,
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  bgcolor: P.hue(s.hue, 75, 78, active ? 1 : 0.85),
+                  boxShadow: `0 0 ${active ? 12 : 8}px ${P.hue(
+                    s.hue, 75, 78, active ? 0.7 : 0.45,
+                  )}`,
                 }}
               />
-              <OverlayChip
-                label={`Ghost endpoints${ghostEndpointCount ? ` (${ghostEndpointCount})` : ""}`}
-                active={showGhostEndpoints}
-                activeColor={P.warnRGB}
-                onToggle={() => setShowGhostEndpoints((v) => !v)}
-              />
-              <OverlayChip
-                label={`Tool graph${toolCount ? ` (${toolCount})` : ""}`}
-                active={showToolGraph}
-                activeColor={P.ghostRGB}
-                onToggle={() => setShowToolGraph((v) => !v)}
-              />
-            </>
-          )}
-        </Box>
-
-        {error && (
-          <CollapsibleAlert
-            severity="error"
+              <Typography
+                variant="caption"
+                sx={{
+                  color: active
+                    ? P.hue(s.hue, 90, 90, 0.95)
+                    : P.ink(0.55),
+                  fontSize: "0.65rem",
+                  letterSpacing: 0.5,
+                  textTransform: "uppercase",
+                }}
+              >
+                {s.label}
+              </Typography>
+            </Box>
+          );
+        })}
+        {highlightedPrefixes.size > 0 && (
+          <Box
+            role="button"
+            tabIndex={0}
+            onClick={() => setHighlightedPrefixes(new Set())}
             sx={{
-              position: "absolute",
-              top: 100,
-              left: 16,
-              right: 16,
-              zIndex: 10,
-              bgcolor: P.errorBg,
-              color: P.errorInk,
-              border: `1px solid ${P.errorBorder}`,
+              display: "inline-flex",
+              alignItems: "center",
+              px: 0.9,
+              py: 0.4,
+              borderRadius: "999px",
+              cursor: "pointer",
+              userSelect: "none",
+              color: P.ink(0.55),
+              fontSize: "0.65rem",
+              letterSpacing: 0.5,
+              textTransform: "uppercase",
+              "&:hover": { color: P.ink(0.9) },
             }}
           >
-            {error}
-          </CollapsibleAlert>
+            {t("systemMap.legend.clear")}
+          </Box>
         )}
 
-        {/* Canvas */}
-        <Box sx={{ flex: 1, position: "relative" }}>
-          {map && (
-            <SystemMapCanvas
-              ref={canvasRef}
-              systemMap={map}
-              onNodeHover={setHovered}
-              onNodeClick={(n) => setSelected(n?.id || null)}
-              selectedNodeId={selected}
-              searchQuery={search}
-              highlightedPrefixes={highlightedPrefixes}
-              showGhostEndpoints={showGhostEndpoints}
-              showToolGraph={showToolGraph}
+        {/* Overlay toggles — distinct from the section chips. Both default OFF
+            so the baseline constellation is unchanged until the user opts in.
+            Reuses the same chip primitive as the section legend above. */}
+        {map && (
+          <>
+            <Box
+              sx={{
+                width: "1px",
+                alignSelf: "stretch",
+                bgcolor: P.ink(0.15),
+                mx: 0.5,
+              }}
             />
-          )}
+            <OverlayChip
+              label={
+                ghostEndpointCount
+                  ? t("systemMap.overlays.ghostEndpointsCount", { count: ghostEndpointCount })
+                  : t("systemMap.overlays.ghostEndpoints")
+              }
+              active={showGhostEndpoints}
+              activeColor={P.warnRGB}
+              onToggle={() => setShowGhostEndpoints((v) => !v)}
+            />
+            <OverlayChip
+              label={
+                toolCount
+                  ? t("systemMap.overlays.toolGraphCount", { count: toolCount })
+                  : t("systemMap.overlays.toolGraph")
+              }
+              active={showToolGraph}
+              activeColor={P.ghostRGB}
+              onToggle={() => setShowToolGraph((v) => !v)}
+            />
+          </>
+        )}
+        <Box
+          component="form"
+          onSubmit={onSearchSubmit}
+          sx={{ width: 240, ml: "auto" }}
+        >
+          <TextField
+            size="small"
+            placeholder={t("systemMap.searchPlaceholder")}
+            fullWidth
+            value={search}
+            inputRef={searchRef}
+            onChange={(e) => setSearch(e.target.value)}
+            slotProps={{ input: {
+              startAdornment: (
+                <InputAdornment position="start">
+                  <SearchIcon sx={{ color: P.ink(0.5), fontSize: 18 }} />
+                </InputAdornment>
+              ),
+              endAdornment: search && (
+                <InputAdornment position="end">
+                  <IconButton size="small" onClick={() => setSearch("")}>
+                    <CloseIcon sx={{ color: P.ink(0.5), fontSize: 16 }} />
+                  </IconButton>
+                </InputAdornment>
+              ),
+              sx: {
+                bgcolor: P.fieldBg,
+                color: P.ink(0.85),
+                "& fieldset": { borderColor: P.ink(0.2) },
+                "&:hover fieldset": { borderColor: P.ink(0.4) },
+                fontFamily: "monospace",
+                fontSize: "0.8rem",
+              },
+            } }}
+          />
         </Box>
+      </Box>
 
-        {/* Bottom-left controls cheat sheet */}
+      <Box sx={{ flex: 1, minHeight: 0, position: "relative" }}>
+        {map && (
+          <SystemMapCanvas
+            ref={canvasRef}
+            systemMap={map}
+            onNodeHover={setHovered}
+            onNodeClick={(n) => setSelected(n?.id || null)}
+            selectedNodeId={selected}
+            searchQuery={search}
+            highlightedPrefixes={highlightedPrefixes}
+            showGhostEndpoints={showGhostEndpoints}
+            showToolGraph={showToolGraph}
+          />
+        )}
+
+        {/* Controls cheat sheet */}
         <Box
           sx={{
             position: "absolute",
-            bottom: 16,
-            left: 16,
+            bottom: 12,
+            left: 12,
             zIndex: 8,
             color: P.ink(0.45),
             fontSize: "0.7rem",
@@ -772,41 +773,41 @@ export default function SystemMapPage() {
             pointerEvents: "none",
           }}
         >
-          drag · pan &nbsp;|&nbsp; wheel · zoom &nbsp;|&nbsp; / · search &nbsp;|&nbsp; r · reset &nbsp;|&nbsp; click chips · spotlight sections
+          {t("systemMap.controlsHint")}
         </Box>
 
-        {/* Right side: detail panel OR activity log */}
-        <Paper
-          elevation={0}
-          sx={{
-            position: "absolute",
-            right: 16,
-            top: 100,
-            bottom: 40,
-            width: 320,
-            p: 0,
-            // 90% transparent, glass effect via heavier blur + saturate.
-            // Text inside stays opaque (set on individual elements).
-            bgcolor: P.panelBg,
-            backdropFilter: "blur(20px) saturate(1.4)",
-            WebkitBackdropFilter: "blur(20px) saturate(1.4)",
-            border: `1px solid ${P.ink(0.15)}`,
-            color: P.ink(0.85),
-            zIndex: 9,
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          }}
-        >
-          {showDetailPanel ? (
+        {/* The hovered or selected module, over the map's corner */}
+        {activeNode && (
+          <Box
+            sx={{
+              position: "absolute",
+              borderRadius: 1,
+              right: 12,
+              top: 12,
+              width: 320,
+              maxWidth: "calc(100% - 24px)",
+              maxHeight: "calc(100% - 24px)",
+              bgcolor: P.panelBg,
+              backdropFilter: "blur(20px) saturate(1.4)",
+              WebkitBackdropFilter: "blur(20px) saturate(1.4)",
+              border: `1px solid ${P.ink(0.15)}`,
+              color: P.ink(0.85),
+              zIndex: 9,
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              // A hover must not put the panel between the pointer and the map.
+              pointerEvents: hovered ? "none" : "auto",
+            }}
+          >
             <Box sx={{ p: 2, overflowY: "auto", flex: 1 }}>
-              <Stack direction="row" alignItems="flex-start" spacing={1}>
+              <Stack direction="row" spacing={1} sx={{ alignItems: "flex-start" }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Typography
                     variant="overline"
                     sx={{ color: P.ink(0.5), letterSpacing: 1.2 }}
                   >
-                    {hovered ? "Hovered" : "Selected"}
+                    {hovered ? t("systemMap.detail.hovered") : t("systemMap.detail.selected")}
                   </Typography>
                   <Typography
                     variant="body2"
@@ -826,6 +827,29 @@ export default function SystemMapPage() {
                   </IconButton>
                 )}
               </Stack>
+
+              {selected && !hovered && (
+                <Tooltip
+                  title={t("systemMap.detail.askTooltip", {
+                    path: map?.node_meta?.[selected]?.path || moduleNameToPath(selected),
+                  })}
+                >
+                  <Chip
+                    size="small"
+                    icon={<ChatBubbleOutlineIcon sx={{ fontSize: 14 }} />}
+                    label={t("systemMap.detail.ask")}
+                    onClick={() => askAboutNode(selected)}
+                    sx={{
+                      mt: 1,
+                      bgcolor: P.ink(0.10),
+                      color: P.ink(0.9),
+                      fontSize: "0.72rem",
+                      height: 24,
+                      cursor: "pointer",
+                    }}
+                  />
+                </Tooltip>
+              )}
 
               <Box sx={{ mt: 1.5 }}>
                 {activeNode && activeNode.section && (
@@ -857,7 +881,7 @@ export default function SystemMapPage() {
                 {activeNode && activeNode.importers != null && (
                   <Chip
                     size="small"
-                    label={`${activeNode.importers} importer${activeNode.importers === 1 ? "" : "s"}`}
+                    label={t("systemMap.detail.importers", { count: activeNode.importers })}
                     sx={{
                       bgcolor: P.ink(0.06),
                       color: P.ink(0.7),
@@ -875,7 +899,7 @@ export default function SystemMapPage() {
                     variant="overline"
                     sx={{ color: P.ink(0.5), letterSpacing: 1.2 }}
                   >
-                    Findings ({activeFindings.length})
+                    {t("systemMap.detail.findings", { count: activeFindings.length })}
                   </Typography>
                   {activeFindings.slice(0, 8).map((f, i) => (
                     <Box
@@ -915,7 +939,7 @@ export default function SystemMapPage() {
                       variant="caption"
                       sx={{ color: P.ink(0.4), mt: 0.5, display: "block" }}
                     >
-                      … and {activeFindings.length - 8} more
+                      {t("systemMap.detail.moreFindings", { count: activeFindings.length - 8 })}
                     </Typography>
                   )}
                 </Box>
@@ -926,54 +950,15 @@ export default function SystemMapPage() {
                   variant="caption"
                   sx={{ color: P.ink(0.4), mt: 2, display: "block" }}
                 >
-                  Press <code>Esc</code> to clear
+                  <Trans i18nKey="systemMap.detail.escToClear" components={{ code: <code /> }} />
                 </Typography>
               )}
             </Box>
-          ) : panelTab === "findings" ? (
-            <FindingsView
-              findings={findings}
-              openCount={sev.high + sev.medium + sev.low}
-              sevFilter={sevFilter}
-              onSevFilter={setSevFilter}
-              onSelect={flyToFinding}
-              onDispatch={handleDispatch}
-              onDismiss={handleDismiss}
-              dispatchingId={dispatchingId}
-              activeTab={panelTab}
-              onTab={setPanelTab}
-            />
-          ) : (
-            <ActivityLogView
-              activity={activity}
-              activeTab={panelTab}
-              onTab={setPanelTab}
-            />
-          )}
-        </Paper>
-
-        {/* Transient toast for dispatch results */}
-        {toast && (
-          <CollapsibleAlert
-            severity="info"
-            onClose={() => setToast(null)}
-            sx={{
-              position: "absolute",
-              bottom: 16,
-              right: 16,
-              zIndex: 12,
-              maxWidth: 360,
-              bgcolor: P.tooltipBg,
-              color: P.tooltipInk,
-              border: `1px solid ${P.ink(0.3)}`,
-            }}
-          >
-            {toast}
-          </CollapsibleAlert>
+          </Box>
         )}
 
-        {/* Loading overlay (initial only) */}
-        {loading && !map && (
+        {/* Loading overlay (initial only, and while the first map is built) */}
+        {(loading || computing) && !map && (
           <Box
             sx={{
               position: "absolute",
@@ -994,102 +979,200 @@ export default function SystemMapPage() {
                 textTransform: "uppercase",
               }}
             >
-              Mapping the system…
+              {computing ? t("systemMap.computing") : t("systemMap.loading")}
             </Typography>
           </Box>
         )}
       </Box>
+    </Box>
+  );
+
+  return (
+    <PageLayout
+      title={t("systemMap.title")}
+      variant="standard"
+      actions={
+        <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
+          <Tooltip title={t("systemMap.resetView")}>
+            <IconButton
+              onClick={() => canvasRef.current?.resetView()}
+              sx={{
+                color: P.ink(0.7),
+                "&:hover": { color: P.ink(1) },
+              }}
+            >
+              <RestartAltIcon />
+            </IconButton>
+          </Tooltip>
+          <Tooltip
+            title={
+              codeIndexError
+                ? t("systemMap.codeIndex.failed", { reason: codeIndexError })
+                : codeIndex?.running
+                  ? t("systemMap.codeIndex.building")
+                  : codeIndex?.indexed
+                    ? t("systemMap.codeIndex.ready")
+                    : codeIndex?.installed
+                      ? t("systemMap.codeIndex.missing")
+                      : t("systemMap.codeIndex.notInstalled")
+            }
+          >
+            <span>
+              <IconButton
+                aria-label={codeIndex?.indexed ? t("systemMap.codeIndex.rebuild") : t("systemMap.codeIndex.build")}
+                onClick={handleBuildCodeIndex}
+                disabled={!codeIndex?.installed || codeIndex?.running}
+                sx={{
+                  color: codeIndex?.indexed ? P.ink(0.7) : P.ink(0.45),
+                  "&:hover": { color: P.ink(1) },
+                }}
+              >
+                {codeIndex?.running ? (
+                  <CircularProgress size={20} sx={{ color: P.ink(0.7) }} />
+                ) : (
+                  <ManageSearchIcon />
+                )}
+              </IconButton>
+            </span>
+          </Tooltip>
+          <Tooltip
+            title={
+              rebuilding
+                ? t("systemMap.refresh.building")
+                : cacheInfo?.stale
+                  ? t("systemMap.refresh.stale")
+                  : cacheInfo?.hit
+                    ? t("systemMap.refresh.cached", { seconds: cacheInfo.age_seconds })
+                    : t("systemMap.refresh.computed", { seconds: cacheInfo?.computed_in_seconds || "?" })
+            }
+          >
+            <span>
+              <IconButton
+                aria-label={t("systemMap.refresh.button")}
+                onClick={handleRefresh}
+                disabled={loading || rebuilding}
+                sx={{
+                  color: P.ink(0.7),
+                  "&:hover": { color: P.ink(1) },
+                }}
+              >
+                {loading || rebuilding ? (
+                  <CircularProgress size={20} sx={{ color: P.ink(0.7) }} />
+                ) : (
+                  <RefreshIcon />
+                )}
+              </IconButton>
+            </span>
+          </Tooltip>
+        </Stack>
+      }
+    >
+      {map && (
+        <PageStatus>
+          <StatusChip
+            label={t("systemMap.title")}
+            value={t("systemMap.stats", {
+              modules: map.file_count,
+              edges: map.dependency_graph
+                ? Object.values(map.dependency_graph).reduce((a, b) => a + (b?.length || 0), 0)
+                : 0,
+            })}
+          />
+          <StatusChip
+            label={t("systemMap.panel.findings")}
+            value={findingCounts.join(" · ")}
+            tone={sev.high > 0 ? "error" : sev.medium > 0 ? "warn" : "ok"}
+          />
+        </PageStatus>
+      )}
+
+      {error && (
+        <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
+          {error === SNAPSHOT_FAILED ? t("systemMap.errors.snapshotFailed") : error}
+        </CollapsibleAlert>
+      )}
+
+      <CardWorkspace
+        boardKey="system-map"
+        cards={[
+          {
+            id: "map",
+            title: t("systemMap.title"),
+            layout: { x: 0, y: 0, w: 125, h: 92, minW: 50, minH: 30 },
+            body: mapCard,
+          },
+          {
+            id: "findings",
+            title: t("systemMap.panel.findings"),
+            layout: { x: 125, y: 0, w: 50, h: 56 },
+            body: (
+              <FindingsView
+                findings={findings}
+                sevFilter={sevFilter}
+                onSevFilter={setSevFilter}
+                onSelect={flyToFinding}
+                onDispatch={handleDispatch}
+                onPlanFix={handlePlanFix}
+                onDismiss={handleDismiss}
+                dispatchingId={dispatchingId}
+              />
+            ),
+          },
+          {
+            id: "activity",
+            title: t("systemMap.panel.activity"),
+            layout: { x: 125, y: 56, w: 50, h: 36 },
+            body: <ActivityLogView activity={activity} />,
+          },
+        ]}
+      />
+
+      {/* A dispatch result, shown until closed whichever cards are open */}
+      <Snackbar open={Boolean(toast)} anchorOrigin={{ vertical: "bottom", horizontal: "right" }}>
+        <CollapsibleAlert
+          severity="info"
+          onClose={() => setToast(null)}
+          sx={{
+            maxWidth: 360,
+            bgcolor: P.tooltipBg,
+            color: P.tooltipInk,
+            border: `1px solid ${P.ink(0.3)}`,
+          }}
+        >
+          {toast ? dispatchToastText(toast) : ""}
+        </CollapsibleAlert>
+      </Snackbar>
     </PageLayout>
   );
 }
 
 // ────────────────────────────────────────────────────────────────────────
 
-// Shared tab header for the right-side panel base views.
-function PanelTabs({ activeTab, onTab, badge }) {
-  const P = useMapPalette();
-  const tab = (key, label) => (
-    <Box
-      role="button"
-      tabIndex={0}
-      onClick={() => onTab(key)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onTab(key);
-        }
-      }}
-      sx={{
-        cursor: "pointer",
-        userSelect: "none",
-        px: 1,
-        py: 0.5,
-        borderBottom:
-          activeTab === key
-            ? `2px solid ${P.ink(0.85)}`
-            : "2px solid transparent",
-        color:
-          activeTab === key ? P.ink(0.95) : P.ink(0.45),
-        fontSize: "0.7rem",
-        letterSpacing: 1.2,
-        textTransform: "uppercase",
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 0.5,
-      }}
-    >
-      {label}
-      {key === "findings" && badge > 0 && (
-        <Box
-          component="span"
-          sx={{
-            fontSize: "0.6rem",
-            px: 0.6,
-            borderRadius: "999px",
-            bgcolor: P.warn(0.2),
-            color: P.severity.medium,
-          }}
-        >
-          {badge}
-        </Box>
-      )}
-    </Box>
-  );
-  return (
-    <Stack direction="row" spacing={1} sx={{ px: 1.5, pt: 1.5, pb: 0.5 }}>
-      {tab("findings", "Findings")}
-      {tab("activity", "Activity")}
-    </Stack>
-  );
-}
-
 function FindingsView({
   findings,
-  openCount,
   sevFilter,
   onSevFilter,
   onSelect,
   onDispatch,
+  onPlanFix,
   onDismiss,
   dispatchingId,
-  activeTab,
-  onTab,
 }) {
+  const { t } = useUiTranslation();
   const P = useMapPalette();
   const SEVERITY_COLOR = P.severity;
   const filters = [
-    { key: "high,medium", label: "Actionable" },
-    { key: "high", label: "Critical" },
-    { key: "high,medium,low", label: "All" },
+    { key: "high,medium", label: t("systemMap.findings.actionable") },
+    { key: "high", label: t("systemMap.findings.critical") },
+    { key: "high,medium,low", label: t("systemMap.findings.all") },
   ];
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      <PanelTabs activeTab={activeTab} onTab={onTab} badge={openCount} />
-      <Box sx={{ px: 1.5, pb: 1 }}>
-        <Stack direction="row" alignItems="center" spacing={1}>
+      <Box sx={{ px: 1.5, pt: 1.5, pb: 1 }}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <WarningAmberIcon sx={{ color: P.warn(0.7), fontSize: 16 }} />
           <Typography variant="caption" sx={{ color: P.ink(0.55), fontSize: "0.7rem" }}>
-            Ranked findings · click to locate · dispatch to fix
+            {t("systemMap.findings.intro")}
           </Typography>
         </Stack>
         <Stack direction="row" spacing={0.5} sx={{ mt: 0.8 }}>
@@ -1142,7 +1225,7 @@ function FindingsView({
               textAlign: "center",
             }}
           >
-            No findings at this severity. 🎉
+            {t("systemMap.findings.empty")}
           </Typography>
         ) : (
           findings.map((f) => (
@@ -1199,8 +1282,23 @@ function FindingsView({
                 ))}
               </Box>
               <Stack direction="row" spacing={0.5} sx={{ mt: 0.6 }}>
+                {onPlanFix && (
+                  <Tooltip title={t("systemMap.findings.planFix")}>
+                    <span>
+                      <IconButton
+                        size="small"
+                        disabled={dispatchingId === f.id}
+                        onClick={() => onPlanFix(f)}
+                        aria-label={t("systemMap.findings.planFix")}
+                        sx={{ color: P.ghost(0.8) }}
+                      >
+                        <ChecklistIcon sx={{ fontSize: 15 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                )}
                 {f.dispatchable && (
-                  <Tooltip title="Send to the self-improvement agent to propose a fix">
+                  <Tooltip title={t("systemMap.findings.dispatch")}>
                     <span>
                       <IconButton
                         size="small"
@@ -1217,7 +1315,7 @@ function FindingsView({
                     </span>
                   </Tooltip>
                 )}
-                <Tooltip title="Dismiss — acknowledge and stop showing this finding">
+                <Tooltip title={t("systemMap.findings.dismiss")}>
                   <IconButton
                     size="small"
                     onClick={() => onDismiss(f)}
@@ -1235,19 +1333,19 @@ function FindingsView({
   );
 }
 
-function ActivityLogView({ activity, activeTab, onTab }) {
+function ActivityLogView({ activity }) {
+  const { t } = useUiTranslation();
   const P = useMapPalette();
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      {onTab && <PanelTabs activeTab={activeTab} onTab={onTab} />}
       <Box sx={{ p: 2, pb: 1.5 }}>
-        <Stack direction="row" alignItems="center" spacing={1}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <BoltIcon sx={{ color: P.ink(0.7), fontSize: 18 }} />
           <Typography
             variant="overline"
             sx={{ color: P.ink(0.7), letterSpacing: 1.5 }}
           >
-            Live activity
+            {t("systemMap.activity.title")}
           </Typography>
           <Box sx={{ flex: 1 }} />
           <Typography
@@ -1270,7 +1368,7 @@ function ActivityLogView({ activity, activeTab, onTab }) {
             mt: 0.5,
           }}
         >
-          Tool calls flowing through the chat appear here. Matched modules pulse in the constellation.
+          {t("systemMap.activity.intro")}
         </Typography>
       </Box>
       <Divider sx={{ borderColor: P.ink(0.08) }} />
@@ -1286,7 +1384,7 @@ function ActivityLogView({ activity, activeTab, onTab }) {
               textAlign: "center",
             }}
           >
-            Idle. Ask the agent something to start the pulse.
+            {t("systemMap.activity.empty")}
           </Typography>
         ) : (
           activity.map((evt) => (
@@ -1304,7 +1402,7 @@ function ActivityLogView({ activity, activeTab, onTab }) {
                 borderRadius: "2px",
               }}
             >
-              <Stack direction="row" alignItems="center" spacing={1}>
+              <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
                 <Typography
                   variant="caption"
                   sx={{
@@ -1354,8 +1452,8 @@ function ActivityLogView({ activity, activeTab, onTab }) {
 
 function timeAgo(ts) {
   const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 1) return "now";
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h`;
+  if (s < 1) return translate("systemMap.activity.now");
+  if (s < 60) return translate("systemMap.activity.seconds", { count: s });
+  if (s < 3600) return translate("systemMap.activity.minutes", { count: Math.floor(s / 60) });
+  return translate("systemMap.activity.hours", { count: Math.floor(s / 3600) });
 }

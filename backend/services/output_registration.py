@@ -29,6 +29,7 @@ DEFAULT_FOLDERS = ["Images", "Videos", "Code", "Audio"]
 BATES_PREFIXES = {
     "image": "ImageGen",
     "image_batch": "ImageBatch",
+    "infographic_batch": "InfographicBatch",
     "video": "VideoGen",
     "video_batch": "VideoBatch",
     "code": "CodeGen",
@@ -38,18 +39,83 @@ BATES_PREFIXES = {
 }
 
 
+_BATCH_PREFIXES = frozenset(v for k, v in BATES_PREFIXES.items() if k.endswith("_batch"))
+
+# A generator batch folder (ImageBatch_..., VideoBatch_...) is the one holding
+# this file. People move batch folders into folders of their own from the Files
+# and Media pages, so a batch is looked for below its top-level folder too.
+BATCH_METADATA_FILE = "batch_metadata.json"
+_BATCH_SCAN_DEPTH = 4
+_batch_dir_cache: dict = {}
+
+
+def iter_batch_dirs(root, max_depth: int = _BATCH_SCAN_DEPTH):
+    """Every batch folder under ``root``, up to ``max_depth`` levels down, the
+    top level first. Batches do not nest, so a batch folder is not entered."""
+    level = [Path(root)]
+    for _ in range(max_depth):
+        next_level = []
+        for parent in level:
+            try:
+                entries = sorted(os.scandir(parent), key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                path = Path(entry.path)
+                if (path / BATCH_METADATA_FILE).is_file():
+                    yield path
+                else:
+                    next_level.append(path)
+        if not next_level:
+            return
+        level = next_level
+
+
+def find_batch_dir(root, batch_id: str) -> Optional[Path]:
+    """The folder of batch ``batch_id`` under ``root``, wherever it was moved
+    to, or None. A batch folder carries its batch id as its name."""
+    if not batch_id or batch_id in (".", "..") or "/" in batch_id or "\\" in batch_id:
+        return None
+    root = Path(root)
+    direct = root / batch_id
+    if (direct / BATCH_METADATA_FILE).is_file():
+        return direct
+    cached = _batch_dir_cache.get((str(root), batch_id))
+    if cached is not None and (cached / BATCH_METADATA_FILE).is_file():
+        return cached
+    found = None
+    for path in iter_batch_dirs(root):
+        _batch_dir_cache[(str(root), path.name)] = path
+        if path.name == batch_id and found is None:
+            found = path
+    if found is None:
+        _batch_dir_cache.pop((str(root), batch_id), None)
+    return found
+
+
 def _today_stamp() -> str:
     """MM-DD-YYYY_HHMMSS format for the timestamped Bates stamp."""
     return datetime.now().strftime("%m-%d-%Y_%H%M%S")
 
 
 def _next_sequence(directory: Path, prefix: str, date_stamp: str) -> int:
-    """Scan directory to find the next available sequence number."""
+    """Scan directory to find the next available sequence number. Batch
+    prefixes also count the batch folders moved below it."""
     pattern = re.compile(rf"^{re.escape(prefix)}_.*_(\d{{3}})")
     max_seq = 0
     if directory and directory.exists():
-        for entry in directory.iterdir():
-            match = pattern.match(entry.name)
+        names = [entry.name for entry in directory.iterdir()]
+        if prefix in _BATCH_PREFIXES:
+            names += [path.name for path in iter_batch_dirs(directory)]
+        for name in names:
+            match = pattern.match(name)
             if match:
                 max_seq = max(max_seq, int(match.group(1)))
     return max_seq + 1
@@ -73,8 +139,8 @@ def bates_name(content_type: str, extension: str = "", parent_dir: Optional[Path
 
     if parent_dir is None:
         # Guess the folder from content type
-        folder_map = {"image": "Images", "image_batch": "Images", "video": "Videos",
-                      "video_batch": "Videos", "code": "Code", "data": "Code",
+        folder_map = {"image": "Images", "image_batch": "Images", "infographic_batch": "Images",
+                      "video": "Videos", "video_batch": "Videos", "code": "Code", "data": "Code",
                       "audio": "Audio", "audio_batch": "Audio"}
         folder_name = folder_map.get(content_type, "")
         parent_dir = Path(UPLOAD_DIR) / folder_name
@@ -125,14 +191,96 @@ def registrable_path(physical_path) -> Optional[Path]:
     return None
 
 
+def _plain_relative_problem(db_path: str) -> Optional[str]:
+    """Why ``db_path``, built from caller-supplied folder and file names (a
+    sidecar over HTTP included), is not a plain relative path, or None."""
+    if "\\" in db_path or "\x00" in db_path:
+        return "the folder or file name holds a backslash or a null character"
+    parts = db_path.split("/")
+    if db_path.startswith("/") or any(part in ("", ".", "..") for part in parts):
+        return "the folder or file name is not a plain relative path"
+    return None
+
+
+def _virtual_path_problem(db_path: str, physical: Path) -> Optional[str]:
+    """Why a Document.path may not be stored for ``physical``, or None.
+
+    The path is later joined onto the uploads folder and the install root to
+    find the file, so it must be a plain relative path, and where one of those
+    joins already names a file, that file must be the one being registered.
+    """
+    from backend.config import GUAARDVARK_ROOT
+    problem = _plain_relative_problem(db_path)
+    if problem:
+        return problem
+    for base in (UPLOAD_DIR, GUAARDVARK_ROOT):
+        other = Path(base) / db_path
+        try:
+            if other.is_file() and not other.samefile(physical):
+                return "that path already names a different file"
+        except OSError:
+            return "that path could not be checked"
+    return None
+
+
+def _outside_uploads_path(physical: Path) -> str:
+    """Document.path for a file outside the uploads folder: its real location,
+    relative to the install root when it lies there, else absolute (an outputs
+    folder moved elsewhere). The document path resolver serves both forms."""
+    from backend.config import GUAARDVARK_ROOT
+    try:
+        return physical.relative_to(os.path.abspath(GUAARDVARK_ROOT)).as_posix()
+    except ValueError:
+        return str(physical)
+
+
+def output_location_problem(physical_path) -> Optional[str]:
+    """Why ``physical_path`` may not be registered from where it lies, or None.
+
+    A file outside the uploads folder is registered by its real location, so
+    it must be one the download route will serve: symlinks followed, inside the
+    uploads or an output folder (``document_path_resolver.servable_file``).
+    """
+    from backend.services.document_path_resolver import servable_file
+    if servable_file(physical_path) is not None:
+        return None
+    return "files outside the uploads folder are registered only from an output folder"
+
+
+def _only_resolves_to(doc: DBDocument, physical: Path) -> bool:
+    """Whether ``doc`` resolves to ``physical`` and to no other file."""
+    from backend.services.document_path_resolver import resolved_files
+    found = resolved_files(doc)
+    try:
+        return len(found) == 1 and found[0].samefile(physical)
+    except OSError:
+        return False
+
+
 def ensure_subfolder(parent_folder_name: str, subfolder_name: str) -> Folder:
     """
     Ensure a subfolder exists under a parent folder (e.g. Images/ImageBatch_04-02-2026_001).
     Creates both the physical directory and DB record.
     Returns the Folder object.
     """
-    parent_path = parent_folder_name
-    child_path = f"{parent_path}/{subfolder_name}"
+    return _ensure_folder_path(f"{parent_folder_name}/{subfolder_name}")
+
+
+def ensure_folder_for_dir(physical_dir) -> Optional[Folder]:
+    """The Folder record for a directory under the uploads folder, wherever it
+    sits (a batch folder that was moved keeps its record). None outside it."""
+    try:
+        rel = contained(UPLOAD_DIR, physical_dir).relative_to(os.path.abspath(UPLOAD_DIR))
+    except (PathEscapesRoot, ValueError):
+        return None
+    if rel == Path("."):
+        return None
+    return _ensure_folder_path(rel.as_posix())
+
+
+def _ensure_folder_path(child_path: str) -> Folder:
+    """Directory and Folder record for one path relative to the uploads folder."""
+    parent_path, _, name = child_path.rpartition("/")
 
     # Ensure physical dir
     physical = contained(UPLOAD_DIR, child_path)
@@ -144,10 +292,10 @@ def ensure_subfolder(parent_folder_name: str, subfolder_name: str) -> Folder:
         return existing
 
     # Get parent folder ID
-    parent = Folder.query.filter_by(path=parent_path).first()
+    parent = Folder.query.filter_by(path=parent_path).first() if parent_path else None
     parent_id = parent.id if parent else None
 
-    new_folder = Folder(name=subfolder_name, path=child_path, parent_id=parent_id)
+    new_folder = Folder(name=name, path=child_path, parent_id=parent_id)
     db.session.add(new_folder)
     try:
         db.session.commit()
@@ -230,16 +378,34 @@ def register_file(
     upload_base = Path(UPLOAD_DIR)
     try:
         db_path = str(p.relative_to(upload_base))
+        library_path = db_path
     except ValueError:
-        # File is outside UPLOAD_DIR — fall back to constructed path
+        # Outside UPLOAD_DIR the row is filed under the folder names given,
+        # but its path is the file's real location: a display name shared
+        # with another file must not make the two one row.
         if subfolder_name:
-            db_path = f"{folder_name}/{subfolder_name}/{filename}"
+            library_path = f"{folder_name}/{subfolder_name}/{filename}"
         else:
-            db_path = f"{folder_name}/{filename}"
+            library_path = f"{folder_name}/{filename}"
+        db_path = _outside_uploads_path(p)
+        problem = output_location_problem(p) or _plain_relative_problem(library_path)
+        if not problem and not os.path.isabs(db_path):
+            problem = _virtual_path_problem(db_path, p)
+        if problem:
+            logger.warning(f"Refusing to register {physical_path} as {library_path!r}: {problem}")
+            return None
 
-    # Ensure folder record exists
+    # Ensure folder record exists. The subfolder is the one the file really
+    # sits in: a batch folder moved below its top-level folder keeps its record.
     if subfolder_name:
-        folder = ensure_subfolder(folder_name, subfolder_name)
+        folder = None
+        parts = Path(library_path).parts[:-1]
+        for i in range(len(parts), 0, -1):
+            if parts[i - 1] == subfolder_name:
+                folder = _ensure_folder_path("/".join(parts[:i]))
+                break
+        if folder is None:
+            folder = ensure_subfolder(folder_name, subfolder_name)
         folder_id = folder.id if folder else None
     else:
         folder = ensure_folder(folder_name)
@@ -250,13 +416,12 @@ def register_file(
     if existing:
         logger.debug(f"Document already registered: {db_path}")
         return existing
-
-    # Apply the filename collision resolver — picks a name that doesn't clash
-    # with any sibling Document in the same folder. Files-app convention:
-    # `name (2).ext`, `name (3).ext`, never random hex. Pairs with the
-    # UNIQUE (folder_id, filename) constraint added in migration 005.
-    from backend.utils.filename_resolver import resolve_filename
-    filename = resolve_filename(folder_id, filename, db.session, DBDocument)
+    if library_path != db_path:
+        # The same file may hold a row filed under its folder-name path.
+        legacy = DBDocument.query.filter_by(path=library_path).first()
+        if legacy and _only_resolves_to(legacy, p):
+            logger.debug(f"Document already registered: {library_path}")
+            return legacy
 
     # File size
     try:
@@ -267,25 +432,41 @@ def register_file(
     import json
     metadata_str = json.dumps(file_metadata) if file_metadata else None
 
-    doc = DBDocument(
-        filename=filename,
-        path=db_path,
-        type=file_type,
-        folder_id=folder_id,
-        size=file_size,
-        index_status="STORED",
-        file_metadata=metadata_str,
-        uploaded_at=datetime.now(),
-    )
-    db.session.add(doc)
-    try:
-        db.session.commit()
-        logger.info(f"Registered output: {db_path} (doc id={doc.id})")
-        return doc
-    except Exception as e:
-        db.session.rollback()
-        logger.error(f"Failed to register file {db_path}: {e}")
-        return None
+    # The filename collision resolver picks a name no sibling Document in the
+    # folder holds (Files-app convention: `name (2).ext`), backed by the
+    # UNIQUE (folder_id, filename) constraint from migration 005. A parallel
+    # registration can take the name between the check and the insert, so a
+    # refused insert is tried once more.
+    from sqlalchemy.exc import IntegrityError
+    from backend.utils.filename_resolver import resolve_filename
+    for attempt in (1, 2):
+        doc = DBDocument(
+            filename=resolve_filename(folder_id, filename, db.session, DBDocument),
+            path=db_path,
+            type=file_type,
+            folder_id=folder_id,
+            size=file_size,
+            index_status="STORED",
+            file_metadata=metadata_str,
+            uploaded_at=datetime.now(),
+        )
+        db.session.add(doc)
+        try:
+            db.session.commit()
+            logger.info(f"Registered output: {db_path} (doc id={doc.id})")
+            return doc
+        except IntegrityError as e:
+            db.session.rollback()
+            existing = DBDocument.query.filter_by(path=db_path).first()
+            if existing:
+                return existing
+            if attempt == 2:
+                logger.error(f"Failed to register file {db_path}: {e}")
+                return None
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to register file {db_path}: {e}")
+            return None
 
 
 def get_output_dir(folder_name: str, subfolder_name: Optional[str] = None) -> Path:

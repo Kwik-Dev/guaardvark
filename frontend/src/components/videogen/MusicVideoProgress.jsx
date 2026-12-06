@@ -11,15 +11,17 @@ import {
 } from "@mui/material";
 import {
   CLIP_CELL_COLOR,
-  STAGE_STATE_TEXT,
+  stageStateText,
   activeStepIndex,
   clipCellState,
+  clipCellStateText,
   currentClipText,
   etaText,
   formatDuration,
   visibleStages,
 } from "./musicVideoProgressModel";
 import StatusPill from "../settings/ui/StatusPill";
+import { useUiTranslation } from "../../i18n";
 
 const STATE_TONE = { queued: "warn", waiting: "warn", failed: "error", cancelled: "neutral", active: "info", done: "ok" };
 
@@ -32,13 +34,14 @@ const STATE_TONE = { queued: "warn", waiting: "warn", failed: "error", cancelled
  * meter, or a backend that predates it).
  */
 export default function MusicVideoProgress({ progress, clips = [], compact = false, running = false, onCutClick }) {
+  const { t } = useUiTranslation();
   if (!progress || !Array.isArray(progress.stages) || progress.overall_pct == null) {
     if (!running) return null;
     return (
       <Box sx={{ minWidth: 120 }} data-testid="mv-progress-unknown">
         <LinearProgress sx={{ height: compact ? 4 : 8, borderRadius: 1 }} />
-        <Typography variant="caption" color="text.secondary" noWrap display="block">
-          Working…
+        <Typography variant="caption" noWrap sx={{ color: "text.secondary", display: "block" }}>
+          {t("video.progress.working")}
         </Typography>
       </Box>
     );
@@ -55,7 +58,7 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
     return (
       <Box sx={{ minWidth: 120 }} data-testid="mv-progress-compact">
         <LinearProgress variant="determinate" value={pct} color={barColor} sx={{ height: 4, borderRadius: 1 }} />
-        <Typography variant="caption" color="text.secondary" noWrap display="block">
+        <Typography variant="caption" noWrap sx={{ color: "text.secondary", display: "block" }}>
           {Math.round(pct)}%{active ? ` · ${active.message || active.label}` : ""}
         </Typography>
       </Box>
@@ -73,12 +76,16 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
             <StepLabel
               error={s.state === "failed"}
               optional={
-                <Typography variant="caption" color="text.secondary" display="block" align="center">
+                <Typography
+                  variant="caption"
+                  align="center"
+                  sx={{ color: "text.secondary", display: "block" }}
+                >
                   {s.state === "done" && s.duration_s != null
                     ? formatDuration(s.duration_s)
                     : ["active", "queued"].includes(s.state) && s.pct
                       ? `${Math.round(s.pct)}%`
-                      : STAGE_STATE_TEXT[s.state] || ""}
+                      : stageStateText()[s.state] || ""}
                 </Typography>
               }
             >
@@ -89,7 +96,7 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
       </Stepper>
 
       <Box>
-        <Stack direction="row" justifyContent="space-between" alignItems="baseline" spacing={1}>
+        <Stack direction="row" spacing={1} sx={{ justifyContent: "space-between", alignItems: "baseline" }}>
           <Typography variant="body2">
             <b>{Math.round(pct)}%</b>
             {active && (
@@ -99,8 +106,8 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
               </>
             )}
           </Typography>
-          <Typography variant="caption" color="text.secondary">
-            {[eta, progress.elapsed_seconds != null ? `${formatDuration(progress.elapsed_seconds)} elapsed` : ""]
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {[eta, progress.elapsed_seconds != null ? t("video.progress.elapsed", { duration: formatDuration(progress.elapsed_seconds) }) : ""]
               .filter(Boolean)
               .join(" · ")}
           </Typography>
@@ -115,7 +122,7 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
           <StatusPill
             sx={{ mt: 0.75 }}
             tone={STATE_TONE[active.state] || "neutral"}
-            label={STAGE_STATE_TEXT[active.state]}
+            label={stageStateText()[active.state]}
           />
         )}
       </Box>
@@ -123,7 +130,7 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
       {activeClips.length > 0 && (
         <Box>
           {clipLine && (
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 0.5 }}>
               {clipLine}
             </Typography>
           )}
@@ -131,11 +138,18 @@ export default function MusicVideoProgress({ progress, clips = [], compact = fal
             {activeClips.map((c) => {
               const state = clipCellState(c, currentIndex);
               return (
-                <Tooltip key={c.index} title={`Cut #${c.index} · ${state}${c.locked ? " · locked" : ""}`}>
+                <Tooltip
+                  key={c.index}
+                  title={t("video.progress.cutTooltip", {
+                    index: c.index,
+                    state: clipCellStateText(state),
+                    locked: c.locked ? ` · ${t("video.progress.locked")}` : "",
+                  })}
+                >
                   <Box
                     role={onCutClick ? "button" : undefined}
                     tabIndex={onCutClick ? 0 : undefined}
-                    aria-label={`Cut ${c.index} ${state}`}
+                    aria-label={t("video.progress.cutAria", { index: c.index, state: clipCellStateText(state) })}
                     onClick={onCutClick ? () => onCutClick(c.index) : undefined}
                     onKeyDown={onCutClick ? (e) => {
                       if (e.key === "Enter" || e.key === " ") {

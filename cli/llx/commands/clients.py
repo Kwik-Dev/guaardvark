@@ -1,7 +1,7 @@
 """Client management commands — list, create, info, delete."""
 
 import typer
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx import output
 
@@ -10,8 +10,8 @@ clients_app = typer.Typer(help="Client management", no_args_is_help=True)
 
 @clients_app.command("list")
 def clients_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List all clients."""
     server = server or get_global_server()
@@ -35,20 +35,16 @@ def clients_list(
         } for c in clients]
         output.print_table(rows, columns=["id", "name", "projects"], title=f"Clients ({len(rows)})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @clients_app.command("create")
 def clients_create(
     name: str = typer.Argument(..., help="Client name"),
-    description: str = typer.Option("", "--desc", "-d", help="Description"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    description: str = typer.Option("", "--notes", "--desc", "-d", help="Notes about the client"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a new client."""
     server = server or get_global_server()
@@ -58,7 +54,7 @@ def clients_create(
         api_client = get_client(server)
         body = {"name": name}
         if description:
-            body["description"] = description
+            body["notes"] = description
         data = api_client.post("/api/clients/", json=body)
         result = data.get("data", data) if isinstance(data, dict) else data
 
@@ -67,19 +63,15 @@ def clients_create(
         else:
             output.print_success(f"Created client: {name} (id: {result.get('id', '?')})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @clients_app.command("info")
 def clients_info(
     client_id: int = typer.Argument(..., help="Client ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show client details."""
     server = server or get_global_server()
@@ -96,35 +88,26 @@ def clients_info(
             output.print_kv({
                 "ID": result.get("id", ""),
                 "Name": result.get("name", ""),
-                "Description": result.get("description", "—"),
+                "Notes": result.get("notes") or "—",
                 "Projects": result.get("project_count", len(result.get("projects", []))),
             }, title="Client Details")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @clients_app.command("delete")
 def clients_delete(
     client_id: int = typer.Argument(..., help="Client ID"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a client."""
     server = server or get_global_server()
-    if not force:
-        typer.confirm(f"Delete client {client_id}?", abort=True)
+    output.confirm_destructive(f"Delete client {client_id}?", force)
     try:
         api_client = get_client(server)
         api_client.delete(f"/api/clients/{client_id}")
         output.print_success(f"Deleted client {client_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

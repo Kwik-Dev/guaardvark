@@ -92,6 +92,13 @@ def test_failure_text_says_what_to_do_and_whether_to_retry():
     assert failure_text(None, "boom").startswith("Render failed: boom Next:")
 
 
+def test_failure_text_does_not_repeat_the_label():
+    assert failure_text(K.CANCELLED, "Cancelled") == "Cancelled"
+    assert failure_text(K.CANCELLED, " cancelled ") == "Cancelled"
+    assert failure_text(K.CANCELLED, "cancelled before start") == "Cancelled before start"
+    assert failure_text(K.CANCELLED, "Stopped from the Jobs page") == "Cancelled: Stopped from the Jobs page"
+
+
 # ── One test per kind, through generate_video ────────────────────────────────
 
 def test_comfyui_down_before_the_render(comfy):
@@ -168,10 +175,28 @@ def test_node_error_names_the_node(comfy):
     assert result.error.startswith("ComfyUI failed in WanImageToVideo (node 7): mat1 and mat2 shapes")
 
 
-def test_interrupt_is_a_cancel(comfy):
-    comfy.fake.history_entry = {"status": {"status_str": "error", "completed": False, "messages": [
-        ["execution_interrupted", {"prompt_id": "p", "node_id": "10", "node_type": "KSampler", "executed": []}]]}}
+_INTERRUPTED = {"status": {"status_str": "error", "completed": False, "messages": [
+    ["execution_interrupted", {"prompt_id": "p", "node_id": "10", "node_type": "KSampler", "executed": []}]]}}
+
+
+@pytest.fixture
+def interrupt_notes(tmp_path, monkeypatch):
+    from backend.services import interrupt_requests
+    monkeypatch.setattr(interrupt_requests, "_path", lambda: tmp_path / interrupt_requests.FILE_NAME)
+    return interrupt_requests
+
+
+def test_an_interrupt_this_install_asked_for_is_a_cancel(comfy, interrupt_notes):
+    interrupt_notes.note(None, reason="cancel")
+    comfy.fake.history_entry = _INTERRUPTED
     assert _render(comfy).error_kind == "cancelled"
+
+
+def test_an_interrupt_from_outside_is_not_a_cancel(comfy, interrupt_notes):
+    comfy.fake.history_entry = _INTERRUPTED
+    result = _render(comfy)
+    assert result.error_kind == "interrupted"
+    assert "not cancelled here" in result.error
 
 
 class _Clock:
@@ -236,7 +261,7 @@ def test_a_real_clip_succeeds_without_a_kind(comfy, monkeypatch):
 
 
 def test_card_too_small(comfy):
-    comfy.fake.total_vram_mb = 6 * 1024
+    comfy.fake.total_vram_mb = 4 * 1024   # below the 5B's 6 GB floor
     assert _render(comfy).error_kind == "card_too_small"
 
 
@@ -335,6 +360,7 @@ def _batch(comfy, tmp_path, monkeypatch, **params):
     gen.base_output_dir = tmp_path / "Videos"
     gen.active_batches, gen.cancel_events, gen.queue_order = {}, {}, []
     gen.batch_lock = threading.Lock()
+    gen._pause_requested = set()
     gen.batch_queue = queue.Queue()
     gen.video_generator = comfy.gen
     params.setdefault("model", MODEL)
@@ -381,7 +407,7 @@ def test_batch_status_json_and_mcp_text_read_the_kind(comfy, tmp_path, monkeypat
     monkeypatch.setattr(image_tools, "_http_json", lambda method, path, *a, **k: (
         body if path.startswith("/api/batch-video/status/") else (_ for _ in ()).throw(RuntimeError("404 not found"))))
     tool = image_tools.GenerationStatusTool()
-    tool._context = {"transport": "mcp"}
+    tool.set_context({"transport": "mcp"})
     out = tool.execute(batch_id="b1")
     assert "Failed item: Out of GPU memory: ComfyUI ran out of GPU memory in KSampler (node 10)" in out.output
     assert "Next: Lower the size" in out.output

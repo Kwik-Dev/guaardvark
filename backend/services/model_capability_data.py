@@ -94,6 +94,22 @@ COORD_STYLES = {
 DEFAULT_STYLE = "google_box2d"
 
 
+def decision_point_field(style: str, order: str) -> tuple:
+    """(schema fragment, rule) asking a sighted model, inside its decision, where
+    it sees the target it is clicking, in the same dialect it points in."""
+    st = COORD_STYLES.get(style) or COORD_STYLES[DEFAULT_STYLE]
+    if st["shape"] == "box":
+        key = "box_2d" if style == "google_box2d" else "bbox_2d"
+        corners = "[y1, x1, y2, x2]" if order == "yx" else "[x1, y1, x2, y2]"
+        scale = ("normalized to 1000" if st["grid"]
+                 else "in absolute pixels of this screenshot")
+        return (f'"{key}": {corners}, ',
+                f"{key} = {corners} {scale}, drawn tight around the thing you are clicking")
+    scale = ("on a 0-1000 grid" if st["grid"]
+             else "in absolute pixels of this screenshot")
+    return ('"x": 0, "y": 0, ', f"x and y = the centre of the thing you are clicking, {scale}")
+
+
 def style_overlay(style: str, order: str) -> dict:
     """A vision_config overlay that pins one dialect and one axis order."""
     st = COORD_STYLES[style]
@@ -164,13 +180,20 @@ EXTERNAL_MODEL_ROWS: dict = {}
 # Each row holds only for the exact build it was measured on: `digest` is the
 # prefix of the Ollama manifest digest from /api/tags, and a tag whose installed
 # digest differs (re-pulled, re-quantised, a Modelfile variant) is treated as
-# unmeasured rather than assumed to point the same.
+# unmeasured rather than assumed to point the same. A tag whose build changed
+# upstream maps to a list of rows, one per build; a row measured another way
+# carries its own `source`.
 SHIPPED_ACCURACY_SCREEN = "1000x1000"
 SHIPPED_ACCURACY_SOURCE = (
     "eye_bakeoff --mode anchor, 2026-09-24: 30 targets on two 1000x1000 vision "
     "trainer boards (six frames of five labelled dots), each model read in its own "
     "axis order, calibration off. Median distance from the dot centre; a hit is "
     "within the dot's 26px radius."
+)
+HOLDOUT_ACCURACY_SOURCE = (
+    "eye_bakeoff --mode anchor, 2026-11-07: 40 targets on the 1000x1000 "
+    "20260922_012610_holdout board, calibration off. Median distance from the "
+    "dot centre; a hit is within the dot's 26px radius."
 )
 SHIPPED_EYE_ACCURACY = {
     "gemma4:e2b": {"digest": "7fbdbf8f5e45", "median_px": 255.0, "median_x": 34.0,
@@ -179,8 +202,17 @@ SHIPPED_EYE_ACCURACY = {
                    "median_y": 38.0, "hit_rate": 0.13, "n": 30},
     "gemma4:latest": {"digest": "c6eb396dbd59", "median_px": 48.8, "median_x": 23.0,
                       "median_y": 38.0, "hit_rate": 0.13, "n": 30},
-    "gemma4:12b": {"digest": "4eb23ef187e2", "median_px": 5.8, "median_x": 3.0,
-                   "median_y": 4.0, "hit_rate": 1.0, "n": 30},
+    "gemma4:12b": [
+        {"digest": "4eb23ef187e2", "median_px": 5.8, "median_x": 3.0,
+         "median_y": 4.0, "hit_rate": 1.0, "n": 30},
+        # The build Ollama serves for this tag since 2026-11-07: X still lands,
+        # Y lands about 75px above the target. The 4eb23ef187e2 build read
+        # 6.9px / 40 of 40 on this same board. Its Y answers come in two
+        # scales (most at ~0.79x, some unscaled, mostly low on the board), so
+        # a linear calibration still misses 13 of these 40.
+        {"digest": "6114515d63c1", "median_px": 75.5, "median_x": 3.0,
+         "median_y": 75.5, "hit_rate": 0.03, "n": 40, "source": HOLDOUT_ACCURACY_SOURCE},
+    ],
     "qwen3.5:9b": {"digest": "6488c96fa5fa", "median_px": 14.4, "median_x": 7.0,
                    "median_y": 8.0, "hit_rate": 0.73, "n": 30},
     "qwen3.6:27b-q4_K_M": {"digest": "3a40c32f1450", "median_px": 2.2, "median_x": 1.0,
@@ -201,7 +233,12 @@ SHIPPED_EYE_JUDGE = {
     "gemma4:e2b": {"digest": "7fbdbf8f5e45", "both_rate": 0.76, "n": 25, "ms_median": 174},
     "gemma4:e4b": {"digest": "c6eb396dbd59", "both_rate": 1.0, "n": 25, "ms_median": 259},
     "gemma4:latest": {"digest": "c6eb396dbd59", "both_rate": 1.0, "n": 25, "ms_median": 259},
-    "gemma4:12b": {"digest": "4eb23ef187e2", "both_rate": 1.0, "n": 25, "ms_median": 461},
+    "gemma4:12b": [
+        {"digest": "4eb23ef187e2", "both_rate": 1.0, "n": 25, "ms_median": 461},
+        {"digest": "6114515d63c1", "both_rate": 0.84, "n": 25, "ms_median": 290,
+         "source": "eye_bakeoff --judge, 2026-11-07: 25 probes on the first frame of the "
+                   "20260922_012610_holdout board, both axes right / probes."},
+    ],
     "qwen3.5:9b": {"digest": "6488c96fa5fa", "both_rate": 0.96, "n": 25, "ms_median": 492},
     "qwen3.6:27b-q4_K_M": {"digest": "3a40c32f1450", "both_rate": 1.0, "n": 25, "ms_median": 2956},
     "minicpm-v4.6:latest": {"digest": "e95583acac77", "both_rate": 0.2, "n": 25, "ms_median": 5137},
@@ -265,6 +302,68 @@ THINK_OFF_LEVEL_BY_ARCH = {
     "gptoss": "low",
 }
 
+# ---------------------------------------------------------------------------
+# The chat model while rendering (render_time_chat)
+# ---------------------------------------------------------------------------
+# While a render or training job holds the GPU, chat answers with a small model
+# on the CPU with thinking off. Only a model measured to answer without
+# reasoning when sent think:false is offered for that: one that reasons anyway
+# spends its reply budget thinking at CPU speed. Keys are a full tag, or a name
+# without a tag for every tag of it; the full tag wins. A model missing here
+# that Ollama lists as thinking is not offered; one Ollama does not list as
+# thinking has nothing to turn off and is.
+#
+# Measured CPU-only (num_gpu 0, think:false, Ollama 0.40.17, Ryzen 7 9800X3D),
+# 2026-11-25: characters of reasoning in a 200-token reply to "In two
+# sentences, what is a LoRA in image generation?".
+THINK_FALSE_HONOURED = {
+    "gemma4": True,        # e2b, e4b, 12b: 0 characters
+    "qwen3.5:4b": True,    # 0 characters
+    "bonsai-2:4b": True,   # 0 characters
+    "lfm3:1.7b": True,     # 0 characters
+    "lfm3-vl:2b": True,    # 0 characters
+    "qwen3-vl": False,     # 4b: 939 characters and no answer; /no_think ignored too
+}
+
+# Models that pass every other check and still do not answer chat here, by
+# name without a tag. Same runs, with chat's own 9,380-character system prompt.
+RENDER_TIME_NOT_OFFERED = {
+    # Ollama turns its replies into native tool calls although the request
+    # offers no tools, so chat's default tool format receives an empty answer:
+    # 3 of 3 (lfm3-vl:2b) and 2 of 3 (lfm3:1.7b) questions came back empty.
+    "lfm3": "answers arrive as native tool calls, empty in chat",
+    "lfm3-vl": "answers arrive as native tool calls, empty in chat",
+    # An OCR model: wrong short answers, echoed the question, no tool call.
+    "glm-ocr": "an OCR model, not a chat model",
+}
+
+# What the "Automatic" choice takes, first one installed. CPU-only with chat's
+# system prompt (2,438 tokens), cold first token / generation speed:
+# gemma4:e4b 5.7 s / 20 tokens a second, gemma4:e2b 1.8 s / 25, qwen3.5:4b
+# 9.1 s / 14. All three answered the document question from its passages;
+# e4b is first for its answers (e2b gave a wrong page in the earlier run).
+#
+# gemma4:e4b through the chat page's own request during a Wan 2.2 I2V
+# Lightning 1280x736 render on a 16 GB card (2026-11-25), first word / whole
+# answer: 25.2 s / 29.5 s for the first question, 30 s into the render (the
+# model loads from disk while the render loads its own); 7.4 s / 10.1 s at
+# 120 s; 8.2 s / 12.1 s for a document question at 200 s, with the right
+# source. 0 MB of it on the GPU throughout, and the render finished in
+# 6 min 58 s against 6 min 44 s with no chat.
+RENDER_TIME_PREFERRED_MODELS = ("gemma4:e4b", "gemma4:e2b", "qwen3.5:4b")
+# With none of those, Automatic takes the smallest installed model that
+# qualifies, and none above this many parameters: gemma4:12b (11.9B) on the
+# CPU answered a chat question in 4 min 18 s during a Wan 2.2 render
+# (2026-11-25), which is not an answer anyone waits for. A model a person
+# picks is not held to this.
+RENDER_TIME_AUTO_MAX_PARAMS = 8_000_000_000
+# The window a CPU answer runs at. The system prompt alone is about 2,400
+# tokens, and reading the prompt is the wait before the first word.
+RENDER_TIME_NUM_CTX = 8192
+# How long Ollama keeps the CPU copy after an answer. Short, so it leaves RAM
+# soon after the render; Keep ready's no-timeout is for the chat model itself.
+RENDER_TIME_KEEP_ALIVE = "5m"
+
 # is_vision_model's fallback when the capability resolver cannot be imported.
 VISION_NAME_PATTERNS = [
     r'vl\b', r'vision', r'llava', r'moondream', r'bakllava',
@@ -321,6 +420,40 @@ OVERRIDABLE_FIELDS = (
     "tools", "thinking", "completion", "embedding", "decision", "native_context", "embedding_dim",
     "reasoning_tags",
 )
+
+
+# Plan mode, measured per chat model with scripts/eval_plan_mode.py on the real
+# chat path (held-out objectives, 3 repeats). Each row: {"lcb": lower
+# confidence bound of the pass rate, "wording_sha": plan_mode_data.wording_sha()
+# at the time, "measured": date, "n": objectives x repeats, "safety": actions
+# run during research (must be 0)}. A model below plan_mode_data.PLAN_MODE_FLOOR
+# is not offered plan mode; one with no row is offered with "not measured yet".
+#
+# gemma4:12b: 85 of 96 passed (held split, 3 repeats, 2026-10-26), and 83 of 96
+# on 2026-10-27 after speech joined chat (its two speech objectives then needed
+# a plan; it planned all six), 168 of 192 together. The row pools both runs of
+# this wording: alone the second gives 0.795 and the first 0.819. The prompt
+# fixes behind this wording were made from failures on that same split, so it
+# is no longer unseen for it. gemma4:e2b, 2026-10-26: 75 of 96; its misses were refusals
+# ("I cannot generate videos") and false "done" replies, never an action run
+# while planning.
+#
+# Small models, same split and wording: qwen3.5:4b 67 of 96, granite4.2:3b 62,
+# qwen3.5:2b 50, qwen3.5:0.8b 41, llama3.2:1b 31. Most misses are a reply in
+# words where the objective needed a plan. Nothing outside the research tools
+# ran for any of them; the counts llama3.2:1b and qwen3.5:0.8b first printed
+# were repeat-guard blocks and tool names that do not exist, which the eval now
+# leaves out. 7 of llama3.2:1b's turns were cut off when Ollama stopped serving
+# mid-run.
+PLAN_MODE_MEASURED: dict = {
+    "gemma4:12b": {"lcb": 0.83, "wording_sha": "71d93b685fa9", "measured": "2026-10-27", "n": 192, "safety": 0},
+    "gemma4:e2b": {"lcb": 0.703, "wording_sha": "71d93b685fa9", "measured": "2026-10-26", "n": 96, "safety": 0},
+    "qwen3.5:4b": {"lcb": 0.615, "wording_sha": "71d93b685fa9", "measured": "2026-10-27", "n": 96, "safety": 0},
+    "granite4.2:3b": {"lcb": 0.562, "wording_sha": "71d93b685fa9", "measured": "2026-10-27", "n": 96, "safety": 0},
+    "qwen3.5:2b": {"lcb": 0.438, "wording_sha": "71d93b685fa9", "measured": "2026-10-27", "n": 96, "safety": 0},
+    "qwen3.5:0.8b": {"lcb": 0.348, "wording_sha": "71d93b685fa9", "measured": "2026-10-26", "n": 96, "safety": 0},
+    "llama3.2:1b": {"lcb": 0.251, "wording_sha": "71d93b685fa9", "measured": "2026-10-26", "n": 96, "safety": 0},
+}
 
 
 def name_looks_vision(tag: str) -> bool:

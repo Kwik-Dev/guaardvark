@@ -76,11 +76,30 @@ def service_env(base: Optional[dict] = None) -> dict:
     CUDA_VISIBLE_DEVICES to ""), and every process it spawns inherits that,
     this sidecar included. A service a background task starts would then run
     on the CPU until restarted. A device number someone chose is kept.
+
+    A backend started through the Flask CLI (``flask run``, as in the container
+    images) carries FLASK_RUN_FROM_CLI. Inherited by a plugin service, it makes
+    Flask skip that service's own ``app.run()``, so its port never opens.
     """
     env = dict(os.environ if base is None else base)
     if env.get("CUDA_VISIBLE_DEVICES", None) == "":
         env.pop("CUDA_VISIBLE_DEVICES")
+    env.pop("FLASK_RUN_FROM_CLI", None)
+    # No Ollama cloud models or Ollama web search: an `ollama serve` started from
+    # here runs local models only. A value someone set is kept.
+    env.setdefault("OLLAMA_NO_CLOUD", "1")
     return env
+
+
+def timeout_output(value) -> str:
+    """What a timed-out command printed before it was killed, as text.
+
+    subprocess.TimeoutExpired carries the output read so far as bytes even
+    when the command ran with text=True, so a str check alone drops it.
+    """
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
 
 
 # ============================================================================
@@ -135,8 +154,8 @@ def _sidecar_main() -> None:
                     "id": req_id,
                     "ok": False,
                     "error": f"timeout after {e.timeout}s",
-                    "stdout": (e.stdout or "") if isinstance(e.stdout, str) else "",
-                    "stderr": (e.stderr or "") if isinstance(e.stderr, str) else "",
+                    "stdout": timeout_output(e.stdout),
+                    "stderr": timeout_output(e.stderr),
                     "rc": -1,
                 }
             except Exception as e:

@@ -1,17 +1,15 @@
 // frontend/src/components/modals/TaskActionModal.jsx
-// Version 2.0: Complete rewrite with Rules integration and job management
-// Unified task creation with built-in job execution for file_generation tasks
+// New job and edit dialog for Text, Code file and CSV file jobs. A new job
+// starts when created, or waits for Start, the night shift or a set time.
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
-  Alert,
+
   Dialog,
   DialogTitle,
   DialogContent,
   DialogActions,
-  Button,
   TextField,
-  Grid,
   CircularProgress,
   Box,
   Autocomplete,
@@ -21,39 +19,76 @@ import {
   Select,
   FormControl,
   InputLabel,
-  Chip,
-  LinearProgress,
-  Divider,
-  Card,
-  CardContent,
-  Radio,
-  RadioGroup,
-  FormControlLabel,
+  Stack,
 } from "@mui/material";
 import CollapsibleAlert from "../common/CollapsibleAlert";
 import CloseIcon from "@mui/icons-material/Close";
-import PlayArrowIcon from "@mui/icons-material/PlayArrow";
-import StopIcon from "@mui/icons-material/Stop";
-import FileCopyIcon from "@mui/icons-material/FileCopy";
-import DeleteIcon from "@mui/icons-material/Delete";
 import DownloadIcon from "@mui/icons-material/Download";
-import InfoIcon from "@mui/icons-material/Info";
+import ActionButton from "../settings/ui/ActionButton";
+import ChoiceChips from "../settings/ui/ChoiceChips";
+import SettingChip from "../settings/ui/SettingChip";
+import StatusPill from "../settings/ui/StatusPill";
+import { Cluster, Hint } from "../settings/ui/SettingsCluster";
 import * as apiService from "../../api";
 import { getRules } from "../../api/ruleService";
 import { getWebsites } from "../../api/websiteService";
 import { formatUiError } from "../../utils/uiError";
-import { generateStructuredCSV } from "../../api/bulkGenerationService";
 import { useUnifiedProgress } from "../../contexts/UnifiedProgressContext";
+import { translate, uiLocale, useUiTranslation } from "../../i18n";
+import { AtTimeDialog } from "../jobs/ScheduleButton";
+import { scheduleJob, WHEN } from "../../api/nightShiftService";
 
-const TASK_TYPES = [
-  { value: "file_generation", label: "File Generation (CSV)", description: "Generate CSV files with bulk content" },
-  { value: "code_generation", label: "Code Generation", description: "Generate .jsx, .py, .js, and other code files" },
-  { value: "content_generation", label: "Content Generation", description: "Generate individual content pieces" },
-  { value: "bulk_content_generation", label: "Bulk Content Generation", description: "Generate bulk content with multiple items" },
-  { value: "data_analysis", label: "Data Analysis", description: "Analyze and process data" },
-  { value: "website_analysis", label: "Website Analysis", description: "Analyze website content and structure" },
-  { value: "custom", label: "Custom Task", description: "Custom task configuration" },
+const TEXT_TYPE = "content_generation";
+
+const taskTypes = () => [
+  { value: TEXT_TYPE, label: translate("dialogs.taskAction.types.text"), description: translate("dialogs.taskAction.types.textDescription") },
+  { value: "code_generation", label: translate("dialogs.taskAction.types.codeGeneration"), description: translate("dialogs.taskAction.types.codeGenerationDescription") },
+  { value: "file_generation", label: translate("dialogs.taskAction.types.fileGeneration"), description: translate("dialogs.taskAction.types.fileGenerationDescription") },
 ];
+
+// Saved jobs of these types run on the same prompt-in, text-out runner as Text,
+// so the form shows them as Text and keeps their stored type unless it is changed.
+const RUNS_AS_TEXT = new Set(["content_generation", "bulk_content_generation", "data_analysis", "website_analysis", "custom"]);
+
+/** The type chip a job's stored type is shown under. */
+export const formType = (type) => (RUNS_AS_TEXT.has(type) ? TEXT_TYPE : type || "file_generation");
+
+const stamp = () => new Date().toISOString().slice(0, 16).replace("T", "_").replace(/[-:]/g, "");
+
+/** The file a new job of this type writes unless the person names another. */
+export const defaultFilename = (type) =>
+  type === "code_generation" ? "generated_file.jsx"
+    : type === "file_generation" ? `content_${stamp()}.csv`
+      : `text_${stamp()}.txt`;
+
+const DEFAULT_FILENAME = /^(generated_file\.jsx|content_\d{8}_\d{4}\.csv|text_\d{8}_\d{4}\.txt)$/;
+
+/** The filename after a type change: a default follows the type, a typed name is kept. */
+export const newOutputFilename = (prev, nextType) => {
+  const current = (prev.output_filename || "").trim();
+  if (current && !DEFAULT_FILENAME.test(current)) return prev.output_filename;
+  return defaultFilename(formType(nextType));
+};
+
+/** How Page Count and the item list combine, said for the numbers in the form. */
+export const pageCountHelp = (t, pageCount, itemsText) => {
+  const items = String(itemsText || "").split("\n").filter((line) => line.trim()).length;
+  const pages = Number(pageCount) || 0;
+  if (!items) return t("dialogs.taskAction.pageCountNoItems");
+  if (pages === items) return t("dialogs.taskAction.pageCountOnePerItem");
+  if (pages < items) return t("dialogs.taskAction.pageCountFewer", { pages, items });
+  return t("dialogs.taskAction.pageCountMore", { pages, items });
+};
+
+/**
+ * The description to save with a Text or Code file job's prompt. A saved job whose
+ * description says something other than its prompt keeps it; otherwise the prompt is used.
+ */
+export const descriptionToSave = (saved, prompt) => {
+  const description = (saved?.description || "").trim();
+  const savedPrompt = (saved?.prompt_text || "").trim();
+  return savedPrompt && description && description !== savedPrompt ? description : prompt;
+};
 
 const TaskActionModal = ({
   open,
@@ -62,10 +97,9 @@ const TaskActionModal = ({
   onSave,
   isSaving,
   onTaskCreated, // New callback for when task is created and job started
-  onTaskDeleted, // Callback for when task is deleted
-  onTaskDuplicated, // Callback for when task is duplicated
   defaults = null, // New task only: { project_id, client_id, client_name, website_id } to start from
 }) => {
+  const { t } = useUiTranslation();
   const [formData, setFormData] = useState({
     id: null,
     name: "",
@@ -82,6 +116,10 @@ const TaskActionModal = ({
     page_count: 50,
     auto_start_job: true,
   });
+
+  // When a new job runs: now, in the night shift, or at a time ({ when, at }).
+  const [runWhen, setRunWhen] = useState({ when: WHEN.NOW });
+  const [atOpen, setAtOpen] = useState(false);
 
   const [formError, setFormError] = useState(null);
   // Lists that could not be loaded (models, rules, websites): their dropdowns
@@ -107,26 +145,21 @@ const TaskActionModal = ({
   const [selectedWebsite, setSelectedWebsite] = useState(null);
   const [isCreatingJob, setIsCreatingJob] = useState(false);
   
-  // Task management state
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [isDuplicating, setIsDuplicating] = useState(false);
-  const [isStartingJob, setIsStartingJob] = useState(false);
-  const [isStoppingJob, setIsStoppingJob] = useState(false);
   const [fileInfo, setFileInfo] = useState(null);
   const [isLoadingFileInfo, setIsLoadingFileInfo] = useState(false);
 
-  // FileGenerationPage-specific fields (Bug fixes #1-5)
+  // CSV extras. They still submit when More is closed.
   const [batchItems, setBatchItems] = useState("");
   const [insertContent, setInsertContent] = useState("");
   const [insertPosition, setInsertPosition] = useState("none");
   const [clientWebsite, setClientWebsite] = useState("");
 
-  // Enhanced CSV generation parameters (Phase 1 - Session Handoff)
   const [clientNotes, setClientNotes] = useState("");
   const [competitorUrl, setCompetitorUrl] = useState("");
   const [targetWordCount, setTargetWordCount] = useState(1000);
   const [concurrentWorkers, setConcurrentWorkers] = useState(3);
   const [batchSize, setBatchSize] = useState(10);
+  const [moreOpen, setMoreOpen] = useState(false);
 
   // Progress integration
   const { _activeProcesses, getProcess } = useUnifiedProgress();
@@ -136,6 +169,10 @@ const TaskActionModal = ({
   const isEditMode = Boolean(taskData?.id);
   const isFileGeneration = formData.type === "file_generation";
   const isCodeGeneration = formData.type === "code_generation";
+  const isText = formType(formData.type) === TEXT_TYPE;
+  // Jobs of other kinds (a scheduled tool, outreach or website job) open here too;
+  // the form leaves their prompt and Prompt Rule alone.
+  const isFormType = isText || isCodeGeneration || isFileGeneration;
   
   // Get real-time progress data
   const processData = taskData?.job_id ? getProcess(taskData.job_id) : null;
@@ -157,7 +194,7 @@ const TaskActionModal = ({
     } catch (err) {
       console.error("Error fetching projects:", err);
       setProjects([]);
-      setFormError(`Failed to load projects: ${err.message}`);
+      setFormError(translate("dialogs.taskAction.errors.loadProjects", { error: err.message }));
     } finally {
       setIsLoadingProjects(false);
     }
@@ -175,7 +212,7 @@ const TaskActionModal = ({
     } catch (err) {
       console.error("Error fetching models:", err);
       setAvailableModels([]);
-      noteLookup("models", `Models could not be loaded: ${err.message}`);
+      noteLookup("models", translate("dialogs.taskAction.errors.loadModels", { error: err.message }));
     } finally {
       setIsLoadingModels(false);
     }
@@ -189,7 +226,7 @@ const TaskActionModal = ({
       if (rulesList.error) {
         console.error("Failed to fetch rules:", rulesList.error);
         setAvailableRules([]);
-        noteLookup("rules", `Rules could not be loaded: ${formatUiError(rulesList.error)}`);
+        noteLookup("rules", translate("dialogs.taskAction.errors.loadRules", { error: formatUiError(rulesList.error) }));
       } else {
         setAvailableRules(rulesList);
         noteLookup("rules", null);
@@ -197,7 +234,7 @@ const TaskActionModal = ({
     } catch (err) {
       console.error("Failed to fetch rules:", err);
       setAvailableRules([]);
-      noteLookup("rules", `Rules could not be loaded: ${formatUiError(err)}`);
+      noteLookup("rules", translate("dialogs.taskAction.errors.loadRules", { error: formatUiError(err) }));
     } finally {
       setIsLoadingRules(false);
     }
@@ -211,7 +248,7 @@ const TaskActionModal = ({
       if (websitesList.error) {
         console.error("Failed to fetch websites:", websitesList.error);
         setAvailableWebsites([]);
-        noteLookup("websites", `Websites could not be loaded: ${formatUiError(websitesList.error)}`);
+        noteLookup("websites", translate("dialogs.taskAction.errors.loadWebsites", { error: formatUiError(websitesList.error) }));
       } else {
         setAvailableWebsites(Array.isArray(websitesList) ? websitesList : []);
         noteLookup("websites", null);
@@ -219,7 +256,7 @@ const TaskActionModal = ({
     } catch (err) {
       console.error("Failed to fetch websites:", err);
       setAvailableWebsites([]);
-      noteLookup("websites", `Websites could not be loaded: ${formatUiError(err)}`);
+      noteLookup("websites", translate("dialogs.taskAction.errors.loadWebsites", { error: formatUiError(err) }));
     } finally {
       setIsLoadingWebsites(false);
     }
@@ -247,6 +284,7 @@ const TaskActionModal = ({
   // Initialize form data
   useEffect(() => {
     if (open) {
+      setRunWhen({ when: WHEN.NOW });
       fetchProjects();
       fetchModels();
       fetchRules();
@@ -269,7 +307,7 @@ const TaskActionModal = ({
         setFormData({
           id: taskData.id,
           name: taskData.name || "",
-          description: taskData.description || "",
+          description: (taskData.type !== "file_generation" && taskData.prompt_text) || taskData.description || "",
           type: taskData.type || "file_generation",
           project_id: taskData.project_id || "",
           client_name: taskData.client_name || workflowConfig.client_name || "",
@@ -310,11 +348,17 @@ const TaskActionModal = ({
         if (workflowConfig.batch_size) {
           setBatchSize(workflowConfig.batch_size);
         }
+        setMoreOpen(Boolean(
+          (workflowConfig.insert_position && workflowConfig.insert_position !== "none")
+          || workflowConfig.insert_content
+          || workflowConfig.client_notes
+          || workflowConfig.competitor_url
+          || workflowConfig.client_website,
+        ));
       } else {
         // Create mode with smart defaults, or with a quick action's template
         const template = taskData || {};
         const type = template.type || "file_generation";
-        const timestamp = new Date().toISOString().slice(0, 16).replace('T', '_').replace(/[-:]/g, '');
         setFormData({
           id: null,
           name: template.name || "",
@@ -323,8 +367,7 @@ const TaskActionModal = ({
           project_id: defaults?.project_id ?? "",
           client_name: defaults?.client_name ?? "",
           target_website: "",
-          output_filename: template.output_filename
-            || (type === "code_generation" ? `generated_file.jsx` : `content_${timestamp}.csv`),
+          output_filename: template.output_filename || defaultFilename(formType(type)),
           model_name: "",
           prompt_rule_id: null,
           page_count: 50,
@@ -345,6 +388,7 @@ const TaskActionModal = ({
         setTargetWordCount(1000);
         setConcurrentWorkers(3);
         setBatchSize(10);
+        setMoreOpen(false);
       }
       
       setFormError(null);
@@ -459,37 +503,60 @@ const TaskActionModal = ({
     handleWebsiteSelection(null, site);
   }, [open, isEditMode, defaults, availableWebsites]);
 
+  // An existing job keeps the website it was saved with, once the list arrives.
+  const appliedEditWebsiteRef = useRef(null);
+  useEffect(() => {
+    if (!open) {
+      appliedEditWebsiteRef.current = null;
+      return;
+    }
+    if (!isEditMode || appliedEditWebsiteRef.current) return;
+    const wantedId = taskData?.website_id;
+    const wantedUrl = formData.target_website;
+    if (!wantedId && !wantedUrl) return;
+    const site = availableWebsites.find((w) =>
+      (wantedId && String(w.id) === String(wantedId))
+      || (wantedUrl && w.url === wantedUrl));
+    if (!site) return;
+    appliedEditWebsiteRef.current = site.id;
+    setSelectedWebsite(site);
+  }, [open, isEditMode, taskData, formData.target_website, availableWebsites]);
+
   // Validation function
   const validateForm = () => {
     if (!formData.name.trim()) {
-      return "Task name is required";
+      return t("dialogs.taskAction.errors.nameRequired");
     }
     
+    // A saved job of a retired type that never had a prompt can still be renamed.
+    const promptOptional = isEditMode && RUNS_AS_TEXT.has(formData.type) && formData.type !== TEXT_TYPE
+      && !taskData?.prompt_text && !taskData?.description;
+    if (isText && !promptOptional && !formData.description.trim()) {
+      return t("dialogs.taskAction.errors.promptRequired");
+    }
+
     if (isFileGeneration) {
-      if (!formData.client_name.trim()) {
-        return "Client name is required for file generation";
-      }
       if (!formData.output_filename.trim()) {
-        return "Output filename is required for file generation";
+        return t("dialogs.taskAction.errors.fileOutputRequired");
       }
       if (formData.page_count < 1 || formData.page_count > 1000) {
-        return "Page count must be between 1 and 1000";
+        return t("dialogs.taskAction.errors.pageCountRange");
       }
     }
 
     if (isCodeGeneration) {
       if (!formData.output_filename.trim()) {
-        return "Output filename is required for code generation";
+        return t("dialogs.taskAction.errors.codeOutputRequired");
       }
       if (!formData.description.trim()) {
-        return "Description is required for code generation";
+        return t("dialogs.taskAction.errors.promptRequired");
       }
       // Validate file extension for code generation
       const filename = formData.output_filename.toLowerCase();
       if (!filename.endsWith('.jsx') && !filename.endsWith('.py') && !filename.endsWith('.js') &&
           !filename.endsWith('.ts') && !filename.endsWith('.tsx') && !filename.endsWith('.html') &&
           !filename.endsWith('.css') && !filename.endsWith('.php')) {
-        return "Code generation requires a valid code file extension (.jsx, .py, .js, .ts, .tsx, .html, .css, .php)";
+        return t("dialogs.taskAction.errors.codeExtension");
       }
     }
     
@@ -519,10 +586,10 @@ const TaskActionModal = ({
             finalProjectId = newProject.id;
             await fetchProjects();
           } else {
-            throw new Error(newProject.error || "Failed to create new project");
+            throw new Error(newProject.error || t("dialogs.taskAction.errors.createProjectFailed"));
           }
         } catch (err) {
-          setFormError(`Project creation error: ${err.message}`);
+          setFormError(t("dialogs.taskAction.errors.projectCreation", { error: err.message }));
           return;
         }
       }
@@ -541,6 +608,13 @@ const TaskActionModal = ({
       prompt_rule_id: formData.prompt_rule_id,
       page_count: isFileGeneration ? formData.page_count : null,
     };
+    // The runners read prompt_text first; a CSV file job's box is its description.
+    if (isText || isCodeGeneration) {
+      taskPayload.prompt_text = taskPayload.description;
+      if (isEditMode) taskPayload.description = descriptionToSave(taskData, taskPayload.prompt_text);
+    }
+    // The server keeps prompt_rule_id inside the job's stored workflow_config.
+    if (!isFormType) delete taskPayload.prompt_rule_id;
     // Links to the client and website records; the update endpoint does not take them.
     if (!isEditMode) {
       if (formData.client_id) taskPayload.client_id = formData.client_id;
@@ -566,16 +640,17 @@ const TaskActionModal = ({
         batch_size: batchSize,
       };
       taskPayload.workflow_config = JSON.stringify(workflowConfig);
-    } else if (isEditMode && taskData && taskData.workflow_config) {
-      // Preserve existing workflow_config for non-file-generation tasks
-      taskPayload.workflow_config = taskData.workflow_config;
     }
 
-    // A new task this form starts itself (below) is created queued. Both task
-    // schedulers run any pending task with no job_id within seconds, so a
-    // pending create followed by the start ran the task twice.
-    const startsHere = !isEditMode && (isFileGeneration || isCodeGeneration) && formData.auto_start_job;
+    // A new job this form starts itself (below) is created queued. Both task
+    // schedulers run any pending job with no job_id within seconds, so a
+    // pending create followed by the start ran the job twice.
+    const scheduled = !isEditMode && runWhen.when !== WHEN.NOW;
+    const startsHere = !isEditMode && !scheduled && formData.auto_start_job;
     if (startsHere) taskPayload.status = "queued";
+    // Held: for the night shift or a time, or with "Start when created" off.
+    // A waiting job is started only by the scheduler, Start or Run now.
+    else if (!isEditMode) taskPayload.status = "waiting";
 
     try {
       let createdTask;
@@ -586,15 +661,20 @@ const TaskActionModal = ({
         createdTask = await onSave(null, taskPayload);
       }
 
+      if (scheduled && createdTask?.id) {
+        try {
+          await scheduleJob(createdTask.id, runWhen);
+        } catch (scheduleError) {
+          setFormError(t("jobs.nightShift.addFailed", { error: scheduleError.message }));
+          return;
+        }
+      }
+
       // If this is a new task with auto-start enabled, start the job
       if (startsHere && createdTask) {
         setIsCreatingJob(true);
         try {
-          if (isFileGeneration) {
-            await startFileGenerationJob(createdTask);
-          } else if (isCodeGeneration) {
-            await startCodeGenerationJob(createdTask);
-          }
+          await startCreatedJob(createdTask);
         } catch (jobError) {
           console.error("Failed to start job:", jobError);
           // No scheduler takes a queued task, so mark it failed instead of leaving it waiting.
@@ -603,7 +683,7 @@ const TaskActionModal = ({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ status: "failed" }),
           }).catch(() => {});
-          setFormError(`Task created successfully, but failed to start job: ${jobError.message}`);
+          setFormError(t("dialogs.taskAction.errors.jobStartAfterCreate", { error: jobError.message }));
           setIsCreatingJob(false);
           return;
         }
@@ -617,14 +697,14 @@ const TaskActionModal = ({
 
       onClose();
     } catch (err) {
-      setFormError(`Failed to ${isEditMode ? 'update' : 'create'} task: ${err.message}`);
+      setFormError(isEditMode ? t("dialogs.taskAction.errors.updateFailed", { error: err.message }) : t("dialogs.taskAction.errors.createFailed", { error: err.message }));
     }
   };
 
-  // Start code generation job
-  const startCodeGenerationJob = async (task) => {
+  // Every start goes through the job's start route, so a CSV job reaches the
+  // structured writer with its saved items however it is started.
+  const startCreatedJob = async (task) => {
     try {
-      // Use the task scheduler to start the task directly
       const response = await fetch(`/api/tasks/${task.id}/start`, {
         method: 'POST',
         headers: {
@@ -634,192 +714,13 @@ const TaskActionModal = ({
 
       if (!response.ok) {
         const error = await response.json();
-        throw new Error(error.error || 'Failed to start code generation task');
+        throw new Error(error.error || t("dialogs.taskAction.errors.startTaskFallback"));
       }
 
-      const result = await response.json();
-      console.log("Code generation task started:", result);
-      return result;
+      return await response.json();
     } catch (error) {
-      console.error("Error starting code generation task:", error);
+      console.error("Error starting job:", error);
       throw error;
-    }
-  };
-
-  // Start file generation job using generateStructuredCSV
-  const startFileGenerationJob = async (task) => {
-    // BUG FIX #10: Validate page_count and other required fields
-    if (!task || !task.id) {
-      throw new Error('Invalid task data');
-    }
-
-    const pageCount = task.page_count && typeof task.page_count === 'number' && task.page_count > 0
-      ? task.page_count
-      : 50; // Default to 50 if invalid
-
-    const clientName = task.client_name || 'Unknown Client';
-    const taskName = task.name || 'Unnamed Task';
-
-    // Parse workflow_config to get batch items if available
-    let workflowConfig = {};
-    try {
-      if (task.workflow_config && typeof task.workflow_config === 'string') {
-        workflowConfig = JSON.parse(task.workflow_config);
-      } else if (task.workflow_config && typeof task.workflow_config === 'object') {
-        workflowConfig = task.workflow_config;
-      }
-    } catch (parseError) {
-      console.error('Failed to parse workflow_config:', parseError);
-    }
-
-    // Use items from workflow_config if available, otherwise generate generic topics
-    let topics = [];
-    if (workflowConfig.items && Array.isArray(workflowConfig.items) && workflowConfig.items.length > 0) {
-      topics = workflowConfig.items;
-    } else {
-      topics = Array.from({ length: pageCount }, (_, i) => `${clientName} content topic ${i + 1}`);
-    }
-
-    // Enhanced job payload with all advanced parameters
-    const jobPayload = {
-      output_filename: task.output_filename,
-      topics: topics,
-      num_items: pageCount,
-      client: clientName,
-      project: taskName,
-      website: task.target_website || workflowConfig.target_website || "",
-      client_notes: workflowConfig.client_notes || "",
-      competitor_url: workflowConfig.competitor_url || "",
-      concurrent_workers: task.concurrent_workers || workflowConfig.concurrent_workers || 3,
-      target_word_count: task.target_word_count || workflowConfig.target_word_count || 1000,
-      batch_size: task.batch_size || workflowConfig.batch_size || 10,
-      prompt_rule_id: task.prompt_rule_id || null,
-      model_name: task.model_name || null,
-      existing_task_id: task.id, // Link to the database task
-    };
-
-    const result = await generateStructuredCSV(jobPayload);
-    console.log("TaskActionModal: Job started successfully with generateStructuredCSV:", result);
-    return result;
-  };
-
-  // Task management action handlers
-  const handleStartJob = async () => {
-    if (!taskData?.id) return;
-    
-    setIsStartingJob(true);
-    try {
-      const response = await fetch(`/api/tasks/${taskData.id}/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to start task');
-      }
-      
-      const result = await response.json();
-      setFormError(null);
-      
-      // Update task data with new job_id
-      if (result.task) {
-        setFormData(prev => ({ ...prev, job_id: result.task.job_id, status: 'in-progress' }));
-      }
-      
-    } catch (err) {
-      setFormError(`Failed to start task: ${err.message}`);
-    } finally {
-      setIsStartingJob(false);
-    }
-  };
-
-  const handleStopJob = async () => {
-    if (!taskData?.job_id) return;
-    
-    setIsStoppingJob(true);
-    try {
-      const response = await fetch(`/api/meta/cancel_job/${taskData.job_id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to stop job');
-      }
-      
-      setFormError(null);
-      
-      // Update task status
-      setFormData(prev => ({ ...prev, status: 'cancelled' }));
-      
-    } catch (err) {
-      setFormError(`Failed to stop job: ${err.message}`);
-    } finally {
-      setIsStoppingJob(false);
-    }
-  };
-
-  const handleDuplicateTask = async () => {
-    if (!taskData?.id) return;
-    
-    setIsDuplicating(true);
-    try {
-      const response = await fetch(`/api/tasks/${taskData.id}/duplicate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to duplicate task');
-      }
-      
-      const result = await response.json();
-      setFormError(null);
-      
-      if (onTaskDuplicated) {
-        onTaskDuplicated(result);
-      }
-      
-    } catch (err) {
-      setFormError(`Failed to duplicate task: ${err.message}`);
-    } finally {
-      setIsDuplicating(false);
-    }
-  };
-
-  const handleDeleteTask = async () => {
-    if (!taskData?.id) return;
-    
-    const confirmed = window.confirm(`Are you sure you want to delete task "${taskData.name}"? This action cannot be undone.`);
-    if (!confirmed) return;
-    
-    setIsDeleting(true);
-    try {
-      const response = await fetch(`/api/tasks/${taskData.id}`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to delete task');
-      }
-      
-      setFormError(null);
-      
-      if (onTaskDeleted) {
-        onTaskDeleted(taskData.id);
-      }
-      
-      onClose();
-      
-    } catch (err) {
-      setFormError(`Failed to delete task: ${err.message}`);
-    } finally {
-      setIsDeleting(false);
     }
   };
 
@@ -831,7 +732,7 @@ const TaskActionModal = ({
       
       if (!response.ok) {
         const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to download file');
+        throw new Error(errorData.error || t("dialogs.taskAction.errors.downloadFallback"));
       }
       
       // Create blob and download
@@ -846,45 +747,79 @@ const TaskActionModal = ({
       document.body.removeChild(a);
       
     } catch (err) {
-      setFormError(`Failed to download file: ${err.message}`);
+      setFormError(t("dialogs.taskAction.errors.download", { error: err.message }));
     }
   };
 
   const getTitleText = () => {
     if (isEditMode) {
-      return `Manage Task: ${formData.name || "N/A"}`;
+      return formData.name || t("dialogs.taskAction.notAvailable");
     }
-    return isFileGeneration ? "Create File Generation Task" : "Create New Task";
+    return t("dialogs.taskAction.createTitle");
   };
 
-  const anyActionInProgress = isSaving || isCreatingJob || isDeleting || isDuplicating || isStartingJob || isStoppingJob;
+  const statusTone = isCompleted ? "ok"
+    : isFailed ? "error"
+    : isRunning ? "info"
+    : realTimeStatus === "paused" || realTimeStatus === "cancelled" || realTimeStatus === "canceled" ? "warn"
+    : "neutral";
+
+  const anyActionInProgress = isSaving || isCreatingJob;
+
+  const modelField = (
+    <FormControl fullWidth margin="dense">
+      <InputLabel id="task-model-label">{t("dialogs.taskAction.model")}</InputLabel>
+      <Select
+        labelId="task-model-label"
+        name="model_name"
+        value={formData.model_name}
+        onChange={handleInputChange}
+        disabled={anyActionInProgress || isLoadingModels}
+        label={t("dialogs.taskAction.model")}
+      >
+        <MenuItem value="">
+          <em>{t("dialogs.taskAction.defaultModel")}</em>
+        </MenuItem>
+        {availableModels.map((model) => (
+          <MenuItem key={model.name} value={model.name}>
+            {model.name}
+          </MenuItem>
+        ))}
+        {formData.model_name && !availableModels.find((m) => m.name === formData.model_name) && (
+          <MenuItem value={formData.model_name}>
+            {t("dialogs.taskAction.modelUnavailable", { model: formData.model_name })}
+          </MenuItem>
+        )}
+      </Select>
+    </FormControl>
+  );
 
   return (
     <Dialog
       open={open}
       onClose={onClose}
       fullWidth
-      maxWidth="lg"
+      maxWidth="md"
       aria-labelledby="task-action-modal-title"
     >
       <DialogTitle
-        sx={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          pt: 1.5,
-          pb: 1,
-          m: 0,
-        }}
+        id="task-action-modal-title"
+        sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 1, pt: 1.5, pb: 1 }}
       >
-        <Typography variant="h6" component="div" noWrap>
-          {getTitleText()}
-        </Typography>
-        <IconButton
-          onClick={onClose}
-          size="small"
-          disabled={anyActionInProgress}
-        >
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+          <Typography variant="h6" component="div" noWrap>
+            {getTitleText()}
+          </Typography>
+          {isEditMode && (
+            <StatusPill label={realTimeStatus || t("dialogs.taskAction.unknown")} tone={statusTone} />
+          )}
+          {isEditMode && isRunning && (
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
+              {t("dialogs.taskAction.progress", { progress: Math.round(realTimeProgress) })}
+            </Typography>
+          )}
+        </Box>
+        <IconButton onClick={onClose} size="small" disabled={anyActionInProgress} aria-label={t("dialogs.shared.close")}>
           <CloseIcon />
         </IconButton>
       </DialogTitle>
@@ -896,261 +831,113 @@ const TaskActionModal = ({
           </CollapsibleAlert>
         )}
         {Object.keys(lookupWarnings).length > 0 && (
-          <Alert severity="warning" sx={{ mb: 2 }}>
+          <CollapsibleAlert severity="warning" sx={{ mb: 2 }}>
             {Object.values(lookupWarnings).join(". ")}.
-          </Alert>
+          </CollapsibleAlert>
         )}
 
-        {/* Task Management Section - Only show for existing tasks */}
-        {isEditMode && (
-          <Card sx={{ mb: 3, border: '1px solid', borderColor: 'divider' }}>
-            <CardContent>
-              <Typography variant="h6" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                <InfoIcon />
-                Task Management
-              </Typography>
-              
-              {/* Real-time Status and Progress */}
-              <Box sx={{ mb: 2 }}>
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                    <Typography variant="body2" color="text.secondary">
-                      Status:
-                    </Typography>
-                    <Chip
-                      label={realTimeStatus || 'Unknown'}
-                      size="small"
-                      color={
-                        isCompleted ? 'success' :
-                        isFailed ? 'warning' :
-                        isRunning ? 'info' : 'default'
-                      }
-                      variant={isRunning ? 'filled' : 'outlined'}
-                    />
-                  </Box>
-                  {taskData?.job_id && (
-                    <Typography variant="caption" color="text.secondary">
-                      Job ID: {taskData.job_id}
-                    </Typography>
-                  )}
-                </Box>
-                
-                {isRunning && (
-                  <Box>
-                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
-                      <Typography variant="body2" color="text.secondary">
-                        Progress: {realTimeProgress}%
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {processData?.message || 'Processing...'}
-                      </Typography>
-                    </Box>
-                    <LinearProgress 
-                      variant="determinate" 
-                      value={realTimeProgress} 
-                      sx={{ height: 8, borderRadius: 4 }}
-                    />
-                  </Box>
-                )}
-              </Box>
+        <Stack spacing={2.5} sx={{ mt: 1 }}>
+          <Cluster label={t("dialogs.taskAction.identity")}>
+            <TextField
+              fullWidth
+              margin="dense"
+              label={t("dialogs.taskAction.taskName")}
+              name="name"
+              value={formData.name}
+              onChange={handleInputChange}
+              disabled={anyActionInProgress}
+              required
+            />
+            <ChoiceChips
+              ariaLabel={t("dialogs.taskAction.taskType")}
+              options={taskTypes().map((type) => ({ value: type.value, label: type.label }))}
+              value={formType(formData.type)}
+              onChange={(value) => setFormData((prev) => ({
+                ...prev,
+                // Text keeps a saved job's own type: it runs the same way.
+                type: value === TEXT_TYPE && RUNS_AS_TEXT.has(prev.type) ? prev.type : value,
+                output_filename: newOutputFilename(prev, value),
+              }))}
+              disabled={anyActionInProgress}
+            />
+            <Hint>
+              {taskTypes().find((type) => type.value === formType(formData.type))?.description}
+            </Hint>
+            <TextField
+              fullWidth
+              margin="dense"
+              label={isFileGeneration ? t("dialogs.taskAction.description") : t("dialogs.taskAction.prompt")}
+              name="description"
+              value={formData.description}
+              onChange={handleInputChange}
+              disabled={anyActionInProgress}
+              required={!isFileGeneration}
+              placeholder={isFileGeneration ? "" : t(isCodeGeneration ? "dialogs.taskAction.codePromptPlaceholder" : "dialogs.taskAction.textPromptPlaceholder")}
+              helperText={isFileGeneration ? t("dialogs.taskAction.csvDescriptionHelp") : ""}
+              multiline
+              rows={isFileGeneration ? 3 : 6}
+            />
+          </Cluster>
 
-              {/* File Information */}
-              {taskData?.output_filename && (
-                <Box sx={{ mb: 2 }}>
-                  <Typography variant="subtitle2" gutterBottom>
-                    Output File: {taskData.output_filename}
-                  </Typography>
-                  {isLoadingFileInfo ? (
-                    <CircularProgress size={20} />
-                  ) : fileInfo ? (
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                      <Typography variant="body2" color="text.secondary">
-                        Size: {fileInfo.file_size_mb} MB | 
-                        Type: {fileInfo.file_type} | 
-                        Status: {fileInfo.task_status}
-                      </Typography>
-                      {fileInfo.can_download && (
-                        <Button
-                          size="small"
-                          startIcon={<DownloadIcon />}
-                          onClick={handleDownloadFile}
-                          disabled={anyActionInProgress}
-                        >
-                          Download
-                        </Button>
-                      )}
-                    </Box>
-                  ) : (
-                    <Typography variant="body2" color="text.secondary">
-                      File not yet generated
-                    </Typography>
-                  )}
-                </Box>
-              )}
+          <Cluster label={t("dialogs.taskAction.belongs")}>
+            <Autocomplete
+              options={projects}
+              loading={isLoadingProjects}
+              getOptionLabel={(option) => {
+                if (typeof option === "string") return option;
+                return option.name || t("dialogs.taskAction.projectId", { id: option.id });
+              }}
+              value={formProjectValue}
+              onChange={handleProjectChange}
+              freeSolo
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label={t("dialogs.taskAction.project")}
+                  margin="dense"
+                  helperText={t("dialogs.taskAction.projectCreates")}
+                  slotProps={{
+                    ...params.slotProps,
 
-              <Divider sx={{ my: 2 }} />
-
-              {/* Action Buttons */}
-              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-                {/* Job Control Buttons */}
-                {!isCompleted && !isFailed && (
-                  <>
-                    {!isRunning ? (
-                      <Button
-                        variant="contained"
-                        color="success"
-                        startIcon={<PlayArrowIcon />}
-                        onClick={handleStartJob}
-                        disabled={anyActionInProgress}
-                        size="small"
-                      >
-                        {isStartingJob ? <CircularProgress size={16} /> : 'Start Job'}
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="contained"
-                        color="warning"
-                        startIcon={<StopIcon />}
-                        onClick={handleStopJob}
-                        disabled={anyActionInProgress}
-                        size="small"
-                      >
-                        {isStoppingJob ? <CircularProgress size={16} /> : 'Stop Job'}
-                      </Button>
-                    )}
-                  </>
-                )}
-
-                {/* Management Actions */}
-                <Button
-                  variant="outlined"
-                  startIcon={<FileCopyIcon />}
-                  onClick={handleDuplicateTask}
-                  disabled={anyActionInProgress}
-                  size="small"
-                >
-                  {isDuplicating ? <CircularProgress size={16} /> : 'Duplicate'}
-                </Button>
-
-                <Button
-                  variant="outlined"
-                  startIcon={<DeleteIcon />}
-                  onClick={handleDeleteTask}
-                  disabled={anyActionInProgress}
-                  size="small"
-                >
-                  {isDeleting ? <CircularProgress size={16} /> : 'Delete'}
-                </Button>
-              </Box>
-            </CardContent>
-          </Card>
-        )}
-
-        <Box component="form" noValidate autoComplete="off" sx={{ mt: 1 }}>
-          <Grid container spacing={2}>
-            {/* Basic Task Information */}
-            <Grid item xs={12} md={8}>
-              <TextField
-                fullWidth
-                margin="dense"
-                label="Task Name"
-                name="name"
-                value={formData.name}
-                onChange={handleInputChange}
-                disabled={anyActionInProgress}
-                required
-              />
-            </Grid>
-            <Grid item xs={12} md={4}>
-              <FormControl fullWidth margin="dense">
-                <InputLabel>Task Type</InputLabel>
-                <Select
-                  name="type"
-                  value={formData.type}
-                  onChange={handleInputChange}
-                  disabled={anyActionInProgress}
-                  label="Task Type"
-                >
-                  {TASK_TYPES.map((type) => (
-                    <MenuItem key={type.value} value={type.value}>
-                      <Box>
-                        <Typography variant="body2">{type.label}</Typography>
-                        <Typography variant="caption" color="text.secondary">
-                          {type.description}
-                        </Typography>
-                      </Box>
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-            </Grid>
-
-            <Grid item xs={12}>
-              <TextField
-                fullWidth
-                margin="dense"
-                label={['code_generation', 'content_generation', 'data_analysis'].includes(formData.type) ? 'Prompt' : 'Description'}
-                name="description"
-                value={formData.description}
-                onChange={handleInputChange}
-                disabled={anyActionInProgress}
-                multiline
-                rows={['code_generation', 'content_generation', 'data_analysis'].includes(formData.type) ? 6 : 3}
-              />
-            </Grid>
-
-            {/* Project and Rule Selection */}
-            <Grid item xs={12} md={6}>
-              <Autocomplete
-                options={projects}
-                loading={isLoadingProjects}
-                getOptionLabel={(option) => {
-                  if (typeof option === "string") return option;
-                  return option.name || `ID: ${option.id}`;
-                }}
-                value={formProjectValue}
-                onChange={handleProjectChange}
-                freeSolo
-                renderInput={(params) => (
-                  <TextField
-                    {...params}
-                    label="Project (Optional)"
-                    margin="dense"
-                    InputProps={{
-                      ...params.InputProps,
+                    input: {
+                      ...params.slotProps.input,
                       endAdornment: (
                         <>
                           {isLoadingProjects ? <CircularProgress size={20} /> : null}
-                          {params.InputProps.endAdornment}
+                          {params.slotProps.input.endAdornment}
                         </>
                       ),
-                    }}
-                  />
-                )}
-                disabled={anyActionInProgress || isLoadingProjects}
-              />
-            </Grid>
-            <Grid item xs={12} md={6}>
+                    }
+                  }}
+                />
+              )}
+              disabled={anyActionInProgress || isLoadingProjects}
+            />
+            {isFormType && (
               <Autocomplete
                 options={availableRules}
                 loading={isLoadingRules}
-                getOptionLabel={(option) => option.name || `Rule ${option.id}`}
+                getOptionLabel={(option) => option.name || t("dialogs.taskAction.ruleId", { id: option.id })}
                 value={formRuleValue}
                 onChange={handleRuleChange}
                 renderInput={(params) => (
                   <TextField
                     {...params}
-                    label="Prompt Rule (Optional)"
+                    label={t("dialogs.taskAction.promptRule")}
                     margin="dense"
-                    helperText="Select a rule from RulesPage for prompt-based tasks"
-                    InputProps={{
-                      ...params.InputProps,
-                      endAdornment: (
-                        <>
-                          {isLoadingRules ? <CircularProgress size={20} /> : null}
-                          {params.InputProps.endAdornment}
-                        </>
-                      ),
+                    helperText={t("dialogs.taskAction.promptRuleHelp")}
+                    slotProps={{
+                      ...params.slotProps,
+
+                      input: {
+                        ...params.slotProps.input,
+                        endAdornment: (
+                          <>
+                            {isLoadingRules ? <CircularProgress size={20} /> : null}
+                            {params.slotProps.input.endAdornment}
+                          </>
+                        ),
+                      }
                     }}
                   />
                 )}
@@ -1158,366 +945,310 @@ const TaskActionModal = ({
                   <Box component="li" {...props}>
                     <Box>
                       <Typography variant="body2">{option.name}</Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {option.description || option.rule_text?.substring(0, 100) + "..."}
+                      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                        {option.description || `${(option.rule_text || "").substring(0, 100)}...`}
                       </Typography>
                     </Box>
                   </Box>
                 )}
                 disabled={anyActionInProgress || isLoadingRules}
               />
-            </Grid>
+            )}
+            {isFileGeneration && (
+              <Autocomplete
+                options={availableWebsites}
+                loading={isLoadingWebsites}
+                getOptionLabel={(option) => {
+                  if (typeof option === "string") return option;
+                  return option.url || t("dialogs.taskAction.websiteId", { id: option.id });
+                }}
+                value={selectedWebsite}
+                onChange={handleWebsiteSelection}
+                renderInput={(params) => (
+                  <TextField
+                    {...params}
+                    label={t("dialogs.taskAction.selectWebsite")}
+                    margin="dense"
+                    helperText={t("dialogs.taskAction.selectWebsiteHelp")}
+                    slotProps={{
+                      ...params.slotProps,
 
-            {/* File Generation Specific Fields */}
-            {(isFileGeneration || isCodeGeneration) && (
-              <>
-                <Grid item xs={12}>
-                  <Typography variant="h6" sx={{ mt: 2, mb: 1 }}>
-                    {isFileGeneration ? "File Generation Settings" : "Code Generation Settings"}
-                  </Typography>
-                </Grid>
-                {isFileGeneration && (
-                  <>
-                  <Grid item xs={12}>
-                    <Autocomplete
-                      options={availableWebsites}
-                      loading={isLoadingWebsites}
-                    getOptionLabel={(option) => {
-                      if (typeof option === "string") return option;
-                      return option.url || `Website ${option.id}`;
+                      input: {
+                        ...params.slotProps.input,
+                        endAdornment: (
+                          <>
+                            {isLoadingWebsites ? <CircularProgress size={20} /> : null}
+                            {params.slotProps.input.endAdornment}
+                          </>
+                        ),
+                      }
                     }}
-                    value={selectedWebsite}
-                    onChange={handleWebsiteSelection}
-                    renderInput={(params) => (
-                      <TextField
-                        {...params}
-                        label="Select Website (Auto-fills client & filename)"
-                        margin="dense"
-                        helperText="Choose from existing websites to auto-populate client and filename"
-                        InputProps={{
-                          ...params.InputProps,
-                          endAdornment: (
-                            <>
-                              {isLoadingWebsites ? <CircularProgress size={20} /> : null}
-                              {params.InputProps.endAdornment}
-                            </>
-                          ),
-                        }}
-                      />
-                    )}
-                    renderOption={(props, option) => (
-                      <Box component="li" {...props}>
-                        <Box>
-                          <Typography variant="body2">{option.url}</Typography>
-                          <Typography variant="caption" color="text.secondary">
-                            Client: {option.client?.name || 'Unknown'} | Project: {option.project?.name || 'Unknown'}
-                          </Typography>
-                        </Box>
-                      </Box>
-                    )}
-                    disabled={anyActionInProgress || isLoadingWebsites}
                   />
-                </Grid>
-                <Grid item xs={12} md={6}>
-                  <TextField
-                    fullWidth
-                    margin="dense"
-                    label="Client Name"
-                    name="client_name"
-                    value={formData.client_name}
-                    onChange={handleInputChange}
-                    disabled={anyActionInProgress}
-                    required
-                    helperText="Auto-filled when website is selected"
-                  />
-                </Grid>
-                <Grid item xs={12} md={6}>
-                  <TextField
-                    fullWidth
-                    margin="dense"
-                    label="Target Website"
-                    name="target_website"
-                    value={formData.target_website}
-                    onChange={handleInputChange}
-                    disabled={anyActionInProgress}
-                    placeholder="https://example.com"
-                    helperText="Auto-filled when website is selected, or enter manually"
-                  />
-                </Grid>
-                <Grid item xs={12} md={6}>
-                  <TextField
-                    fullWidth
-                    margin="dense"
-                    label="Page Count"
-                    name="page_count"
-                    type="number"
-                    value={formData.page_count}
-                    onChange={handleInputChange}
-                    disabled={anyActionInProgress}
-                    inputProps={{ min: 1, max: 1000 }}
-                  />
-                </Grid>
+                )}
+                renderOption={(props, option) => (
+                  <Box component="li" {...props}>
+                    <Box>
+                      <Typography variant="body2">{option.url}</Typography>
+                      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                        {t("dialogs.taskAction.websiteOption", { client: option.client?.name || t("dialogs.taskAction.unknown"), project: option.project?.name || t("dialogs.taskAction.unknown") })}
+                      </Typography>
+                    </Box>
+                  </Box>
+                )}
+                disabled={anyActionInProgress || isLoadingWebsites}
+              />
+            )}
+          </Cluster>
 
-                {/* BUG FIX #4: Add Client Website field (separate from Target Website) */}
-                <Grid item xs={12} md={6}>
+          <Cluster label={t("dialogs.taskAction.produces")}>
+            {isFileGeneration && (
+              <>
+                <TextField
+                  fullWidth
+                  margin="dense"
+                  label={t("dialogs.taskAction.clientName")}
+                  name="client_name"
+                  value={formData.client_name}
+                  onChange={handleInputChange}
+                  disabled={anyActionInProgress}
+                  helperText={t("dialogs.taskAction.clientNameHelp")}
+                />
+                <TextField
+                  fullWidth
+                  margin="dense"
+                  label={t("dialogs.taskAction.targetWebsite")}
+                  name="target_website"
+                  value={formData.target_website}
+                  onChange={handleInputChange}
+                  disabled={anyActionInProgress}
+                  placeholder="https://example.com"
+                  helperText={t("dialogs.taskAction.targetWebsiteHelp")}
+                />
+                <TextField
+                  fullWidth
+                  margin="dense"
+                  label={t("dialogs.taskAction.pageCount")}
+                  name="page_count"
+                  type="number"
+                  value={formData.page_count}
+                  onChange={handleInputChange}
+                  disabled={anyActionInProgress}
+                  helperText={pageCountHelp(t, formData.page_count, batchItems)}
+                  slotProps={{
+                    htmlInput: { min: 1, max: 1000 }
+                  }}
+                />
+                <TextField
+                  fullWidth
+                  margin="dense"
+                  label={t("dialogs.taskAction.items")}
+                  multiline
+                  rows={4}
+                  value={batchItems}
+                  onChange={(e) => setBatchItems(e.target.value)}
+                  disabled={anyActionInProgress}
+                  placeholder={t("dialogs.taskAction.itemsPlaceholder")}
+                  helperText={t("dialogs.taskAction.itemsHelp")}
+                />
+              </>
+            )}
+            <TextField
+              fullWidth
+              margin="dense"
+              label={t("dialogs.taskAction.outputFilename")}
+              name="output_filename"
+              value={formData.output_filename}
+              onChange={handleInputChange}
+              disabled={anyActionInProgress}
+              required={!isText}
+              helperText={isCodeGeneration
+                ? t("dialogs.taskAction.outputFilenameHelp")
+                : isText ? t("dialogs.taskAction.textOutputHelp") : ""}
+            />
+            {modelField}
+            {isEditMode && fileInfo?.can_download && (
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                  {t("dialogs.taskAction.fileDetails", { size: fileInfo.file_size_mb, type: fileInfo.file_type, status: fileInfo.task_status })}
+                </Typography>
+                <ActionButton startIcon={<DownloadIcon />} onClick={handleDownloadFile} disabled={anyActionInProgress}>
+                  {t("dialogs.shared.download")}
+                </ActionButton>
+              </Box>
+            )}
+            {isEditMode && taskData?.output_filename && !fileInfo?.can_download && !isLoadingFileInfo && (
+              <Hint>{t("dialogs.taskAction.notGenerated")}</Hint>
+            )}
+          </Cluster>
+
+          {isFileGeneration && (
+            <Box>
+              <ActionButton onClick={() => setMoreOpen((openNow) => !openNow)} disabled={anyActionInProgress}>
+                {moreOpen ? t("dialogs.taskAction.hideMore") : t("dialogs.taskAction.more")}
+              </ActionButton>
+              {moreOpen && (
+                <Cluster label={t("dialogs.taskAction.advancedSettings")}>
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Client Website"
+                    label={t("dialogs.taskAction.clientWebsite")}
                     value={clientWebsite}
                     onChange={(e) => setClientWebsite(e.target.value)}
                     disabled={anyActionInProgress}
                     placeholder="https://client-website.com"
-                    helperText="The client's own website"
+                    helperText={t("dialogs.taskAction.clientWebsiteHelp")}
                   />
-                </Grid>
-
-                {/* BUG FIX #1: Add Items/Topics field */}
-                <Grid item xs={12}>
-                  <TextField
-                    fullWidth
-                    margin="dense"
-                    label="Items/Topics (one per line)"
-                    multiline
-                    rows={4}
-                    value={batchItems}
-                    onChange={(e) => setBatchItems(e.target.value)}
+                  <Hint>{t("dialogs.taskAction.contentInsertion")}</Hint>
+                  <ChoiceChips
+                    ariaLabel={t("dialogs.taskAction.contentInsertion")}
+                    options={[
+                      { value: "none", label: t("dialogs.taskAction.noInsert") },
+                      { value: "top", label: t("dialogs.taskAction.insertTop") },
+                      { value: "bottom", label: t("dialogs.taskAction.insertBottom") },
+                    ]}
+                    value={insertPosition}
+                    onChange={setInsertPosition}
                     disabled={anyActionInProgress}
-                    placeholder="Tampa\nOrlando\nMiami\nJacksonville"
-                    helperText="Enter each item/topic on a separate line"
                   />
-                </Grid>
-
-                {/* BUG FIX #2 & #3: Add Insert Content and Position fields */}
-                <Grid item xs={12}>
-                  <Typography variant="subtitle2" sx={{ mb: 1 }}>
-                    Content Insertion
-                  </Typography>
-                  <FormControl component="fieldset" disabled={anyActionInProgress}>
-                    <RadioGroup
-                      row
-                      value={insertPosition}
-                      onChange={(e) => setInsertPosition(e.target.value)}
-                    >
-                      <FormControlLabel value="none" control={<Radio />} label="No Insert" />
-                      <FormControlLabel value="top" control={<Radio />} label="Top (Before AI Content)" />
-                      <FormControlLabel value="bottom" control={<Radio />} label="Bottom (After AI Content)" />
-                    </RadioGroup>
-                  </FormControl>
-                </Grid>
-
-                {insertPosition !== "none" && (
-                  <Grid item xs={12}>
+                  {insertPosition !== "none" && (
                     <TextField
                       fullWidth
                       margin="dense"
-                      label="Insert Content"
+                      label={t("dialogs.taskAction.insertContent")}
                       multiline
                       rows={3}
                       value={insertContent}
                       onChange={(e) => setInsertContent(e.target.value)}
                       disabled={anyActionInProgress}
-                      placeholder="Enter content to insert into each page"
-                      helperText="This content will be added to each generated page"
+                      placeholder={t("dialogs.taskAction.insertPlaceholder")}
+                      helperText={t("dialogs.taskAction.insertHelp")}
                     />
-                  </Grid>
-                )}
-
-                {/* Enhanced CSV Generation Parameters (Phase 1) */}
-                <Grid item xs={12}>
-                  <Typography variant="subtitle2" sx={{ mt: 2, mb: 1, fontWeight: 600 }}>
-                    Advanced Generation Settings
-                  </Typography>
-                </Grid>
-
-                <Grid item xs={12} md={6}>
+                  )}
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Competitor URL"
+                    label={t("dialogs.taskAction.competitorUrl")}
                     value={competitorUrl}
                     onChange={(e) => setCompetitorUrl(e.target.value)}
                     disabled={anyActionInProgress}
                     placeholder="https://competitor-website.com"
-                    helperText="Optional competitor website for analysis"
+                    helperText={t("dialogs.taskAction.competitorHelp")}
                   />
-                </Grid>
-
-                <Grid item xs={12} md={6}>
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Target Word Count"
+                    label={t("dialogs.taskAction.wordCount")}
                     type="number"
                     value={targetWordCount}
-                    onChange={(e) => setTargetWordCount(parseInt(e.target.value) || 1000)}
+                    onChange={(e) => setTargetWordCount(parseInt(e.target.value, 10) || 1000)}
                     disabled={anyActionInProgress}
-                    inputProps={{ min: 100, max: 5000 }}
-                    helperText="Words per content item (100-5000)"
+                    helperText={t("dialogs.taskAction.wordCountHelp")}
+                    slotProps={{
+                      htmlInput: { min: 100, max: 5000 }
+                    }}
                   />
-                </Grid>
-
-                <Grid item xs={12}>
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Client Notes"
+                    label={t("dialogs.taskAction.clientNotes")}
                     multiline
                     rows={3}
                     value={clientNotes}
                     onChange={(e) => setClientNotes(e.target.value)}
                     disabled={anyActionInProgress}
-                    placeholder="Enter business description, keywords, target audience, etc."
-                    helperText="Additional context about the client's business for better content generation"
+                    placeholder={t("dialogs.taskAction.clientNotesPlaceholder")}
+                    helperText={t("dialogs.taskAction.clientNotesHelp")}
                   />
-                </Grid>
-
-                <Grid item xs={12} md={6}>
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Concurrent Workers"
+                    label={t("dialogs.taskAction.workers")}
                     type="number"
                     value={concurrentWorkers}
-                    onChange={(e) => setConcurrentWorkers(parseInt(e.target.value) || 3)}
+                    onChange={(e) => setConcurrentWorkers(parseInt(e.target.value, 10) || 3)}
                     disabled={anyActionInProgress}
-                    inputProps={{ min: 1, max: 10 }}
-                    helperText="Parallel processing (1-10, higher = faster but more resource intensive)"
+                    helperText={t("dialogs.taskAction.workersHelp")}
+                    slotProps={{
+                      htmlInput: { min: 1, max: 10 }
+                    }}
                   />
-                </Grid>
-
-                <Grid item xs={12} md={6}>
                   <TextField
                     fullWidth
                     margin="dense"
-                    label="Batch Size"
+                    label={t("dialogs.taskAction.batchSize")}
                     type="number"
                     value={batchSize}
-                    onChange={(e) => setBatchSize(parseInt(e.target.value) || 10)}
+                    onChange={(e) => setBatchSize(parseInt(e.target.value, 10) || 10)}
                     disabled={anyActionInProgress}
-                    inputProps={{ min: 1, max: 50 }}
-                    helperText="Items per batch (1-50)"
+                    helperText={t("dialogs.taskAction.batchSizeHelp")}
+                    slotProps={{
+                      htmlInput: { min: 1, max: 50 }
+                    }}
                   />
-                </Grid>
-                  </>
-                )}
+                </Cluster>
+              )}
+            </Box>
+          )}
 
-                {/* Common fields for both file and code generation */}
-                <Grid item xs={12} md={6}>
-                  <TextField
-                    fullWidth
-                    margin="dense"
-                    label="Output Filename"
-                    name="output_filename"
-                    value={formData.output_filename}
-                    onChange={handleInputChange}
-                    disabled={anyActionInProgress}
-                    required
-                    helperText={isCodeGeneration ? "Include file extension (.jsx, .py, .js, etc.)" : ""}
-                  />
-                </Grid>
-                <Grid item xs={12} md={6}>
-                  <FormControl fullWidth margin="dense">
-                    <InputLabel>Model (Optional)</InputLabel>
-                    <Select
-                      name="model_name"
-                      value={formData.model_name}
-                      onChange={handleInputChange}
-                      disabled={anyActionInProgress || isLoadingModels}
-                      label="Model (Optional)"
-                    >
-                      <MenuItem value="">
-                        <em>Use Default Model</em>
-                      </MenuItem>
-                      {availableModels.map((model) => (
-                        <MenuItem key={model.name} value={model.name}>
-                          {model.name}
-                        </MenuItem>
-                      ))}
-                      {/* Add current model if it's not in available models (for editing) */}
-                      {formData.model_name && 
-                       !availableModels.find(m => m.name === formData.model_name) && (
-                        <MenuItem value={formData.model_name}>
-                          {formData.model_name} (not available)
-                        </MenuItem>
-                      )}
-                    </Select>
-                  </FormControl>
-                </Grid>
-              </>
-            )}
+          {!isEditMode && (
+            <Box data-testid="task-when">
+              <Hint sx={{ display: "block", mb: 0.5 }}>{t("jobs.nightShift.whenLabel")}</Hint>
+              <ChoiceChips
+                ariaLabel={t("jobs.nightShift.whenLabel")}
+                options={[
+                  { value: WHEN.NOW, label: t("jobs.nightShift.whenNow") },
+                  { value: WHEN.NIGHT_SHIFT, label: t("jobs.nightShift.when.night") },
+                  {
+                    value: WHEN.AT,
+                    label: runWhen.when === WHEN.AT ? new Date(runWhen.at).toLocaleString(uiLocale()) : t("jobs.nightShift.atMenu"),
+                  },
+                ]}
+                value={runWhen.when}
+                onChange={(next) => (next === WHEN.AT ? setAtOpen(true) : setRunWhen({ when: next }))}
+                disabled={anyActionInProgress}
+              />
+              <AtTimeDialog
+                open={atOpen}
+                onClose={() => setAtOpen(false)}
+                onPick={(at) => {
+                  setAtOpen(false);
+                  setRunWhen({ when: WHEN.AT, at });
+                }}
+              />
+            </Box>
+          )}
 
-            {/* Auto-start option for file and code generation */}
-            {!isEditMode && (isFileGeneration || isCodeGeneration) && (
-              <Grid item xs={12}>
-                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                  <PlayArrowIcon fontSize="small" />
-                  <Typography variant="body2">
-                    Auto-start job after creating task
-                  </Typography>
-                </Box>
-              </Grid>
-            )}
-          </Grid>
-        </Box>
+          {!isEditMode && runWhen.when === WHEN.NOW && (
+            <SettingChip
+              label={t("dialogs.taskAction.autoStartChip")}
+              on={Boolean(formData.auto_start_job)}
+              onToggle={(next) => setFormData((prev) => ({ ...prev, auto_start_job: next }))}
+              tooltip={t("dialogs.taskAction.autoStart")}
+              disabled={anyActionInProgress}
+            />
+          )}
+        </Stack>
       </DialogContent>
 
       <DialogActions sx={{ justifyContent: "space-between", px: 3, pb: 2, pt: 2 }}>
         <Box>
           {isCreatingJob && (
-            <Typography variant="body2" color="text.secondary">
-              Creating task and starting job...
-            </Typography>
-          )}
-          {isStartingJob && (
-            <Typography variant="body2" color="text.secondary">
-              Starting job...
-            </Typography>
-          )}
-          {isStoppingJob && (
-            <Typography variant="body2" color="text.secondary">
-              Stopping job...
-            </Typography>
-          )}
-          {isDuplicating && (
-            <Typography variant="body2" color="text.secondary">
-              Duplicating task...
-            </Typography>
-          )}
-          {isDeleting && (
-            <Typography variant="body2" color="text.secondary">
-              Deleting task...
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t("dialogs.taskAction.creatingAndStarting")}
             </Typography>
           )}
         </Box>
         <Box sx={{ display: "flex", gap: 1 }}>
-          <Button
-            onClick={onClose}
-            disabled={anyActionInProgress}
-            color="inherit"
-          >
-            {isEditMode ? "Close" : "Cancel"}
-          </Button>
-          {!isEditMode && (
-            <Button
-              onClick={handleCreateTask}
-              variant="contained"
-              disabled={anyActionInProgress}
-              startIcon={anyActionInProgress ? <CircularProgress size={20} /> : null}
-            >
-              {(isFileGeneration || isCodeGeneration) && formData.auto_start_job ? "Create & Start Job" : "Create Task"}
-            </Button>
-          )}
-          {isEditMode && (
-            <Button
-              onClick={handleCreateTask}
-              variant="contained"
-              disabled={anyActionInProgress}
-              startIcon={anyActionInProgress ? <CircularProgress size={20} /> : null}
-            >
-              Save Changes
-            </Button>
-          )}
+          <ActionButton kind="link" onClick={onClose} disabled={anyActionInProgress}>
+            {isEditMode ? t("dialogs.shared.close") : t("dialogs.shared.cancel")}
+          </ActionButton>
+          <ActionButton kind="primary" onClick={handleCreateTask} loading={anyActionInProgress}>
+            {isEditMode
+              ? t("dialogs.taskAction.saveChanges")
+              : runWhen.when === WHEN.NOW && formData.auto_start_job
+                ? t("dialogs.taskAction.createAndStart")
+                : t("dialogs.taskAction.createTask")}
+          </ActionButton>
         </Box>
       </DialogActions>
     </Dialog>

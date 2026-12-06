@@ -7,6 +7,13 @@ from backend.tools import code_search_tools as cst
 from backend.services import mcp_native_proxy
 
 
+@pytest.fixture(autouse=True)
+def _indexed(monkeypatch):
+    """These tests are about the hybrid path, which runs only for a checkout
+    with a code search index; test_system_map_query.py covers the one without."""
+    monkeypatch.setattr(cst, "has_code_index", lambda root: True)
+
+
 @pytest.fixture
 def tool():
     return cst.SearchCodebaseTool()
@@ -45,7 +52,7 @@ def test_explicit_root_wins_and_missing_root_is_refused(tool, tmp_path):
 def test_falls_back_to_regex_when_the_server_is_absent(tool, tmp_path):
     with patch.object(cst, "_default_root", lambda: str(tmp_path)), \
             patch.object(cst, "_hybrid_search", lambda root, q, l: None), \
-            patch.object(cst, "_regex_search", lambda q, limit: ("backend/a.py:3: def q(): ...", q)):
+            patch.object(cst, "_regex_search", lambda q, limit, root=None: ("backend/a.py:3: def q(): ...", q)):
         res = tool.execute(query="q")
     assert res.success and res.metadata["engine"] == "regex"
 
@@ -118,3 +125,24 @@ def test_a_request_root_that_is_not_a_folder_falls_back_to_the_checkout(tool, tm
         res = tool.execute(query="q", _agent_context={"project_root": "/api/users/list"})
     assert res.success
     assert seen["root"] == str(tmp_path.resolve())
+
+
+def test_proxy_preserves_parameter_constraints():
+    cls = mcp_native_proxy._make_proxy_class("demo", {
+        "name": "search",
+        "description": "Search items",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["fast", "deep"], "default": "fast"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["mode"],
+        },
+    })
+    proxy = cls()
+    assert proxy.parameters["mode"].enum == ["fast", "deep"]
+    assert proxy.parameters["mode"].default == "fast"
+    assert (proxy.parameters["limit"].minimum, proxy.parameters["limit"].maximum) == (1, 50)
+    assert proxy.parameters["tags"].items == "string"

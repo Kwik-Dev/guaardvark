@@ -37,6 +37,21 @@ def chat_config():
     """
     return success_response(data={"attachment_max_bytes": CHAT_ATTACHMENT_MAX_BYTES})
 
+
+@chat_config_bp.route("/pending-approvals", methods=["GET"])
+def pending_approvals():
+    """
+    GET /api/chat/pending-approvals?session_id=<id>
+    Returns { pending: [card] }: the session's tool approval card still waiting,
+    for a client that missed chat:tool_approval_request while it was disconnected.
+    """
+    from backend.services.unified_chat_engine import pending_approval_cards
+
+    session_id = (request.args.get("session_id") or "").strip()
+    if not session_id:
+        return jsonify({"error": "session_id is required"}), 400
+    return jsonify({"pending": pending_approval_cards(session_id)})
+
 # Per-session in-flight chat threads. Without this, a stuck Ollama vision call
 # would let retries pile up forever — every retry spawned a fresh thread that
 # also hit Ollama, compounding the wedge. New requests for a session that's
@@ -128,7 +143,9 @@ def _project_root_dir(value) -> str | None:
 
 def _merge_session_mode_options(session_id: str, options: dict | None) -> dict:
     """Merge persisted session mode into per-request routing options."""
-    merged = dict(options or {})
+    from backend.services.plan_mode import SERVER_ONLY_OPTIONS, default_plan_mode, plan_mode_supported
+
+    merged = {k: v for k, v in (options or {}).items() if k not in SERVER_ONLY_OPTIONS}
     client_agent_screen_active = bool(merged.get("agent_screen_active", False))
     merged["agent_screen_active"] = client_agent_screen_active
 
@@ -140,6 +157,13 @@ def _merge_session_mode_options(session_id: str, options: dict | None) -> dict:
         merged["session_mode"] = session_mode
         if session_mode == "agent":
             merged["agent_screen_active"] = True
+        if session is None and default_plan_mode() and plan_mode_supported(session_id):
+            # "Start new chats in plan mode": the row is made now so the
+            # setting holds for every turn of the chat, not just its first.
+            session = LLMSession(id=session_id, user="default", plan_mode=True)
+            db.session.add(session)
+            db.session.commit()
+        merged["plan_mode"] = bool(session is not None and session.plan_mode)
     except Exception as exc:
         logger.warning(
             "[UNIFIED_CHAT] Failed to load session mode for %s: %s",
@@ -179,6 +203,40 @@ def _save_chat_image(image_data) -> str | None:
     except Exception as img_err:
         logger.warning(f"Failed to save chat image: {img_err}")
         return None
+
+
+def _vision_plugin_running() -> bool:
+    try:
+        from backend.plugins.plugin_base import PluginStatus
+        from backend.plugins.plugin_manager import get_plugin_manager
+        return get_plugin_manager().get_status("vision_pipeline") == PluginStatus.RUNNING
+    except Exception:
+        return False
+
+
+def _camera_frame_options(camera_frame_id) -> dict:
+    """``camera_frame`` (and its age) for this turn, or nothing.
+
+    A frame id from the browser camera wins; a stale or unknown id attaches
+    nothing rather than falling back to another camera.
+    """
+    if isinstance(camera_frame_id, str) and camera_frame_id.strip():
+        from backend.services.live_camera_store import get_live_camera_store
+        frame = get_live_camera_store().take_for_turn(camera_frame_id)
+        if not frame:
+            logger.info("[UNIFIED_CHAT] camera frame id unknown or stale; no frame attached")
+            return {}
+        return {"camera_frame": frame["b64"], "camera_frame_age_s": frame["age_s"]}
+    if not _vision_plugin_running():
+        return {}
+    try:
+        from backend.utils.vision_context_utils import get_active_camera_frame
+        camera_frame = get_active_camera_frame()
+        if camera_frame:
+            return {"camera_frame": camera_frame}
+    except Exception:
+        pass
+    return {}
 
 
 @unified_chat_bp.route("", methods=["POST"])
@@ -241,6 +299,11 @@ def unified_chat():
         data.get("project_root") or data.get("projectRoot")
         or options_root or options_camel_root
     )
+    if not project_root and project_id:
+        # A chat in a project with a folder works in that folder: its
+        # instructions file is loaded and the code tools look there.
+        from backend.services.project_root import project_root_for
+        project_root = project_root_for(project_id)
     if project_root:
         options["project_root"] = project_root
     options = _merge_session_mode_options(session_id, options)
@@ -263,7 +326,7 @@ def unified_chat():
     # keeps the agent locked, so the new task gets "Agent already active").
     # The new turn's mark is taken now, so a Stop that arrives while it is
     # still starting up is not lost.
-    from backend.services.unified_chat_engine import begin_new_turn, turn_replaced
+    from backend.services.unified_chat_engine import begin_new_turn
     turn_mark = begin_new_turn(session_id)
 
     logger.info(
@@ -276,83 +339,16 @@ def unified_chat():
         except (ValueError, TypeError):
             project_id = None
 
-    # Phase 2.2: AgentBrain is the sole canonical router (when AGENT_BRAIN_ENABLED, default true).
-    # Legacy unified_chat_engine is bridge ONLY for explicit disable (GUAARDVARK_AGENT_BRAIN=false)
-    # or when brain_state not ready. No silent fallback when enabled.
-    use_agent_brain = False
-    agent_brain = None
-    agent_brain_enabled = False
-    try:
-        from backend.config import AGENT_BRAIN_ENABLED
-        agent_brain_enabled = AGENT_BRAIN_ENABLED
-        brain_state = getattr(current_app, 'brain_state', None)
-        if AGENT_BRAIN_ENABLED and brain_state and brain_state.is_ready:
-            from backend.services.agent_brain import AgentBrain
-            agent_brain = AgentBrain(state=brain_state)
-            use_agent_brain = True
-            logger.info(f"[UNIFIED_CHAT] Using AgentBrain (sole canonical router per Phase 2.2)")
-    except Exception as e:
-        logger.debug(f"AgentBrain not available: {e}")
-
-    engine = None
-    if not use_agent_brain:
-        if agent_brain_enabled:
-            # Enforce sole: do not fall back when explicitly enabled. Surface clear error.
-            logger.error("[UNIFIED_CHAT] AGENT_BRAIN_ENABLED but brain_state not ready - no legacy fallback")
-            return jsonify({"success": False, "error": "AgentBrain enabled but not ready (brain_state missing or !is_ready)."}), 503
-        # Legacy bridge path only when disabled (deprecated during 2.2)
-        llm = current_app.config.get("LLAMA_INDEX_LLM")
-        if not llm:
-            logger.warning("LLAMA_INDEX_LLM not in app config, creating on demand (legacy)")
-            try:
-                from backend.utils.llm_service import get_llm_for_startup
-                llm = get_llm_for_startup()
-                current_app.config["LLAMA_INDEX_LLM"] = llm
-            except Exception as e:
-                logger.error(f"Failed to create LLM instance: {e}")
-                return jsonify({"success": False, "error": "LLM not available. Check Ollama is running."}), 503
-
-        try:
-            from backend.tools.tool_registry_init import initialize_all_tools
-            registry = initialize_all_tools()
-        except Exception as e:
-            logger.error(f"Failed to initialize tool registry: {e}")
-            return jsonify({"success": False, "error": "Tool registry unavailable"}), 503
-
-        from backend.services.unified_chat_engine import UnifiedChatEngine
-        engine = UnifiedChatEngine(registry, llm)
-        logger.info("Using legacy UnifiedChatEngine bridge (AgentBrain disabled or not ready; Phase 2.2 unification)")
-
-    # Build emit function
-    from backend.socketio_instance import socketio
-
-    def emit_fn(event, data_payload):
-        data_payload["session_id"] = session_id
-        if turn_replaced(session_id, turn_mark):
-            # Stopped and replaced by a newer message: the room belongs to that
-            # turn now, and this one's late events would end or garble it.
-            return
-        if socketio.server is None:
-            logger.warning(f"SocketIO server not initialized, dropping event {event} for session {session_id}")
-            return
-        try:
-            is_think = (event == "chat:thinking")
-            is_agent_think = is_think and data_payload.get("source") == "agent_loop"
-            log_payload = {
-                "iter": data_payload.get("iteration"),
-                "status": data_payload.get("status"),
-                "has_reasoning": bool(data_payload.get("reasoning")) if is_think else None,
-                "reasoning_preview": (str(data_payload.get("reasoning", ""))[:80] + "...") if is_agent_think else None,
-                "response_preview": (str(data_payload.get("response", ""))[:60] + "...") if event == "chat:complete" else None,
-            }
-            logger.info(f"[UNIFIED-EMIT] {event} room={session_id} agent_think={is_agent_think} keys={list(data_payload.keys()) if isinstance(data_payload,dict) else type(data_payload)} payload={log_payload}")
-            socketio.emit(event, data_payload, room=session_id)
-            broadcast_tool_activity(event, data_payload)
-        except Exception as emit_err:
-            logger.warning(f"Failed to emit {event}: {emit_err}")
-
-    # Run in background thread with app context
+    # AgentBrain routes every turn while it is enabled; the legacy engine only
+    # when GUAARDVARK_AGENT_BRAIN=false. Never a silent fallback.
+    from backend.services.chat_turn import build_router, make_session_emit, route_turn, run_chat_turn
     app = current_app._get_current_object()
+    agent_brain, engine, router_error = build_router(app)
+    if router_error:
+        logger.error(f"[UNIFIED_CHAT] {router_error}")
+        return jsonify({"success": False, "error": router_error}), 503
+
+    emit_fn = make_session_emit(session_id, turn_mark)
 
     # Save the attached pictures for chat history, one URL per picture in
     # attach order, ``None`` where a save failed so the positions stay
@@ -370,106 +366,37 @@ def unified_chat():
         if any(image_urls):
             options["attached_image_urls"] = image_urls
 
-    # Vision pipeline: while a camera streams, its latest frame rides along as
-    # camera context, not as the user's picture (which would skip RAG and make
-    # the frame an edit_image source). Only the server sets it.
+    # The live camera frame rides along as camera context, not as the user's
+    # picture (which would skip RAG and make the frame an edit_image source).
+    # Only the server sets it: the browser names a frame it posted to
+    # /api/camera/frames, and without one the Vision Pipeline plugin's camera
+    # is asked, but only while that plugin is running.
     options.pop("camera_frame", None)
+    options.pop("camera_frame_age_s", None)
+    camera_frame_id = options.pop("camera_frame_id", None)
     if not image_data:
-        try:
-            from backend.utils.vision_context_utils import get_active_camera_frame
-            camera_frame = get_active_camera_frame()
-            if camera_frame:
-                options["camera_frame"] = camera_frame
-        except Exception:
-            pass
+        options.update(_camera_frame_options(camera_frame_id))
 
     def run_engine():
-        import contextlib
-        from backend.services import job_arbiter
-        from backend.services.unified_chat_engine import begin_turn, end_turn
-        begin_turn(session_id, turn_mark)
-        # Job order on: background work holds while this turn runs.
-        interactive_turn = contextlib.ExitStack()
-        interactive_turn.enter_context(
-            job_arbiter.interactive("voice_chat" if is_voice_message else "chat", session_id)
+        run_chat_turn(
+            session_id=session_id,
+            turn_mark=turn_mark,
+            emit_fn=emit_fn,
+            is_voice_message=is_voice_message,
+            body=lambda: route_turn(
+                session_id=session_id,
+                message=message,
+                options=options,
+                emit_fn=emit_fn,
+                app=app,
+                project_id=project_id,
+                image_data=image_data,
+                image_url=image_url,
+                is_voice_message=is_voice_message,
+                agent_brain=agent_brain,
+                engine=engine,
+            ),
         )
-        try:
-            logger.info(f"[SOCKET-CHAT] BACKEND THREAD START for session={session_id}; first chat:thinking may emit BEFORE client join_room completes (race window open)")
-            # Wire the emit_fn into the thread-local so that agent_control tools
-            # (agent_task_execute etc) can stream live "chat:thinking" events with
-            # source=agent_loop for the see-think-act steps. This was only done
-            # inside legacy engine before; AgentBrain/Tier3 paths bypassed it.
-            from backend.services.agent_control_service import set_chat_emit_fn, set_chat_stop_check
-            from backend.services.unified_chat_engine import is_aborted
-            set_chat_emit_fn(emit_fn)
-            set_chat_stop_check(lambda: is_aborted(session_id))
-            logger.debug(
-                f"[EMIT-HANDOFF][UNIFIED_API] set_chat_emit_fn called for session={session_id} "
-                f"thread={threading.get_ident()} emit_fn_id={id(emit_fn)} use_agent_brain={use_agent_brain}"
-            )
-
-            # Direct tool / slash intercept ( /imagine etc ) — do this BEFORE routing
-            # to brain or legacy. This guarantees the bypass even when AgentBrain
-            # is the sole router. Avoids LLM involvement and the associated eviction EOFs.
-            try:
-                from backend.services.slash_command_executor import run_direct_tool_turn
-                if run_direct_tool_turn(options, message, session_id, emit_fn, app,
-                                        project_id=project_id, log_tag="UNIFIED_API"):
-                    return  # done, direct path emitted everything
-            except Exception as _dir_e:
-                logger.debug(f"Direct intercept pre-check skipped or failed (will route normally): {_dir_e}")
-
-            if use_agent_brain and agent_brain:
-                logger.debug(
-                    f"[EMIT-HANDOFF][UNIFIED_API] dispatching to AgentBrain.process session={session_id} "
-                    f"emit_fn_id={id(emit_fn)}"
-                )
-                agent_brain.process(
-                    session_id=session_id,
-                    message=message,
-                    options=options,
-                    emit_fn=emit_fn,
-                    app=app,
-                    project_id=project_id,
-                    image_data=image_data,
-                    image_url=image_url,
-                    is_voice_message=is_voice_message,
-                )
-            elif engine:
-                # legacy bridge only
-                logger.debug(
-                    f"[EMIT-HANDOFF][UNIFIED_API] dispatching to legacy UnifiedChatEngine.chat session={session_id} "
-                    f"emit_fn_id={id(emit_fn)}"
-                )
-                engine.chat(session_id, message, options, emit_fn, app=app,
-                           project_id=project_id, image_data=image_data, image_url=image_url,
-                           is_voice_message=is_voice_message)
-            else:
-                raise RuntimeError("No routing engine available")
-        except Exception as e:
-            logger.error(f"Chat engine thread error: {e}", exc_info=True)
-            emit_fn("chat:error", {"error": str(e)})
-        finally:
-            interactive_turn.close()
-            end_turn(session_id)
-            # Always clear the thread-local emitter when this chat turn ends
-            # (success, error, or abort) so the next turn on this thread gets a fresh one.
-            try:
-                from backend.services.agent_control_service import set_chat_emit_fn, set_chat_stop_check
-                set_chat_emit_fn(None)
-                set_chat_stop_check(None)
-                logger.debug(
-                    f"[EMIT-HANDOFF][UNIFIED_API] cleared chat_emit_fn in finally for session={session_id} "
-                    f"thread={threading.get_ident()}"
-                )
-            except Exception:
-                pass
-            # Drop ourselves from the in-flight map so the next request can
-            # take this slot. Guarded by identity check so a (defensive) race
-            # with a replacement entry doesn't clobber it.
-            with _inflight_lock:
-                if _inflight.get(session_id) is threading.current_thread():
-                    _inflight.pop(session_id, None)
 
     # The previous turn was stopped above (begin_new_turn); give its thread a
     # moment to notice and exit. A thread that is still alive and was not
@@ -526,6 +453,11 @@ def direct_tool_sync():
     _too_long = session_id_refusal(session_id)
     if _too_long:
         return jsonify({"error": _too_long}), 400
+    from backend.services.plan_mode import plan_mode_refusal
+    _registry = getattr(getattr(current_app, "brain_state", None), "tool_registry", None)
+    _planning = plan_mode_refusal(session_id, tool_name, _registry)
+    if _planning:
+        return jsonify({"success": False, "error": _planning, "plan_mode": True}), 409
 
     # Sanitize image prompts at the API boundary so CLI /imagine and browser
     # direct-tool share the same pure-visual text (and never hit NameError on

@@ -47,6 +47,23 @@ def test_the_card_carries_an_approval_id():
     assert cards[0]["approval_id"]
 
 
+def test_an_unanswered_card_is_reported_as_unanswered_not_rejected():
+    approved, _ = _ask(lambda card: None)
+    assert approved is False
+    assert uce._last_approval_outcome() == "timed_out"
+    text = uce._not_approved_text(uce._last_approval_outcome())
+    assert text.startswith("NOT APPROVED: Nobody answered")
+    assert "USER REJECTED" not in text
+
+
+def test_a_no_on_the_card_is_reported_as_rejected():
+    approved, _ = _ask(lambda c: uce.set_approval_response(
+        SID, False, approval_id=c["approval_id"]))
+    assert approved is False
+    assert uce._last_approval_outcome() == "declined"
+    assert uce._not_approved_text("declined").startswith("USER REJECTED")
+
+
 def test_an_answer_bound_to_the_card_approves_it():
     approved, _ = _ask(lambda c: uce.set_approval_response(
         SID, True, scope="once", approval_id=c["approval_id"]))
@@ -131,3 +148,17 @@ def test_an_answer_from_another_thread_is_bound_too():
     assert uce.set_approval_response(SID, True, approval_id=cards[0]["approval_id"]) is True
     t.join(2)
     assert result["ok"] is True
+
+
+def test_a_waiting_card_can_be_read_until_it_closes():
+    """A client that missed the socket event reads the same card while it waits."""
+    seen = []
+
+    def answer(card):
+        seen.append(uce.pending_approval_cards(SID))
+        assert uce.pending_approval_cards("another-session") == []
+        uce.set_approval_response(SID, False, approval_id=card["approval_id"])
+
+    _, cards = _ask(answer)
+    assert seen == [cards]
+    assert uce.pending_approval_cards(SID) == []

@@ -83,6 +83,10 @@ Open an issue using the **Feature Request** template. Describe the use case — 
 
 Documentation lives in the README, `docs/ARCHITECTURE.md`, and inline code comments. If something confused you, it'll confuse others — fixes welcome.
 
+### Translate the Interface
+
+The interface can run in any language. [docs/LOCALIZATION.md](docs/LOCALIZATION.md) covers writing translatable text, adding a language with a local model, and correcting a translation by hand.
+
 ---
 
 ## Development Setup
@@ -117,7 +121,7 @@ frontend/          React/Vite app
   src/pages/       about 50 page components
   src/components/  Many UI components (chat, agent, videoeditor, documents, swarm, etc.)
   src/stores/      Zustand + contexts
-cli/               Guaardvark CLI (`llx` / PyPI `guaardvark`); 34 command modules
+cli/               Guaardvark CLI (the `guaardvark` command; Python package `llx`); 34 command modules
 plugins/           10+ GPU service plugins (each with plugin.json manifest)
 scripts/           Operator scripts, system-manager, dep_reconciler, etc.
 ```
@@ -127,8 +131,12 @@ See also [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for project orientation,
 ### Running Tests
 
 ```bash
-# All tests
-python3 run_tests.py
+# Tests run against a database nothing lives in; pytest refuses any other.
+# A scratch Postgres database whose name contains "test" or "scratch" works too.
+export DATABASE_URL=postgresql://nobody@127.0.0.1:1/none
+
+# All tests (GUAARDVARK_NO_LIVE_STATE=1 skips the schema check, which needs a real database)
+GUAARDVARK_NO_LIVE_STATE=1 python3 run_tests.py
 
 # Specific test file
 python3 -m pytest backend/tests/test_rules.py -vv
@@ -145,7 +153,7 @@ npm install
 npm run dev -- --host --port=5173
 ```
 
-Hot module replacement is enabled — changes appear instantly in the browser.
+Hot module replacement is enabled — changes appear instantly in the browser. `./start.sh` serves the production build, which does not; `./start.sh --dev-server` starts everything with this dev server instead, and `GUAARDVARK_FRONTEND_SERVE=dev` in `.env` keeps it that way.
 
 ### Backend Development
 
@@ -205,7 +213,7 @@ refactor(api): extract indexing logic into dedicated service
 ### JavaScript/React
 
 - Functional components with hooks
-- Material-UI v5 for all UI elements
+- Material UI v9 for all UI elements
 - Zustand for global state, React Context for layout/status
 - Axios or fetch for REST, Socket.IO for streamed replies
 
@@ -378,16 +386,35 @@ posting a version while PyPI still serves the previous one means every `pip inst
 gets stale software while the README badge advertises the new number. The two drift
 apart silently, because nothing about a tag updates PyPI on its own.
 
-1. Bump `VERSION` — the package version follows automatically.
-2. Land everything on `main` and confirm CI is green.
-3. Tag it, signed: `git tag -s -m "v$(cat VERSION)" v$(cat VERSION) && git push origin v$(cat VERSION)`.
-   The `release` workflow builds the package and publishes it to PyPI. The tag is
-   signed with the maintainer's SSH signing key, so GitHub shows it as Verified;
-   the GitHub release is then created from that tag (`gh release create --verify-tag`)
-   rather than letting GitHub make an unsigned one.
-4. Confirm what is actually live:
-   `curl -s https://pypi.org/pypi/guaardvark/json | jq -r .info.version`
-5. Only then announce.
+1. Bump `VERSION` (the package version follows automatically) and write the `## X.Y.Z` section at the top
+   of `CHANGELOG.md`. Commit both on `main`.
+2. Run `scripts/release.py`. With no arguments it is a dry run: it makes every check that only reads and
+   prints each command the real run would use. `scripts/release.py --go` does the release, and
+   `scripts/release.py --resume` carries on a run that stopped, for instance while PyPI was slow.
+3. Only when it has finished, announce.
+
+The script exists so the steps cannot happen in the wrong order. Each step checks its own preconditions
+and refuses with a sentence saying what to fix:
+
+| Step | What it does | It refuses when |
+|---|---|---|
+| preflight | reads the checkout | not on `main`, uncommitted files, `main` behind the remote, `VERSION` not above the latest tag, no CHANGELOG section, no listed release key |
+| guards | `check_portable.sh --range` and `check_inbound.py scan --range` over what would be pushed | the portability guard finds anything; an inbound-guard hold is neither approved in the guard's log nor named with `--accept-holds <digest>` |
+| tag | `scripts/sign_release_tag.sh` (touch the hardware key), then verifies the tag with the updater's code against `packaging/release-signers`, and against the previous release's list when it has one | the tag does not verify; the local tag is deleted again |
+| push | `git push --atomic origin <commit>:refs/heads/main refs/tags/vX.Y.Z` | the remote is not the project's repository, the tag is unverified, or the push would not fast-forward. Never forced |
+| publish | watches the tag's workflow runs, then polls PyPI until it serves the version | a workflow fails, or PyPI does not serve the version in time |
+| release | `gh release create vX.Y.Z --verify-tag --latest`, notes from the CHANGELOG section | PyPI does not serve the version |
+| site | rewrites the version on the website's pages and checks the installer it serves; deploys only with `--deploy-site` | there is no GitHub release yet; with `--deploy-site`, a sentence still calls an older version the latest |
+| issues | lists the open issues the CHANGELOG section names; closes them only with `--close-issues` | there is no release to link to |
+
+`main` and the tag go out in one push because `install.sh` and the updater accept only a signed release:
+`main` on its own would publish an installer with nothing it can install. The `release` workflow builds the
+package and publishes it to PyPI, and the `Docker images` workflow builds the images, both from that tag.
+
+Per-clone settings come from git config, not from the script: `guaardvark.releaseKey` (the key file),
+`guaardvark.siteDir` (the website's web root) and `guaardvark.siteDeployCommand`.
+
+To check by hand what is live: `curl -s https://pypi.org/pypi/guaardvark/json | jq -r .info.version`
 
 To publish by hand instead — or if the workflow is unavailable:
 
@@ -395,6 +422,27 @@ To publish by hand instead — or if the workflow is unavailable:
 python -m build cli/
 twine upload cli/dist/*
 ```
+
+### The release key
+
+Every install updates itself only to a tag signed by a key listed in `packaging/release-signers`
+(`backend/utils/release_verify.py`; `install.sh` applies the same rule). The file an install trusts is
+the one it already has, never the one inside the release it is fetching, so:
+
+- The release key is its own key, not the one that pushes commits. Keep it on a hardware security key
+  (`ssh-keygen -t ed25519-sk`), one key per device, and list two so that losing a device does not
+  strand every install. Name the key file for the script once:
+  `git config guaardvark.releaseKey ~/.ssh/<file>`.
+- A line in `packaging/release-signers` reads
+  `guaardvark-release namespaces="git" <key type> <public key> <label>`. Only real keys go in it: no
+  placeholders and no test keys, since any key listed there can sign an update.
+- Adding, replacing or retiring a key is a release: the change to `packaging/release-signers` ships in a
+  release signed by a key that is already listed, and installs trust the new list once they have
+  installed that release. A key added in release N can sign release N+1, not N.
+- Register the public half on GitHub as a *signing* key (Settings → SSH and GPG keys → New SSH key →
+  Key type: Signing Key) so the tag shows Verified. That badge is for people reading the repository;
+  the updater does not consult it.
+- Release tags are never moved, deleted or re-signed.
 
 A bad upload cannot be deleted and reused; the fix is `yank`, which leaves the
 version visible but stops `pip` installing it by default. Version numbers are never

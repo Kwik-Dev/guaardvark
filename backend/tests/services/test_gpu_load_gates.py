@@ -105,13 +105,46 @@ def test_run_storyboard_artist_uses_gpu_gate(monkeypatch):
     """run_storyboard_artist must claim the GPU exclusive slot around the
     generate loop and release it afterwards. The injected image_generator
     asserts the gate is held mid-generation; we assert it's free after."""
+    import backend.services.gpu_resource_coordinator as coord
+    import backend.services.gpu_resource_policy as grp
+    import backend.services.job_operation_gate as jog
     import backend.tasks.production_swarm_tasks as pst
-    from backend.services.job_operation_gate import get_gate
-    from backend.services.job_types import JobKind
 
-    gate = get_gate()
-    gate.release_gpu_exclusive(JobKind.VIDEO_RENDER, "storyboard_555")
-    assert gate.snapshot()["gpu_busy"] is False
+    # The session behind the storyboard claim also takes the cross-process
+    # lease, evicts residents, checks free VRAM and books the orchestrator.
+    # Those get an idle 16 GB card and in-memory stand-ins; the gate is real.
+    gate = _fresh_gate()
+    monkeypatch.setattr(jog, "get_gate", lambda: gate)
+    session_calls = []
+
+    class _IdleCard:
+        def get_available_vram(self):
+            return {"success": True, "available_mb": 15500, "total_mb": 16376}
+
+        def acquire_generic(self, label, lease_seconds=None):
+            session_calls.append(("lease", label))
+            return {"success": True}
+
+        def renew_generic(self, label, lease_seconds=None):
+            return True
+
+        def release_generic(self, label):
+            session_calls.append(("unlease", label))
+            return {"success": True}
+
+    monkeypatch.setattr(coord, "get_gpu_coordinator", lambda: _IdleCard())
+    monkeypatch.setattr(grp, "release_kept_image_pipeline", lambda image_model=None: False)
+    monkeypatch.setattr(grp, "reclaim_gpu", lambda **kw: session_calls.append(("reclaim", kw)))
+    monkeypatch.setattr(grp, "free_comfyui_vram", lambda **kw: True)
+    monkeypatch.setattr(grp, "_wait_until_fits", lambda *a, **kw: None)
+    monkeypatch.setattr(grp, "_load_admit_or_busy", lambda slot, ram_gb=2.0: None)
+    monkeypatch.setattr(
+        grp, "_orchestrator_request",
+        lambda slot, mb, **kw: session_calls.append(("book", slot)),
+    )
+    monkeypatch.setattr(
+        grp, "_orchestrator_release", lambda slot: session_calls.append(("unbook", slot)),
+    )
 
     seen = {}
 
@@ -164,6 +197,10 @@ def test_run_storyboard_artist_uses_gpu_gate(monkeypatch):
 
     assert seen.get("held_during_gen") is True, "gate must be held during generation"
     assert gate.snapshot()["gpu_busy"] is False, "gate must be released after generation"
+    slot = "video_render:storyboard_555"
+    assert [c for c in session_calls if c[0] != "reclaim"] == [
+        ("lease", slot), ("book", slot), ("unbook", slot), ("unlease", slot),
+    ]
 
 
 # ----------------------------------------------------------------------------
@@ -420,10 +457,11 @@ def test_swarm_freeze_guard_blocks_on_swap(monkeypatch):
         available = int(40.0 * (1024 ** 3))
 
     class _SWhigh:
-        used = int(2.0 * (1024 ** 3))
+        used = int(orch.SPAWN_MAX_SWAP_USED_GB * 1.5 * (1024 ** 3))
 
     monkeypatch.setattr(orch.psutil, "virtual_memory", lambda: _VMok())
     monkeypatch.setattr(orch.psutil, "swap_memory", lambda: _SWhigh())
+    monkeypatch.delenv("GUAARDVARK_SWAP_HARD_MAX_GB", raising=False)
     reason = orch._spawn_freeze_guard_block_reason()
     assert reason is not None and "swap" in reason
 
@@ -483,3 +521,67 @@ def test_no_casting_director_send_task_anywhere():
     # but casting is never a next_agent (screenwriter -> next_agent=None).
     assert 'next_agent="casting' not in full
     assert "next_agent='casting" not in full
+
+
+# ----------------------------------------------------------------------------
+# VRAM probe: nvidia-smi first, rocm-smi as the fallback
+# ----------------------------------------------------------------------------
+
+# Integrated GPU listed first, and a warning line before the JSON, as rocm-smi prints it.
+_ROCM_TWO_CARDS = (
+    "WARNING: AMD GPU device(s) is/are in a low-power state.\n\n"
+    '{"card0": {"VRAM Total Memory (B)": "3221225472", "VRAM Total Used Memory (B)": "778117120"}, '
+    '"card1": {"VRAM Total Memory (B)": "25753026560", "VRAM Total Used Memory (B)": "839303168"}}\n'
+)
+
+
+class _Proc:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+def _fake_run(tools):
+    """subprocess.run stand-in: a tool that is not in `tools` raises FileNotFoundError."""
+    def run(cmd, *args, **kwargs):
+        if cmd[0] not in tools:
+            raise FileNotFoundError(cmd[0])
+        return tools[cmd[0]]
+    return run
+
+
+def test_read_vram_free_gb_prefers_nvidia_smi(monkeypatch):
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg.subprocess, "run", _fake_run({
+        "nvidia-smi": _Proc("8192\n"),
+        "rocm-smi": _Proc(_ROCM_TWO_CARDS),
+    }))
+    assert slg._read_vram_free_gb() == pytest.approx(8.0)
+
+
+def test_read_vram_free_gb_falls_back_to_rocm_smi_largest_card(monkeypatch):
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg.subprocess, "run", _fake_run({"rocm-smi": _Proc(_ROCM_TWO_CARDS)}))
+    assert slg._read_vram_free_gb() == pytest.approx((25753026560 - 839303168) / slg.GB)
+
+
+def test_read_vram_free_gb_uses_rocm_smi_after_failing_nvidia_smi(monkeypatch):
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg.subprocess, "run", _fake_run({
+        "nvidia-smi": _Proc("", returncode=9),
+        "rocm-smi": _Proc(_ROCM_TWO_CARDS),
+    }))
+    assert slg._read_vram_free_gb() == pytest.approx((25753026560 - 839303168) / slg.GB)
+
+
+def test_read_vram_free_gb_none_when_neither_tool_answers(monkeypatch):
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg.subprocess, "run", _fake_run({}))
+    assert slg._read_vram_free_gb() is None
+
+
+@pytest.mark.parametrize("out", ["", "no json here", "{broken", '{"card0": {"foo": "bar"}}'])
+def test_read_vram_free_gb_rocm_smi_garbage_is_unknown(monkeypatch, out):
+    import backend.services.system_load_gate as slg
+    monkeypatch.setattr(slg.subprocess, "run", _fake_run({"rocm-smi": _Proc(out)}))
+    assert slg._read_vram_free_gb() is None

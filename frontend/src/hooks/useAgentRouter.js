@@ -7,6 +7,7 @@
 import { useState, useCallback } from "react";
 import { routeMessage, routeAndExecute } from "../api/toolsService";
 import { useAppStore } from "../stores/useAppStore";
+import { translate } from "../i18n";
 
 /**
  * Route types from the backend
@@ -24,7 +25,7 @@ export const RouteType = {
  * A file route without a typed name gets one with the extension the request
  * asked for (tool_params.extension, from agent_router.requested_file): "create
  * a python file" proposes a .py. A generate_file request that names no
- * language proposes a .txt; codegen keeps .js.
+ * language proposes a .txt; a code request that names none proposes a .js.
  * @param {Object} routeDecision - Route decision from backend
  * @returns {Object} Detection result compatible with ChatPage
  */
@@ -50,7 +51,8 @@ export function routeToDetection(routeDecision) {
       const extension = routeDecision.tool_params?.extension || "txt";
       filename = `generated_file_${Date.now()}.${extension}`;
     } else if (isCode) {
-      filename = `generated_code_${Date.now()}.js`;
+      const extension = routeDecision.tool_params?.extension || "js";
+      filename = `generated_code_${Date.now()}.${extension}`;
     }
   }
 
@@ -103,11 +105,11 @@ export function useAgentRouter() {
         setLastRoute(response.route);
         return response.route;
       } else {
-        setError(response.error || "Routing failed");
+        setError(response.error || translate("messages.agentRouter.routingFailed"));
         return null;
       }
     } catch (err) {
-      setError(err.message || "Routing failed");
+      setError(err.message || translate("messages.agentRouter.routingFailed"));
       console.error("Agent routing error:", err);
       return null;
     } finally {
@@ -131,11 +133,11 @@ export function useAgentRouter() {
       if (response.success) {
         return response.result;
       } else {
-        setError(response.error || "Execution failed");
+        setError(response.error || translate("messages.agentRouter.executionFailed"));
         return null;
       }
     } catch (err) {
-      setError(err.message || "Execution failed");
+      setError(err.message || translate("messages.agentRouter.executionFailed"));
       console.error("Agent execution error:", err);
       return null;
     } finally {

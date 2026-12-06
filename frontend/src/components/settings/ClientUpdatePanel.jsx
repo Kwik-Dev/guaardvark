@@ -11,6 +11,7 @@ import {
   Chip,
   CircularProgress,
   LinearProgress,
+
   Collapse,
   Table,
   TableBody,
@@ -34,9 +35,14 @@ import {
   NewReleases as NewIcon,
   Edit as EditIcon,
   Info as InfoIcon,
+  WifiOff as WifiOffIcon,
 } from "@mui/icons-material";
+import { useNavigate } from "react-router-dom";
 import * as interconnectorApi from "../../api/interconnectorService";
-import { useSnackbar } from "../common/SnackbarProvider";
+import { UPDATE_DONE_MESSAGE, useSnackbar } from "../common/SnackbarProvider";
+import { uiLocale, useUiTranslation } from "../../i18n";
+import { NETWORK_ACCESS_SETTINGS_PATH, onNetworkAccessChanged } from "../../api/networkAccess";
+import { networkAccessModeName } from "../common/NetworkAccessNotice";
 
 const debugLog = (...args) => {
   if (import.meta.env.DEV) {
@@ -45,7 +51,9 @@ const debugLog = (...args) => {
 };
 
 const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
+  const { t } = useUiTranslation();
   const { showMessage } = useSnackbar();
+  const navigate = useNavigate();
 
   // Update status state
   const [updateStatus, setUpdateStatus] = useState({
@@ -60,6 +68,8 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
     localVersion: null,
     lastChecked: null,
     error: null,
+    // A Network Access refusal of the check: shown as a chip, not an error.
+    networkBlocked: null,
   });
 
   // Master core-files registry (authoritative tally lives on master only)
@@ -79,8 +89,11 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
   const [applyProgress, setApplyProgress] = useState(0);
   const [lastUpdateResult, setLastUpdateResult] = useState(null);
 
-  // Define checkForUpdates first so it can be used in useEffect
-  const checkForUpdates = useCallback(async () => {
+  // Define checkForUpdates first so it can be used in useEffect.
+  // { quiet: true } for checks the panel runs on its own; a click passes the
+  // event, which is not quiet, so a refusal then offers the way through.
+  const checkForUpdates = useCallback(async (options) => {
+    const quiet = options?.quiet === true;
     if (!isEnabled || !masterUrl) {
       debugLog("[ClientUpdatePanel] Skipping update check - not enabled or no master URL");
       return;
@@ -90,7 +103,11 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
     setUpdateStatus((prev) => ({ ...prev, checking: true, error: null }));
 
     try {
-      const response = await interconnectorApi.checkForUpdates();
+      const response = await interconnectorApi.checkForUpdates({ quiet });
+      if (response?.networkAccess) {
+        setUpdateStatus((prev) => ({ ...prev, checking: false, error: null, networkBlocked: response.networkAccess }));
+        return;
+      }
       debugLog("[ClientUpdatePanel] Update check response", {
         success: response?.success,
         hasData: Boolean(response?.data),
@@ -102,6 +119,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
           ...prev,
           checking: false,
           error: response.error,
+          networkBlocked: null,
         }));
         return;
       }
@@ -123,8 +141,9 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
         summary: data.summary || { backend: 0, frontend: 0, other: 0 },
         masterVersion: data.master_version,
         localVersion: data.local_version,
-        lastChecked: new Date().toLocaleString(),
+        lastChecked: new Date().toLocaleString(uiLocale()),
         error: null,
+        networkBlocked: null,
       });
 
       // Pull the real registry summary so the UI shows durable synced state, not just a clock.
@@ -148,7 +167,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
       setUpdateStatus((prev) => ({
         ...prev,
         checking: false,
-        error: err.message || "Failed to check for updates",
+        error: err.message || t("settingsInterconnector.clientUpdate.checkFailed"),
       }));
     }
   }, [isEnabled, masterUrl]);
@@ -160,17 +179,21 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
       return;
     }
 
+    const quietCheck = () => checkForUpdates({ quiet: true });
+
     // Initial check with small delay to allow component to fully mount
-    const initialCheck = setTimeout(() => {
-      checkForUpdates();
-    }, 500);
+    const initialCheck = setTimeout(quietCheck, 500);
 
     // Check every 5 minutes
-    const interval = setInterval(checkForUpdates, 5 * 60 * 1000);
-    
+    const interval = setInterval(quietCheck, 5 * 60 * 1000);
+
+    // Network Access changed: the last answer may no longer hold.
+    const stopWatching = onNetworkAccessChanged(quietCheck);
+
     return () => {
       clearTimeout(initialCheck);
       clearInterval(interval);
+      stopWatching();
     };
   }, [isEnabled, masterUrl, checkForUpdates]);
 
@@ -180,7 +203,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
       const response = await interconnectorApi.previewUpdates();
 
       if (response.error) {
-        showMessage(`Failed to load preview: ${response.error}`, "error");
+        showMessage(t("settingsInterconnector.clientUpdate.previewFailed", { error: response.error }), "error");
         setLoadingPreview(false);
         return;
       }
@@ -188,14 +211,14 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
       setPreviewData(response.data || response);
       setShowPreview(true);
     } catch (err) {
-      showMessage(`Failed to load preview: ${err.message}`, "error");
+      showMessage(t("settingsInterconnector.clientUpdate.previewFailed", { error: err.message }), "error");
     } finally {
       setLoadingPreview(false);
     }
   };
 
   const handleApplyUpdates = async () => {
-    if (!window.confirm("Apply all updates? Existing files will be backed up automatically.")) {
+    if (!window.confirm(t("settingsInterconnector.clientUpdate.confirmApply"))) {
       return;
     }
 
@@ -209,14 +232,15 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
       setApplyProgress(90);
 
       if (response.error) {
-        showMessage(`Update failed: ${response.error}`, "error");
+        showMessage(t("settingsInterconnector.clientUpdate.updateFailed", { error: response.error }), "error");
         setLastUpdateResult({ success: false, error: response.error });
       } else {
         const data = response.data || response;
-        const message = `Updated ${data.applied || 0} files (${data.created || 0} new, ${data.updated || 0} modified)${
-          data.restart_required ? ". Restart Guaardvark to finish the update." : ""
-        }`;
-        showMessage(message, "success");
+        const counts = { applied: data.applied || 0, created: data.created || 0, updated: data.updated || 0 };
+        const message = data.restart_required
+          ? t("settingsInterconnector.clientUpdate.updatedRestart", counts)
+          : t("settingsInterconnector.clientUpdate.updated", counts);
+        showMessage(message, "success", UPDATE_DONE_MESSAGE);
         setLastUpdateResult({
           success: true,
           applied: data.applied,
@@ -248,7 +272,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
         }, 1000);
       }
     } catch (err) {
-      showMessage(`Update failed: ${err.message}`, "error");
+      showMessage(t("settingsInterconnector.clientUpdate.updateFailed", { error: err.message }), "error");
       setLastUpdateResult({ success: false, error: err.message });
     } finally {
       setApplying(false);
@@ -266,7 +290,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
 
   const formatSyncedAt = (iso) => {
     if (!iso) return null;
-    try { return new Date(iso).toLocaleString(); } catch { return iso; }
+    try { return new Date(iso).toLocaleString(uiLocale()); } catch { return iso; }
   };
 
   // Not enabled or not configured
@@ -277,12 +301,12 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
   return (
     <Paper elevation={2} sx={{ p: 2.5 }}>
       {/* Header */}
-      <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
-        <Box display="flex" alignItems="center" gap={1}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2 }}>
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
           <CodeIcon color="primary" />
-          <Typography variant="h6">Code Updates</Typography>
+          <Typography variant="h6">{t("settingsInterconnector.clientUpdate.title")}</Typography>
         </Box>
-        <Tooltip title="Check for updates">
+        <Tooltip title={t("settingsInterconnector.clientUpdate.checkTooltip")}>
           <span>
             <IconButton
               onClick={checkForUpdates}
@@ -299,6 +323,24 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
         </Tooltip>
       </Box>
 
+      {/* Network Access keeps this machine from asking the main one */}
+      {updateStatus.networkBlocked && (
+        <Tooltip title={updateStatus.networkBlocked.message || ""}>
+          <Chip
+            icon={<WifiOffIcon />}
+            label={t("settingsInterconnector.clientUpdate.networkPaused", {
+              mode: networkAccessModeName(updateStatus.networkBlocked.mode || "off"),
+            })}
+            size="small"
+            variant="outlined"
+            color="warning"
+            onClick={() => navigate(NETWORK_ACCESS_SETTINGS_PATH)}
+            sx={{ mb: 2 }}
+            data-testid="client-update-network-chip"
+          />
+        </Tooltip>
+      )}
+
       {/* Error State */}
       {updateStatus.error && (
         <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
@@ -308,36 +350,35 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
 
       {/* Checking State */}
       {updateStatus.checking && !updateStatus.error && (
-        <Box textAlign="center" py={2}>
+        <Box sx={{ textAlign: "center", py: 2 }}>
           <CircularProgress size={32} />
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            Checking for updates...
+          <Typography variant="body2" sx={{ color: "text.secondary", mt: 1 }}>
+            {t("settingsInterconnector.clientUpdate.checking")}
           </Typography>
         </Box>
       )}
 
       {/* Up to Date State */}
-      {!updateStatus.checking && !updateStatus.error && !updateStatus.available && (
-        <Box textAlign="center" py={2}>
+      {!updateStatus.checking && !updateStatus.error && !updateStatus.networkBlocked && !updateStatus.available && (
+        <Box sx={{ textAlign: "center", py: 2 }}>
           <CheckIcon sx={{ fontSize: 48, color: "success.main", mb: 1 }} />
-          <Typography variant="h6" color="success.main">
-            System is up to date
+          <Typography variant="h6" sx={{ color: "success.main" }}>
+            {t("settingsInterconnector.clientUpdate.upToDate")}
           </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-            Last checked: {updateStatus.lastChecked || "Never"}
+          <Typography variant="body2" sx={{ color: "text.secondary", mt: 1 }}>
+            {t("settingsInterconnector.clientUpdate.lastChecked", { when: updateStatus.lastChecked || t("settingsInterconnector.clientUpdate.never") })}
           </Typography>
           {syncStatus.masterTrackedFiles != null && (
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>
-              Master tracks {syncStatus.masterTrackedFiles} core file
-              {syncStatus.masterTrackedFiles !== 1 ? "s" : ""}
-              {syncStatus.lastApplyAt ? ` · last apply ${formatSyncedAt(syncStatus.lastApplyAt)}` : ""}
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.5 }}>
+              {t("settingsInterconnector.clientUpdate.masterTracks", { count: syncStatus.masterTrackedFiles })}
+              {syncStatus.lastApplyAt ? ` · ${t("settingsInterconnector.clientUpdate.lastApply", { when: formatSyncedAt(syncStatus.lastApplyAt) })}` : ""}
             </Typography>
           )}
         </Box>
       )}
 
       {/* Updates Available State */}
-      {!updateStatus.checking && !updateStatus.error && updateStatus.available && (
+      {!updateStatus.checking && !updateStatus.error && !updateStatus.networkBlocked && updateStatus.available && (
         <Box>
           {/* Status Badge - Yellow background, black text, squared chip style */}
           <Box
@@ -352,14 +393,14 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
             }}
           >
             <DownloadIcon sx={{ fontSize: 28, color: "#000" }} />
-            <Box flex={1}>
+            <Box sx={{ flex: 1 }}>
               <Typography variant="subtitle1" sx={{ color: "#000", fontWeight: 600 }}>
-                {updateStatus.count} Update{updateStatus.count !== 1 ? "s" : ""} Available
+                {t("settingsInterconnector.clientUpdate.updatesAvailable", { count: updateStatus.count })}
               </Typography>
-              <Box display="flex" gap={0.5} flexWrap="wrap" mt={0.5}>
+              <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap", mt: 0.5 }}>
                 {updateStatus.summary.backend > 0 && (
                   <Chip
-                    label={`${updateStatus.summary.backend} backend`}
+                    label={t("settingsInterconnector.clientUpdate.backendCount", { count: updateStatus.summary.backend })}
                     size="small"
                     sx={{
                       bgcolor: "rgba(0,0,0,0.15)",
@@ -372,7 +413,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                 )}
                 {updateStatus.summary.frontend > 0 && (
                   <Chip
-                    label={`${updateStatus.summary.frontend} frontend`}
+                    label={t("settingsInterconnector.clientUpdate.frontendCount", { count: updateStatus.summary.frontend })}
                     size="small"
                     sx={{
                       bgcolor: "rgba(0,0,0,0.15)",
@@ -385,7 +426,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                 )}
                 {updateStatus.summary.other > 0 && (
                   <Chip
-                    label={`${updateStatus.summary.other} other`}
+                    label={t("settingsInterconnector.clientUpdate.otherCount", { count: updateStatus.summary.other })}
                     size="small"
                     sx={{
                       bgcolor: "rgba(0,0,0,0.15)",
@@ -398,9 +439,9 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                 )}
                 {updateStatus.driftFiles > 0 && (
                   <Chip
-                    label={`${updateStatus.driftFiles} locally modified`}
+                    label={t("settingsInterconnector.clientUpdate.driftCount", { count: updateStatus.driftFiles })}
                     size="small"
-                    title="These files were edited on this client; the master copy will be restored."
+                    title={t("settingsInterconnector.clientUpdate.driftTooltip")}
                     sx={{
                       bgcolor: "rgba(180,83,9,0.25)",
                       color: "#000",
@@ -415,7 +456,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
           </Box>
 
           {/* Action Buttons */}
-          <Box display="flex" gap={2} mb={2}>
+          <Box sx={{ display: "flex", gap: 2, mb: 2 }}>
             <Button
               variant="contained"
               color="primary"
@@ -423,7 +464,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
               disabled={applying}
               startIcon={applying ? <CircularProgress size={16} /> : <DownloadIcon />}
             >
-              {applying ? "Updating..." : "Update Now"}
+              {applying ? t("settingsInterconnector.clientUpdate.updating") : t("settingsInterconnector.clientUpdate.updateNow")}
             </Button>
             <Button
               variant="outlined"
@@ -431,16 +472,16 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
               disabled={loadingPreview}
               endIcon={showPreview ? <ExpandLessIcon /> : <ExpandMoreIcon />}
             >
-              {loadingPreview ? "Loading..." : showPreview ? "Hide Details" : "View Changes"}
+              {loadingPreview ? t("settingsInterconnector.clientUpdate.loading") : showPreview ? t("settingsInterconnector.clientUpdate.hideDetails") : t("settingsInterconnector.clientUpdate.viewChanges")}
             </Button>
           </Box>
 
           {/* Progress Bar */}
           {applying && (
-            <Box mb={2}>
+            <Box sx={{ mb: 2 }}>
               <LinearProgress variant="determinate" value={applyProgress} />
-              <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-                Downloading and applying updates...
+              <Typography variant="caption" sx={{ color: "text.secondary", mt: 0.5 }}>
+                {t("settingsInterconnector.clientUpdate.applying")}
               </Typography>
             </Box>
           )}
@@ -466,23 +507,26 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                 }}
               >
                 <Typography variant="subtitle2">
-                  {previewData?.count || 0} files will be updated ({previewData?.total_size_display || "0 B"})
+                  {t("settingsInterconnector.clientUpdate.filesToUpdate", {
+                    count: previewData?.count || 0,
+                    size: previewData?.total_size_display || t("settingsSections.units.b", { size: 0 }),
+                  })}
                 </Typography>
               </Box>
               <TableContainer sx={{ maxHeight: 300 }}>
                 <Table size="small" stickyHeader>
                   <TableHead>
                     <TableRow>
-                      <TableCell width={40}>Action</TableCell>
-                      <TableCell>File</TableCell>
-                      <TableCell align="right" width={80}>Size</TableCell>
+                      <TableCell width={40}>{t("settingsInterconnector.clientUpdate.columns.action")}</TableCell>
+                      <TableCell>{t("settingsInterconnector.clientUpdate.columns.file")}</TableCell>
+                      <TableCell align="right" width={80}>{t("settingsInterconnector.clientUpdate.columns.size")}</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
                     {previewData?.files?.map((file, index) => (
                       <TableRow key={index} hover>
                         <TableCell>
-                          <Tooltip title={file.action === "create" ? "New file" : "Modified"}>
+                          <Tooltip title={file.action === "create" ? t("settingsInterconnector.clientUpdate.newFile") : t("settingsInterconnector.clientUpdate.modified")}>
                             {getActionIcon(file.action)}
                           </Tooltip>
                         </TableCell>
@@ -495,7 +539,7 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                           </Typography>
                         </TableCell>
                         <TableCell align="right">
-                          <Typography variant="caption" color="text.secondary">
+                          <Typography variant="caption" sx={{ color: "text.secondary" }}>
                             {file.size_display}
                           </Typography>
                         </TableCell>
@@ -505,42 +549,46 @@ const ClientUpdatePanel = ({ masterUrl, _masterApiKey, isEnabled }) => {
                 </Table>
               </TableContainer>
               <Box sx={{ p: 1.5, bgcolor: "warning.dark", borderTop: 1, borderColor: "divider" }}>
-                <Typography variant="caption" color="warning.contrastText">
-                  All existing files will be backed up before changes are applied.
+                <Typography variant="caption" sx={{ color: "warning.contrastText" }}>
+                  {t("settingsInterconnector.clientUpdate.backupNote")}
                 </Typography>
               </Box>
             </Box>
           </Collapse>
 
           {/* Last Checked */}
-          <Typography variant="caption" color="text.secondary">
-            Last checked: {updateStatus.lastChecked || "Never"}
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("settingsInterconnector.clientUpdate.lastChecked", { when: updateStatus.lastChecked || t("settingsInterconnector.clientUpdate.never") })}
           </Typography>
         </Box>
       )}
 
       {/* Last Update Result */}
       {lastUpdateResult && (
-        <Box mt={2}>
+        <Box sx={{ mt: 2 }}>
           <Divider sx={{ mb: 2 }} />
           {lastUpdateResult.success ? (
             <CollapsibleAlert severity="success">
-              <Typography variant="body2" fontWeight="bold">
-                Update completed successfully
+              <Typography variant="body2" sx={{ fontWeight: "bold" }}>
+                {t("settingsInterconnector.clientUpdate.completed")}
               </Typography>
-              <Typography variant="caption" display="block">
-                Applied {lastUpdateResult.applied} files ({lastUpdateResult.created} new, {lastUpdateResult.updated} modified)
+              <Typography variant="caption" sx={{ display: "block" }}>
+                {t("settingsInterconnector.clientUpdate.applied", {
+                  applied: lastUpdateResult.applied,
+                  created: lastUpdateResult.created,
+                  updated: lastUpdateResult.updated,
+                })}
               </Typography>
               {lastUpdateResult.backupPath && (
-                <Typography variant="caption" display="block" sx={{ mt: 0.5 }}>
+                <Typography variant="caption" sx={{ display: "block", mt: 0.5 }}>
                   <FolderIcon sx={{ fontSize: 14, verticalAlign: "middle", mr: 0.5 }} />
-                  Backups saved to: {lastUpdateResult.backupPath}
+                  {t("settingsInterconnector.clientUpdate.backupsSaved", { path: lastUpdateResult.backupPath })}
                 </Typography>
               )}
             </CollapsibleAlert>
           ) : (
             <CollapsibleAlert severity="error">
-              Update failed: {lastUpdateResult.error}
+              {t("settingsInterconnector.clientUpdate.updateFailed", { error: lastUpdateResult.error })}
             </CollapsibleAlert>
           )}
         </Box>

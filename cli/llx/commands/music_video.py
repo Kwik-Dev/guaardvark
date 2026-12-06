@@ -5,7 +5,7 @@ from pathlib import Path
 import typer
 
 from llx import output
-from llx.client import LlxConnectionError, LlxError, get_client
+from llx.client import LlxError, get_client
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 
@@ -50,8 +50,8 @@ def _song_document_id(api_client, song: str) -> int:
 
 @music_video_app.command("list")
 def music_video_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List music-video projects."""
     json_out = json_out or get_global_json()
@@ -73,12 +73,8 @@ def music_video_list(
         } for r in rows]
         output.print_table(table, columns=["id", "name", "stage", "status", "clips"],
                            title=f"Music Videos ({len(table)})")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @music_video_app.command("create")
@@ -87,8 +83,8 @@ def music_video_create(
     style: str = typer.Option(..., "--style", help="Visual style for the Director"),
     name: str = typer.Option(None, "--name", "-n", help="Project name (default: song stem)"),
     model: str = typer.Option(None, "--model", "-m", help="I2V model id (default: active video model)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a music-video project and start analysis. Does not render clips."""
     json_out = json_out or get_global_json()
@@ -96,7 +92,8 @@ def music_video_create(
     try:
         api_client = _client(server)
         song_id = _song_document_id(api_client, song)
-        title = (name or "").strip() or Path(song).expanduser().stem or "Music video"
+        # A song given as a document id has no filename to borrow a title from.
+        title = (name or "").strip() or ("" if song.strip().isdigit() else Path(song).expanduser().stem) or "Music video"
         body = {
             "name": title,
             "song_document_id": song_id,
@@ -114,19 +111,15 @@ def music_video_create(
         output.print_success(f"Music video '{result.get('name', title)}' created (id {mv_id}, stage: {stage})")
         console.print("[llx.dim]Analysis is running. Approve the cut plan in Studio before any clip renders.[/llx.dim]")
         console.print("[llx.dim]Open: /music-video    Status: guaardvark music-video status " + str(mv_id) + "[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @music_video_app.command("status")
 def music_video_status(
     mv_id: int = typer.Argument(..., help="Music-video id"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show one music-video project."""
     json_out = json_out or get_global_json()
@@ -147,19 +140,15 @@ def music_video_status(
         }, title="Music Video")
         if data.get("current_stage") == "awaiting_approval":
             console.print("[llx.dim]Approve the cut plan in Studio to start clip renders.[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @music_video_app.command("cancel")
 def music_video_cancel(
     mv_id: int = typer.Argument(..., help="Music-video id"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Cancel analysis or generation. Does not delete the row."""
     json_out = json_out or get_global_json()
@@ -170,29 +159,20 @@ def music_video_cancel(
             output.print_json(data)
             return
         output.print_success(f"Cancelled music video {mv_id} (stage: {data.get('current_stage', 'cancelled')})")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @music_video_app.command("delete")
 def music_video_delete(
     mv_id: int = typer.Argument(..., help="Music-video id"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a music-video project row. Song and output files stay on disk."""
-    if not force:
-        typer.confirm(f"Delete music video {mv_id}?", abort=True)
+    output.confirm_destructive(f"Delete music video {mv_id}?", force)
     try:
         _client(server).delete(f"/api/music-video/{mv_id}")
         output.print_success(f"Deleted music video {mv_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

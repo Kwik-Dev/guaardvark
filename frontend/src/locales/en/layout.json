@@ -1,0 +1,171 @@
+{
+  "notAvailable": "N/A",
+  "modelStatus": {
+    "loaded": "Loaded",
+    "notLoaded": "Not loaded",
+    "textModel": "Text Model: {{model}}",
+    "textNotAvailable": "Text: N/A",
+    "visionModel": "Vision Model: {{model}} ({{status}})",
+    "vision": "Vision",
+    "imageGenModel": "Image Gen Model: {{model}} ({{status}})",
+    "imageGen": "ImageGen"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "Production",
+      "lora_train": "Training Subject",
+      "indexing": "Indexing",
+      "image_generation": "Image Gen",
+      "video_gen": "Video Gen",
+      "video_render": "Video Gen",
+      "upscale": "Upscale",
+      "model_download": "Model download",
+      "csv_processing": "CSV Gen",
+      "file_generation": "File Gen",
+      "analysis": "Analysis",
+      "upload": "Upload",
+      "llm_processing": "LLM",
+      "web_scraping": "Web Scrape",
+      "backup": "Backup",
+      "training": "Training",
+      "task_processing": "Task",
+      "voice_processing": "Voice",
+      "document_processing": "Documents",
+      "wordpress_pull": "WP Pull",
+      "wordpress_push": "WP Push",
+      "wordpress_processing": "WordPress",
+      "outreach": "Outreach",
+      "code": "Code",
+      "processing": "Processing",
+      "unknown": "Working"
+    },
+    "chips": {
+      "image": "Image",
+      "video": "Video",
+      "upscale": "Upscale"
+    },
+    "rendering": "Rendering",
+    "waitingForGpu": "Waiting for GPU",
+    "queued": "Queued",
+    "processing": "Processing...",
+    "indexingRunning": "{{text}} ({{running}} running, {{waiting}} waiting)",
+    "documentsWaiting": "{{count}} documents waiting to start",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: waiting for GPU",
+    "chipWaitingSystem": "{{label}}: waiting for the system",
+    "chipQueued": "{{label}}: queued",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "Idle",
+    "failedWithReason": "{{label}}: Failed — {{reason}}",
+    "failedNoReason": "{{label}}: Failed — no reason given",
+    "complete": "{{label}}: Complete",
+    "itemCount": "{{current}} of {{total}} ({{percent}}%)",
+    "showJobs": "Show every job in progress",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — waiting",
+    "downloadProgress": "{{name}} · {{done}} of {{total}}",
+    "downloadStarting": "{{name}} · starting",
+    "downloadInstalling": "{{name}} · setting up",
+    "renderError": "Progress bar error - check console"
+  },
+  "systemMetrics": {
+    "fetchFailed": "Failed to fetch system metrics: {{message}}",
+    "connecting": "CONNECTING...",
+    "memory": "MEM",
+    "utilization": "UTL",
+    "temperature": "TMP",
+    "noGpuTools": "NO GPU TOOLS"
+  },
+  "taskQueue": {
+    "fetchFailed": "Failed to fetch queue data",
+    "summary": "Task Queue: {{running}} running, {{pending}} pending",
+    "runningCount": "{{count}} running",
+    "title": "Task Queue",
+    "runningChip": "{{count}} Running",
+    "pendingChip": "{{count}} Pending",
+    "todayChip": "{{count}} Today",
+    "failedChip": "{{count}} Failed",
+    "activeTasks": "Active Tasks",
+    "nextScheduled": "Next scheduled: {{handler}} at {{time}}",
+    "byHandler": "By Handler",
+    "empty": "No active tasks in queue"
+  },
+  "windowControls": {
+    "closeHint": "To close the application, press Alt+F4 or use your system window controls.",
+    "restore": "Click to restore window",
+    "exitKiosk": "Exit Kiosk Mode (F11)",
+    "minimize": "Minimize Window (Hide Content)",
+    "close": "Close Application (Ctrl+Q or Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "Reset card layout",
+    "layout": "Layout",
+    "cards": {
+      "prompt": "Prompt",
+      "settings": "Settings",
+      "queue": "Queue",
+      "results": "Results",
+      "status": "Status"
+    },
+    "queueEmpty": "Nothing is queued or rendering.",
+    "useLayout": "Layout: {{name}}",
+    "layouts": {
+      "columns": "Columns",
+      "library": "Wide library",
+      "compose": "Compose",
+      "tiles": "Tiles",
+      "stacked": "Stacked"
+    },
+    "status": {
+      "model": "Model",
+      "size": "Size",
+      "steps": "Steps",
+      "queue": "Queue",
+      "idle": "Idle",
+      "active": "{{count}} active",
+      "running": "Running",
+      "queued": "Queued",
+      "none": "None chosen"
+    },
+    "fullScreen": "Full screen",
+    "exitFullScreen": "Exit full screen"
+  },
+  "power": {
+    "button": "Power",
+    "runningNow": "Running now",
+    "gpuJob": "A job is using the GPU",
+    "failed": "Could not do it",
+    "keeps": "documents, chats, media, rules and settings.",
+    "shutdown": {
+      "label": "Shut down",
+      "hint": "Stop every service",
+      "title": "Shut down Guaardvark",
+      "description": "Stops the backend, the workers, ComfyUI and this interface. Every generation, index job and chat reply in flight is lost. Guaardvark stays off until it is started again from a terminal.",
+      "confirm": "Shut down now"
+    },
+    "restart": {
+      "label": "Restart",
+      "hint": "Full restart: checks packages and rebuilds the interface",
+      "title": "Restart Guaardvark",
+      "description": "Restarts the backend, the workers and ComfyUI, checking packages and rebuilding the interface on the way up. Every generation, index job and chat reply in flight is lost, and this page disconnects until the services are back.",
+      "confirm": "Restart now"
+    },
+    "fast": {
+      "label": "Fast restart",
+      "hint": "Skips package checks and the interface build",
+      "title": "Fast restart",
+      "description": "Restarts the backend, the workers and ComfyUI with the installed packages as they are and no interface build. Every generation, index job and chat reply in flight is lost, and this page disconnects until the services are back.",
+      "confirm": "Restart now"
+    },
+    "stopped": {
+      "title": "Guaardvark is shut down",
+      "description": "Every service has been stopped. To start it again, run this in a terminal on the machine that hosts it:",
+      "reload": "Reload this page once it is running."
+    }
+  },
+  "savedSettings": {
+    "reset": "Reset settings",
+    "resetHint": "Reset this page's settings to the defaults. Your choices here are remembered until you do.",
+    "resetDone": "Settings are back to the defaults."
+  }
+}

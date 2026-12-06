@@ -20,6 +20,7 @@ belonged to the previous run instead of claiming it never existed.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import re
 import threading
@@ -67,12 +68,17 @@ class ToolJobsBusy(RuntimeError):
 class _Job:
     job_id: str
     tool: str
+    # What the progress footer calls this job, and the footer type it shows under.
+    title: str = ""
+    footer_type: str = "image_generation"
     created: float = field(default_factory=time.time)
     created_mono: float = field(default_factory=time.monotonic)
     status: str = "queued"  # queued | running | done | failed
     finished_mono: Optional[float] = None
     gpu_wait_note: Optional[str] = None
     gpu_wait_mono: Optional[float] = None
+    # Set by request_stop; the job's own work reads it through stop_requested.
+    stop: bool = False
     # ToolResult.to_dict() of the finished run.
     result: Optional[Dict[str, Any]] = None
     done: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -118,6 +124,24 @@ def in_job() -> bool:
     return getattr(_current, "job", None) is not None
 
 
+def stop_requested() -> bool:
+    """On a job's own thread: whether the job was asked to stop. A render hands
+    this to its should_stop, so a stop cancels the work instead of abandoning it."""
+    job = getattr(_current, "job", None)
+    return bool(job is not None and job.stop)
+
+
+def request_stop(job_id: str) -> bool:
+    """Ask an unfinished job to stop; False when it is unknown or already finished."""
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or job.finished_mono is not None:
+            return False
+        job.stop = True
+    logger.info("tool job %s asked to stop", job_id)
+    return True
+
+
 def note_gpu_wait(reason: str) -> None:
     """From inside a job: it is waiting for the GPU (shown as 'queued')."""
     job = getattr(_current, "job", None)
@@ -126,6 +150,10 @@ def note_gpu_wait(reason: str) -> None:
     with _lock:
         job.gpu_wait_note = f"Waiting for the GPU: {reason}"[:300]
         job.gpu_wait_mono = time.monotonic()
+    from backend.services import footer_jobs
+    entry = footer_jobs.current()
+    if entry is not None:
+        entry.update(f"{job.title or job.tool}: waiting for the GPU. {reason}")
 
 
 def _prune(now: float) -> None:
@@ -148,14 +176,30 @@ def _flask_app():
         return None
 
 
-def submit(tool: str, run: Callable[[], Any], *, for_mcp: bool = True) -> Dict[str, Any]:
+# How the progress footer names a tool's job when the caller gives no title.
+TOOL_TITLES = {
+    "generate_identity": "New scene, same face",
+    "edit_image": "Image edit",
+    "inpaint_image": "Image edit",
+    "outpaint_image": "Expand image",
+    "remove_background": "Remove background",
+    "generate_animation": "Animation",
+    "generate_3d_model": "3D model",
+}
+
+
+def submit(tool: str, run: Callable[[], Any], *, for_mcp: bool = True,
+           title: Optional[str] = None, footer_type: str = "image_generation") -> Dict[str, Any]:
     """Start ``run`` (returns a ToolResult) on its own thread; return the job's snapshot.
 
     The thread gets the caller's Flask app context and, with ``for_mcp``, the
     MCP-client mark (``calls_for_mcp_client``), so the work runs under the same
-    rules as the request that started it. Raises ToolJobsBusy at MAX_ACTIVE_JOBS.
+    rules as the request that started it. The job shows in the progress footer
+    from start to finish under ``title``. Raises ToolJobsBusy at MAX_ACTIVE_JOBS.
     """
-    job = _Job(job_id=f"{JOB_ID_PREFIX}{_PROCESS_TOKEN}_{uuid.uuid4().hex[:12]}", tool=tool)
+    job = _Job(job_id=f"{JOB_ID_PREFIX}{_PROCESS_TOKEN}_{uuid.uuid4().hex[:12]}", tool=tool,
+               title=title or TOOL_TITLES.get(tool, tool.replace("_", " ").capitalize()),
+               footer_type=footer_type)
     with _lock:
         _prune(time.monotonic())
         active = sum(1 for j in _jobs.values() if j.finished_mono is None)
@@ -166,14 +210,17 @@ def submit(tool: str, run: Callable[[], Any], *, for_mcp: bool = True) -> Dict[s
             )
         _jobs[job.job_id] = job
     app = _flask_app()
+    # The job's thread keeps the caller's tool context (agent_tools.set_context).
     threading.Thread(
-        target=_run, args=(job, run, app, for_mcp), name=f"tooljob-{tool}", daemon=True,
+        target=contextvars.copy_context().run, args=(_run, job, run, app, for_mcp),
+        name=f"tooljob-{tool}", daemon=True,
     ).start()
     logger.info("tool job %s started for %s", job.job_id, tool)
     return job.snapshot()
 
 
 def _run(job: _Job, run: Callable[[], Any], app: Any, for_mcp: bool) -> None:
+    from backend.services import footer_jobs
     from backend.utils.backend_http import calls_for_mcp_client
 
     payload: Dict[str, Any]
@@ -185,7 +232,10 @@ def _run(job: _Job, run: Callable[[], Any], app: Any, for_mcp: bool) -> None:
             if app is not None:
                 stack.enter_context(app.app_context())
             stack.enter_context(calls_for_mcp_client(for_mcp))
+            entry = stack.enter_context(footer_jobs.footer_job(job.footer_type, job.title))
             result = run()
+            if hasattr(result, "success") and not result.success:
+                entry.fail(f"{job.title}: {getattr(result, 'error', None) or 'failed'}")
         if hasattr(result, "to_dict"):
             payload = result.to_dict()
         else:

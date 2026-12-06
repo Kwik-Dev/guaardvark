@@ -13,8 +13,8 @@ something is untested we say so and under-promise.
 | Tier | GPU VRAM | What to expect |
 |------|----------|----------------|
 | **A — CPU-only / no NVIDIA GPU** | none | Chat + RAG (keyword-first retrieval), voice in and out, the parallel coding-agent Swarm, the video editor, MCP. No image, video, or music generation; no upscaling. |
-| **B — Entry GPU** | 8–12 GB | Everything above, plus vector RAG, screen agents, SD/SDXL-class image generation, upscaling, and (at 12 GB) music generation. Video: at 12 GB the Wan 2.2 5B passes the preflight (its floor is 11 GB); every other video family needs 16 GB, and 8 GB cards get no video. |
-| **C — Design target** | 16 GB | The tier Guaardvark is built and tested on. The full stack: FLUX-class images, Wan 2.2 / LTX / CogVideoX video, music + neural voice, Film Crew, music videos — one heavy job at a time. |
+| **B — Entry GPU** | 8–12 GB | Everything above, plus vector RAG, screen agents, SD/SDXL-class image generation, upscaling, and (at 12 GB) music generation. Video: the Wan 2.2 TI2V-5B renders from 6 GB (held whole on 12 GB) and the Wan 2.2 14B image-to-video from 8 GB; every other video model needs 16 GB. |
+| **C — Design target** | 16 GB | The whole studio: every image model, every video model except the two larger MiniMax H3 builds (24 GB and 48 GB), music, sound effects and voices, LoRA training, Film Crew, music videos. |
 | **D — Headroom** | 20–24 GB+ | Concurrency and quality upgrades: two resident LLMs, heavier image models preferred automatically, text encoders stay on-GPU, larger agent step budgets, full-batch LoRA training. |
 
 A single NVIDIA (CUDA) GPU is the primary target. AMD and Apple Silicon support
@@ -22,11 +22,11 @@ is partial — see the sections at the end.
 
 The canonical question — **"can I run this on a 12 GB card?"** — has a clean
 answer: yes for chat, RAG, screen agents, SD/SDXL images, upscaling, music, and
-voice; for video, only the Wan 2.2 5B. The video preflight checks total VRAM
-against each model's floor, with ~0.5 GB of grace: 11 GB for the Wan 2.2 5B,
-16 GB for the Wan 14B, LTX, Hunyuan, CogVideoX and MiniMax models (so "16 GB"
-cards that report 15.9 GB pass). A full 5B render on a 12 GB card has not been
-confirmed yet.
+voice; for video, the Wan 2.2 TI2V-5B (held whole on a 12 GB card) and the
+Wan 2.2 14B image-to-video. The video preflight checks total VRAM against each
+model's floor, with ~0.5 GB of grace; the Wan 14B text-to-video, LTX, Hunyuan,
+CogVideoX, MiniMax and PAN 2 models need 16 GB (so "16 GB" cards that report
+15.9 GB pass).
 
 On first run, `./start.sh` detects your hardware (written to
 `~/.guaardvark/hardware.json`) and derives the PyTorch build, Ollama server
@@ -37,12 +37,11 @@ tuning, and default models from it — see
 
 What works, and how the system adapts:
 
-- **Chat + RAG.** Ollama runs the default models on CPU. Machines with ≤ 8 GB
-  RAM, or an ARM machine without an NVIDIA GPU (a Raspberry Pi, a Mac), get a
-  small text-only tier (`llama3.2:1b` + `nomic-embed-text`); everything else
-  gets `gemma4:e2b` (5.1B, ~7.2 GB download, vision-capable). With no GPU,
-  models are kept resident in RAM instead of being unloaded, so you pay the
-  load cost once.
+- **Chat + RAG.** Ollama runs the default models on CPU. Without a GPU that
+  has room for `gemma4:12b`, a machine gets `qwen3.5:4b` (3.3 GB download,
+  reads images too), or `qwen3.5:2b` with 5 GB of RAM or less (a 4 GB
+  Raspberry Pi), plus `nomic-embed-text`. With no GPU, models are kept resident
+  in RAM instead of being unloaded, so you pay the load cost once.
 - **Retrieval degrades honestly.** Advanced (vector) RAG defaults off on
   CPU-only hosts; retrieval falls back to keyword-only search under memory
   pressure rather than thrashing.
@@ -65,37 +64,53 @@ What works, and how the system adapts:
 - **Screen agents work**, with a reduced step budget: below 16 GB VRAM an agent
   task gets 10 steps instead of 20.
 - **Image generation** is realistic with SD (~4 GB working estimate) and
-  SDXL-class (~8 GB) models. The heavier paths (FLUX, Z-Image) budget
-  11–12 GB — tight-to-refused on a 12 GB card, refused on 8 GB.
+  SDXL-class models: ~8 GB loaded whole on 10 GB cards and up, ~5.7 GB below
+  that, where SDXL runs with model offload (measured on an 8 GB GTX 1080).
+  The heavier paths (FLUX, Z-Image) budget 11–12 GB — tight-to-refused on a
+  12 GB card, refused on 8 GB.
 - **Upscaling** runs fine (~1.5 GB, tiled to avoid OOM).
 - **Music generation** (ACE-Step, ~10 GB, runs exclusively) fits on 12 GB —
   the orchestrator evicts everything else first — but not on 8 GB. FX
   generation (~6 GB) and TTS (≤ 2 GB) are fine on both.
-- **Video generation is gated to one model.** The Wan 2.2 TI2V-5B declares an
-  11 GB floor, so a 12 GB card passes its preflight and the automatic pick
-  chooses it (the pick wants the model's ~11 GB plus 1 GB of margin; an 11 GB
-  card can select it by hand). A full render on 12 GB has not been confirmed
-  yet. Every other family (Wan 2.2 14B, LTX-2.3/2.5, Hunyuan, CogVideoX-5B,
-  MiniMax) requires a 16 GB-class card, and 8 GB cards get no video. The Low
+- **Video generation runs two Wan 2.2 models** on these cards. The TI2V-5B
+  renders on cards from 6 GB and is held whole on 12 GB cards; below that its
+  weights stay in system memory and pass through the card as it samples. The
+  14B image-to-video (and first-and-last-frame) renders from 8 GB, with the
+  weights the card cannot hold kept in system memory. Both floors were
+  measured on a 16 GB card with a second process holding all but 8 GB (and
+  6 GB for the 5B) and 59 GB of system memory, not on a real 6 or 8 GB card.
+  Less system memory has not been tried; under Windows/WSL, how much Ubuntu
+  gets depends on the WSL memory cap (`memory=` in `.wslconfig`).
+- **The Wan 2.2 14B text-to-video needs 16 GB**; whether it can page the way
+  the image-to-video model does has not been measured. LTX-2.3/2.5, Hunyuan,
+  CogVideoX-5B, MiniMax and PAN 2 also require a 16 GB-class card. The Low
   VRAM preset reduces frames/resolution/steps but does not bypass this gate —
   it exists to keep 16 GB cards inside budget.
 
 ## Tier C — the 16 GB design target
 
-16 GB is the tier the project is engineered against ("the 16 GB ceiling is the
-design target" — `hardware_policy.py`), and where everything has been tuned to
-coexist:
+One 16 GB card runs the whole studio ("the 16 GB ceiling is the design target" —
+`hardware_policy.py`):
 
-- Wan 2.2 TI2V-5B, the default video model, was built for 16 GB cards; the
-  LTX-2.3 FP8 and LTX-2.5 int8 variants specifically target 16 GB
-  Ada-generation cards.
-- Image pipelines automatically enable sequential CPU offload on cards
-  ≤ 18 GB; Wan's text encoders are placed on the CPU on cards ≤ 20 GB. Both
-  are automatic — no settings to find.
-- Film Crew and music-video renders claim ~14 GB exclusively and evict the
-  chat model and ComfyUI caches before starting (see the contention section).
-- Expect **one heavy job at a time**: chat plus a render works because the
-  render evicts chat and it reloads after; two renders do not overlap.
+- Every image model: Z-Image Turbo, FLUX.1, FLUX 3 Klein, Krea 2, Qwen-Image 2.1,
+  MOSS-Image and SDXL, and the Qwen-Image-Edit, FLUX Kontext and MOSS-Image
+  editors, each needing 8–14 GB, and MiniMax H3 Stills, which renders from the
+  H3 video model's files and needs a 16 GB card (`video_model_registry.py`,
+  `media_model_registry.py`).
+- Every video model except the two larger MiniMax H3 builds (Int8 unpruned for
+  24 GB, BF16 for 48 GB): Wan 2.2 14B and 5B, LTX-2.3 FP8, LTX-2.5 Int8,
+  HunyuanVideo 13B, CogVideoX-5B, PAN 2 (Int8, and NVFP4 for RTX 50 cards), and
+  MiniMax H3 Int8 and H3 Reference Int8 with their own soundtrack. LTX-2.3 FP8 and
+  LTX-2.5 Int8 were made for 16 GB Ada-generation cards.
+- Image pipelines switch on sequential CPU offload by themselves on cards
+  ≤ 18 GB, and Wan's text encoders sit on the CPU on cards ≤ 20 GB. No settings
+  to find.
+- The GPU orchestrator gives each render the card it needs: Film Crew and
+  music-video renders claim ~14 GB and move the chat model and ComfyUI caches
+  out first, chat reloads afterwards, and the next render starts as soon as the
+  card is free (see the contention section).
+
+Everything Guaardvark does runs on that one card: Video Generation, Image Generation, Image Editing, Infographics, Upscaling (4K/8K), Music Generation, Sound Effects, Text to Speech, Voice Cloning, Voice Chat, RAG (Chat With Your Files), Local Chat, Plan Mode, Film Crew Agents, Music Video Director, Video Editor, LoRA Training, Cast Library (Consistent Characters), Agent Screen, Desktop Control, Coding Agents (Swarm), Code Editor, System Map, Self-Improvement, Autoresearch, MCP Server and Client, Agent Skills, Claude Code, Grok and Antigravity Plugins, CLI, GPU Orchestrator, Plugin Manager, Multi-Machine Sync, File Manager, Projects, Clients and Websites, Notes, Jobs and Scheduling, Backups, Social Posting, WordPress, Discord Bot, Inbound Code Guard, Works Offline, 12 Interface Languages.
 
 ## Tier D — headroom (20–24 GB+)
 
@@ -128,10 +143,11 @@ behavior, not a bug. Your desktop compositor also permanently holds
 
 ## System RAM, swap, and disk
 
-- **≤ 8 GB RAM, or ARM without an NVIDIA GPU:** the bootstrap installs the
-  small text-only model tier — on ≤ 8 GB the ~7.2 GB Gemma4 download doesn't
-  fit. An ARM machine with an NVIDIA GPU (GB10 / DGX Spark, Jetson) and more
-  than 8 GB gets the standard tier.
+- **≤ 8 GB RAM, or ARM without an NVIDIA or Apple GPU:** the bootstrap
+  installs `qwen3.5:4b` (`qwen3.5:2b` at 5 GB or less). An ARM machine with an
+  NVIDIA GPU (GB10 / DGX Spark, Jetson) and more than 8 GB is judged by its GPU
+  memory like any other: `gemma4:12b` when it has room (12 GB of GPU memory, or
+  16 GB on a Mac), `qwen3.5:4b` when it does not.
 - **Image generation uses serious system RAM** when CPU offload kicks in:
   calibrated figures range from ~10 GB (SDXL) to ~21–24 GB (Z-Image / Krea2)
   of resident memory per job. 32 GB of system RAM is a sensible floor for the
@@ -139,10 +155,23 @@ behavior, not a bug. Your desktop compositor also permanently holds
 - **Big GPU, small RAM (cloud shapes):** the system-RAM gate applies no matter
   how large the card is. Z-Image and Krea2 always run with CPU offload, so
   their weights live in system RAM between stages even on a 24 GB GPU. A
-  16 GB-RAM VM such as Google Cloud's `g2-standard-4` (one 24 GB L4) will
-  refuse them with `system RAM too low (not VRAM)`; the 32 GB `g2-standard-8`
-  admits them. On 16 GB of RAM, pick SDXL or SD 1.5 explicitly — Auto resolves
-  to Z-Image. Swap does not count toward the gate.
+  16 GB-RAM VM such as Google Cloud's `g2-standard-4` (one 24 GB L4) can
+  never hold them: a job whose RAM need plus the floor (10% of total RAM, at
+  most 6 GB) is more than all the RAM the system has is refused at once with
+  `Not enough system RAM`, instead of waiting for RAM that cannot come free.
+  The 32 GB `g2-standard-8` admits them. On such a machine Manage Image Models
+  shows each model's RAM need, warns before installing one that cannot fit,
+  and suggests the best one that does (SDXL on 16 GB); Auto renders with an
+  installed model that fits. Swap does not count toward the gate.
+- **Under WSL2 (Windows)** the RAM that counts is what Ubuntu sees (`free -h`
+  in Ubuntu), not the PC's total: WSL gives Ubuntu half of the PC's RAM unless
+  `memory=` is set under `[wsl2]` in `%UserProfile%\.wslconfig`. `./start.sh`
+  prints that figure under its ready card, and the RAM refusal says how to
+  raise it. Steps are in [INSTALL.md](../INSTALL.md#install-windows-11-through-wsl2).
+- **While a picture renders**, it is stopped when free RAM falls below 15% of
+  total RAM, at most 8 GB: 8 GB from about 54 GB of RAM up, 4.8 GB at 32 GB,
+  2.25 GB at 15 GB. Like the admission floor it is a share of total RAM with a
+  cap. `GUAARDVARK_MIN_FREE_RAM_GB` pins it.
 - **Swap:** ≥ 16 GB swap with low swappiness is recommended so a spike
   degrades instead of freezing the desktop — setup commands are in
   [INSTALL.md](../INSTALL.md).
@@ -162,9 +191,8 @@ Partial, actively improving — tracked in
 - **Verified on Apple Silicon:** offline image generation for the Z-Image
   and Krea 2 families runs natively on Metal (MPS; #183, live renders), and
   LoRA training runs on MPS (#182; slow, with timeouts raised to match).
-- **Conservative default:** ARM machines without an NVIDIA GPU, Macs
-  included, currently get the small `llama3.2:1b` tier regardless of unified
-  memory — pull a larger model manually if your machine can hold it.
+- **Default chat model by memory:** a Mac with 16 GB or more gets
+  `gemma4:12b`; one with less gets `qwen3.5:4b`.
 - **Not verified by this project:** video generation through ComfyUI on
   Metal (no render on a Mac is on file); the other offline image families
   on MPS; the offline (diffusers) video path, which has an MPS branch with
@@ -174,19 +202,52 @@ Partial, actively improving — tracked in
 
 ## AMD (ROCm)
 
-Best-effort and unverified on real hardware: detection installs the ROCm
-PyTorch build and reads VRAM via `rocm-smi`, but several GPU-presence checks
-are NVIDIA-only, so generation paths should be considered NVIDIA-first for
-now. If you run Guaardvark on an AMD card, an issue report with logs would
-genuinely help.
+Partial. Detection installs the ROCm PyTorch build and reads VRAM through
+`rocm-smi` (one shared probe for the load gate, the hardware profile, the GPU
+coordinator, the video preflight and the system metrics). The published image
+`docker.io/guaardvark/guaardvark:latest-rocm` (and `<version>-rocm` from 3.6.0
+on) is PyTorch 2.14.1 on ROCm 7.2 and includes `rocm-smi`; a local
+build with `--build-arg TORCH_CHANNEL=rocm6.3` includes it too.
+
+**Checked on an RX 7900 XTX (24 GB) with a Radeon 780M iGPU**, Nobara 44 (Fedora
+based, SELinux disabled), ROCm 7.1.1 on the host, rootless Podman with the
+Quadlet units in `docker/quadlet/`:
+
+- Chat with `qwen3.5:9b` and `qwen3.8:27b` (the 27B model at a 32768 context), including a picture attached in chat.
+- RAG over text and PDF files, SDXL Turbo image generation.
+- Wan 2.2 14B (GGUF Q5_K) video generation through a ComfyUI in another container
+  (see the Quadlet README). The Wan 2.2 5B model ran on the same setup, but its
+  clips were unusable there, so it is not listed as working.
+- System metrics (temperature, utilisation, VRAM) through `rocm-smi`.
+
+Not covered by these runs: training, music and voice generation, Film Crew,
+the agent screen on AMD, and any card other than the 7900 XTX.
+
+**What a container needs.** `AddDevice=/dev/kfd` and `AddDevice=/dev/dri`. On the
+checked host both devices are world-readable, and the backend found both GPUs
+without `GroupAdd=keep-groups` and without `SecurityLabelDisable=true`. Hosts
+where the device nodes belong to the `video`/`render` groups, or where SELinux is
+enforcing, may need them (the units keep both lines); that was not tested.
+
+With an integrated GPU next to a discrete AMD card, both are listed as GPUs. The
+VRAM checks (load gate and hardware profile) use the card with the most VRAM. To
+make PyTorch use only the discrete card, set `HIP_VISIBLE_DEVICES=0` in the
+environment of the backend (for example `Environment=HIP_VISIBLE_DEVICES=0` in a
+container unit). The numbering can differ between `rocm-smi` and PyTorch;
+`torch.cuda.get_device_properties(0)` shows which card is device 0.
+
+Checked on an RX 7900 XTX with a Radeon 780M iGPU: `torch.cuda.device_count()` is
+2, and 1 with `HIP_VISIBLE_DEVICES=0`.
 
 ## Where these numbers live
 
 For contributors updating this guide: hardware detection and policy are in
 `backend/services/hardware_policy.py` and `hardware_detector.py`; per-model
-VRAM budgets in `backend/services/video_model_registry.py`; the video
-preflight minimums in `backend/services/comfyui_video_generator.py`
-(`MODEL_MIN_VRAM_GB`); arbitration in
+VRAM budgets and the video preflight floors (`vram_mb` per model and
+`min_vram_gb` per family, or per model where one declares its own) in
+`backend/services/video_model_registry.py`; still-image prices in
+`IMAGE_FAMILY_SPECS` in `backend/services/media_model_registry.py`, read by
+`image_render_limits.family_still_vram_mb`; arbitration in
 `backend/services/gpu_memory_orchestrator.py` and `gpu_resource_policy.py`;
 plugin budgets in each `plugins/*/plugin.json` (`vram_estimate_mb`).
 

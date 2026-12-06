@@ -2,16 +2,41 @@ import httpx
 from pathlib import Path
 from typing import Any
 
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
 from llx.config import get_server_url, get_api_key, get_timeout
 from llx.global_opts import get_global_timeout
 
 
+_READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _safe_to_retry(exc: BaseException) -> bool:
+    """Retry only when a second attempt cannot repeat work on the server.
+
+    Connect failures never reached it. A read timeout on a POST may still be
+    running there (a chat on a slow CPU), and sending it again hits the
+    duplicate-request guard instead of returning the answer.
+    """
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        return True
+    if isinstance(exc, httpx.TimeoutException):
+        try:
+            return exc.request.method.upper() in _READ_ONLY_METHODS
+        except RuntimeError:
+            return False
+    return False
+
+
 class LlxError(Exception):
-    def __init__(self, message: str, status_code: int = 0):
+    """A failed request. ``code`` is the server's error code when it sent one
+    (``network_access_off``, ``api_key_required``, ...) and ``data`` its body."""
+
+    def __init__(self, message: str, status_code: int = 0, code: str | None = None, data: dict | None = None):
         self.message = message
         self.status_code = status_code
+        self.code = code
+        self.data = data or {}
         super().__init__(message)
 
 
@@ -43,8 +68,15 @@ class LlxClient:
             return {"raw": resp.text}
 
         if resp.status_code >= 400:
-            msg = data.get("error") or data.get("message") or f"HTTP {resp.status_code}"
-            raise LlxError(msg, resp.status_code)
+            err = data.get("error") if isinstance(data, dict) else None
+            code = data.get("code") if isinstance(data, dict) else None
+            # Structured errors carry the readable text in error.message.
+            if isinstance(err, dict):
+                code = code or err.get("code")
+                err = err.get("message") or err.get("code")
+            msg = err or (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
+            raise LlxError(str(msg), resp.status_code, code=code if isinstance(code, str) else None,
+                           data=data if isinstance(data, dict) else None)
 
         return data
 
@@ -55,7 +87,7 @@ class LlxClient:
         except httpx.ConnectError:
             raise LlxConnectionError(
                 f"Cannot connect to Guaardvark at {self.server_url}. "
-                "Is the server running? Try: guaardvark (auto-start) or guaardvark start --full"
+                "Is the server running? Try: guaardvark start"
             )
         except httpx.TimeoutException:
             raise LlxError(
@@ -66,7 +98,7 @@ class LlxClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=8),
-        retry=retry_if_exception_type((httpx.ConnectError, httpx.TimeoutException)),
+        retry=retry_if_exception(_safe_to_retry),
         reraise=True,
     )
     def _request_with_retry(self, method: str, path: str, **kwargs):
@@ -81,6 +113,9 @@ class LlxClient:
     def put(self, path: str, json: dict | None = None) -> dict:
         return self._request("PUT", path, json=json)
 
+    def patch(self, path: str, json: dict | None = None) -> dict:
+        return self._request("PATCH", path, json=json)
+
     def delete(self, path: str) -> dict:
         return self._request("DELETE", path)
 
@@ -91,10 +126,12 @@ class LlxClient:
             try:
                 resp = self.http.post(path, files=files, data=data)
                 return self._handle_response(resp)
+            except httpx.TimeoutException:
+                raise LlxError(f"Upload of {file_path.name} timed out. Try a longer --timeout.", 408)
             except httpx.ConnectError:
                 raise LlxConnectionError(
                     f"Cannot connect to Guaardvark at {self.server_url}. "
-                    "Is the server running? Try: guaardvark (auto-start) or guaardvark start --full"
+                    "Is the server running? Try: guaardvark start"
                 )
 
     def upload_with_progress(self, path: str, file_path: Path, console=None, **extra_fields) -> dict:
@@ -130,25 +167,64 @@ class LlxClient:
                 try:
                     resp = self.http.post(path, files=files, data=data)
                     return self._handle_response(resp)
+                except httpx.TimeoutException:
+                    raise LlxError(f"Upload of {file_path.name} timed out. Try a longer --timeout.", 408)
                 except httpx.ConnectError:
                     raise LlxConnectionError(
                         f"Cannot connect to Guaardvark at {self.server_url}. "
-                        "Is the server running? Try: guaardvark (auto-start) or guaardvark start --full"
+                        "Is the server running? Try: guaardvark start"
                     )
 
-    def download(self, path: str, dest: Path) -> Path:
+    def download(self, path: str, dest: Path, console=None) -> Path:
+        """Stream a file to dest. Pass a console to show a progress bar.
+
+        The body goes to a .part file first, so an interrupted download never
+        leaves a truncated file under the real name.
+        """
+        part = dest.with_name(dest.name + ".part")
         try:
-            resp = self.http.get(path)
-            if resp.status_code >= 400:
-                raise LlxError(f"Download failed: HTTP {resp.status_code}", resp.status_code)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(resp.content)
+            with self.http.stream("GET", path) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    try:
+                        self._handle_response(resp)
+                    except LlxError as e:
+                        raise LlxError(f"Download failed: {e.message}", resp.status_code)
+                    raise LlxError(f"Download failed: HTTP {resp.status_code}", resp.status_code)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                total = int(resp.headers.get("content-length") or 0) or None
+                with open(part, "wb") as f:
+                    if console is None:
+                        for chunk in resp.iter_bytes(1 << 16):
+                            f.write(chunk)
+                    else:
+                        from rich.progress import (
+                            Progress, BarColumn, TextColumn, DownloadColumn, TransferSpeedColumn,
+                        )
+
+                        with Progress(
+                            TextColumn("[llx.brand]{task.description}"),
+                            BarColumn(),
+                            DownloadColumn(),
+                            TransferSpeedColumn(),
+                            console=console,
+                            transient=True,
+                        ) as progress:
+                            task = progress.add_task(dest.name, total=total)
+                            for chunk in resp.iter_bytes(1 << 16):
+                                f.write(chunk)
+                                progress.update(task, advance=len(chunk))
+            part.replace(dest)
             return dest
         except httpx.ConnectError:
             raise LlxConnectionError(
                 f"Cannot connect to Guaardvark at {self.server_url}. "
-                "Is the server running? Try: guaardvark (auto-start) or guaardvark start --full"
+                "Is the server running? Try: guaardvark start"
             )
+        except httpx.TimeoutException:
+            raise LlxError("Download timed out.", 408)
+        finally:
+            part.unlink(missing_ok=True)
 
     # --- Agent Tool integration (leverages the rich existing backend tool system) ---
     def list_tools(self) -> dict:

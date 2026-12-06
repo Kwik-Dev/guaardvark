@@ -5,6 +5,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$PLUGIN_ROOT/../.." && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$PROJECT_ROOT/scripts/lib/proc_owner.sh"   # proc_alive
 SERVICE_PORT=8202
 
 # Load env
@@ -15,9 +17,25 @@ export GUAARDVARK_ROOT="$PROJECT_ROOT"
 
 # Check if already running
 PID_FILE="$PROJECT_ROOT/pids/upscaling.pid"
+# True when PID $1 is alive and its command line contains $2. A PID file
+# outlives a reboot or a crash, and by then the number can belong to another
+# process: one this script must neither report as the service nor signal.
+pid_is_service() {
+    proc_alive "$1" || return 1
+    local args=""
+    if [ -r "/proc/$1/cmdline" ]; then
+        args=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || args=""
+    else
+        args=$(ps -o args= -p "$1" 2>/dev/null) || args=""
+    fi
+    [ -n "$args" ] || return 0  # command line unreadable: trust the PID file
+    case "$args" in *"$2"*) return 0 ;; esac
+    return 1
+}
+
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE")
-    if kill -0 "$OLD_PID" 2>/dev/null; then
+    if pid_is_service "$OLD_PID" "--port $SERVICE_PORT"; then
         echo "Upscaling Service already running (PID: $OLD_PID)"
         exit 0
     fi
@@ -45,7 +63,12 @@ FILTERED_REQS="$(mktemp)"
 grep -v -iE '^(torch|torchvision|torchaudio|xformers|flash|pynvml|nvidia-ml-py|numpy)([<>=!~]|[[:space:]]|$)' \
     "$PLUGIN_ROOT/requirements.txt" > "$FILTERED_REQS" 2>/dev/null \
     || cp "$PLUGIN_ROOT/requirements.txt" "$FILTERED_REQS"
-pip install -q -r "$FILTERED_REQS" 2>/dev/null || true
+# Network Access (scripts/lib/network_access.sh): in Off or Local, pip below uses
+# only what is installed, so a satisfied requirement passes and a missing one
+# fails at once, without reaching out.
+# shellcheck source=../../../scripts/lib/network_access.sh
+. "$PROJECT_ROOT/scripts/lib/network_access.sh"
+gv_network_run pip install -q -r "$FILTERED_REQS" 2>/dev/null || true
 rm -f "$FILTERED_REQS"
 
 # Log file
@@ -62,9 +85,13 @@ echo "Log: $LOG_FILE"
 # the backend on this host, so the bind stays on loopback unless
 # GUAARDVARK_UPSCALING_HOST says otherwise.
 cd "$PLUGIN_ROOT"
+# expandable_segments only off ROCm: see alloc_conf.sh for what it breaks there.
+source "$SCRIPT_DIR/alloc_conf.sh"
+ALLOC_CONF="$(upscaling_alloc_conf "$(upscaling_torch_is_rocm)")"
+echo "PyTorch allocator: $ALLOC_CONF"
 PYTHONPATH="$PLUGIN_ROOT:$PYTHONPATH" \
 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} \
-PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
+PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF" \
 python -m uvicorn service.app:app --host "${GUAARDVARK_UPSCALING_HOST:-127.0.0.1}" --port $SERVICE_PORT --workers 1 \
     >> "$LOG_FILE" 2>&1 &
 

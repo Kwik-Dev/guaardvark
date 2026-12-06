@@ -25,47 +25,71 @@ import axios from "axios";
 import { GENERATION_TYPES } from "../../constants/videoGeneratorPresets";
 import { ActionButton, ConfirmActionDialog, SettingChip } from "../settings/ui";
 import AddVideoModelDialog from "./AddVideoModelDialog";
+import {
+  CommercialBlockChip,
+  CommercialBlockNote,
+  isCommercialBlocked,
+  useCommercialAckRefresh,
+} from "../models/CommercialBlock";
+import { translate, useUiTranslation } from "../../i18n";
+import { useDownloadStatus, useModelDownloadsStore, useModelsChanged } from "../../stores/useModelDownloadsStore";
+import { offerNetworkAccess } from "../../api/networkAccess";
 
-const TYPE_LABELS = {
-  wan: "Video",
-  cogvideox: "Video",
-  ltx: "Video",
-  hunyuan: "Video",
-  minimax: "Video",
-  facerestore: "Face restore",
-  upscaler: "Upscale",
-  flux: "Keyframe image",
-  vae: "Dependency",
-  encoder: "Dependency",
-  clip_vision: "Dependency",
-  lora: "Speed / identity LoRA",
-  embedding: "Dependency",
-  audio: "Music",
-  "qwen-edit": "Image editing",
-  "qwen-image": "Image generation",
-  pulid: "Image editing",
-  editing: "Image editing",
+const IDLE_DOWNLOAD = {
+  is_downloading: false,
+  current_model: null,
+  progress: 0,
+  status: "idle",
+  speed_mbps: 0,
+  downloaded_gb: 0,
+  total_gb: 0,
 };
 
+const typeLabels = () => ({
+  wan: translate("models.videoModels.types.video"),
+  cogvideox: translate("models.videoModels.types.video"),
+  ltx: translate("models.videoModels.types.video"),
+  hunyuan: translate("models.videoModels.types.video"),
+  minimax: translate("models.videoModels.types.video"),
+  facerestore: translate("models.videoModels.types.faceRestore"),
+  upscaler: translate("models.videoModels.types.upscale"),
+  flux: translate("models.videoModels.types.keyframeImage"),
+  vae: translate("models.videoModels.types.dependency"),
+  encoder: translate("models.videoModels.types.dependency"),
+  clip_vision: translate("models.videoModels.types.dependency"),
+  lora: translate("models.videoModels.types.speedLora"),
+  embedding: translate("models.videoModels.types.dependency"),
+  audio: translate("models.videoModels.types.music"),
+  wan_s2v: translate("models.videoModels.types.singer"),
+  audio_encoder: translate("models.videoModels.types.dependency"),
+  audio_separator: translate("models.videoModels.types.dependency"),
+  "qwen-edit": translate("models.videoModels.types.imageEditing"),
+  "qwen-image": translate("models.videoModels.types.imageGeneration"),
+  "moss-image": translate("models.videoModels.types.imageGeneration"),
+  "minimax-image": translate("models.videoModels.types.imageGeneration"),
+  pulid: translate("models.videoModels.types.imageEditing"),
+  editing: translate("models.videoModels.types.imageEditing"),
+});
+
 const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
+  const { t } = useUiTranslation();
   const [models, setModels] = useState([]);
   const [loading, setLoading] = useState(true);
   // When the parent opens us pointed at a specific model (because the user tried
   // to generate with an uninstalled one), scroll it into view and pulse it.
   const highlightRef = useRef(null);
-  const [downloadStatus, setDownloadStatus] = useState({
-    is_downloading: false,
-    current_model: null,
-    progress: 0,
-    status: "idle",
-    speed_mbps: 0,
-    downloaded_gb: 0,
-    total_gb: 0,
-  });
+  // Followed by the shared store, so the dialog can close mid-download.
+  const downloadStatus = useDownloadStatus("video", IDLE_DOWNLOAD);
+  const refreshDownload = useModelDownloadsStore((s) => s.refresh);
+  const markStarted = useModelDownloadsStore((s) => s.markStarted);
   const [error, setError] = useState(null);
   const [addOpen, setAddOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState(null);
   const [removeBusy, setRemoveBusy] = useState(false);
+  // This machine's card total (MB, 0 when unread) and the model whose Install
+  // was clicked although the card is under its floor.
+  const [totalVramMb, setTotalVramMb] = useState(0);
+  const [belowCardTarget, setBelowCardTarget] = useState(null);
 
   // The parent passes a fresh `showMessage` closure on every render. Keep it in a
   // ref so our fetch callbacks (and the effects that depend on them) stay stable —
@@ -82,57 +106,35 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
       const res = await axios.get("/api/batch-video/models");
       if (res.data.success) {
         setModels(res.data.data.models);
+        setTotalVramMb(res.data.data.total_vram_mb || 0);
       } else {
-        setError("Failed to load video models");
+        setError(translate("models.videoModels.failedToLoad"));
       }
     } catch (err) {
-      setError(err.message || "Error fetching video models");
+      setError(err.message || translate("models.videoModels.errorFetching"));
     } finally {
       setLoading(false);
     }
   }, []);
-
-  const fetchDownloadStatus = useCallback(async () => {
-    try {
-      const res = await axios.get("/api/batch-video/models/download-status");
-      if (res.data.success) {
-        const status = res.data.data;
-        setDownloadStatus(status);
-        if (!status.is_downloading && status.status === "completed") {
-          showMessageRef.current?.("Model download completed!", "success");
-          fetchModels();
-          setDownloadStatus((prev) => ({ ...prev, status: "idle", current_model: null }));
-        } else if (!status.is_downloading && status.status === "failed") {
-          // A stall, a backend restart, or a real error all land here now (issue
-          // #36) — surface the reason and refresh so the model's true install
-          // state shows and the Install button is live again for a retry.
-          showMessageRef.current?.(`Download failed: ${status.error || "unknown error"}`, "error");
-          fetchModels();
-          setDownloadStatus((prev) => ({ ...prev, status: "idle", current_model: null }));
-        }
-      }
-    } catch (err) {
-      console.error("Failed to fetch download status", err);
-    }
-  }, [fetchModels]);
+  // A licence confirmed in a row opens up every row under it.
+  useCommercialAckRefresh(fetchModels);
 
   useEffect(() => {
     if (open) {
       fetchModels();
-      fetchDownloadStatus();
+      refreshDownload("video");
     } else {
       setModels([]);
       setError(null);
     }
-  }, [open, fetchModels, fetchDownloadStatus]);
+  }, [open, fetchModels, refreshDownload]);
 
-  useEffect(() => {
-    let interval;
-    if (open && downloadStatus.is_downloading) {
-      interval = setInterval(fetchDownloadStatus, 1000);
-    }
-    return () => clearInterval(interval);
-  }, [open, downloadStatus.is_downloading, fetchDownloadStatus]);
+  // A download ended, a stall or backend restart included (issue #36); the
+  // store toasts the reason. Refresh so the true install state shows and
+  // Install is live again for a retry.
+  useModelsChanged("video", () => {
+    if (open) fetchModels();
+  });
 
   // Once the model list is rendered, bring the highlighted row into view.
   useEffect(() => {
@@ -149,14 +151,14 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
         params: { delete_files: removeTarget.deleteFiles !== false },
       });
       if (res.data.success) {
-        showMessageRef.current?.(`Removed ${removeTarget.name}`, "success");
+        showMessageRef.current?.(t("models.videoModels.removed", { name: removeTarget.name }), "success");
         setRemoveTarget(null);
         fetchModels();
       } else {
-        showMessageRef.current?.(res.data.error?.message || res.data.message || "Could not remove", "error");
+        showMessageRef.current?.(res.data.error?.message || res.data.message || t("models.shared.couldNotRemove"), "error");
       }
     } catch (err) {
-      showMessageRef.current?.(err.response?.data?.error?.message || err.message || "Could not remove", "error");
+      showMessageRef.current?.(err.response?.data?.error?.message || err.message || t("models.shared.couldNotRemove"), "error");
     } finally {
       setRemoveBusy(false);
     }
@@ -165,29 +167,49 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
   const handleDownload = async (modelId) => {
     try {
       const res = await axios.post("/api/batch-video/models/download", { model_id: modelId });
-      if (res.data.success) {
+      if (res.data.success && res.data.data?.already_installed) {
+        fetchModels();
+      } else if (res.data.success) {
         const model = models.find((m) => m.id === modelId);
-        showMessageRef.current?.(`Started downloading ${model?.name || modelId}...`, "info");
-        setDownloadStatus({
-          is_downloading: true,
-          current_model: modelId,
-          progress: 0,
-          status: "starting",
-          speed_mbps: 0,
-          downloaded_gb: 0,
-          total_gb: model?.size_gb || 0,
-        });
+        showMessageRef.current?.(t("models.shared.startedDownloadingDots", { name: model?.name || modelId }), "info");
+        markStarted(
+          "video",
+          {
+            ...IDLE_DOWNLOAD,
+            is_downloading: true,
+            current_model: modelId,
+            status: "starting",
+            total_gb: model?.size_gb || 0,
+          },
+          model?.name || modelId,
+        );
       } else {
-        showMessageRef.current?.(res.data.error || "Failed to start download", "error");
+        showMessageRef.current?.(res.data.error || t("models.shared.failedToStartDownload"), "error");
       }
     } catch (err) {
-      if (err.response?.status === 409) {
-        showMessageRef.current?.("A download is already in progress.", "warning");
+      if (offerNetworkAccess(err, () => handleDownload(modelId))) return;
+      const refusal = err.response?.data?.error;
+      if (refusal?.code === "LICENSE_NOT_COMMERCIAL") {
+        showMessageRef.current?.(refusal.message, "warning");
+      } else if (err.response?.status === 409) {
+        showMessageRef.current?.(t("models.shared.downloadInProgress"), "warning");
       } else {
-        showMessageRef.current?.(err.message || "Error starting download", "error");
+        showMessageRef.current?.(err.message || t("models.shared.errorStartingDownload"), "error");
       }
     }
   };
+
+  // A card under the model's floor gets a warning first; the download still
+  // goes ahead if the user confirms (they may be moving to a bigger card).
+  const requestInstall = (model) => {
+    if (model.below_card_floor) {
+      setBelowCardTarget(model);
+    } else {
+      handleDownload(model.id);
+    }
+  };
+
+  const cardGb = totalVramMb > 0 ? Math.round(totalVramMb / 1024) : 0;
 
   const isDownloading = downloadStatus.is_downloading;
   const currentModel = downloadStatus.current_model;
@@ -195,10 +217,16 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
   const generationModels = models.filter((m) => GENERATION_TYPES.has(m.type));
   const postModels = models.filter((m) => !GENERATION_TYPES.has(m.type));
 
+  const labels = typeLabels();
+
   const renderModelRow = (model) => {
     const isThis = isDownloading && currentModel === model.id;
     const isHighlight = !!highlightModelId && model.id === highlightModelId;
-    const typeLabel = model.user && model.type === "encoder" ? "Text encoder" : TYPE_LABELS[model.type] || model.type;
+    const typeLabel = model.user && model.type === "encoder" ? t("models.videoModels.types.textEncoder") : labels[model.type] || model.type;
+    // The chip leads with the floor the preflight checks (the smallest card the
+    // model runs on); vram_mb is what a render typically books, shown beside it.
+    const floorGb = model.min_vram_gb || 0;
+    const typicalGb = model.vram_mb > 0 ? Math.round(model.vram_mb / 1024) : 0;
     return (
       <ListItem
         key={model.id}
@@ -224,18 +252,36 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
         <ListItemText
           primary={
             <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-              <Typography variant="body1" fontWeight={500}>
+              <Typography variant="body1" sx={{ fontWeight: 500 }}>
                 {model.name}
               </Typography>
               <Chip label={typeLabel} size="small" variant="outlined" sx={{ height: 20, fontSize: "0.65rem" }} />
               <Chip label={`${model.size_gb} GB`} size="small" variant="outlined" />
-              {model.vram_mb > 0 && (
-                <Chip
-                  icon={<MemoryIcon />}
-                  label={`${(model.vram_mb / 1024).toFixed(0)}GB VRAM`}
-                  size="small"
-                  variant="outlined"
-                />
+              {floorGb > 0 ? (
+                <>
+                  <Chip
+                    icon={<MemoryIcon />}
+                    label={t("models.videoModels.vramFloor", { gb: floorGb })}
+                    title={model.below_card_floor && cardGb ? t("models.videoModels.belowCard", { gb: cardGb }) : undefined}
+                    size="small"
+                    variant="outlined"
+                    color={model.below_card_floor ? "warning" : "default"}
+                  />
+                  {typicalGb > 0 && typicalGb !== floorGb && (
+                    <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                      {t("models.videoModels.vramTypical", { gb: typicalGb })}
+                    </Typography>
+                  )}
+                </>
+              ) : (
+                typicalGb > 0 && (
+                  <Chip
+                    icon={<MemoryIcon />}
+                    label={t("models.videoModels.vramTypicalOnly", { gb: typicalGb })}
+                    size="small"
+                    variant="outlined"
+                  />
+                )
               )}
               {model.license?.name && (
                 <Chip
@@ -253,22 +299,32 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
             model.license?.note ? (
               <>
                 {model.description}
-                <Typography component="span" variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+                <Typography
+                  component="span"
+                  variant="caption"
+                  sx={{ color: "text.secondary", display: "block", mt: 0.5 }}
+                >
                   {model.license.note}{" "}
                   {model.license.form_url && (
                     <a href={model.license.form_url} target="_blank" rel="noreferrer noopener">
-                      Application form
+                      {t("models.videoModels.applicationForm")}
                     </a>
                   )}
                   {model.license.url && (
                     <>
                       {" · "}
                       <a href={model.license.url} target="_blank" rel="noreferrer noopener">
-                        License text
+                        {t("models.videoModels.licenseText")}
                       </a>
                     </>
                   )}
                 </Typography>
+                <CommercialBlockNote row={model} />
+              </>
+            ) : isCommercialBlocked(model) ? (
+              <>
+                {model.description}
+                <CommercialBlockNote row={model} />
               </>
             ) : (
               model.description
@@ -281,15 +337,15 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
             <Box sx={{ width: 130 }}>
               <Typography variant="caption" noWrap>
                 {downloadStatus.status === "starting"
-                  ? "Starting..."
-                  : `${downloadStatus.progress}% — ${downloadStatus.speed_mbps} MB/s`}
+                  ? t("models.shared.startingDots")
+                  : t("models.shared.progressSpeed", { progress: downloadStatus.progress, speed: downloadStatus.speed_mbps })}
               </Typography>
               <LinearProgress
                 variant={downloadStatus.progress > 0 ? "determinate" : "indeterminate"}
                 value={downloadStatus.progress}
                 sx={{ mt: 0.5 }}
               />
-              <Typography variant="caption" color="text.secondary">
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
                 {downloadStatus.downloaded_gb.toFixed(1)} / {downloadStatus.total_gb.toFixed(1)} GB
               </Typography>
             </Box>
@@ -297,59 +353,83 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 0.5 }}>
               <Chip
                 icon={<CheckCircleIcon />}
-                label="Installed"
+                label={t("models.shared.installed")}
                 color="success"
                 size="small"
                 variant="outlined"
               />
+              <CommercialBlockChip row={model} />
               {model.user && (
                 <ActionButton
                   kind="destructive"
                   onClick={() => setRemoveTarget({ ...model, deleteFiles: true })}
                   disabled={isDownloading}
                 >
-                  Remove
+                  {t("dialogs.shared.remove")}
                 </ActionButton>
               )}
             </Box>
           ) : (
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 0.5 }}>
-              <Button
-                variant="outlined"
-                size="small"
-                startIcon={<CloudDownloadIcon />}
-                onClick={() => handleDownload(model.id)}
-                disabled={isDownloading}
-              >
-                {model.install_size_gb ? `Install (${model.install_size_gb} GB)` : "Install"}
-              </Button>
+              {isCommercialBlocked(model) ? (
+                <CommercialBlockChip row={model} />
+              ) : (
+                <Button
+                  variant="outlined"
+                  size="small"
+                  startIcon={<CloudDownloadIcon />}
+                  onClick={() => requestInstall(model)}
+                  disabled={isDownloading}
+                >
+                  {model.install_size_gb ? t("models.videoModels.installWithSize", { size: model.install_size_gb }) : t("dialogs.shared.install")}
+                </Button>
+              )}
+              {model.below_card_floor && cardGb > 0 && !isCommercialBlocked(model) && (
+                <Typography variant="caption" noWrap sx={{ color: "warning.main" }}>
+                  {t("models.videoModels.belowCard", { gb: cardGb })}
+                </Typography>
+              )}
               {model.user && (
                 <ActionButton
                   kind="destructive"
                   onClick={() => setRemoveTarget({ ...model, deleteFiles: true })}
                   disabled={isDownloading}
                 >
-                  Remove
+                  {t("dialogs.shared.remove")}
                 </ActionButton>
               )}
               {model.requires?.length > 0 && (
-                <Typography variant="caption" color="text.secondary" noWrap>
-                  includes {model.requires.length} required file{model.requires.length > 1 ? "s" : ""}
+                <Typography variant="caption" noWrap sx={{ color: "text.secondary" }}>
+                  {t("models.videoModels.includesRequired", { count: model.requires.length })}
                 </Typography>
               )}
               {model.is_downloaded && !(model.is_ready ?? true) && (
-                <Typography variant="caption" color="warning.main" noWrap>
-                  model present — missing dependencies
+                <Typography variant="caption" noWrap sx={{ color: "warning.main" }}>
+                  {t("models.videoModels.missingDependencies")}
                 </Typography>
               )}
               {!(model.is_ready ?? model.is_downloaded) && model.missing_files?.length > 0 && (
                 <Typography
                   variant="caption"
-                  color="text.secondary"
                   noWrap
                   title={model.missing_files.join("\n")}
+                  sx={{ color: "text.secondary" }}
                 >
-                  {model.missing_files.length} file{model.missing_files.length > 1 ? "s" : ""} missing
+                  {t("models.videoModels.filesMissing", { count: model.missing_files.length })}
+                </Typography>
+              )}
+              {Object.keys(model.incomplete_files || {}).length > 0 && (
+                <Typography
+                  variant="caption"
+                  color="warning.main"
+                  noWrap
+                  title={Object.entries(model.incomplete_files)
+                    .map(([file, reason]) => `${file}: ${reason}`)
+                    .join("\n")}
+                >
+                  {t("models.shared.filesIncomplete", {
+                    count: Object.keys(model.incomplete_files).length,
+                  })}
                 </Typography>
               )}
             </Box>
@@ -360,11 +440,16 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
   };
 
   return (
-    <Dialog open={open} onClose={() => !isDownloading && onClose()} maxWidth="sm" fullWidth>
-      <DialogTitle>Manage Video Models</DialogTitle>
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>{t("models.videoModels.title")}</DialogTitle>
       <DialogContent dividers>
+        {isDownloading && (
+          <Typography variant="caption" component="p" sx={{ color: "text.secondary", mb: 1 }}>
+            {t("models.shared.continuesInBackground")}
+          </Typography>
+        )}
         {error && (
-          <Box mb={2}>
+          <Box sx={{ mb: 2 }}>
             <Typography color="error">{error}</Typography>
           </Box>
         )}
@@ -374,38 +459,43 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
             there's no auto-download. */}
         {!loading && models.length > 0 && !models.some((m) => m.is_ready ?? m.is_downloaded) && (
           <Box sx={{ mb: 2, p: 1.5, border: 1, borderColor: "warning.main", borderRadius: 1 }}>
-            <Typography variant="body2" color="warning.main">
-              No video model is installed yet. Install one below to enable video generation — each
-              model's download size and VRAM requirement is shown so you can pick what fits your machine.
+            <Typography variant="body2" sx={{ color: "warning.main" }}>
+              {t("models.videoModels.noneInstalled")}
             </Typography>
           </Box>
         )}
 
         {loading ? (
-          <Box display="flex" justifyContent="center" p={3}>
+          <Box sx={{ display: "flex", justifyContent: "center", p: 3 }}>
             <CircularProgress />
           </Box>
         ) : (
           <List disablePadding>
             {generationModels.length > 0 && (
               <>
-                <Typography variant="overline" color="text.secondary" sx={{ px: 2, pt: 1, display: "block" }}>
-                  Video generation
+                <Typography
+                  variant="overline"
+                  sx={{ color: "text.secondary", px: 2, pt: 1, display: "block" }}
+                >
+                  {t("models.videoModels.generation")}
                 </Typography>
                 {generationModels.map(renderModelRow)}
               </>
             )}
             {postModels.length > 0 && (
               <>
-                <Typography variant="overline" color="text.secondary" sx={{ px: 2, pt: 2, display: "block" }}>
-                  Post-processing &amp; dependencies
+                <Typography
+                  variant="overline"
+                  sx={{ color: "text.secondary", px: 2, pt: 2, display: "block" }}
+                >
+                  {t("models.videoModels.postProcessing")}
                 </Typography>
                 {postModels.map(renderModelRow)}
               </>
             )}
             {models.length === 0 && !loading && (
               <Typography variant="body2" color="textSecondary" align="center" sx={{ py: 3 }}>
-                No video models configured.
+                {t("models.videoModels.noModels")}
               </Typography>
             )}
           </List>
@@ -413,11 +503,9 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
       </DialogContent>
       <DialogActions>
         <ActionButton onClick={() => setAddOpen(true)} disabled={isDownloading}>
-          Add new model
+          {t("models.shared.addNewModel")}
         </ActionButton>
-        <Button onClick={onClose} disabled={isDownloading}>
-          {isDownloading ? "Downloading..." : "Close"}
-        </Button>
+        <Button onClick={onClose}>{t("dialogs.shared.close")}</Button>
       </DialogActions>
       <AddVideoModelDialog
         open={addOpen}
@@ -426,22 +514,39 @@ const VideoModelsModal = ({ open, onClose, showMessage, highlightModelId }) => {
         showMessage={showMessageRef.current}
         onAdded={() => {
           fetchModels();
-          fetchDownloadStatus();
+          refreshDownload("video");
         }}
       />
       <ConfirmActionDialog
+        open={Boolean(belowCardTarget)}
+        reversible
+        title={t("models.videoModels.belowCardTitle", { name: belowCardTarget?.name || t("models.videoModels.thisModel") })}
+        description={t("models.videoModels.belowCardDescription", {
+          need: belowCardTarget?.min_vram_gb || 0,
+          have: cardGb,
+          size: belowCardTarget?.install_size_gb || belowCardTarget?.size_gb || 0,
+        })}
+        confirmLabel={t("models.videoModels.installAnyway")}
+        onConfirm={() => {
+          const id = belowCardTarget?.id;
+          setBelowCardTarget(null);
+          if (id) handleDownload(id);
+        }}
+        onClose={() => setBelowCardTarget(null)}
+      />
+      <ConfirmActionDialog
         open={Boolean(removeTarget)}
-        title={`Remove ${removeTarget?.name || "this model"}?`}
-        description="Drops it from your catalog. Downloaded files under ComfyUI/models go away unless you turn that off."
+        title={t("models.shared.removeTitle", { name: removeTarget?.name || t("models.videoModels.thisModel") })}
+        description={t("models.videoModels.removeDescription")}
         extra={
           <SettingChip
-            label="Delete downloaded files"
+            label={t("models.shared.deleteDownloadedFiles")}
             on={removeTarget?.deleteFiles !== false}
             onToggle={(next) => setRemoveTarget((t) => (t ? { ...t, deleteFiles: next } : t))}
           />
         }
-        keeps="the shipped Video Models list"
-        confirmLabel="Remove"
+        keeps={t("models.videoModels.removeKeeps")}
+        confirmLabel={t("dialogs.shared.remove")}
         busy={removeBusy}
         onConfirm={handleRemove}
         onClose={() => !removeBusy && setRemoveTarget(null)}

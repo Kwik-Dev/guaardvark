@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useCallback } from "react";
+import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import {
   Box,
   Typography,
@@ -17,24 +17,30 @@ import StopIcon from "@mui/icons-material/Stop";
 import MinimizeIcon from "@mui/icons-material/Remove";
 import AddIcon from "@mui/icons-material/Add";
 import AttachFileIcon from "@mui/icons-material/AttachFile";
-import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutline";
+import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutlineOutlined";
 import Tooltip from "@mui/material/Tooltip";
 import { useFloatingChatStore } from "../../stores/useFloatingChatStore";
+import { PlanActionsContext } from "./planActions";
+import { applyMediaReady, mediaReadyFromStatus, pendingMediaOf } from "./pendingMedia";
 import UnifiedChatService, { steerAgent } from "../../api/unifiedChatService";
 import { stopChatTurn } from "../../api/chatStopService";
 import StreamingMessage from "./StreamingMessage";
 import FloatingChatMessage from "./FloatingChatMessage";
-import { useUnifiedProgress } from "../../contexts/UnifiedProgressContext";
+import { useUnifiedProgressActions } from "../../contexts/UnifiedProgressContext";
 import GlobalMicButton from "../voice/GlobalMicButton";
+import GlobalCameraButton from "../voice/GlobalCameraButton";
 import { useAppStore } from "../../stores/useAppStore";
+import { answerInReview, resumeReview, reviewOpen } from "./outreachReview";
 import { useVoice } from "../../contexts/VoiceContext";
 import { useVoiceSession, useVoiceSessionState } from "../../contexts/VoiceSessionContext";
 import extractSpeakableText from "../../utils/extractSpeakableText";
 import useSlashCommands from "../../hooks/useSlashCommands";
 import { directToolOptions } from "../../utils/slashCommandRegistry";
 import SlashCommandPopup from "./SlashCommandPopup";
+import ChatFeatureMenu from "./ChatFeatureMenu";
 import FileDropOverlay from "./FileDropOverlay";
 import useFileDropZone from "../../hooks/useFileDropZone";
+import useRecipeOffer from "../share/useRecipeOffer";
 import { debugLog } from "../../utils/debugLog";
 import { contextChipLabel } from "../../utils/contextChipLabel";
 import { StatusPill } from "../settings/ui";
@@ -52,6 +58,7 @@ import {
   splitChatFiles,
   uploadChatDocument,
 } from "../../utils/chatDocumentUpload";
+import { translate, useUiTranslation, uiLocale } from "../../i18n";
 
 const MIN_WIDTH = 280;
 const MIN_HEIGHT = 300;
@@ -88,12 +95,17 @@ const fitToViewport = (position, size, collapsed) => {
  * The reply kept when a turn ends without chat:complete: what had streamed,
  * pictures included. This card renders only the body, reasoning and pictures,
  * so agent-trail steps go into the text. Returns null when nothing had arrived.
+ * The framing is worded in the interface language when the turn ends.
  */
 const partialReplyMessage = (partial, status) => {
-  const ended = status === "aborted" ? "stopped" : "failed";
+  const stopped = status === "aborted";
   const steps = partial.agentThinkingSteps || [];
   const stepText = steps
-    .map((s) => `step ${s.iteration}: ${s.label}${s.reasoning ? ` — ${s.reasoning}` : ""}`)
+    .map((s) =>
+      s.reasoning
+        ? translate("chat.floating.trailStepWithReasoning", { iteration: s.iteration, label: s.label, reasoning: s.reasoning })
+        : translate("chat.floating.trailStep", { iteration: s.iteration, label: s.label }),
+    )
     .join("\n");
   const body = (partial.content || "").trim();
   const images = partial.images || [];
@@ -102,12 +114,20 @@ const partialReplyMessage = (partial, status) => {
   if (!hasAnything) return null;
   const composed = [
     body,
-    stepText ? `--- agent trail (${ended}) ---\n${stepText}` : "",
+    stepText
+      ? `${stopped ? translate("chat.floating.trailStopped") : translate("chat.floating.trailFailed")}\n${stepText}`
+      : "",
   ].filter(Boolean).join("\n\n");
   return {
     id: `asst_unified_${Date.now()}_partial`,
     role: "assistant",
-    content: composed || (images.length > 0 ? "" : `(${ended} before any output)`),
+    content:
+      composed ||
+      (images.length > 0
+        ? ""
+        : stopped
+        ? translate("chat.floating.stoppedBeforeOutput")
+        : translate("chat.floating.failedBeforeOutput")),
     toolCalls: partial.toolCalls || [],
     thinking: partial.thinking || "",
     generatedImages: images,
@@ -118,6 +138,7 @@ const partialReplyMessage = (partial, status) => {
 };
 
 const FloatingChatCard = () => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
 
   // Store state
@@ -145,6 +166,9 @@ const FloatingChatCard = () => {
   // Voice: turns from the global mic arrive in voiceTurns (FloatingChatVoiceSink).
   const voiceTurns = useFloatingChatStore((s) => s.voiceTurns);
   const removeVoiceTurn = useFloatingChatStore((s) => s.removeVoiceTurn);
+  // Turns other pages queue (System Map's "Ask about this").
+  const pendingTurns = useFloatingChatStore((s) => s.pendingTurns);
+  const removePendingTurn = useFloatingChatStore((s) => s.removePendingTurn);
   const voiceSession = useVoiceSession();
   const voiceActive = useVoiceSessionState((s) => Boolean(s.session));
   const { speak, ttsEnabled, speakError, clearSpeakError } = useVoice() || {};
@@ -152,7 +176,7 @@ const FloatingChatCard = () => {
   const voiceReplyPendingRef = useRef(false);
 
   // Unified Chat Service (Socket.IO streaming)
-  const { socketRef } = useUnifiedProgress();
+  const { socketRef } = useUnifiedProgressActions();
   const [unifiedChatService, setUnifiedChatService] = useState(null);
 
   // Safety: if socket becomes available while floating is open but we have no service yet
@@ -190,6 +214,43 @@ const FloatingChatCard = () => {
     };
   }, [sessionId, socketRef?.current]);
 
+  // A video this chat queued finished: its reply swaps the placeholder for the clip.
+  useEffect(() => {
+    const socket = socketRef?.current;
+    if (!socket || !sessionId) return;
+    const handleMediaReady = (data) => {
+      if (!data || data.session_id !== sessionId) return;
+      useFloatingChatStore.setState((state) => ({ messages: applyMediaReady(state.messages, data) }));
+    };
+    socket.on("chat:media_ready", handleMediaReady);
+    return () => {
+      socket.off("chat:media_ready", handleMediaReady);
+    };
+  }, [sessionId, socketRef?.current]);
+
+  // The thread is kept in the browser, so a clip that finished while the page
+  // was closed is looked up once when the card opens.
+  useEffect(() => {
+    if (!isOpen) return;
+    const waiting = useFloatingChatStore.getState().messages
+      .flatMap((m) => pendingMediaOf(m))
+      .filter((p) => p.batch_id && p.status !== "failed");
+    waiting.forEach(async ({ batch_id: batchId }) => {
+      try {
+        const res = await fetch(`${import.meta.env.VITE_API_BASE_URL || "/api"}/batch-video/status/${batchId}`);
+        const body = await res.json();
+        const ready = res.status === 404
+          ? { batch_id: batchId, media: [], error: "Batch not found" }
+          : mediaReadyFromStatus(body?.data);
+        if (ready) {
+          useFloatingChatStore.setState((state) => ({ messages: applyMediaReady(state.messages, ready) }));
+        }
+      } catch {
+        // Offline backend: the placeholder stays until the next open.
+      }
+    });
+  }, [isOpen]);
+
   // Hydrate session mode from backend on sessionId change so `/agent` state
   // survives reloads / re-mounts. Without this, the floating card's
   // `inAgentMode` is always false and `agent_screen_active` falls back to
@@ -224,7 +285,7 @@ const FloatingChatCard = () => {
   const [attachment, setAttachment] = useState(null);
   // Set when more images were offered than the one this chat can send.
   const [attachmentNote, setAttachmentNote] = useState(null);
-  const [docUpload, setDocUpload] = useState(null); // { fileName, progress } while uploading
+  const [docUpload, setDocUpload] = useState(null); // { fileName, indexing, progress } while uploading
   // Document notices wait here until the chat is free to send them.
   const [pendingNotices, setPendingNotices] = useState([]);
   // True while this chat's request is a live screen-agent run; the input
@@ -355,7 +416,7 @@ const FloatingChatCard = () => {
       });
       clearError();
     } catch (err) {
-      setError(err?.message || "Could not prepare this image");
+      setError(err?.message || { kind: "prepareFailed" });
     }
   }, [clearError, setError]);
 
@@ -370,12 +431,39 @@ const FloatingChatCard = () => {
   // Arguments follow ChatPage's (text, file, options) so slash commands can call either.
   // A document notice (sendOptions.documentNotice) leaves the attached image and
   // the typed-message history alone.
+  // Messages an outreach review adds to this chat (outreachReview.js).
+  const addReviewMessage = useCallback(
+    (msg) => addMessage({ ...msg, id: msg.tempId }),
+    [addMessage]
+  );
+  // A review left open in this chat is picked up again; its current draft
+  // shows unless the saved thread already has it.
+  useEffect(() => {
+    resumeReview(sessionId, {
+      addMessage: addReviewMessage,
+      hasItem: (draftId) =>
+        useFloatingChatStore.getState().messages.some((m) => m.outreach?.draftIds?.includes(draftId)),
+    });
+  }, [sessionId, addReviewMessage]);
+
   const handleSendMessage = useCallback(async (overrideText, _file, sendOptions) => {
     const isVoice = Boolean(sendOptions?.isVoiceMessage);
     const isNotice = Boolean(sendOptions?.documentNotice);
     const text = overrideText || inputText;
     const pending = isVoice || isNotice ? null : attachment;
     if ((!text.trim() && !pending) || isSending) return;
+
+    // An open outreach review reads the message as its answer ("yes",
+    // "skip", "change it to ..."); the model does not see it.
+    if (!pending && !isNotice && reviewOpen(sessionId)) {
+      const taken = await answerInReview(sessionId, text, { spoken: isVoice }, { addMessage: addReviewMessage });
+      if (taken) {
+        if (!overrideText) setInputText("");
+        // No reply will stream: the mic is free again for a "stop".
+        if (isVoice) voiceSession.replyFinished();
+        return;
+      }
+    }
 
     if (pending && attachmentExceedsLimit(pending.byteLength, attachmentMaxBytes)) {
       setError(refuseAttachmentMessage(pending.byteLength, attachmentMaxBytes));
@@ -431,27 +519,25 @@ const FloatingChatCard = () => {
         setIsStreamingMessage(false);
         setIsSending(false);
         finishVoiceReply();
-        const errorText = err.message || "Failed to send message";
         addMessage({
           id: `err_${Date.now()}`,
           role: "system",
-          content: `Error: ${errorText}`,
+          content: t("chat.floating.errorNotice", { error: err.message || t("chat.floating.sendFailed") }),
           timestamp: new Date().toISOString(),
         });
-        setError(errorText);
+        setError(err.message || { kind: "sendFailed" });
       }
     } else {
       // Fallback: no socket connection — show error
       setIsSending(false);
       finishVoiceReply();
-      const errorText = "Chat service not connected. Please wait for connection.";
       addMessage({
         id: `err_${Date.now()}`,
         role: "system",
-        content: errorText,
+        content: t("chat.floating.notConnected"),
         timestamp: new Date().toISOString(),
       });
-      setError(errorText);
+      setError({ kind: "notConnected" });
     }
   }, [inputText, attachment, attachmentMaxBytes, isSending, sessionId, pageContext, addMessage, setIsSending, clearError, setError, unifiedChatService, pushHistory, finishVoiceReply]);
 
@@ -476,9 +562,9 @@ const FloatingChatCard = () => {
       const result = await uploadChatDocument(file, {
         sessionId,
         onStage: ({ progress, indexing }) =>
-          setDocUpload({ fileName: indexing ? `${file.name} (indexing...)` : file.name, progress }),
+          setDocUpload({ fileName: file.name, indexing: Boolean(indexing), progress }),
       });
-      if (!result.ok) setError(`Upload failed: ${result.error}`);
+      if (!result.ok) setError({ kind: "uploadFailed", detail: result.error });
       notices.push(result.message);
     }
     setDocUpload(null);
@@ -491,12 +577,19 @@ const FloatingChatCard = () => {
     const { images, documents } = splitChatFiles(files);
     if (images.length) {
       handleAttachImage(images[0]);
-      setAttachmentNote(images.length > 1 ? "Only the first image is sent to the model" : null);
+      setAttachmentNote(images.length > 1 ? "firstImageOnly" : null);
     }
     if (documents.length) handleDocumentFiles(documents);
   }, [handleAttachImage, handleDocumentFiles]);
 
-  const chatDrop = useFileDropZone({ onFiles: addFiles });
+  // A dropped picture or clip made here also offers its settings.
+  const recipeOffer = useRecipeOffer();
+  const chatDrop = useFileDropZone({
+    onFiles: (files) => {
+      addFiles(files);
+      recipeOffer.check(files);
+    },
+  });
 
   // Send queued voice turns one at a time, each with the session current at
   // that moment, once the card is connected and not waiting on a reply.
@@ -506,6 +599,14 @@ const FloatingChatCard = () => {
     removeVoiceTurn(turn.id);
     handleSendMessage(turn.text, null, { isVoiceMessage: true });
   }, [voiceTurns, isSending, unifiedChatService, removeVoiceTurn, handleSendMessage]);
+
+  // Send turns queued by other pages, one at a time, after any voice turns.
+  useEffect(() => {
+    if (pendingTurns.length === 0 || voiceTurns.length > 0 || isSending || !unifiedChatService) return;
+    const turn = pendingTurns[0];
+    removePendingTurn(turn.id);
+    handleSendMessage(turn.text, null, turn.options || {});
+  }, [pendingTurns, voiceTurns.length, isSending, unifiedChatService, removePendingTurn, handleSendMessage]);
 
   // The input is disabled while a reply streams, which makes the browser drop
   // focus. Restore it when sending finishes so the user can keep typing without
@@ -536,6 +637,25 @@ const FloatingChatCard = () => {
     },
   });
 
+  // The feature grid: a tile's text goes in the box with the cursor after
+  // it; a mode tile runs the slash command that switches the mode.
+  const planModeOn = useAppStore((s) => Boolean(s.sessionPlanModes[sessionId]));
+  const agentModeOn = useAppStore((s) => s.sessionModes[sessionId] === "agent");
+  const { executeCommand } = slashCmds;
+  const prefillInput = useCallback((text) => {
+    setInputText(text);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(text.length, text.length);
+    });
+  }, []);
+  const switchMode = useCallback((mode) => {
+    if (mode === "plan") executeCommand("/plan");
+    else if (mode === "agent") executeCommand(agentModeOn ? "/chat" : "/agent");
+  }, [executeCommand, agentModeOn]);
+
   // Handle streaming completion — add final message to store and recreate service
   const handleStreamingComplete = useCallback((result) => {
     setIsStreamingMessage(false);
@@ -559,9 +679,14 @@ const FloatingChatCard = () => {
         toolCalls: result.toolCalls || [],
         thinking: result.thinking || "",
         generatedImages,
+        pendingMedia: result.pendingMedia || [],
         truncated: result.truncated === true,
         synthesized: result.synthesized === true,
         timestamp: new Date().toISOString(),
+        // A proposed plan shows as a card; a run's closing report as text.
+        ...(result.plan && !result.planResult
+          ? { messageType: "plan", plan: result.plan, findings: result.findings || "" }
+          : {}),
       });
     }
 
@@ -572,6 +697,41 @@ const FloatingChatCard = () => {
       setUnifiedChatService(newService);
     }
   }, [addMessage, setIsSending, sessionId, socketRef, ttsEnabled, speak, finishVoiceReply]);
+
+  // What a plan card here can ask for: follow a started run, prefill the
+  // input for "keep planning", stop, or take in a changed or new plan.
+  const planActions = useMemo(() => ({
+    onRunStarted: () => {
+      setIsSending(true);
+      setIsStreamingMessage(true);
+    },
+    onStop: () => handleStopRef.current?.(),
+    onKeepPlanning: (text) => setInputText(text || ""),
+    onPlanChanged: (plan, opts) => {
+      if (opts?.added) {
+        addMessage({ id: `asst_plan_${plan.id}`, role: "assistant", content: plan.markdown || "",
+                     messageType: "plan", plan, findings: "", timestamp: new Date().toISOString() });
+        return;
+      }
+      for (const m of useFloatingChatStore.getState().messages) {
+        if (m.plan?.id === plan.id) updateMessage(m.id, { plan });
+      }
+    },
+  }), [addMessage, setIsSending, updateMessage]);
+  const handleStopRef = useRef(null);
+
+  // A finished step of a running plan: kept as its own reply while the run
+  // goes on.
+  const handlePlanSegment = useCallback((result) => {
+    addMessage({
+      id: `asst_plan_step_${Date.now()}`,
+      role: "assistant",
+      content: result.content || "",
+      toolCalls: result.toolCalls || [],
+      generatedImages: result.generatedImages || [],
+      timestamp: new Date().toISOString(),
+    });
+  }, [addMessage]);
 
   const handleStop = useCallback(() => {
     // Salvage whatever streamed so far, or it vanishes when the bubble unmounts.
@@ -591,7 +751,7 @@ const FloatingChatCard = () => {
       addMessage({
         id: `stop_err_${Date.now()}`,
         role: "system",
-        content: `Error: ${result.error}`,
+        content: t("chat.floating.errorNotice", { error: result.error }),
         timestamp: new Date().toISOString(),
       });
     });
@@ -600,6 +760,7 @@ const FloatingChatCard = () => {
     setIsSending(false);
     finishVoiceReply();
   }, [unifiedChatService, sessionId, setIsSending, addMessage, finishVoiceReply]);
+  handleStopRef.current = handleStop;
 
   // The engine sends no chat:complete after a chat:error, so the error closes
   // the turn in flight: what had streamed is kept, the error joins the thread,
@@ -611,7 +772,7 @@ const FloatingChatCard = () => {
     addMessage({
       id: `err_${Date.now()}`,
       role: "system",
-      content: `Error: ${errorText}`,
+      content: t("chat.floating.errorNotice", { error: errorText }),
       timestamp: new Date().toISOString(),
     });
     setIsStreamingMessage(false);
@@ -770,11 +931,25 @@ const FloatingChatCard = () => {
 
   const formatTime = (timestamp) => {
     if (!timestamp) return "";
-    return new Date(timestamp).toLocaleTimeString([], {
+    return new Date(timestamp).toLocaleTimeString(uiLocale(), {
       hour: "2-digit",
       minute: "2-digit",
     });
   };
+
+  // Our own errors are kept as a kind and worded here; server and helper
+  // messages arrive as text.
+  const errorText = (err) => {
+    if (typeof err === "string") return err;
+    if (err.kind === "prepareFailed") return t("chat.input.prepareFailed");
+    if (err.kind === "sendFailed") return t("chat.floating.sendFailed");
+    if (err.kind === "notConnected") return t("chat.floating.notConnected");
+    if (err.kind === "uploadFailed") return t("chat.input.uploadFailed", { error: err.detail });
+    return "";
+  };
+
+  // The attachment note is kept as an id and worded here.
+  const attachmentNoteText = { firstImageOnly: t("chat.floating.firstImageOnly") };
 
   // Page context chip label
   const contextLabel = contextChipLabel(pageContext, entityLabel);
@@ -804,7 +979,8 @@ const FloatingChatCard = () => {
           boxShadow: `0 8px 32px rgba(0, 0, 0, 0.35)`,
         }}
       >
-        <FileDropOverlay active={chatDrop.isDragActive} compact label="Drop files to attach" />
+        <FileDropOverlay active={chatDrop.isDragActive} compact label={t("chat.fileDrop.floatingLabel")} />
+        {recipeOffer.element}
 
         {/* Header */}
         <Box
@@ -832,7 +1008,7 @@ const FloatingChatCard = () => {
               mr: 0.5,
             }}
           >
-            Chat
+            {t("chat.floating.title")}
           </Typography>
           {contextLabel && (
             <Chip
@@ -849,7 +1025,7 @@ const FloatingChatCard = () => {
               className="floating-chat-btn"
               onClick={clearMessages}
               size="small"
-              title="New chat"
+              title={t("chat.sessions.newChat")}
               sx={{ p: 0.25, color: "text.secondary", "&:hover": { color: "primary.main" } }}
             >
               <AddIcon sx={{ fontSize: 16 }} />
@@ -858,7 +1034,7 @@ const FloatingChatCard = () => {
               className="floating-chat-btn"
               onClick={toggleCollapsed}
               size="small"
-              title={collapsed ? "Expand" : "Collapse"}
+              title={collapsed ? t("chat.floating.expand") : t("common.collapse")}
               sx={{ p: 0.25, color: "text.secondary" }}
             >
               <MinimizeIcon sx={{ fontSize: 16 }} />
@@ -867,7 +1043,7 @@ const FloatingChatCard = () => {
               className="floating-chat-btn"
               onClick={() => setIsOpen(false)}
               size="small"
-              title="Close"
+              title={t("chat.floating.close")}
               sx={{ p: 0.25, color: "text.secondary", "&:hover": { color: "error.main" } }}
             >
               <CloseIcon sx={{ fontSize: 16 }} />
@@ -899,19 +1075,21 @@ const FloatingChatCard = () => {
                     fontSize: "0.85rem",
                   }}
                 >
-                  Ask anything about what you're working on.
+                  {t("chat.floating.empty")}
                 </Typography>
               )}
 
-              <List dense disablePadding>
-                {messages.slice(-15).map((msg) => (
-                  <FloatingChatMessage
-                    key={msg.id}
-                    message={msg}
-                    formatTime={formatTime}
-                  />
-                ))}
-              </List>
+              <PlanActionsContext.Provider value={planActions}>
+                <List dense disablePadding>
+                  {messages.slice(-15).map((msg) => (
+                    <FloatingChatMessage
+                      key={msg.id}
+                      message={msg}
+                      formatTime={formatTime}
+                    />
+                  ))}
+                </List>
+              </PlanActionsContext.Provider>
 
               {/* Streaming response via Socket.IO */}
               {isStreamingMessage && unifiedChatService && (
@@ -921,6 +1099,7 @@ const FloatingChatCard = () => {
                     chatService={unifiedChatService}
                     sessionId={sessionId}
                     onComplete={handleStreamingComplete}
+                    onSegment={handlePlanSegment}
                   />
                 </Box>
               )}
@@ -933,9 +1112,7 @@ const FloatingChatCard = () => {
                 variant="caption"
                 sx={{ color: "text.secondary", px: 1.5, fontSize: "0.72rem" }}
               >
-                {voiceTurns.length === 1
-                  ? "1 voice message waits for this reply"
-                  : `${voiceTurns.length} voice messages wait for this reply`}
+                {t("chat.floating.voiceTurnsWaiting", { count: voiceTurns.length })}
               </Typography>
             )}
 
@@ -950,7 +1127,7 @@ const FloatingChatCard = () => {
                   fontSize: "0.75rem",
                 }}
               >
-                {error}
+                {errorText(error)}
               </Typography>
             )}
 
@@ -968,7 +1145,7 @@ const FloatingChatCard = () => {
                   tooltip={
                     attachmentExceedsLimit(attachment.byteLength, attachmentMaxBytes)
                       ? refuseAttachmentMessage(attachment.byteLength, attachmentMaxBytes)
-                      : "Size after resize, as it will be sent"
+                      : t("chat.input.sizeTooltip")
                   }
                 />
                 <IconButton
@@ -978,14 +1155,14 @@ const FloatingChatCard = () => {
                     setAttachment(null);
                     setAttachmentNote(null);
                   }}
-                  aria-label="Remove image"
+                  aria-label={t("chat.floating.removeImage")}
                   sx={{ p: 0.25 }}
                 >
                   <CloseIcon sx={{ fontSize: 14 }} />
                 </IconButton>
                 {attachmentNote && (
                   <Typography variant="caption" sx={{ color: "text.secondary", fontSize: "0.72rem" }}>
-                    {attachmentNote}
+                    {attachmentNoteText[attachmentNote]}
                   </Typography>
                 )}
               </Box>
@@ -994,7 +1171,11 @@ const FloatingChatCard = () => {
             {docUpload && (
               <Box sx={{ px: 1.5, pb: 0.5 }} data-testid="floating-upload-progress">
                 <Typography variant="caption" sx={{ color: "text.secondary", fontSize: "0.72rem" }} noWrap>
-                  Uploading {docUpload.fileName}
+                  {t("chat.input.uploading", {
+                    name: docUpload.indexing
+                      ? t("chat.input.fileIndexing", { name: docUpload.fileName })
+                      : docUpload.fileName,
+                  })}
                 </Typography>
                 <LinearProgress
                   variant="determinate"
@@ -1018,7 +1199,7 @@ const FloatingChatCard = () => {
                     size="small"
                     className="floating-chat-btn"
                     onClick={clearSpeakError}
-                    aria-label="Dismiss voice message"
+                    aria-label={t("chat.floating.dismissVoiceMessage")}
                     sx={{ p: 0.25 }}
                   >
                     <CloseIcon sx={{ fontSize: 14 }} />
@@ -1043,7 +1224,8 @@ const FloatingChatCard = () => {
             >
               {/* The global mic: same state and microphone as the top-bar button */}
               <Box className="floating-chat-btn" sx={{ display: "flex", alignItems: "center" }}>
-                <GlobalMicButton variant="compact" label="Voice" />
+                <GlobalMicButton variant="compact" label={t("common.voice")} />
+                <GlobalCameraButton variant="compact" />
               </Box>
               <SlashCommandPopup
                 commands={slashCmds.filteredCommands}
@@ -1064,14 +1246,22 @@ const FloatingChatCard = () => {
                   if (file) addFiles([file]);
                 }}
               />
-              <Tooltip title="Attach file or image">
+              <ChatFeatureMenu
+                size="small"
+                onPrefill={prefillInput}
+                onAttach={() => fileRef.current?.click()}
+                onMode={switchMode}
+                modes={{ plan: planModeOn, agent: agentModeOn }}
+                disabled={isSending}
+              />
+              <Tooltip title={t("chat.input.attach")}>
                 <span>
                   <IconButton
                     className="floating-chat-btn"
                     onClick={() => fileRef.current?.click()}
                     disabled={isSending}
                     size="small"
-                    aria-label="Attach file or image"
+                    aria-label={t("chat.input.attach")}
                     sx={{ p: 0.25, color: "text.secondary" }}
                   >
                     <AttachFileIcon sx={{ fontSize: 16 }} />
@@ -1082,8 +1272,8 @@ const FloatingChatCard = () => {
                 size="small"
                 placeholder={
                   noteMode
-                    ? "Add a note for the agent — it keeps working"
-                    : "Type your message, paste an image, or use voice..."
+                    ? t("chat.floating.placeholderNote")
+                    : t("chat.input.placeholder")
                 }
                 value={inputText}
                 onChange={(e) => {
@@ -1118,7 +1308,7 @@ const FloatingChatCard = () => {
                 }}
               />
               {noteMode && (
-                <Tooltip title="Send note to the agent (it keeps working)">
+                <Tooltip title={t("chat.input.sendNote")}>
                   <span>
                     <IconButton
                       onClick={handleChimeIn}

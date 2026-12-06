@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from backend.config import GUAARDVARK_PROJECT_NAME
+from backend.utils import network_access as na
 from backend.utils.settings_utils import get_setting, save_setting
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,7 @@ class ClaudeAdvisorService:
         self._client = None  # Anthropic client, only when provider == anthropic
         self._model = (
             self._escalation_model
-            or os.environ.get("GUAARDVARK_CLAUDE_MODEL", "claude-sonnet-4-20250514")
+            or os.environ.get("GUAARDVARK_CLAUDE_MODEL", "claude-sonnet-5-5")
         )
         self._max_output_tokens = int(os.environ.get("GUAARDVARK_CLAUDE_MAX_TOKENS", "4096"))
         self._monthly_budget = int(os.environ.get("GUAARDVARK_CLAUDE_TOKEN_BUDGET", "1000000"))
@@ -150,6 +151,21 @@ class ClaudeAdvisorService:
         # Compatibility: bare instances built without __init__ (e.g. in tests) that
         # set _api_key/_client directly behave as the Anthropic provider.
         return self._api_key is not None and self._client is not None
+
+    @staticmethod
+    def api_url() -> str:
+        """Where the Anthropic SDK sends requests (ANTHROPIC_BASE_URL or its default)."""
+        return (os.environ.get("ANTHROPIC_BASE_URL") or "").strip() or "https://api.anthropic.com"
+
+    def network_refusal(self) -> Optional[na.NetworkAccessBlocked]:
+        """The refusal Network Access gives a call to Claude now, or None."""
+        return na.check(self.api_url(), "claude-advisor")
+
+    def _refused_result(self) -> Optional[Dict[str, Any]]:
+        refused = self.network_refusal()
+        if refused is None:
+            return None
+        return {"available": False, "reason": refused.message, "network_access": refused.to_dict()}
 
     def _check_budget(self) -> bool:
         with self._usage_lock:
@@ -259,6 +275,10 @@ class ClaudeAdvisorService:
         if not self._check_budget():
             return {"available": False, "reason": "Monthly token budget exceeded"}
 
+        refused = self._refused_result()
+        if refused is not None:
+            return refused
+
         try:
             messages = []
             for msg in conversation_history[-10:]:
@@ -293,6 +313,8 @@ class ClaudeAdvisorService:
     ):
         """Streaming escalation — yields tokens for Socket.IO emission."""
         if not self.is_available() or not self._check_budget():
+            return None
+        if self.network_refusal() is not None:
             return None
 
         try:
@@ -364,6 +386,10 @@ class ClaudeAdvisorService:
         if not self._check_budget():
             return _not_reviewed("Uncle Claude token budget exceeded")
 
+        refused = self.network_refusal()
+        if refused is not None:
+            return {**_not_reviewed(refused.message), "network_access": refused.to_dict()}
+
         try:
             review_prompt = (
                 f"Review this autonomous code change for safety and correctness.\n\n"
@@ -416,6 +442,10 @@ class ClaudeAdvisorService:
 
         if not self._check_budget():
             return {"available": False, "reason": "Monthly token budget exceeded"}
+
+        refused = self._refused_result()
+        if refused is not None:
+            return refused
 
         try:
             advice_prompt = (

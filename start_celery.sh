@@ -4,6 +4,8 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/lib/terminal_ui.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$SCRIPT_DIR/scripts/lib/proc_owner.sh"   # proc_alive
 BACKEND_DIR="$SCRIPT_DIR/backend"
 VENV_DIR="$BACKEND_DIR/venv"
 LOGS_DIR="$SCRIPT_DIR/logs"
@@ -60,6 +62,7 @@ start_worker() {
     --queues="$queues" \
     --concurrency="$concurrency" \
     --max-memory-per-child="$max_memory" \
+    --without-gossip \
     --loglevel=info \
     --logfile="$LOGS_DIR/celery_${worker_name}.log" \
     >> "$LOGS_DIR/celery_${worker_name}.log" 2>&1 &
@@ -70,7 +73,7 @@ start_worker() {
   # moment and verify the process is actually alive (catches immediate crashes:
   # bad broker URL, import error, port clash) before announcing success.
   sleep 2
-  if kill -0 "$pid" 2>/dev/null; then
+  if proc_alive "$pid"; then
     vader_success "Worker $worker_name started (PID: $pid)"
   else
     vader_error "Worker $worker_name FAILED to start (died immediately) — see $LOGS_DIR/celery_${worker_name}.log"
@@ -102,7 +105,8 @@ wait_for_broker() {
   vader_info "Waiting for Redis broker on :${port}..."
   while [ "$tries" -lt "$max_tries" ]; do
     if [ -n "$pass" ]; then
-      if redis-cli -p "$port" -a "$pass" --no-auth-warning ping 2>/dev/null | grep -q PONG; then
+      # REDISCLI_AUTH, not -a: an argument shows the password in every user's ps.
+      if REDISCLI_AUTH="$pass" redis-cli -p "$port" ping 2>/dev/null | grep -q PONG; then
         vader_success "Redis broker reachable on :${port}"
         return 0
       fi
@@ -131,7 +135,10 @@ start_beat() {
   # gitignored. --pidfile makes stop.sh's pid sweep deterministic.
   vader_info "Starting Celery beat scheduler"
 
-  clean_beat_schedule
+  # The schedule file is kept between starts on purpose: it holds when each
+  # job last ran, so a daily job that is overdue fires soon after start
+  # instead of 24 unbroken hours later. A corrupt file is wiped by the retry
+  # below, not on every start.
   mkdir -p "$SCRIPT_DIR/pids" "$SCRIPT_DIR/data"
 
   # Use a path WITHOUT a trailing .db so shelve creates a single
@@ -151,7 +158,7 @@ start_beat() {
   # verify liveness via the PID we hold rather than trusting the file's existence.
   local beat_pid=$!
   sleep 2
-  if kill -0 "$beat_pid" 2>/dev/null; then
+  if proc_alive "$beat_pid"; then
     vader_success "Celery beat started (PID: $beat_pid)"
     return 0
   fi
@@ -171,7 +178,7 @@ start_beat() {
     >> "$LOGS_DIR/celery_beat.log" 2>&1 &
   beat_pid=$!
   sleep 2
-  if kill -0 "$beat_pid" 2>/dev/null; then
+  if proc_alive "$beat_pid"; then
     vader_success "Celery beat started after schedule reset (PID: $beat_pid)"
     return 0
   fi
@@ -220,6 +227,7 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,max_split_size_mb:512,g
 # Same quiet-library settings as start.sh, for workers started on their own.
 export HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"
 export DO_NOT_TRACK="${DO_NOT_TRACK:-1}"
+export ORT_DISABLE_TELEMETRY="${ORT_DISABLE_TELEMETRY:-1}"
 export UNSLOTH_DISABLE_STATISTICS="${UNSLOTH_DISABLE_STATISTICS:-1}"
 export PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK:-1}"
 
@@ -260,7 +268,7 @@ if [ $worker_count -eq 0 ]; then
   vader_detail "Check logs in $LOGS_DIR/celery_*.log"
   exit 1
 else
-  vader_success "$worker_count Celery workers running (concurrency=1 for race condition test)"
+  vader_success "$worker_count Celery workers running"
   
   vader_info "Worker processes:"
   own_started_worker_pids | while read pid; do

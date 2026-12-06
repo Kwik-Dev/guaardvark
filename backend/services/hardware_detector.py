@@ -51,6 +51,93 @@ KNOWN_NIC_QUIRKS: dict[str, dict[str, str]] = {
     },
 }
 
+# PCI vendor ids as the kernel writes them to /sys/class/drm/cardN/device/vendor.
+PCI_DISPLAY_VENDORS = {"0x8086": "intel", "0x10de": "nvidia", "0x1002": "amd"}
+VULKAN_ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
+
+
+def display_vendors(sys_class_drm: str = "/sys/class/drm") -> set[str]:
+    """Vendors of the GPUs the kernel has a DRM device for, e.g. {"intel"}.
+
+    Read from sysfs, so it sees an integrated GPU that has no vendor tool
+    installed. Connector entries (card0-HDMI-A-1) are skipped. Empty off Linux.
+    """
+    vendors: set[str] = set()
+    try:
+        names = os.listdir(sys_class_drm)
+    except OSError:
+        return vendors
+    for name in names:
+        if not name.startswith("card") or "-" in name:
+            continue
+        try:
+            with open(os.path.join(sys_class_drm, name, "device", "vendor")) as fh:
+                vendor_id = fh.read().strip().lower()
+        except OSError:
+            continue
+        vendors.add(PCI_DISPLAY_VENDORS.get(vendor_id, vendor_id))
+    return vendors
+
+
+def intel_vulkan_driver(icd_dirs: tuple[str, ...] = VULKAN_ICD_DIRS) -> bool:
+    """True when a Vulkan driver for Intel GPUs is installed (Mesa's ANV, or
+    hasvk for older generations), which Ollama's Vulkan backend needs."""
+    for icd_dir in icd_dirs:
+        try:
+            names = os.listdir(icd_dir)
+        except OSError:
+            continue
+        if any(n.startswith("intel") and n.endswith(".json") for n in names):
+            return True
+    return False
+
+
+def probe_amd_vram_bytes(timeout: float = 5) -> tuple[int, int] | None:
+    """(total, used) VRAM in bytes of the AMD card with the most VRAM, via rocm-smi.
+
+    With an integrated GPU next to a discrete card, the discrete card has the most
+    VRAM. rocm-smi can print warnings around its JSON, so parsing starts at the
+    first brace. Returns None when rocm-smi is missing, fails or lists no card.
+    """
+    try:
+        out = subprocess.run(
+            ["rocm-smi", "--showmeminfo", "vram", "--json"],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if out.returncode != 0:
+        return None
+    start = out.stdout.find("{")
+    if start < 0:
+        return None
+    try:
+        cards, _ = json.JSONDecoder().raw_decode(out.stdout[start:])
+    except ValueError:
+        return None
+    if not isinstance(cards, dict):
+        return None
+
+    def field(card: dict, must: tuple, exclude: tuple = ()) -> int:
+        for key, val in card.items():
+            k = key.lower()
+            if all(w in k for w in must) and not any(w in k for w in exclude):
+                return int(val)
+        raise KeyError(must)
+
+    best = None
+    for card in cards.values():
+        if not isinstance(card, dict):
+            continue
+        try:
+            total = field(card, ("vram", "total"), exclude=("used",))
+            used = field(card, ("vram", "used"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if best is None or total > best[0]:
+            best = (total, used)
+    return best
+
 
 class HardwareDetector:
     def __init__(self, node_id_path: str = DEFAULT_NODE_ID_PATH):
@@ -165,8 +252,22 @@ class HardwareDetector:
                       self._probe_gpu_apple, self._probe_gpu_intel):
             result = probe()
             if result is not None:
-                return result
-        return {"vendor": "none"}
+                break
+        else:
+            result = {"vendor": "none"}
+        if result["vendor"] in ("none", "intel"):
+            integrated = self._probe_integrated_intel()
+            if integrated:
+                result["integrated"] = integrated
+        return result
+
+    def _probe_integrated_intel(self, sys_class_drm: str = "/sys/class/drm") -> dict | None:
+        """An Intel GPU that is the machine's only GPU (a laptop or office PC's
+        integrated graphics). Kept out of `vendor`, which routing reads as "has
+        a GPU for image and video work"; only Ollama's tuning uses it."""
+        if display_vendors(sys_class_drm) != {"intel"}:
+            return None
+        return {"vendor": "intel", "vulkan": intel_vulkan_driver()}
 
     def _probe_gpu_apple(self) -> dict | None:
         """Apple Silicon (Metal/MPS). No discrete VRAM — reports the unified-memory
@@ -227,28 +328,11 @@ class HardwareDetector:
         return {"vendor": "amd", "vram_mb": self._probe_amd_vram_mb()}
 
     def _probe_amd_vram_mb(self) -> int | None:
-        """Best-effort total VRAM via rocm-smi JSON. Unverified on real AMD
-        hardware; the routing builder only treats AMD as GPU-eligible once a
-        VRAM figure is known, so a None here just keeps it CPU-only (safe)."""
-        try:
-            out = subprocess.run(
-                ["rocm-smi", "--showmeminfo", "vram", "--json"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            if out.returncode != 0 or not out.stdout.strip():
-                return None
-            data = json.loads(out.stdout)
-            for card in data.values():
-                if not isinstance(card, dict):
-                    continue
-                for key, val in card.items():
-                    k = key.lower()
-                    if "vram" in k and "total" in k:
-                        return int(int(val) / 1024 / 1024)  # bytes → MB
-        except (subprocess.SubprocessError, ValueError, json.JSONDecodeError,
-                OSError, AttributeError):
-            pass
-        return None
+        """Total VRAM in MB of the AMD card with the most VRAM, via rocm-smi.
+        The routing builder only treats AMD as GPU-eligible once a VRAM figure is
+        known, so a None here just keeps it CPU-only (safe)."""
+        card = probe_amd_vram_bytes()
+        return None if card is None else int(card[0] / 1024 / 1024)  # bytes -> MB
 
     def _probe_gpu_intel(self) -> dict | None:
         if shutil.which("intel_gpu_top") is None:

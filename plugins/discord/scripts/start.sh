@@ -5,6 +5,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$PLUGIN_ROOT/../.." && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$PROJECT_ROOT/scripts/lib/proc_owner.sh"   # proc_alive
 HEALTH_PORT=8200
 
 # Load env
@@ -22,9 +24,25 @@ fi
 
 # Check if already running
 PID_FILE="$PROJECT_ROOT/pids/discord_bot.pid"
+# True when PID $1 is alive and its command line contains $2. A PID file
+# outlives a reboot or a crash, and by then the number can belong to another
+# process: one this script must neither report as the service nor signal.
+pid_is_service() {
+    proc_alive "$1" || return 1
+    local args=""
+    if [ -r "/proc/$1/cmdline" ]; then
+        args=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || args=""
+    else
+        args=$(ps -o args= -p "$1" 2>/dev/null) || args=""
+    fi
+    [ -n "$args" ] || return 0  # command line unreadable: trust the PID file
+    case "$args" in *"$2"*) return 0 ;; esac
+    return 1
+}
+
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE")
-    if kill -0 "$OLD_PID" 2>/dev/null; then
+    if pid_is_service "$OLD_PID" "-m bot"; then
         echo "Discord bot already running (PID: $OLD_PID)"
         exit 0
     fi
@@ -42,6 +60,15 @@ fi
 export FLASK_PORT="${FLASK_PORT:-5000}"
 if ! curl -sf "http://localhost:${FLASK_PORT}/api/health" >/dev/null 2>&1; then
     echo "Warning: Backend not reachable at localhost:${FLASK_PORT} (bot will start anyway)"
+fi
+
+# The bot is a session with Discord's servers: it needs Network Access set to
+# Internet. bot.py also stops itself when the mode drops while it runs.
+# shellcheck source=../../../scripts/lib/network_access.sh
+. "$PROJECT_ROOT/scripts/lib/network_access.sh"
+if ! gv_network_allows internet; then
+    echo "Error: $(gv_network_refusal "$GV_NETWORK_MODE" internet "connect to Discord")" >&2
+    exit 1
 fi
 
 # Setup venv if needed

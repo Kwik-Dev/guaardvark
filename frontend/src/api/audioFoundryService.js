@@ -47,3 +47,76 @@ export const deleteVoiceClip = async (clip) => {
   const response = await axios.delete(clipPath(clip), { data: { confirmed: true } });
   return response.data;
 };
+
+/**
+ * Write a song with the local chat model: `{description, style?, lyrics?,
+ * mode?: "write"|"rewrite", structure?: [str], instrumental?, language?, seed?}`
+ * resolves with `{title, style, lyrics, language, seed, model, notes, fallback,
+ * seconds}` (plus `reason` when `fallback` is true: the chat model did not
+ * answer and nothing was written). Send the returned seed back to recall a
+ * take (close, not always identical); leave it out for a new one. No audio
+ * is made.
+ */
+export const writeSong = async (payload) => {
+  const response = await axios.post(`${API_BASE}/audio-foundry/write-song`, payload);
+  return response.data;
+};
+
+const speechFailure = (data) => {
+  const said = data?.message || data?.detail || data?.error;
+  if (!said) return null;
+  return typeof said === "string" ? said : JSON.stringify(said);
+};
+
+/**
+ * Speak `text` in a saved voice (`clone:<clip>`) as an Audio Foundry job and
+ * resolve with its result `{path, document_id, duration_s, ...}` once the job
+ * is done. Rejects with what the backend or the job answered (service not
+ * running, consent withdrawn) as the Error's message. An Error with `code`
+ * ("failed" when nothing was answered, "job_lost", "cancelled") has no
+ * message to show; the caller words it. Aborting `signal` cancels the job.
+ */
+export const speakLineInSavedVoice = async ({ text, voiceId, signal, intervalMs = 1000 }) => {
+  const coded = (code) => Object.assign(new Error(code), { code });
+  let job;
+  try {
+    const response = await axios.post(
+      `${API_BASE}/audio-foundry/generate/voice`,
+      { text, voice_id: voiceId, async: true, queue: true },
+      { signal },
+    );
+    job = response.data || {};
+  } catch (err) {
+    if (signal?.aborted) throw coded("cancelled");
+    const said = speechFailure(err.response?.data);
+    throw said ? new Error(said) : coded("failed");
+  }
+  if (job.path) return job;
+  if (!job.job_id) throw coded("failed");
+  const jobUrl = `${API_BASE}/audio-foundry/jobs/${encodeURIComponent(job.job_id)}`;
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
+    if (signal?.aborted) {
+      axios.post(`${jobUrl}/cancel`).catch(() => {});
+      throw coded("cancelled");
+    }
+    let state;
+    try {
+      state = (await axios.get(jobUrl)).data || {};
+      failures = 0;
+    } catch (err) {
+      failures += 1;
+      // A job the service no longer knows (it restarted), or a service that
+      // stays unreachable, is not coming back with this job.
+      if (err.response?.status === 404 || failures >= 20) throw coded("job_lost");
+      continue;
+    }
+    if (state.status === "done") return state.result || {};
+    if (state.status === "error") {
+      const said = speechFailure(state);
+      throw said ? new Error(said) : coded("failed");
+    }
+    if (state.status === "cancelled") throw coded("cancelled");
+  }
+};

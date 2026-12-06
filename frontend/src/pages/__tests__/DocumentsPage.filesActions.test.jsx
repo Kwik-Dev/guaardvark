@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 const { axiosMock, messages } = vi.hoisted(() => ({
@@ -166,18 +166,17 @@ describe("Files page paste target", () => {
 });
 
 describe("Files page window state", () => {
-  it("keeps an open folder window in the state saved while the page loads", async () => {
+  it("opens the saved folder window and writes no state while the page loads", async () => {
+    // Loading reports the saved layout back; only a real move or resize is
+    // written, so a second tab does not overwrite the first one's windows.
     openReportsWindow();
     renderPage();
     await screen.findByText("This folder is empty");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
 
-    const saves = () => global.fetch.mock.calls
-      .filter(([, opts]) => opts?.method === "POST")
-      .map(([, opts]) => JSON.parse(opts.body));
-    await waitFor(() => expect(saves().length).toBeGreaterThan(0));
-    for (const saved of saves()) {
-      expect(saved.windows).toContainEqual(expect.objectContaining({ folderId: 7, state: "maximized" }));
-    }
+    const saves = global.fetch.mock.calls.filter(([, opts]) => opts?.method === "POST");
+    expect(saves).toEqual([]);
+    expect(screen.getByText("This folder is empty")).toBeInTheDocument();
   });
 });
 
@@ -328,11 +327,12 @@ describe("Files page keyboard and the read-only code mount", () => {
     expect(await screen.findByText("Delete 3 items? This action cannot be undone.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
 
+    // In the order the desktop shows them (sorted by name).
     await waitFor(() => expect(posts()).toContainEqual({
       url: "/api/files/bulk-delete",
       body: { items: [
-        { type: "folder", id: 7 },
         { type: "folder", id: 8 },
+        { type: "folder", id: 7 },
         { type: "document", id: 31 },
       ] },
     }));

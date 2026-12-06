@@ -1,0 +1,91 @@
+{
+  "legend": {
+    "api": "API",
+    "services": "Services",
+    "utils": "Utils",
+    "tools": "Werkzeuge",
+    "tasks": "Tasks",
+    "frontend": "Frontend",
+    "plugins": "Plugins",
+    "clear": "löschen"
+  },
+  "errors": {
+    "snapshotFailed": "Snapshot fehlgeschlagen"
+  },
+  "dispatch": {
+    "queued": "An den Agenten für Selbstverbesserung übermittelt – läuft im Hintergrund.",
+    "proposed": "An den Agenten für Selbstverbesserung übermittelt – prüfe die vorgeschlagene Korrektur in den Einstellungen.",
+    "notRun": "Übermittlung nicht ausgeführt – {{reason}}",
+    "notRunNoReason": "Übermittlung nicht ausgeführt – kein Grund angegeben",
+    "failed": "Übermittlung fehlgeschlagen: {{error}}"
+  },
+  "title": "Systemübersicht",
+  "stats": "{{modules}} Module · {{edges}} Kanten",
+  "severity": {
+    "critical": "{{count}} kritisch",
+    "medium": "{{count}} mittel",
+    "hygiene": "{{count}} Hygiene"
+  },
+  "searchPlaceholder": "Suche ( / )",
+  "resetView": "Ansicht zurücksetzen (R)",
+  "refresh": {
+    "cached": "Vor {{seconds}}s erstellt und auf dem neuesten Stand der Quelle – klicke zum Neuaufbau",
+    "computed": "Gerade in {{seconds}}s berechnet",
+    "stale": "Die Quelle hat sich seit dem Erstellen dieser Systemübersicht geändert – klicke zum Neuaufbau",
+    "building": "Baue eine neue Systemübersicht aus der geänderten Quelle…",
+    "button": "Systemübersicht neu aufbauen"
+  },
+  "overlays": {
+    "ghostEndpoints": "Ghost-Endpoints",
+    "ghostEndpointsCount": "Ghost-Endpoints ({{count}})",
+    "toolGraph": "Werkzeuggraph",
+    "toolGraphCount": "Werkzeuggraph ({{count}})"
+  },
+  "controlsHint": "ziehen · schwenken | Rad · zoomen | / · suchen | r · zurücksetzen | Chips anklicken · Bereiche hervorheben",
+  "detail": {
+    "hovered": "Markiert",
+    "selected": "Ausgewählt",
+    "importers_one": "{{count}} Importeur",
+    "importers_other": "{{count}} Importeure",
+    "findings": "Ergebnisse ({{count}})",
+    "moreFindings": "… und {{count}} weitere",
+    "escToClear": "Drücke <code>Esc</code>, um zu löschen",
+    "ask": "Dazu fragen",
+    "askTooltip": "Chat mit dem /sysmap Modul {{path}} öffnen"
+  },
+  "loading": "System wird abgebildet…",
+  "panel": {
+    "findings": "Ergebnisse",
+    "activity": "Aktivität"
+  },
+  "findings": {
+    "actionable": "Handlungsfähig",
+    "critical": "Kritisch",
+    "all": "Alle",
+    "intro": "Rangierte Ergebnisse · klicken zum Lokalisieren · an Agent zur Behebung senden",
+    "empty": "Keine Ergebnisse mit dieser Schweregrad. 🎉",
+    "dispatch": "An den Agenten für Selbstverbesserung senden, um eine Lösung vorzuschlagen",
+    "dismiss": "Abbrechen — bestätigen und diese Anzeige ausblenden",
+    "planFix": "Fix planen: öffnet den Chat im Planungsmodus mit diesem Befund; es ändert sich nichts, bis du den Plan genehmigst",
+    "planFixPrompt": "Plane einen Fix für diesen Systemübersicht-Befund: {{summary}} ({{kind}}; Dateien: {{files}}). Überprüfe zuerst im Code, ob der Befund real ist; falls nicht, sage dies an, anstatt zu planen."
+  },
+  "activity": {
+    "title": "Live-Aktivität",
+    "intro": "Tool-Aufrufe im Chat erscheinen hier. Abgestimmte Module pulsieren in der Konstellation.",
+    "empty": "Inaktiv. Frage den Agenten etwas, um den Puls zu starten.",
+    "now": "jetzt",
+    "seconds": "{{count}}s",
+    "minutes": "{{count}}m",
+    "hours": "{{count}}h"
+  },
+  "computing": "Baue die Systemübersicht zum ersten Mal…",
+  "codeIndex": {
+    "build": "Code-Suchindex erstellen",
+    "rebuild": "Code-Suchindex aktualisieren",
+    "building": "Baue den Code-Suchindex…",
+    "ready": "Code-Suchindex erstellt: search_codebase findet Code nach Bedeutung. Klicke zum Aktualisieren.",
+    "missing": "Noch kein Code-Suchindex, daher findet search_codebase nur Wörter und Namen. Klicke, um einen mit dem zvec_grep Plugin zu erstellen; es wird nichts heruntergeladen.",
+    "notInstalled": "Installiere das zvec_grep Plugin auf der Plugins-Seite, um einen Code-Suchindex zu erstellen.",
+    "failed": "Fehler beim Erstellen des Code-Suchindex: {{reason}}"
+  }
+}

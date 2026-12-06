@@ -9,6 +9,8 @@ import { BASE_URL, handleResponse } from "../api/apiClient";
 import { stopChatTurn } from "../api/chatStopService";
 import { getChatImageModel, setChatImageModel as persistChatImageModel } from "../api/settingsService";
 import { getPlugin } from "../api/pluginsService";
+import { translate } from "../i18n";
+import { setPlanMode } from "../api/planModeService";
 
 // ============================================================
 // Dispatcher
@@ -24,12 +26,15 @@ export async function executeBuiltinCommand(name, args, context) {
     "/imagemodel": handleImageModel,
     "/imagine": handleImagine,
     "/removebg": handleRemoveBg,
+    "/3d": handleModel3d,
     "/inpaint": handleInpaint,
     "/outpaint": handleOutpaint,
     "/identity": handleIdentity,
     "/video": handleVideo,
+    "/schedule": handleSchedule,
     "/music-video": handleMusicVideo,
     "/film-crew": handleFilmCrew,
+    "/varkvid": handleVarkVid,
     "/websearch": handleWebSearch,
     "/gpu": handleGpu,
     "/logs": handleLogs,
@@ -44,6 +49,15 @@ export async function executeBuiltinCommand(name, args, context) {
     "/thinking": handleThinking,
   };
 
+  // Plan mode: a command that would act straight from the browser is sent
+  // as a message instead, so the backend plans it like any other objective.
+  const planSession = context.chatState?.sessionId;
+  if (planSession && useAppStore.getState().getSessionPlanMode(planSession)
+      && actsFromBrowser(name, args, context)) {
+    context.onSendMessage?.(`${name} ${args || ""}`.trim(), null);
+    return { handled: true };
+  }
+
   const handler = handlers[name];
   if (!handler) {
     // Check if it's a DB rule command
@@ -53,6 +67,13 @@ export async function executeBuiltinCommand(name, args, context) {
   }
 
   return handler(args, context);
+}
+
+/** Commands whose handler acts from the browser rather than through a chat turn. */
+function actsFromBrowser(name, args, context) {
+  if (name === "/training") return Boolean(args);
+  if (name === "/outreach") return Boolean(args) && !/^(status|queue|help)\b/i.test(args.trim());
+  return Boolean(context.allCommands?.find((c) => c.name === name && c.handler === "rule"));
 }
 
 /** Read persisted chat image model (backend), with store + legacy sessionStorage fallback. */
@@ -92,11 +113,11 @@ async function saveImageModelChoice(modelId) {
 
 function handleHelp(args, { addMessage, allCommands }) {
   const lines = allCommands.map(
-    (cmd) => `**${cmd.name}** — ${cmd.description}\n  Usage: \`${cmd.usage}\``
+    (cmd) => translate("messages.slash.helpLine", { name: cmd.name, description: cmd.description, usage: cmd.usage })
   );
   addMessage({
     role: "system",
-    content: `## Available Commands\n\n${lines.join("\n\n")}`,
+    content: translate("messages.slash.help", { commands: lines.join("\n\n") }),
     tempId: `help-${Date.now()}`,
     type: "command",
   });
@@ -128,14 +149,14 @@ function handleVoice(args, { addMessage, chatState }) {
     voice.toggleVoice();
     addMessage({
       role: "system",
-      content: `Voice chat ${voice.isVoiceActive ? "disabled" : "enabled"}.`,
+      content: voice.isVoiceActive ? translate("messages.slash.voiceDisabled") : translate("messages.slash.voiceEnabled"),
       tempId: `voice-${Date.now()}`,
       type: "command",
     });
   } else {
     addMessage({
       role: "system",
-      content: "Voice chat is not available in this context.",
+      content: translate("messages.slash.voiceUnavailable"),
       tempId: `voice-${Date.now()}`,
       type: "command",
     });
@@ -154,14 +175,14 @@ async function handleVision(args, { addMessage }) {
     const res = await getPlugin("vision_pipeline");
     const info = res?.data || res || {};
     const name = info.name || "Vision Pipeline";
-    const lines = [`**${name}:** ${info.status || "unknown"}`];
+    const lines = [translate("messages.slash.visionStatus", { name, status: info.status || translate("messages.slash.unknownStatus") })];
     if (info.status_message) lines.push(info.status_message);
-    lines.push("Start or stop it from the Plugins page.");
+    lines.push(translate("messages.slash.visionHint"));
     content = lines.join("\n\n");
   } catch (err) {
     content = err?.status === 404
-      ? "The Vision Pipeline plugin is not installed."
-      : `Could not read the Vision Pipeline status: ${err.message}`;
+      ? translate("messages.slash.visionNotInstalled")
+      : translate("messages.slash.visionReadFailed", { reason: err.message });
   }
   addMessage({
     role: "system",
@@ -181,7 +202,7 @@ async function handleModel(args, { addMessage }) {
     // Show current model and available models
     try {
       const [activeRes, listRes] = await Promise.all([
-        fetch("/api/model/active"),
+        fetch("/api/model"),
         fetch("/api/model/list"),
       ]);
       // handleResponse: a 4xx/5xx or an offline backend becomes an error with
@@ -192,12 +213,12 @@ async function handleModel(args, { addMessage }) {
       const modelNames = models.map((m) => m.name || m).slice(0, 20);
       addMessage({
         role: "system",
-        content: `**Current model:** ${active?.model || active?.data?.model || "Unknown"}\n\n**Available models:**\n${modelNames.map((n) => `- ${n}`).join("\n")}`,
+        content: translate("messages.slash.modelStatus", { model: active?.model || active?.data?.model || translate("messages.slash.unknownModel"), models: modelNames.map((n) => `- ${n}`).join("\n") }),
         tempId: `model-${Date.now()}`,
         type: "command",
       });
     } catch (err) {
-      addMessage({ role: "system", content: `Failed to get models: ${err.message}`, tempId: `model-${Date.now()}`, type: "command" });
+      addMessage({ role: "system", content: translate("messages.slash.modelsFailed", { reason: err.message }), tempId: `model-${Date.now()}`, type: "command" });
     }
     return { handled: true };
   }
@@ -212,12 +233,12 @@ async function handleModel(args, { addMessage }) {
     const data = await handleResponse(res);
     addMessage({
       role: "system",
-      content: data.success !== false ? `Model switched to **${args.trim()}**.` : `Failed: ${data.error || data.message}`,
+      content: data.success !== false ? translate("messages.slash.modelSwitched", { model: args.trim() }) : translate("messages.slash.failed", { reason: data.error || data.message }),
       tempId: `model-${Date.now()}`,
       type: "command",
     });
   } catch (err) {
-    addMessage({ role: "system", content: `Model switch failed: ${err.message}`, tempId: `model-${Date.now()}`, type: "command" });
+    addMessage({ role: "system", content: translate("messages.slash.modelSwitchFailed", { reason: err.message }), tempId: `model-${Date.now()}`, type: "command" });
   }
   return { handled: true };
 }
@@ -229,7 +250,7 @@ async function handleModel(args, { addMessage }) {
 // Image-editing packs (Qwen-Image-Edit, Kontext, PuLID, background removal)
 // come back with the image models list; each row names the chat tools it enables.
 function formatEditBackendLine(m) {
-  const flag = m.installed ? "installed" : "not installed";
+  const flag = m.installed ? translate("messages.slash.installed") : translate("messages.slash.notInstalled");
   const tools = (m.tools || []).join(", ");
   return `- \`${m.id}\` — ${m.name} (${flag})${tools ? ` · ${tools}` : ""}`;
 }
@@ -238,7 +259,7 @@ function formatEditBackendLine(m) {
 // assets are installed yet, since it routes to whatever engine ComfyUI has.
 const COMFYUI_MODEL_OPTION = {
   id: "comfyui",
-  name: "ComfyUI (auto backend)",
+  get name() { return translate("messages.slash.comfyuiAutoBackend"); },
   is_downloaded: true,
 };
 
@@ -251,28 +272,29 @@ async function handleImageModel(args, { addMessage }) {
       ]);
       const data = await handleResponse(modelsRes);
       const models = data?.data?.models || data?.models || [];
-      const editBackends = data?.data?.editing || data?.editing || [];
+      // Image-to-3D packs ride in the same list but are not edit backends.
+      const editBackends = (data?.data?.editing || data?.editing || []).filter((p) => p.group !== "3d");
+      const editLines = editBackends.length
+        ? editBackends.map(formatEditBackendLine).join("\n")
+        : translate("messages.slash.editBackendsFailed");
       const downloaded = [
         COMFYUI_MODEL_OPTION,
         ...models.filter((m) => m.is_downloaded),
       ];
 
-      const editLines = editBackends.length
-        ? editBackends.map(formatEditBackendLine).join("\n")
-        : "_(could not load edit backends)_";
       addMessage({
         role: "system",
-        content: `**Current image model:** \`${current}\`\n\n`
-          + `Used for \`/imagine\` and **generate_image**. Edits (\`edit_image\`, \`/inpaint\`) auto-pick **Qwen-Image-Edit** when installed, else **FLUX Kontext**.\n\n`
-          + `**Image editing packs** (Install from Manage Image Models → Image editing):\n${editLines}\n\n`
-          + `**Generation — downloaded:**\n${downloaded.map((m) => `- \`${m.id}\` — ${m.name}`).join("\n") || "_(none)_"}\n\n`
-          + `**Generation — not downloaded:**\n${models.filter((m) => !m.is_downloaded).map((m) => `- \`${m.id}\``).join("\n") || "_(none)_"}\n\n`
-          + `_Tip: \`/imagemodel auto\` uses Qwen-Image-Edit for instruction edits when that pack is installed._`,
+        content: translate("messages.slash.imageModelStatus", {
+          current,
+          editLines,
+          downloaded: downloaded.map((m) => `- \`${m.id}\` — ${m.name}`).join("\n") || translate("messages.slash.none"),
+          notDownloaded: models.filter((m) => !m.is_downloaded).map((m) => `- \`${m.id}\``).join("\n") || translate("messages.slash.none"),
+        }),
         tempId: `imgmodel-${Date.now()}`,
         type: "command",
       });
     } catch (err) {
-      addMessage({ role: "system", content: `Failed to get image models: ${err.message}`, tempId: `imgmodel-${Date.now()}`, type: "command" });
+      addMessage({ role: "system", content: translate("messages.slash.imageModelsFailed", { reason: err.message }), tempId: `imgmodel-${Date.now()}`, type: "command" });
     }
     return { handled: true };
   }
@@ -282,7 +304,7 @@ async function handleImageModel(args, { addMessage }) {
     await saveImageModelChoice("auto");
     addMessage({
       role: "system",
-      content: "Image model switched to **auto** (edits use Qwen-Image-Edit when installed, else Kontext; with neither, editing asks you to install one).",
+      content: translate("messages.slash.imageModelAuto"),
       tempId: `imgmodel-${Date.now()}`,
       type: "command",
     });
@@ -294,8 +316,8 @@ async function handleImageModel(args, { addMessage }) {
     addMessage({
       role: "system",
       content: id === "qwen-image-edit"
-        ? "Image edits will use **qwen-image-edit** when that pack is installed."
-        : "Image edits will use **kontext** (FLUX.1 Kontext) when installed.",
+        ? translate("messages.slash.imageEditsQwen")
+        : translate("messages.slash.imageEditsKontext"),
       tempId: `imgmodel-${Date.now()}`,
       type: "command",
     });
@@ -308,7 +330,7 @@ async function handleImageModel(args, { addMessage }) {
     await saveImageModelChoice("comfyui");
     addMessage({
       role: "system",
-      content: "Image model switched to **comfyui** (ComfyUI auto backend). Generation will use the installed Z-Image or FLUX engine.",
+      content: translate("messages.slash.imageModelComfyui"),
       tempId: `imgmodel-${Date.now()}`,
       type: "command",
     });
@@ -324,7 +346,7 @@ async function handleImageModel(args, { addMessage }) {
       if (!match.is_downloaded) {
         addMessage({
           role: "system",
-          content: `Model \`${match.id}\` is not downloaded. Download it from the Images page first.`,
+          content: translate("messages.slash.imageModelNotDownloaded", { model: match.id }),
           tempId: `imgmodel-${Date.now()}`,
           type: "command",
         });
@@ -332,7 +354,7 @@ async function handleImageModel(args, { addMessage }) {
         await saveImageModelChoice(match.id);
         addMessage({
           role: "system",
-          content: `Image model switched to **${match.id}** (${match.name}). Used for chat generation and img2img edits.`,
+          content: translate("messages.slash.imageModelSwitched", { model: match.id, name: match.name }),
           tempId: `imgmodel-${Date.now()}`,
           type: "command",
         });
@@ -341,13 +363,13 @@ async function handleImageModel(args, { addMessage }) {
       const available = ["auto", "qwen-image-edit", "kontext", "comfyui", ...models.filter((m) => m.is_downloaded).map((m) => m.id)].join(", ");
       addMessage({
         role: "system",
-        content: `Model \`${modelName}\` not found. Available: ${available}`,
+        content: translate("messages.slash.imageModelNotFound", { model: modelName, available }),
         tempId: `imgmodel-${Date.now()}`,
         type: "command",
       });
     }
   } catch (err) {
-    addMessage({ role: "system", content: `Failed: ${err.message}`, tempId: `imgmodel-${Date.now()}`, type: "command" });
+    addMessage({ role: "system", content: translate("messages.slash.failed", { reason: err.message }), tempId: `imgmodel-${Date.now()}`, type: "command" });
   }
   return { handled: true };
 }
@@ -360,7 +382,7 @@ async function handleImageModel(args, { addMessage }) {
 
 async function handleImagine(args, { addMessage, onSendMessage }) {
   if (!args) {
-    addMessage({ role: "system", content: "Usage: `/imagine <prompt>`", tempId: `img-${Date.now()}`, type: "command" });
+    addMessage({ role: "system", content: translate("messages.slash.usage.imagine"), tempId: `img-${Date.now()}`, type: "command" });
     return { handled: true };
   }
 
@@ -378,82 +400,111 @@ async function handleImagine(args, { addMessage, onSendMessage }) {
   return { handled: true };
 }
 
-async function handleRemoveBg(args, { onSendMessage }) {
-  onSendMessage("/removebg", null, {
+// The photo commands work on the picture attached in the composer: it goes with
+// the command in the same fields a picture message sends, or the tool reports
+// that nothing is attached.
+function withAttachedPictures(chatState, options) {
+  const pictures = chatState?.takeAttachedImages?.();
+  return pictures ? { ...options, ...pictures } : options;
+}
+
+async function handleRemoveBg(args, { onSendMessage, chatState }) {
+  onSendMessage("/removebg", null, withAttachedPictures(chatState, {
     direct_tool: "remove_background",
     direct_tool_params: {},
     slash_command: "removebg",
-  });
+  }));
   return { handled: true };
 }
 
-async function handleInpaint(args, { addMessage, onSendMessage }) {
+async function handleModel3d(args, { onSendMessage, chatState }) {
+  const seed = /^\d+$/.test((args || "").trim()) ? Number(args.trim()) : undefined;
+  onSendMessage(args ? `/3d ${args}` : "/3d", null, withAttachedPictures(chatState, {
+    direct_tool: "generate_3d_model",
+    direct_tool_params: seed === undefined ? {} : { seed },
+    slash_command: "3d",
+  }));
+  return { handled: true };
+}
+
+async function handleInpaint(args, { addMessage, onSendMessage, chatState }) {
   if (!args) {
-    addMessage({ role: "system", content: "Usage: `/inpaint <instruction>` — attach a photo, or it uses the last image in this chat.", tempId: `img-${Date.now()}`, type: "command" });
+    addMessage({ role: "system", content: translate("messages.slash.usage.inpaint"), tempId: `img-${Date.now()}`, type: "command" });
     return { handled: true };
   }
-  onSendMessage(`/inpaint ${args}`, null, {
+  onSendMessage(`/inpaint ${args}`, null, withAttachedPictures(chatState, {
     direct_tool: "inpaint_image",
     direct_tool_params: { instruction: args },
     slash_command: "inpaint",
     slash_args: args,
-  });
+  }));
   return { handled: true };
 }
 
 const OUTPAINT_SIDES = new Set(["left", "right", "top", "bottom", "all"]);
+const OUTPAINT_DEFAULT_PX = 256;
+const OUTPAINT_MAX_PX = 2048;
 
-function parseOutpaintArgs(args) {
+// "/outpaint left right 400 continue the valley": the named sides, then an
+// optional amount in pixels (multiples of 8; 256 when none is given), then the
+// fill instruction. An amount with no side named widens all four sides.
+export function parseOutpaintArgs(args) {
   const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
-  const pad = { left: 0, right: 0, top: 0, bottom: 0 };
+  const sides = new Set();
   let i = 0;
   while (i < tokens.length && OUTPAINT_SIDES.has(tokens[i].toLowerCase())) {
     const side = tokens[i].toLowerCase();
-    if (side === "all") {
-      pad.left = pad.right = pad.top = pad.bottom = 256;
-    } else {
-      pad[side] = 256;
-    }
+    if (side === "all") ["left", "right", "top", "bottom"].forEach((s) => sides.add(s));
+    else sides.add(side);
+    i += 1;
+  }
+  let amount = null;
+  const m = i < tokens.length ? /^(\d+)(px)?$/i.exec(tokens[i]) : null;
+  if (m) {
+    amount = Math.min(OUTPAINT_MAX_PX, Math.max(8, Math.round(Number(m[1]) / 8) * 8));
+    if (!sides.size) ["left", "right", "top", "bottom"].forEach((s) => sides.add(s));
     i += 1;
   }
   const instruction = tokens.slice(i).join(" ").trim();
-  const named = pad.left || pad.right || pad.top || pad.bottom;
-  return named ? { ...pad, instruction } : { instruction };
+  if (!sides.size) return { instruction };
+  const pad = { left: 0, right: 0, top: 0, bottom: 0 };
+  sides.forEach((s) => { pad[s] = amount ?? OUTPAINT_DEFAULT_PX; });
+  return { ...pad, instruction };
 }
 
-async function handleOutpaint(args, { onSendMessage }) {
+async function handleOutpaint(args, { onSendMessage, chatState }) {
   const parsed = parseOutpaintArgs(args);
-  onSendMessage(`/outpaint ${args || ""}`.trim(), null, {
+  onSendMessage(`/outpaint ${args || ""}`.trim(), null, withAttachedPictures(chatState, {
     direct_tool: "outpaint_image",
     direct_tool_params: parsed,
     slash_command: "outpaint",
     slash_args: args || "",
-  });
+  }));
   return { handled: true };
 }
 
-async function handleIdentity(args, { addMessage, onSendMessage }) {
+async function handleIdentity(args, { addMessage, onSendMessage, chatState }) {
   if (!args) {
     addMessage({
       role: "system",
-      content: "Usage: `/identity <prompt>` — attach a face photo you have the right to use (your likeness or a Cast subject).",
+      content: translate("messages.slash.usage.identity"),
       tempId: `img-${Date.now()}`,
       type: "command",
     });
     return { handled: true };
   }
-  onSendMessage(`/identity ${args}`, null, {
+  onSendMessage(`/identity ${args}`, null, withAttachedPictures(chatState, {
     direct_tool: "generate_identity",
     direct_tool_params: { prompt: args, consented: true },
     slash_command: "identity",
     slash_args: args,
-  });
+  }));
   return { handled: true };
 }
 
 async function handleVideo(args, { addMessage, onSendMessage }) {
   if (!args) {
-    addMessage({ role: "system", content: "Usage: `/video <prompt>`", tempId: `vid-${Date.now()}`, type: "command" });
+    addMessage({ role: "system", content: translate("messages.slash.usage.video"), tempId: `vid-${Date.now()}`, type: "command" });
     return { handled: true };
   }
 
@@ -464,6 +515,13 @@ async function handleVideo(args, { addMessage, onSendMessage }) {
     slash_args: args,
   });
 
+  return { handled: true };
+}
+
+// /schedule <what to make> <when> | list | remove N | run N | pause N
+// The backend reads the text (schedulable.read_command) and answers in chat.
+async function handleSchedule(args, { onSendMessage }) {
+  onSendMessage(`/schedule ${args || "list"}`.trim(), null);
   return { handled: true };
 }
 
@@ -489,7 +547,7 @@ async function handleMusicVideo(args, { addMessage, onSendMessage }) {
   if (!args) {
     addMessage({
       role: "system",
-      content: "Usage: `/music-video <song-path-or-id> <style>` — starts a plan; approve in Studio before clips render.",
+      content: translate("messages.slash.usage.musicVideo"),
       tempId: `mv-${Date.now()}`,
       type: "command",
     });
@@ -499,7 +557,7 @@ async function handleMusicVideo(args, { addMessage, onSendMessage }) {
   if (!parsed.song || !parsed.style_prompt) {
     addMessage({
       role: "system",
-      content: "Need a song (document id or audio path) and a visual style. Example: `/music-video song.mp3 neon noir rain`",
+      content: translate("messages.slash.musicVideoNeedsSong"),
       tempId: `mv-${Date.now()}`,
       type: "command",
     });
@@ -518,7 +576,7 @@ async function handleFilmCrew(args, { addMessage, onSendMessage }) {
   if (!args) {
     addMessage({
       role: "system",
-      content: "Usage: `/film-crew <screenplay>` — starts the screenwriter; renders wait in Studio.",
+      content: translate("messages.slash.usage.filmCrew"),
       tempId: `fc-${Date.now()}`,
       type: "command",
     });
@@ -528,6 +586,25 @@ async function handleFilmCrew(args, { addMessage, onSendMessage }) {
     direct_tool: "start_film_crew",
     direct_tool_params: { script_text: args.trim() },
     slash_command: "film-crew",
+    slash_args: args,
+  });
+  return { handled: true };
+}
+
+async function handleVarkVid(args, { addMessage, onSendMessage }) {
+  if (!args?.trim()) {
+    addMessage({
+      role: "system",
+      content: translate("messages.slash.usage.varkvid"),
+      tempId: `vv-${Date.now()}`,
+      type: "command",
+    });
+    return { handled: true };
+  }
+  onSendMessage(`/varkvid ${args}`, null, {
+    direct_tool: "generate_varkvid",
+    direct_tool_params: { brief: args.trim() },
+    slash_command: "varkvid",
     slash_args: args,
   });
   return { handled: true };
@@ -545,15 +622,13 @@ async function handleFilmCrew(args, { addMessage, onSendMessage }) {
 //   sitemap:<url>          POST /api/web-search/sitemap: what the sitemap lists
 //                          (public addresses only)
 
-const WEBSEARCH_USAGE =
-  "Usage: `/websearch <query>`, `/websearch site:<address>` (audit one page) or " +
-  "`/websearch sitemap:<url>` (list a sitemap's pages)";
+const websearchUsage = () => translate("messages.slash.usage.websearch");
 
 async function handleWebSearch(args, { addMessage, onSendMessage }) {
   const query = (args || "").trim();
   const bareForm = /^(site|sitemap):\s*$/i.test(query);
   if (!query || bareForm) {
-    addMessage({ role: "system", content: WEBSEARCH_USAGE, tempId: `ws-${Date.now()}` });
+    addMessage({ role: "system", content: websearchUsage(), tempId: `ws-${Date.now()}` });
     return { handled: true };
   }
 
@@ -596,9 +671,9 @@ async function reportSitemap(url, query, addMessage) {
     const body = await res.json().catch(() => ({}));
     content = res.ok && body.success
       ? formatSitemapReport(body.data || {})
-      : `Sitemap not read: ${body.message || `the backend answered HTTP ${res.status}`}`;
+      : translate("messages.slash.sitemapNotRead", { reason: body.message || translate("messages.slash.backendAnswered", { status: res.status }) });
   } catch (err) {
-    content = `Sitemap not read: ${err.message}`;
+    content = translate("messages.slash.sitemapNotRead", { reason: err.message });
   }
   addMessage({ role: "system", content, tempId: `sitemap-${stamp}`, type: "command" });
   return { handled: true };
@@ -608,30 +683,39 @@ async function reportSitemap(url, query, addMessage) {
 export function formatSitemapReport(report) {
   const entries = report.entries || [];
   const where = report.final_url && report.final_url !== report.url
-    ? `${report.url} (redirected to ${report.final_url})`
+    ? translate("messages.slash.sitemap.redirected", { url: report.url, finalUrl: report.final_url })
     : report.url;
-  const lines = [`**Sitemap:** ${where}`];
+  const lines = [translate("messages.slash.sitemap.title", { url: where })];
   if (report.type === "sitemapindex") {
-    lines.push(`A sitemap index naming ${report.total} sitemaps; they are listed, not opened.`);
-    if (entries.length < report.total) lines.push(`First ${entries.length}:`);
-    entries.forEach((e, i) => {
-      lines.push(`${i + 1}. ${e.loc}${e.lastmod ? ` (last modified ${e.lastmod})` : ""}`);
-    });
+    lines.push(translate("messages.slash.sitemap.index", { count: report.total }));
+    const items = entries.map((e, i) => (e.lastmod
+      ? translate("messages.slash.sitemap.numberedEntryModified", { number: i + 1, url: e.loc, lastmod: e.lastmod })
+      : `${i + 1}. ${e.loc}`));
+    // A heading and the list under it are one string, so it can be worded as a whole.
+    if (entries.length < report.total) {
+      const heading = translate("messages.slash.sitemap.firstOf", { shown: entries.length, items: items.join("\n") });
+      // With nothing listed the heading stands alone, without the line break.
+      lines.push(items.length ? heading : heading.trimEnd());
+    } else {
+      lines.push(...items);
+    }
   } else {
-    lines.push(`${report.total} page URL${report.total === 1 ? "" : "s"}.`);
+    lines.push(translate("messages.slash.sitemap.pageUrls", { count: report.total }));
     const depths = Object.entries(report.by_depth || {})
-      .map(([depth, count]) => `depth ${depth}: ${count}`);
-    if (depths.length) lines.push(`By path depth: ${depths.join(", ")}`);
+      .map(([depth, count]) => translate("messages.slash.sitemap.depth", { depth, pages: count }));
+    if (depths.length) lines.push(translate("messages.slash.sitemap.byDepth", { depths: depths.join(", ") }));
     const landing = report.landing_pages || [];
     if (landing.length) {
-      lines.push("Landing pages (top level, priority above 0.5):");
-      landing.forEach((e, i) => lines.push(`${i + 1}. ${e.loc} (priority ${e.priority})`));
+      lines.push(translate("messages.slash.sitemap.landingPages"));
+      landing.forEach((e, i) => lines.push(translate("messages.slash.sitemap.landingEntry", { number: i + 1, url: e.loc, priority: e.priority })));
     }
     if (entries.length) {
-      lines.push(entries.length < report.total ? `First ${entries.length}:` : "Pages:");
-      entries.forEach((e) => {
-        lines.push(`- ${e.loc}${e.lastmod ? ` (last modified ${e.lastmod})` : ""}`);
-      });
+      const items = entries
+        .map((e) => (e.lastmod ? translate("messages.slash.sitemap.entryModified", { url: e.loc, lastmod: e.lastmod }) : `- ${e.loc}`))
+        .join("\n");
+      lines.push(entries.length < report.total
+        ? translate("messages.slash.sitemap.firstOf", { shown: entries.length, items })
+        : translate("messages.slash.sitemap.pagesList", { items }));
     }
   }
   if (report.page_cut) lines.push(`_${report.page_cut}_`);
@@ -657,11 +741,17 @@ function handleLogs(args, { onSendMessage }) {
   return { handled: true };
 }
 
+// /sysmap and /sysmap refresh report the map's findings; anything else is a
+// question for system_map_query (/sysmap module backend/app.py,
+// /sysmap what calls run_chat_turn). The backend parses the question.
 function handleSysmap(args, { onSendMessage }) {
-  onSendMessage(args ? `/sysmap ${args}` : "/sysmap", null, {
-    direct_tool: "map_codebase",
+  const text = (args || "").trim();
+  const report = !text || text.toLowerCase() === "refresh";
+  onSendMessage(text ? `/sysmap ${text}` : "/sysmap", null, {
+    direct_tool: report ? "map_codebase" : "system_map_query",
+    direct_tool_params: report ? { refresh: Boolean(text) } : { q: text },
     slash_command: "sysmap",
-    slash_args: args || "",
+    slash_args: text,
   });
   return { handled: true };
 }
@@ -679,7 +769,7 @@ function handleSwarmSlash(args, { onSendMessage }) {
 // /outreach [status|reddit|…| freeform NL]
 // ============================================================
 
-async function handleOutreach(args, { addMessage }) {
+async function handleOutreach(args, { addMessage, chatState }) {
   const {
     fetchStatus,
     runPass,
@@ -700,33 +790,53 @@ async function handleOutreach(args, { addMessage }) {
   if (!raw || verb === "status") {
     try {
       const data = await fetchStatus();
-      const enabled = data.enabled ? "Enabled" : "Disabled";
-      const supervised = data.supervised ? "supervised" : "unsupervised";
+      const enabled = data.enabled ? translate("messages.slash.outreach.enabled") : translate("messages.slash.outreach.disabled");
+      const supervised = data.supervised ? translate("messages.slash.outreach.supervised") : translate("messages.slash.outreach.unsupervised");
       const cadence = data.cadence || {};
       const cadenceLines = Object.entries(cadence).map(([platform, value]) => {
         if (value?.redis === "unavailable") {
-          return `- ${platform}: Redis offline`;
+          return translate("messages.slash.outreach.redisOffline", { platform });
         }
         const posts = value.posts_in_24h ?? 0;
         const cap = value.daily_cap ?? 0;
-        const last = value.last_post_seconds_ago != null
-          ? `, last ${Math.floor(value.last_post_seconds_ago / 60)}m ago`
-          : "";
-        return `- ${platform}: ${posts}/${cap} today${last}`;
+        return value.last_post_seconds_ago != null
+          ? translate("messages.slash.outreach.cadenceLast", { platform, posts, cap, minutes: Math.floor(value.last_post_seconds_ago / 60) })
+          : translate("messages.slash.outreach.cadence", { platform, posts, cap });
       });
       addMessage({
         role: "system",
-        content: `**Outreach:** ${enabled} (${supervised})\n\n${cadenceLines.join("\n") || "No cadence data."}`,
+        content: translate("messages.slash.outreach.status", { state: enabled, mode: supervised, cadence: cadenceLines.join("\n") || translate("messages.slash.outreach.noCadence") }),
         tempId: `outreach-status-${Date.now()}`,
         type: "command",
       });
     } catch (err) {
       addMessage({
         role: "system",
-        content: `Outreach status failed: ${err.message}`,
+        content: translate("messages.slash.outreach.statusFailed", { reason: err.message }),
         tempId: `outreach-status-err-${Date.now()}`,
         type: "command",
       });
+    }
+    return { handled: true };
+  }
+
+  // "/outreach review [reddit|youtube]": go through the drafts that wait for
+  // approval one at a time, answered in words in this chat.
+  const sessionId = chatState?.sessionId;
+  if (verb === "review") {
+    const say = (content) =>
+      addMessage({ role: "system", content, tempId: `outreach-review-${Date.now()}`, type: "command" });
+    if (!sessionId) {
+      say(translate("approvals.outreach.chat.reviewNeedsChat"));
+      return { handled: true };
+    }
+    try {
+      const { beginReview } = await import("../components/chat/outreachReview");
+      const reviewPlatform = (rest[0] || "").toLowerCase() || undefined;
+      const any = await beginReview(sessionId, { waiting: true, platform: reviewPlatform }, { addMessage });
+      if (!any) say(translate("approvals.outreach.chat.reviewNothing"));
+    } catch (err) {
+      say(translate("approvals.outreach.chat.reviewFailed", { reason: err.message }));
     }
     return { handled: true };
   }
@@ -740,7 +850,9 @@ async function handleOutreach(args, { addMessage }) {
     draft: "draft",
     youtube: "youtube",
   };
-  const platform = platformAliases[verb];
+  // A request that opens with "reddit" or "youtube" is a sentence about that
+  // platform, so only the pass names below run as short verbs.
+  const platform = ["reddit", "youtube"].includes(verb) ? undefined : platformAliases[verb];
 
   // Known short verbs → run-pass; anything else is classify-then-dispatch.
   if (!platform) {
@@ -749,7 +861,7 @@ async function handleOutreach(args, { addMessage }) {
       const intent = data.intent || data.classification?.intent;
       let content = data.message || data.error || JSON.stringify(data.plan || data);
       if (data.refused) {
-        content = data.message || data.error || "Outreach: request refused.";
+        content = data.message || data.error || translate("messages.slash.outreach.refused");
       } else if (data.ok && Array.isArray(data.task_ids) && data.task_ids.length) {
         // Keep server message (already says Queued …)
         content = data.message || content;
@@ -758,16 +870,47 @@ async function handleOutreach(args, { addMessage }) {
       } else if (!data.ok) {
         content = data.message || data.error || content;
       }
+      // A queued scout or a fresh draft is reviewed in this chat one draft
+      // at a time, answered in words (outreachReview.js); the scout's
+      // progress shows under this message. Without a chat session the drafts
+      // show here as cards instead.
+      const found = data.ok && data.follow?.task_ids?.length
+        ? { follow: data.follow }
+        : data.ok && data.draft_ids?.length
+          ? { draftIds: data.draft_ids }
+          : undefined;
+      const inReview = Boolean(found && sessionId);
+      const outreach = !found
+        ? undefined
+        : !inReview
+          ? found
+          : found.follow
+            ? { follow: found.follow, review: true }
+            : undefined;
       addMessage({
         role: "system",
         content,
         tempId: `outreach-intent-${Date.now()}`,
         type: "command",
+        ...(outreach ? { outreach } : {}),
       });
+      if (inReview) {
+        const { beginReview } = await import("../components/chat/outreachReview");
+        const body = found.follow ? { follow: found.follow } : { draft_ids: found.draftIds };
+        // Not awaited: a scout takes a while and the chat stays usable.
+        beginReview(sessionId, body, { addMessage }).catch((err) =>
+          addMessage({
+            role: "system",
+            content: translate("approvals.outreach.chat.reviewFailed", { reason: err.message }),
+            tempId: `outreach-review-err-${Date.now()}`,
+            type: "command",
+          })
+        );
+      }
     } catch (err) {
       addMessage({
         role: "system",
-        content: `Outreach intent failed: ${err.message}`,
+        content: translate("messages.slash.outreach.intentFailed", { reason: err.message }),
         tempId: `outreach-intent-err-${Date.now()}`,
         type: "command",
       });
@@ -787,14 +930,14 @@ async function handleOutreach(args, { addMessage }) {
     });
     addMessage({
       role: "system",
-      content: data.message || `Outreach job queued as task #${data.task_id}.`,
+      content: data.message || translate("messages.slash.outreach.queued", { taskId: data.task_id }),
       tempId: `outreach-ok-${Date.now()}`,
       type: "command",
     });
   } catch (err) {
     addMessage({
       role: "system",
-      content: `Outreach command failed: ${err.message}`,
+      content: translate("messages.slash.outreach.commandFailed", { reason: err.message }),
       tempId: `outreach-err-${Date.now()}`,
       type: "command",
     });
@@ -803,15 +946,34 @@ async function handleOutreach(args, { addMessage }) {
 }
 
 // ============================================================
-// /plan — stub (migration from ChatPage handled in a follow-up)
+// /plan [on|off|<request>] — plan mode for this chat
 // ============================================================
 
-async function handlePlan(args, { addMessage }) {
-  if (!args) {
-    addMessage({ role: "system", content: "Usage: `/plan <request>`", tempId: `plan-${Date.now()}` });
+async function handlePlan(args, { addMessage, onSendMessage, chatState }) {
+  const sessionId = chatState?.sessionId;
+  const say = (content) =>
+    addMessage({ role: "system", content, tempId: `plan-${Date.now()}`, type: "command" });
+  if (!sessionId) {
+    say(translate("messages.slash.plan.needsSession"));
     return { handled: true };
   }
-  return { handled: false };
+  const word = (args || "").trim();
+  const wasOn = useAppStore.getState().getSessionPlanMode(sessionId);
+  const on = !word ? !wasOn : /^off$/i.test(word) ? false : true;
+  try {
+    const data = await setPlanMode(sessionId, on);
+    useAppStore.getState().setSessionPlanMode(sessionId, Boolean(data?.plan_mode));
+  } catch (err) {
+    say(translate("messages.slash.plan.switchFailed", { reason: err.message }));
+    return { handled: true };
+  }
+  if (word && !/^(on|off)$/i.test(word)) {
+    // "/plan <request>": plan mode on, and the request is the objective.
+    onSendMessage?.(word, null);
+    return { handled: true };
+  }
+  say(on ? translate("messages.slash.plan.on") : translate("messages.slash.plan.off"));
+  return { handled: true };
 }
 
 // ============================================================
@@ -822,7 +984,7 @@ async function handleTraining(args, { addMessage }) {
   if (!args) {
     addMessage({
       role: "system",
-      content: "Usage: `/training <task>` — e.g. `/training Work the Comments Trainer — follow the banner, click Start Over when done, don't stop.`",
+      content: translate("messages.slash.usage.training"),
       tempId: `train-${Date.now()}`,
       type: "command",
     });
@@ -846,20 +1008,22 @@ async function handleTraining(args, { addMessage }) {
     const data = await res.json().catch(() => ({
       success: false,
       error: res.status === 502 || res.status === 504
-        ? "the backend is not reachable"
-        : `the backend answered HTTP ${res.status}`,
+        ? translate("messages.slash.backendUnreachable")
+        : translate("messages.slash.backendAnswered", { status: res.status }),
     }));
     if (data.success) {
       addMessage({
         role: "system",
-        content: `Training run started (up to 1000 iterations / 1 hour). Watch VNC for progress; tail \`logs/backend.log\` for servo events. Task: _${args}_`,
+        content: translate("messages.slash.training.started", { task: args }),
         tempId: `train-ok-${Date.now()}`,
         type: "command",
       });
     } else {
       addMessage({
         role: "system",
-        content: `Training run rejected: ${data.error || "unknown error"}${data.error === "Agent already active" ? " — use kill switch or wait for current run." : ""}`,
+        content: data.error === "Agent already active"
+          ? translate("messages.slash.training.rejectedBusy", { reason: data.error })
+          : translate("messages.slash.training.rejected", { reason: data.error || translate("messages.slash.training.unknownError") }),
         tempId: `train-fail-${Date.now()}`,
         type: "command",
       });
@@ -867,7 +1031,7 @@ async function handleTraining(args, { addMessage }) {
   } catch (err) {
     addMessage({
       role: "system",
-      content: `Training run failed: ${err.message}`,
+      content: translate("messages.slash.training.failed", { reason: err.message }),
       tempId: `train-err-${Date.now()}`,
       type: "command",
     });
@@ -915,26 +1079,29 @@ async function handleDbRule(name, args, { addMessage }) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data?.error) {
-      const detail = data?.details ? ` (${data.details})` : "";
+      const reason = data?.error || `HTTP ${res.status}`;
       addMessage({
         role: "system",
-        content: `${name} failed: ${data?.error || `HTTP ${res.status}`}${detail}`,
+        content: data?.details
+          ? translate("messages.slash.rule.failedDetails", { name, reason, details: data.details })
+          : translate("messages.slash.rule.failed", { name, reason }),
         tempId: `rule-err-${Date.now()}`,
         type: "command",
       });
       return { handled: true };
     }
     const file = data.output_file || outputFilename;
-    const size = Number.isFinite(data.file_size) ? ` (${data.file_size} bytes)` : "";
     addMessage({
       role: "assistant",
-      content: `${name} wrote ${file}${size} to the outputs folder.`,
+      content: Number.isFinite(data.file_size)
+        ? translate("messages.slash.rule.wroteSize", { name, file, bytes: data.file_size })
+        : translate("messages.slash.rule.wrote", { name, file }),
       tempId: `rule-asst-${Date.now()}`,
     });
   } catch (err) {
     addMessage({
       role: "system",
-      content: `${name} failed: ${err.message}`,
+      content: translate("messages.slash.rule.failed", { name, reason: err.message }),
       tempId: `rule-err-${Date.now()}`,
       type: "command",
     });
@@ -964,7 +1131,7 @@ async function handleAgent(args, { addMessage, onSendMessage, chatState }) {
   if (!sessionId) {
     addMessage({
       role: "system",
-      content: "/agent needs a session — open a chat first.",
+      content: translate("messages.slash.agent.needsSession"),
       tempId: `agent-no-session-${Date.now()}`,
       type: "command",
     });
@@ -980,7 +1147,7 @@ async function handleAgent(args, { addMessage, onSendMessage, chatState }) {
   } catch (err) {
     addMessage({
       role: "system",
-      content: `Failed to switch into agent mode: ${err.message}`,
+      content: translate("messages.slash.agent.switchFailed", { reason: err.message }),
       tempId: `agent-fail-${Date.now()}`,
       type: "command",
     });
@@ -996,8 +1163,8 @@ async function handleAgent(args, { addMessage, onSendMessage, chatState }) {
     addMessage({
       role: "system",
       content: previousMode === "agent"
-        ? "Already in **agent mode**. Type a screen-control task, or use `/chat` to exit."
-        : "Switched to **agent mode** — messages route through the agent (it'll speak and act). Type `/chat` to exit.",
+        ? translate("messages.slash.agent.already")
+        : translate("messages.slash.agent.switched"),
       tempId: `agent-ok-${Date.now()}`,
       type: "command",
     });
@@ -1026,7 +1193,7 @@ async function handleThinking(args, { addMessage, chatState }) {
   if (!sessionId) {
     addMessage({
       role: "system",
-      content: "/thinking needs a session — open a chat first.",
+      content: translate("messages.slash.thinking.needsSession"),
       tempId: `thinking-no-session-${Date.now()}`,
       type: "command",
     });
@@ -1038,15 +1205,14 @@ async function handleThinking(args, { addMessage, chatState }) {
 
   if (!arg) {
     const cur = store.getSessionThinking(sessionId);
-    const state =
-      cur === undefined
-        ? "using the global default (Settings → Chat)"
-        : cur
-        ? "ON"
-        : "OFF";
     addMessage({
       role: "system",
-      content: `🧠 Thinking for this chat is **${state}**.\nUse \`/thinking on\` to enable step-by-step reasoning (slower) or \`/thinking off\` for faster replies.`,
+      content:
+        cur === undefined
+          ? translate("messages.slash.thinking.statusDefault")
+          : cur
+          ? translate("messages.slash.thinking.statusOn")
+          : translate("messages.slash.thinking.statusOff"),
       tempId: `thinking-status-${Date.now()}`,
       type: "command",
     });
@@ -1058,7 +1224,7 @@ async function handleThinking(args, { addMessage, chatState }) {
   if (!on && !off) {
     addMessage({
       role: "system",
-      content: "Usage: `/thinking on` or `/thinking off` (or `/thinking` to show the current state).",
+      content: translate("messages.slash.usage.thinking"),
       tempId: `thinking-usage-${Date.now()}`,
       type: "command",
     });
@@ -1069,8 +1235,8 @@ async function handleThinking(args, { addMessage, chatState }) {
   addMessage({
     role: "system",
     content: on
-      ? "🧠 Thinking **enabled** for this chat — the model will reason step-by-step before answering (slower, better for complex prompts)."
-      : "⚡ Thinking **disabled** for this chat — faster replies.",
+      ? translate("messages.slash.thinking.enabled")
+      : translate("messages.slash.thinking.disabled"),
     tempId: `thinking-set-${Date.now()}`,
     type: "command",
   });
@@ -1082,7 +1248,7 @@ async function handleChatMode(_args, { addMessage, chatState }) {
   if (!sessionId) {
     addMessage({
       role: "system",
-      content: "/chat needs a session — open a chat first.",
+      content: translate("messages.slash.chatMode.needsSession"),
       tempId: `chat-no-session-${Date.now()}`,
       type: "command",
     });
@@ -1107,15 +1273,15 @@ async function handleChatMode(_args, { addMessage, chatState }) {
     addMessage({
       role: "system",
       content: previousMode === "chat"
-        ? "Already in chat mode."
-        : "Switched to **chat mode**. Messages route through the LLM again. Type `/agent` to switch back.",
+        ? translate("messages.slash.chatMode.already")
+        : translate("messages.slash.chatMode.switched"),
       tempId: `chat-ok-${Date.now()}`,
       type: "command",
     });
   } catch (err) {
     addMessage({
       role: "system",
-      content: `Failed to exit agent mode: ${err.message}`,
+      content: translate("messages.slash.chatMode.exitFailed", { reason: err.message }),
       tempId: `chat-fail-${Date.now()}`,
       type: "command",
     });

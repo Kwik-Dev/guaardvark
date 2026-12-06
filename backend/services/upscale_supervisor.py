@@ -23,7 +23,7 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import requests
 
@@ -104,6 +104,7 @@ class UpscaleJob:
     service_job: Dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     cancel: threading.Event = field(default_factory=threading.Event)
+    on_complete: Optional[Callable[["UpscaleJob"], None]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """The shape the Upscaling page reads (the service's job dict), keyed by this job's id."""
@@ -146,12 +147,28 @@ class UpscaleSupervisor:
         data, status = _service_get("/models")
         return data if status == 200 and isinstance(data, dict) else {}
 
+    def license_refusal(self, payload: Dict[str, Any]) -> Optional[str]:
+        """Why Commercial-safe models refuses this request, or None
+        (upscaling_license.request_block_reason; it may name a usable model in
+        ``payload`` when the request named none)."""
+        from backend.services import model_license, upscaling_license
+
+        if not model_license.commercial_safe_enabled():
+            return None
+        try:
+            models = self._models()
+        except (requests.RequestException, ValueError):
+            models = {}
+        if not models:
+            return ("The upscaling service did not list its models, so their licences could "
+                    f"not be checked; {model_license.SETTING_LABEL} is on in Settings.")
+        return upscaling_license.request_block_reason(models, payload)
+
     def resolve(self, model: Optional[str]) -> tuple[Optional[str], int, Optional[str]]:
         """(model the service will use, VRAM to book, refusal) for a request.
 
-        Mirrors the service's own default (configured default when installed,
-        else the first installed model). The refusal names a model that is not
-        installed, as the service would.
+        A request that names no model gets the service's ``request_default``.
+        The refusal names a model that is not installed, as the service would.
         """
         try:
             models = self._models()
@@ -161,7 +178,9 @@ class UpscaleSupervisor:
         name = model
         if not name:
             default = models.get("default_model")
-            name = default if default in downloaded else next(iter(downloaded), default)
+            # The second rule is the service's own, for one that does not report its pick.
+            name = models.get("request_default") or (
+                default if default in downloaded else next(iter(downloaded), default))
         if models and name not in downloaded:
             return name, FALLBACK_VRAM_MB, (
                 f"The upscaling model {name} is not installed. Install it on the Upscaling page."
@@ -171,11 +190,18 @@ class UpscaleSupervisor:
 
     # ---- queued jobs -----------------------------------------------------------
 
-    def submit(self, kind: str, path: str, payload: Dict[str, Any], label: str) -> tuple[Optional[dict], Optional[str], int]:
-        """Queue a job. Returns (job dict, None, 200) or (None, refusal, status)."""
+    def submit(self, kind: str, path: str, payload: Dict[str, Any], label: str,
+               on_complete: Optional[Callable[[UpscaleJob], None]] = None) -> tuple[Optional[dict], Optional[str], int]:
+        """Queue a job. Returns (job dict, None, 200) or (None, refusal, status).
+
+        ``on_complete`` runs on the worker thread once the job has completed.
+        """
         down = _ensure_service()
         if down:
             return None, f"Upscaling is not available: {down}", 503
+        blocked = self.license_refusal(payload)
+        if blocked:
+            return None, blocked, 409
         model, vram_mb, refusal = self.resolve(payload.get("model"))
         if refusal:
             return None, refusal, 409
@@ -187,6 +213,7 @@ class UpscaleSupervisor:
         job = UpscaleJob(
             id=f"up_{uuid.uuid4().hex[:12]}", kind=kind, path=path,
             payload={**payload, "model": model}, model=model, vram_mb=vram_mb, label=label,
+            on_complete=on_complete,
         )
         with self._lock:
             self._jobs[job.id] = job
@@ -290,9 +317,10 @@ class UpscaleSupervisor:
             if self._cancelled(job) and not cancel_sent:
                 try:
                     requests.delete(f"{UPSCALING_URL}/jobs/{job.service_job_id}", headers=_auth_headers(), timeout=10)
+                    cancel_sent = True
                 except requests.RequestException as e:
+                    # Not delivered: ask again on the next pass.
                     logger.warning("upscale cancel of %s failed: %s", job.service_job_id, e)
-                cancel_sent = True
             try:
                 state, status = _service_get(f"/jobs/{job.service_job_id}")
             except (requests.RequestException, ValueError) as e:
@@ -339,6 +367,17 @@ class UpscaleSupervisor:
             raise UpscaleGpuBusy(str(e)) from e
         except GpuBusyError as e:
             holder = gpu_holder_label(e)
+            fit = getattr(e, "fit", None)
+            if holder is None and fit is not None:
+                # No job holds the card: memory is the problem, and waiting
+                # for "it" to finish will not help.
+                raise UpscaleGpuBusy(
+                    f"Not enough free video memory for this upscale: it needs about "
+                    f"{fit.need_mb / 1024:.1f} GB and {fit.usable_mb / 1024:.1f} GB is free, "
+                    "after unloading the chat model and asking ComfyUI to release its models. "
+                    "Something else is still holding the card, such as another app or a "
+                    "ComfyUI that kept its models loaded. Free it, then try again."
+                ) from e
             raise UpscaleGpuBusy(
                 f"The GPU is busy{f' with {holder}' if holder else ''}; try again when it finishes, "
                 "or upload several images at once, which waits its turn."
@@ -424,6 +463,12 @@ class UpscaleSupervisor:
             pass
 
     def _finish(self, job: UpscaleJob, status: str, error: Optional[str]) -> None:
+        if status == "completed" and job.on_complete is not None:
+            try:
+                job.on_complete(job)
+            except Exception as e:  # noqa: BLE001
+                logger.error("upscale %s finished but its result was not filed: %s", job.id, e)
+                status, error = "failed", f"Upscaled, but the result was not filed: {e}"
         job.status, job.error = status, error
         job.message = {"completed": f"Upscaled {job.label}", "cancelled": "Cancelled"}.get(status, error or "Failed")
         try:

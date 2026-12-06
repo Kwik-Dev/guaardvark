@@ -1,0 +1,230 @@
+{
+  "modes": {
+    "identity": "새로운 장면, 동일한 얼굴",
+    "edit": "사진 편집",
+    "expand": "확장",
+    "background": "배경 제거"
+  },
+  "modeHelp": {
+    "identity": "사진 속 얼굴을 유지한 채, 설명한 장면에 그 사람을 배치합니다.",
+    "edit": "사진의 특정 부분만 변경하고 나머지는 유지합니다. 동일한 사진, 동일한 포즈.",
+    "expand": "사진의 경계 너머를 확장하고 새로운 영역을 주변과 어울리게 채웁니다.",
+    "background": "피사체를 잘라내어 투명 배경이나 선택한 색상 배경으로 설정합니다."
+  },
+  "unavailable": "설치되지 않음",
+  "install": "설치",
+  "loading": "이 기기에서 가능한 기능을 읽는 중…",
+  "capabilitiesFailed": "이 기기에서 편집 가능한 기능을 읽을 수 없습니다: {{message}}",
+  "photos": {
+    "faces": "얼굴 사진",
+    "facesHelp": "같은 사람의 사진을 최대 3장까지. PuLID가 얼굴들을 평균해 하나의 모습으로 만듭니다.",
+    "source": "사진",
+    "editSource": "편집할 사진",
+    "references": "참조 사진 (선택 사항)",
+    "referencesHelp": "편집에 반영할 다른 인물, 사물 또는 스타일입니다. Qwen-Image-Edit에서만 사용됩니다.",
+    "add": "사진 추가",
+    "addAnother": "다른 사진 추가",
+    "addReference": "참조 사진 추가",
+    "drop": "사진을 여기에 드래그하거나, 붙여넣거나, 클릭하여 선택하세요",
+    "uploading": "업로드 중…",
+    "remove": "사진 제거",
+    "uploadFailed": "사진을 추가할 수 없습니다: {{message}}",
+    "notAnImage": "해당 파일은 이미지 파일이 아닙니다."
+  },
+  "people": {
+    "only": "이 사람만",
+    "onlyHelp": "한 번의 렌더링으로 사진 속 모든 인물이 이 얼굴로 바뀝니다. 이 사람만 등장하는 장면을 묘사하세요.",
+    "others": "다른 사람들과 함께",
+    "othersHelp": "먼저 장면을 생성합니다. 그 다음, 특정 인물로 바꿀 얼굴을 클릭하면 해당 얼굴만 변경되고 다른 사람들은 그대로 유지됩니다.",
+    "second": "두 번째 사람 (선택 사항)",
+    "secondHelp": "동일한 장면 내 다른 얼굴에 입힐 다른 사람의 사진입니다. 비워두면 장면 생성 시 기본 얼굴이 유지됩니다.",
+    "addSecond": "두 번째 사람 사진 추가"
+  },
+  "scene": {
+    "title": "얼굴 선택",
+    "help": "본인의 얼굴로 바꿀 얼굴을 클릭하세요.",
+    "helpSecond": "이제 두 번째 사람의 얼굴을 클릭하세요.",
+    "you": "본인",
+    "second": "두 번째 사람",
+    "pickFor": "선택 중:",
+    "apply": "얼굴 적용",
+    "newScene": "새 장면",
+    "noFaces": "이 장면에서 얼굴을 찾을 수 없습니다. 새 장면을 시도하거나, 묘사에서 더 가까운 구도를 선택해 보세요.",
+    "faceNumber": "얼굴 {{number}}"
+  },
+  "faces": {
+    "checking": "얼굴 확인 중…",
+    "found": "얼굴 발견됨",
+    "foundMany": "{{count}}개의 얼굴 발견: 가장 큰 얼굴이 사용됨",
+    "none": "얼굴을 찾을 수 없음",
+    "noneHelp": "PuLID는 이 사진을 건너뜁니다. 얼굴이 더 크고 초점이 맞으며 정면이나 반측면에서 보이는 사진을 사용하세요.",
+    "unavailable": "얼굴 확인 불가",
+    "showBox": "찾은 얼굴 표시"
+  },
+  "consent": {
+    "question": "이 사람의 초상권을 사용할 권한이 있습니까? 본인의 사진이거나, 해당 인물이 동의한 경우에만 사용하십시오.",
+    "confirm": "네, 사용할 수 있습니다",
+    "confirmed": "허락받음",
+    "failed": "확인 정보를 저장할 수 없습니다: {{message}}"
+  },
+  "prompt": {
+    "identity": "새로운 장면",
+    "identityPlaceholder": "1950년대 컨버터블을 타고 로스앤젤레스 대로를 달리는 남성, 흑백 필름 사진",
+    "identityHelp": "얼굴이 보이도록 유지하세요: 얼굴이 카메라를 향하는 미디엄 또는 클로즈업 샷이 좋습니다. 광각이나 후면 뷰에서는 초상권을 표현할 수 없습니다.",
+    "edit": "변경할 내용",
+    "editPlaceholder": "목에 빨간 스카프를 둘러주세요",
+    "expand": "새 영역에 표시될 내용 (선택 사항)",
+    "expandPlaceholder": "거리와 야자수 배경을 이어가세요",
+    "framing": "장면에 추가할 요소:"
+  },
+  "framing": {
+    "faceToCamera": "얼굴이 카메라를 향함",
+    "mediumCloseUp": "미디엄 클로즈업",
+    "threeQuarter": "반측면 구도",
+    "lookingAtCamera": "카메라 응시"
+  },
+  "settings": {
+    "title": "설정",
+    "size": "크기",
+    "sizes": {
+      "portrait": "세로형 768 × 1024",
+      "square": "정사각형 1024 × 1024",
+      "landscape": "가로형 1024 × 768",
+      "video": "비디오 16:9 1360 × 768",
+      "fullhd": "풀 HD 16:9 1920 × 1088",
+      "vertical": "세로형 Full HD 1088 × 1920"
+    },
+    "strength": "유사도 강도",
+    "strengthHelp": "1.0이 기본값입니다. 높을수록 얼굴을 더 강하게 유지하며 장면을 덮어쓸 수 있고, 낮을수록 장면이 얼굴을 더 많이 변화시킵니다.",
+    "seed": "시드",
+    "randomSeed": "실행 시마다 새 시드",
+    "engine": "편집 모델",
+    "engineAuto": "자동 (설치된 최적 모델)",
+    "steps": "단계",
+    "stepsHelp": "모델 고유의 횟수를 사용하려면 비워 두세요.",
+    "sides": "추가할 픽셀",
+    "left": "왼쪽",
+    "right": "오른쪽",
+    "top": "위쪽",
+    "bottom": "아래쪽",
+    "presetAll": "모든 방향",
+    "presetWider": "더 넓게",
+    "presetTaller": "더 높게",
+    "insideFrame": "FLUX.1 Kontext만 설치된 경우, 이미지 크기는 유지되고 내부 뷰가 넓어집니다. Qwen-Image-Edit은 실제 캔버스를 추가합니다.",
+    "takes": "생성 횟수",
+    "takesHelp": "한 번 실행 시 큐에 쌓이는 버전 수입니다. 첫 번째 이후의 각 버전은 새로운 시드를 할당받습니다.",
+    "takesTwoStep": "다른 인물이 포함된 경우 한 번에 한 장면씩 생성합니다."
+  },
+  "run": {
+    "identity": "생성",
+    "edit": "편집 적용",
+    "expand": "확장",
+    "background": "배경 제거",
+    "needPhoto": "먼저 사진을 추가해 주세요.",
+    "needFace": "모든 얼굴 사진에는 확인 가능한 얼굴이 포함되어야 합니다.",
+    "needConsent": "모든 얼굴 사진에 대해 유사도를 확인해 주세요.",
+    "needPrompt": "원하는 내용을 설명해 주세요.",
+    "needSides": "최소 한 쪽을 확장할 범위를 선택해 주세요.",
+    "startFailed": "시작 실패: {{message}}",
+    "identityScene": "장면 생성"
+  },
+  "job": {
+    "running": "작업 중… {{seconds}}초"
+  },
+  "result": {
+    "title": "결과",
+    "empty": "결과가 여기에 표시됩니다. 비교를 위해 원본 사진이 옆에 유지됩니다.",
+    "before": "원본 사진",
+    "beforeMany": "원본 사진들",
+    "after": "결과",
+    "failed": "작업 실패",
+    "open": "열기",
+    "download": "다운로드",
+    "useAsPhoto": "이 결과 편집",
+    "again": "다시 실행",
+    "reuseSeed": "시드 {{seed}} 유지",
+    "seed": "시드 {{seed}}",
+    "loras": "LoRAs: {{names}}",
+    "masked": "칠해진 영역만"
+  },
+  "likeness": {
+    "strong": "닮은 정도 {{score}}: 높음",
+    "partial": "닮은 정도 {{score}}: 일부",
+    "not_taken": "닮은 정도 {{score}}: 얼굴이 적용되지 않음",
+    "no_face": "결과에 비교할 얼굴이 없습니다",
+    "no_reference_face": "측정 안 됨: 사진에서 얼굴을 찾지 못했습니다",
+    "help": "생성 후 PuLID가 쓰는 얼굴 인식 모델로 결과 속 얼굴을 사진과 비교해 측정합니다. 얼굴이 적용된 이미지는 0.56~0.78, 다른 사람은 0.2 이하였습니다.",
+    "onMany": "이 얼굴이 {{count}}명에게 적용되었습니다. 한 명에게만 넣으려면 '다른 사람들과 함께'을(를) 켜세요.",
+    "retryPulid": "PuLID로 다시 시도",
+    "retryPulidHelp": "\"Kontext\"가 얼굴을 변경했습니다. PuLID는 사진 속 얼굴 주변에 새로운 그림을 그립니다."
+  },
+  "identityEngine": {
+    "pulid": "새 이미지 (PuLID)",
+    "kontext": "사진 다시 연출 (Kontext)",
+    "pulidHelp": "얼굴 주변에 새로운 그림을 그립니다. 의상이나 캐릭터 표현에 가장 적합합니다.",
+    "kontextHelp": "사진을 새로운 장면으로 변환합니다. 인물을 새로운 장소에 배치하거나 다른 사람 옆에 두는 데 가장 적합합니다. 첫 번째 사진을 사용하며, 장면 내 다른 인물은 설명해 주세요."
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "사용자의 {{family}} LoRAs입니다. 각 LoRA는 켜기 전까지 비활성화되며, 슬라이더는 강도를 조절합니다.",
+    "none": "설치된 {{family}} LoRA가 없습니다. 이 편집 모델은 해당 유형의 LoRA를 사용합니다.",
+    "add": "LoRA 추가",
+    "strengthOf": "{{name}} 강도",
+    "max_other": "한 번의 편집에 최대 {{count}}개의 LoRA를 중첩할 수 있습니다.",
+    "forOtherModels_other": "{{count}}개의 LoRA는 {{family}}이 아닌 다른 모델용입니다."
+  },
+  "backdrop": {
+    "title": "배경",
+    "transparent": "투명",
+    "white": "흰색",
+    "black": "검은색",
+    "custom": "색상",
+    "pick": "배경 색상",
+    "help": "투명은 배경이 없는 PNG로 저장합니다. 색상을 선택하면 피사체 뒤의 공간이 해당 색으로 채워집니다."
+  },
+  "area": {
+    "paint": "변경할 영역 칠하기",
+    "change": "영역 다시 칠하기",
+    "remove": "영역 지우기",
+    "off": "칠해진 영역이 없으면 사진의 모든 부분이 변경될 수 있습니다.",
+    "on": "칠해진 영역만 변경됩니다. 나머지 사진은 그대로 유지됩니다.",
+    "notThisModel": "이 편집 모델은 칠해진 영역을 사용하지 않으므로 사진 전체가 편집됩니다. Qwen-Image-Edit은 이를 사용합니다.",
+    "title": "변경할 영역 칠하기",
+    "help": "편집이 적용될 부분과 그 경계면을 약간 포함하여 브러시로 칠하세요. 평소처럼 상자에 변경할 내용을 입력하세요.",
+    "brush": "브러시",
+    "eraser": "지우개",
+    "size": "브러시 크기",
+    "undo": "실행 취소",
+    "clear": "지우기",
+    "cancel": "취소",
+    "done": "이 영역 사용",
+    "canvas": "칠할 사진",
+    "failed": "칠해진 영역을 저장할 수 없습니다: {{message}}"
+  },
+  "queue": {
+    "title": "대기열",
+    "active_other": "{{count}}개 활성 중",
+    "waiting": "대기 중, 대기 순번 {{position}}",
+    "stopping": "중단 중…",
+    "failed": "실패",
+    "cancelled": "취소됨",
+    "retry": "재시도",
+    "cancel": "대기열에서 제거",
+    "stop": "이 편집 중단",
+    "dismiss": "목록에서 제거",
+    "clear": "실패 및 취소 항목 삭제",
+    "listFailed": "편집 목록을 읽을 수 없습니다: {{message}}",
+    "cancelFailed": "취소할 수 없습니다: {{message}}"
+  },
+  "history": {
+    "title": "이전 편집",
+    "help": "하나를 클릭하여 확인하세요. '조정 및 재시도'를 누르면 사진, 텍스트 및 설정이 양식으로 다시 불러와집니다.",
+    "adjust": "조정 및 재시도",
+    "delete": "이 편집 삭제",
+    "deleteConfirm": "이 편집을 삭제하시겠습니까? 해당 이미지가 디스크에서 제거됩니다.",
+    "deleteAction": "삭제",
+    "scene": "장면",
+    "loaded": "해당 편집의 사진, 텍스트 및 설정이 양식에 다시 불러와졌습니다. 원하는 부분을 수정한 후 실행하세요.",
+    "loadFailed": "해당 편집을 불러올 수 없습니다: {{message}}"
+  }
+}

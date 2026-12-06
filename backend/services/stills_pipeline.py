@@ -16,6 +16,7 @@ Internal ladder:
 from __future__ import annotations
 
 import logging
+import random
 import os
 import shutil
 import tempfile
@@ -29,7 +30,7 @@ from backend.services.gpu_resource_policy import RenderStopped
 
 logger = logging.getLogger(__name__)
 
-Source = Literal["chat", "cli", "batch", "discord", "video", "smoke", "agent"]
+Source = Literal["chat", "cli", "batch", "discord", "video", "smoke", "agent", "infographic"]
 
 
 def zimage_via_comfyui_enabled() -> bool:
@@ -37,10 +38,16 @@ def zimage_via_comfyui_enabled() -> bool:
     Diffusers pipeline (``GUAARDVARK_ZIMAGE_USE_COMFYUI`` truthy).
 
     Single source of truth: ``character_still_pipeline``,
-    ``character_generation_tasks`` and ``batch_image_generator`` all delegate
-    here, so renaming the flag updates every routing site at once. The offline
-    Z-Image path is CUDA-only; on Apple Silicon (MPS) the ComfyUI workflow is the
-    only working Z-Image path, so this routes those stills there.
+    ``character_generation_tasks``, ``batch_image_generator`` and
+    ``comfyui_image_generator`` all delegate here, so renaming the flag updates
+    every routing site at once.
+
+    Off by default. The offline Z-Image pipeline runs on CUDA and on Apple
+    Silicon (MPS, in bf16; ``OfflineImageGenerator`` refuses only the CPU). The
+    flag is for machines where a ComfyUI install should do the Z-Image work
+    instead: it already has the Z-Image weights, so nothing is downloaded twice,
+    or the offline pipeline cannot run there. With it on, Cast and user-catalog
+    LoRAs render on the ComfyUI Z-Image graph too (``comfyui_zimage_lora``).
     """
     _v = os.environ.get("GUAARDVARK_ZIMAGE_USE_COMFYUI", "").strip().lower()
     return _v in ("1", "true", "yes", "on")
@@ -214,11 +221,11 @@ def run_stills_pipeline(
             cleaned, enhance_mode="director", style=style, extra_guidance=extra_guidance,
             model=family_model,
         )
-        # A rewritten prompt is already a full visual prompt, so the offline
-        # enhancer stays off for it. One the director handed back unchanged keeps
-        # the enhancer, unless the caller turned it off.
+        # A rewritten prompt is already a full visual prompt, so no words are
+        # added to it. One the director handed back unchanged gets the person's
+        # picks, unless the caller turned them off.
         fallback_auto = auto_enhance is not False
-        fallback_mode = "offline" if fallback_auto else "none"
+        fallback_mode = "picks" if fallback_auto else "none"
         plan: list[tuple[str, str, bool]] = []
         for original, new in zip(cleaned, directed):
             new = (new or "").strip()
@@ -252,7 +259,7 @@ def run_stills_pipeline(
     # A director request still attaches the base quality negatives (not empty).
     neg = resolve_stills_negative(
         negative_prompt, enhance_mode="offline" if enhance_mode == "director" else enhance_mode,
-        style=style,
+        style=style, model=model_id,
     )
 
     results: list[StillResult] = []
@@ -419,6 +426,7 @@ def _generate_one(
         model=model,
         content_preset=content_preset,
         auto_enhance=auto_enhance,
+        enhance_mode="offline" if enhance_mode == "offline" else "picks",
         enhance_anatomy=enhance_anatomy,
         enhance_faces=enhance_faces,
         enhance_hands=enhance_hands,
@@ -434,8 +442,10 @@ def _generate_one(
 
     try:
         if hold_gpu:
-            from backend.services.gpu_resource_policy import gpu_session
-            from backend.services.job_operation_gate import GpuBusyError
+            from backend.services.gpu_resource_policy import (
+                GpuWaitStopped, gpu_session, gpu_session_when_free,
+            )
+            from backend.services.job_operation_gate import GpuBusyError, SystemRamCapacityError
             from backend.services.job_types import JobKind
 
             # Resolution-aware estimates + compositor reserve (2026-08-04 client box
@@ -450,24 +460,42 @@ def _generate_one(
                 generator._vram_estimate_mb(model, width, height)
                 if hasattr(generator, "_vram_estimate_mb") else 11000
             )
+            op_id = f"stills_{source}_{uuid.uuid4().hex[:8]}"
+            session_kwargs = dict(
+                evict_ollama=True,
+                vram_estimate_mb=vram_est,
+                ram_estimate_gb=ram_est,
+                require_fit=True,
+                cross_process=True,
+                vram_reserve_mb=compositor_vram_reserve_mb(),
+            )
+            # A chat turn or a tool job queues behind a render that holds the
+            # card, with a status line, as the edit tools do; any other caller
+            # gets the immediate refusal.
+            from backend.tools.image_tools import _chat_gpu_wait
+            gpu_wait = _chat_gpu_wait()
+            if gpu_wait and gpu_wait.get("wait_s"):
+                claim = gpu_session_when_free(
+                    JobKind.VIDEO_RENDER, op_id, wait_s=gpu_wait["wait_s"],
+                    on_wait=gpu_wait["on_wait"], should_stop=gpu_wait["should_stop"],
+                    **session_kwargs,
+                )
+            else:
+                claim = gpu_session(JobKind.VIDEO_RENDER, op_id, on_busy="raise", **session_kwargs)
             try:
-                with gpu_session(
-                    JobKind.VIDEO_RENDER,
-                    f"stills_{source}_{uuid.uuid4().hex[:8]}",
-                    on_busy="raise",
-                    evict_ollama=True,
-                    vram_estimate_mb=vram_est,
-                    ram_estimate_gb=ram_est,
-                    require_fit=True,
-                    cross_process=True,
-                    vram_reserve_mb=compositor_vram_reserve_mb(),
-                ):
+                with claim:
                     gen_result = generator.generate_image(request)
+            except GpuWaitStopped:
+                return _stopped_still(
+                    prompt, enhance_mode, width=width, height=height, steps=steps, guidance=guidance,
+                )
             except GpuBusyError as busy:
                 logger.warning("stills admission refused (%s): %s", source, busy)
                 return StillResult(
                     success=False,
-                    error="GPU is busy with another render right now — try again in a moment.",
+                    # A RAM need this machine can never hold is not a busy GPU.
+                    error=(str(busy) if isinstance(busy, SystemRamCapacityError)
+                           else "GPU is busy with another render right now — try again in a moment."),
                     prompt_used=prompt,
                     enhance_mode=enhance_mode,
                     width=width,
@@ -570,7 +598,7 @@ def _generate_comfy_flux(
 ) -> StillResult:
     # The caller's model tag chooses the graph (upstream #218): "flux" + "dev" is
     # the FLUX-dev graph, plain "flux" the schnell GGUF branch, "qwen-image-21"
-    # the Qwen-Image 2.1 graph. The generic ``comfyui`` selector passes the
+    # the Qwen-Image 2.1 graph, "moss-image" the MOSS-Image graph. The generic ``comfyui`` selector passes the
     # engine it resolved via ``comfy_model`` so dispatch matches the family
     # defaults it was resolved from. A user-added model resolves to its family's
     # graph with its own UNET file.
@@ -581,6 +609,10 @@ def _generate_comfy_flux(
         model_tag = target["tag"]
         if target["family"] == "qwen-image-21":
             unet_kwargs["qwen21_unet"] = target["unet"]
+        elif target["family"] == "moss-image":
+            unet_kwargs["moss_unet"] = target["unet"]
+        elif target["family"] == "flux3-klein":
+            unet_kwargs["flux3_unet"] = target["unet"]
         elif model_tag == "flux-schnell":
             unet_kwargs["flux_unet"] = target["unet"]
         else:
@@ -596,13 +628,16 @@ def _generate_comfy_flux(
         out_path = None
         if output_dir:
             out_path = str(Path(output_dir) / f"flux_{uuid.uuid4().hex[:8]}.png")
+        if seed is None:
+            # A fixed fallback seed returned the same picture for every repeat of a prompt.
+            seed = random.randint(1, 2 ** 31 - 1)
         path = gen.generate_image(
             prompt=prompt,
             output_path=out_path or str(Path("/tmp") / f"flux_{uuid.uuid4().hex[:8]}.png"),
             width=width,
             height=height,
             negative_prompt=negative or None,
-            seed=seed if seed is not None else 42,
+            seed=seed,
             model=model_tag,
             steps=steps,
             steps_explicit=steps_explicit,
@@ -677,15 +712,15 @@ def _user_comfy_target(model: str | None) -> dict | None:
 
 
 def _comfy_admission_mb(model_tag: str | None) -> int | None:
-    """The VRAM a chat render on ``model_tag`` is admitted at, from the family's
-    registry entry; None for the FLUX graphs, which chat has always queued
+    """The VRAM a chat render on ``model_tag`` is admitted at, the family's
+    still price; None for the FLUX graphs, which chat has always queued
     without a claim."""
     from backend.services.user_model_families import comfy_t2i_family
     family = comfy_t2i_family(model_tag)
-    if family != "qwen-image-21":
+    if family not in ("qwen-image-21", "moss-image", "flux3-klein", "minimax-h3-t2i"):
         return None
-    from backend.services.video_model_registry import vram_mb_for_model
-    return int(vram_mb_for_model(family))
+    from backend.services.image_render_limits import still_vram_mb
+    return still_vram_mb(family, default=11000)
 
 
 def _comfyui_backend_choice() -> tuple[str, str] | None:
@@ -714,6 +749,10 @@ def _comfyui_backend_choice() -> tuple[str, str] | None:
                     continue
                 return ("zimage", "zimage")
             if engine == "flux-dev":
+                # The router passes over an engine Commercial-safe models refuses.
+                from backend.services.video_model_registry import commercial_block_reason
+                if commercial_block_reason("flux-dev"):
+                    continue
                 return ("flux-dev", "flux-dev")
             if engine == "flux-schnell":
                 return ("flux-schnell", "flux")
@@ -750,13 +789,16 @@ def _generate_comfy_zimage(
         _cfg_default = float(os.environ.get("GUAARDVARK_ZIMAGE_CFG", "1.0"))
         cfg = float(guidance) if guidance is not None and float(guidance) >= 1.0 else _cfg_default
 
+        if seed is None:
+            # A fixed fallback seed returned the same picture for every repeat of a prompt.
+            seed = random.randint(1, 2 ** 31 - 1)
         path = gen.generate_image(
             prompt=prompt,
             output_path=out_path or str(Path(tmp_dir) / f"zimage_{uuid.uuid4().hex[:8]}.png"),
             width=width,
             height=height,
             negative_prompt=negative or "",
-            seed=seed if seed is not None else 42,
+            seed=seed,
             model="zimage",
             steps=steps,
             cfg=cfg,

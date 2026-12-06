@@ -3,8 +3,24 @@ import { describe, it, expect, vi } from "vitest";
 import { act, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
+// The page lays its cards out on the shared board, which reads the grid from the layout context.
+vi.mock("../../contexts/LayoutContext", () => {
+  const layout = {
+    gridSettings: {
+      CONTAINER_PADDING_PX: 4,
+      CARD_MARGIN_PX: 8,
+      COLS_COUNT: 175,
+      ROW_HEIGHT_PX: 10,
+      cardGridW: 35,
+      cardGridH: 49,
+      cardMinGridW: 30,
+    },
+  };
+  return { useDashboardWidth: () => 1750, useLayout: () => layout };
+});
 vi.mock("../../contexts/UnifiedProgressContext", () => ({
   useUnifiedProgress: () => ({ activeProcesses: new Map(), unifiedJobs: new Map(), socketRef: { current: null } }),
+  useImageProcesses: () => [],
 }));
 vi.mock("../../hooks/useJobsGate", () => ({ default: () => ({ gpuBusy: false, blockReason: null }) }));
 vi.mock("../../components/layout/PageLayout", () => ({
@@ -67,17 +83,15 @@ describe("Image Gen controls on a prose model (Auto resolves to Z-Image)", () =>
     mockModels("natural");
     await renderPage();
     expect(screen.queryByText("Content Type (for better quality)")).toBeNull();
-    expect(screen.getByText(/Content Type is not used/)).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Enhance anatomy" })).toBeDisabled();
-    expect(screen.getByText("This model does not use anatomy enhancement.")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Enhance anatomy" })).toBeNull();
   });
 });
 
 describe("Image Gen controls when Auto resolves to a tag-style model", () => {
-  it("keeps Content Type and Enhance anatomy", async () => {
+  it("offers no Content Type or Enhance anatomy, which only added words the person did not pick", async () => {
     mockModels("tags");
     await renderPage();
-    expect(screen.getByText("Content Type (for better quality)")).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Enhance anatomy" })).not.toBeDisabled();
+    expect(screen.queryByText("Content Type (for better quality)", { selector: "label" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Enhance anatomy" })).toBeNull();
   });
 });

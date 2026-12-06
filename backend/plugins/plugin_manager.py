@@ -51,14 +51,23 @@ GLOBAL_COOLDOWN_AFTER_GPU_S = 8.0  # global cooldown after a GPU op (CUDA needs 
 # page and the gate agree on which plugins contend for the GPU.
 GPU_EXCLUSIVE_PLUGIN_IDS = {'ollama', 'comfyui'}
 
-# The Ollama card's "I run Ollama myself: never start or stop it" switch. The
-# settings API writes it to .env; start.sh and stop.sh read it from there.
+# The "I run it myself: never start or stop it" switches on the Ollama and
+# ComfyUI cards. The settings API writes them to .env; start.sh and stop.sh
+# read them from there.
 OLLAMA_EXTERNAL_ENV = "GUAARDVARK_OLLAMA_EXTERNAL"
 OLLAMA_EXTERNAL_SWITCH = "I run Ollama myself: never start or stop it"
+COMFYUI_EXTERNAL_ENV = "GUAARDVARK_COMFYUI_EXTERNAL"
+COMFYUI_EXTERNAL_SWITCH = "I run ComfyUI myself: never start or stop it"
+
+# plugin id -> (name on the card, switch label)
+_EXTERNAL_SWITCHES = {
+    'ollama': ('Ollama', OLLAMA_EXTERNAL_SWITCH),
+    'comfyui': ('ComfyUI', COMFYUI_EXTERNAL_SWITCH),
+}
 
 
-def ollama_is_external() -> bool:
-    """True when the user runs Ollama themselves.
+def _external_switch_on(env_name: str) -> bool:
+    """Read one of the switches.
 
     .env is what the card's switch writes and what the next start.sh reads,
     so it wins while the backend runs; the exported variable only counts when
@@ -67,23 +76,82 @@ def ollama_is_external() -> bool:
     try:
         from backend.profiles import env_file, read_env_value
         if env_file().is_file():
-            value = read_env_value(OLLAMA_EXTERNAL_ENV)
+            value = read_env_value(env_name)
         else:
-            value = os.environ.get(OLLAMA_EXTERNAL_ENV)
+            value = os.environ.get(env_name)
     except Exception:
-        value = os.environ.get(OLLAMA_EXTERNAL_ENV)
+        value = os.environ.get(env_name)
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _ollama_external_refusal(verb: str) -> Dict[str, Any]:
+def ollama_is_external() -> bool:
+    """True when the user runs Ollama themselves."""
+    return _external_switch_on(OLLAMA_EXTERNAL_ENV)
+
+
+def comfyui_is_external() -> bool:
+    """True when the user runs ComfyUI themselves (another container, Comfy
+    Desktop). Guaardvark then only talks to it at its address."""
+    return _external_switch_on(COMFYUI_EXTERNAL_ENV)
+
+
+def plugin_is_external(plugin_id: Optional[str]) -> bool:
+    """True when ``plugin_id``'s card says the user runs that service."""
+    if plugin_id == 'ollama':
+        return ollama_is_external()
+    if plugin_id == 'comfyui':
+        return comfyui_is_external()
+    return False
+
+
+def external_refusal(plugin_id: str, verb: str) -> Dict[str, Any]:
+    """The manager's result for an action the plugin's switch forbids."""
+    name, switch = _EXTERNAL_SWITCHES[plugin_id]
     return {
         'success': False,
         'error': (
-            f'Not {verb}: the Ollama card has "{OLLAMA_EXTERNAL_SWITCH}" on, so '
-            f'Guaardvark leaves it alone. Turn that switch off to manage Ollama here.'
+            f'Not {verb}: the {name} card has "{switch}" on, so '
+            f'Guaardvark leaves it alone. Turn that switch off to manage {name} here.'
         ),
         'external': True,
     }
+
+
+def external_down_message(plugin_id: str, url: Optional[str]) -> str:
+    """Why a service the user runs cannot be used: nothing answers at ``url``
+    and Guaardvark may not start it."""
+    name, switch = _EXTERNAL_SWITCHES[plugin_id]
+    return (
+        f'Nothing answers at {url} and the {name} card has "{switch}" on. '
+        f'Start your {name}, or turn that switch off to let Guaardvark start it.'
+    )
+
+
+# A service does not always answer at ``localhost:<port>``. When the backend
+# runs in a container, a host-run Ollama or ComfyUI is reachable only through an
+# address the user exported (``OLLAMA_BASE_URL=http://host.containers.internal:11434``,
+# ``GUAARDVARK_COMFYUI_URL=...``). Every consumer already reads those, but the
+# manager probed localhost, so the Plugins page said "stopped" and each plugin
+# depending on the service refused to start (#377).
+SERVICE_URL_ENV = {
+    'ollama': 'OLLAMA_BASE_URL',
+    'comfyui': 'GUAARDVARK_COMFYUI_URL',
+}
+
+
+def service_url_override(plugin_id: Optional[str]) -> Optional[str]:
+    """The address the user pointed this service at, if they set one.
+
+    Only an exported variable counts. ``backend.config`` defaults
+    ``OLLAMA_BASE_URL`` to ``127.0.0.1:11434``, which is the address the
+    manifest already carries, so reading a default would restate the manifest
+    and would silently outrank a ``plugin.local.json`` overlay.
+    """
+    env_name = SERVICE_URL_ENV.get(str(plugin_id or '').strip().lower())
+    if not env_name:
+        return None
+    value = (os.environ.get(env_name) or '').strip()
+    return value.rstrip('/') or None
 
 
 class PluginOperationGate:
@@ -168,6 +236,11 @@ class PluginOperationGate:
             if self._gpu_holder == plugin_id:
                 self._gpu_holder = None
 
+    def in_progress(self, plugin_id: str) -> bool:
+        """True while a start or stop of this plugin holds the gate."""
+        with self._lock:
+            return bool(self._in_progress.get(plugin_id, False))
+
     def cooldown_remaining(self, plugin_id: str) -> float:
         """Get the seconds of cooldown remaining for a plugin (0 if available).
 
@@ -204,6 +277,27 @@ def _combine_script_output(stderr: str | None, stdout: str | None, *, cap: int =
     return combined
 
 
+def _script_output_tail(stdout: str | None, stderr: str | None, *,
+                        max_lines: int = 15, cap: int = 2000) -> str:
+    """The last lines a start script printed, for a failure that has no exit code.
+
+    A start that times out or never answers its health check would otherwise
+    say only "timeout", while the cause (a pip error, a slow download) is at
+    the end of the script's output. Paths are shown in display form.
+    """
+    from backend.utils.display_paths import display_text
+
+    parts = []
+    for chunk in (stdout, stderr):
+        lines = [ln for ln in (chunk or "").splitlines() if ln.strip()]
+        if lines:
+            parts.append("\n".join(lines[-max_lines:]))
+    tail = display_text("\n".join(parts))
+    if len(tail) > cap:
+        tail = "..." + tail[-(cap - 3):]
+    return tail
+
+
 def _run_plugin_script(argv: list, cwd: str, timeout: int) -> dict:
     """Run a plugin script via the sidecar runner if available, else fall back
     to direct subprocess.run.
@@ -224,7 +318,7 @@ def _run_plugin_script(argv: list, cwd: str, timeout: int) -> dict:
 
     # Fallback: direct subprocess.run (risks CUDA corruption — only used if sidecar is dead)
     try:
-        from backend.services.plugin_runner import service_env
+        from backend.services.plugin_runner import service_env, timeout_output
         result = subprocess.run(
             argv,
             capture_output=True,
@@ -243,8 +337,8 @@ def _run_plugin_script(argv: list, cwd: str, timeout: int) -> dict:
         return {
             "ok": False,
             "rc": -1,
-            "stdout": (e.stdout or "") if isinstance(e.stdout, str) else "",
-            "stderr": (e.stderr or "") if isinstance(e.stderr, str) else "",
+            "stdout": timeout_output(e.stdout),
+            "stderr": timeout_output(e.stderr),
             "error": f"timeout after {e.timeout}s",
         }
     except Exception as e:
@@ -363,6 +457,8 @@ class PluginManager:
                 if kill_orphans and metadata.type == 'service' and self._check_service_running(metadata):
                     if metadata.core:
                         logger.info(f"Core plugin '{plugin_id}' is disabled but running on port {metadata.port} — leaving it alone")
+                    elif plugin_is_external(plugin_id):
+                        logger.info(f"Disabled plugin '{plugin_id}' is one the user runs themselves (port {metadata.port}) — leaving it alone")
                     elif self._has_enabled_dependents(plugin_id):
                         dependents = self._get_enabled_dependents(plugin_id)
                         logger.info(f"Disabled plugin '{plugin_id}' running on port {metadata.port} — keeping it (needed by {dependents})")
@@ -402,8 +498,13 @@ class PluginManager:
         """Initialize plugin status and restore previously running plugins."""
         self._seed_enabled_from_prefs()
 
-        # First pass: detect what's already running and kill orphans
-        self._probe_plugin_status(kill_orphans=True)
+        # First pass: detect what's already running and kill orphans. Only the
+        # backend does the killing: a Celery worker builds its manager later,
+        # and a service the backend started for a job without saving it as
+        # enabled (ComfyUI for a render, the upscaler) looks like an orphan
+        # to it.
+        in_worker = os.environ.get("CELERY_WORKER_MODE", "false").lower() == "true"
+        self._probe_plugin_status(kill_orphans=not in_worker)
 
         # Second pass: start plugins that were running last time.
         # Always dedup the persisted list (defensive; prior races or old bugs could
@@ -488,6 +589,11 @@ class PluginManager:
 
     @staticmethod
     def _service_url(metadata: PluginMetadata) -> Optional[str]:
+        # An exported address is an explicit choice and wins, the same order
+        # backend/utils/comfyui_url.py documents for its consumers.
+        override = service_url_override(getattr(metadata, 'id', None))
+        if override:
+            return override
         service_url = metadata.config.service_url
         if not service_url and metadata.port:
             service_url = f"http://localhost:{metadata.port}"
@@ -524,6 +630,12 @@ class PluginManager:
             # "health check failed (timeout)" and, when the error escaped
             # start_plugin, the 500-on-relaunch. Let non-network errors propagate.
             return False
+
+        # The user's own server loads its own models folder, so comparing its
+        # model lists with this checkout's tree would call it a stranger.
+        if getattr(metadata, 'instance_check', None) and plugin_is_external(getattr(metadata, 'id', None)):
+            self._note_instance_problem(getattr(metadata, 'id', None), None)
+            return True
 
         ours, problem = self._instance_check(metadata, service_url)
         self._note_instance_problem(getattr(metadata, 'id', None), problem)
@@ -679,8 +791,26 @@ class PluginManager:
             cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
         except OSError:
             return False
-        root = self._install_root()
-        return not (cwd == root or cwd.startswith(root + os.sep))
+        return not any(cwd == root or cwd.startswith(root + os.sep) for root in self._owned_roots())
+
+    def _owned_roots(self) -> List[str]:
+        """This install, plus each linked extension's own folder.
+
+        An extension under ``extensions/<id>`` is usually a link to a project
+        checked out elsewhere, and its sidecar runs from that project's folder.
+        The folder holding the plugin's ``extension.json`` counts as ours; a
+        second Guaardvark checkout elsewhere still does not.
+        """
+        roots = [self._install_root()]
+        for pid_ in list(self.registry.get_all_plugins()):
+            pdir = self.registry.get_plugin_dir(pid_)
+            if not pdir:
+                continue
+            real = Path(os.path.realpath(str(pdir)))
+            roots.append(str(real))
+            if (real.parent / "extension.json").is_file():
+                roots.append(str(real.parent))
+        return roots
 
     def _kill_by_port(self, port: int):
         """Kill any process listening on the given port (orphan cleanup).
@@ -727,8 +857,10 @@ class PluginManager:
             pass
 
         try:
+            # Listeners only: a bare ":port" also lists every process holding a
+            # connection to it, such as a Celery worker with a kept-alive socket.
             result = subprocess.run(
-                ['lsof', '-ti', f':{port}'],
+                ['lsof', '-t', f'-iTCP:{port}', '-sTCP:LISTEN'],
                 capture_output=True, text=True, timeout=5
             )
             pids = [p for p in result.stdout.strip().split('\n') if p.strip().isdigit()]
@@ -853,6 +985,9 @@ class PluginManager:
                     # ERROR with the reason; a refresh keeps it while the
                     # stranger is still there instead of flapping to STOPPED.
                     pass
+                elif before == PluginStatus.STARTING and _start_in_flight(self, plugin_id):
+                    # The start sets RUNNING or ERROR itself when it ends.
+                    pass
                 else:
                     self._plugin_status[plugin_id] = PluginStatus.STOPPED
             else:
@@ -926,6 +1061,21 @@ class PluginManager:
             break
         return result
 
+    @staticmethod
+    def _network_refusal(metadata):
+        """The NetworkAccessBlocked a service declaring ``network_access`` in its
+        manifest meets at the current mode, or None."""
+        declared = getattr(metadata, 'network_access', None) or {}
+        needed = declared.get('needed')
+        if needed not in ('local', 'internet'):
+            return None
+        from backend.utils import network_access as na
+        try:
+            na.require_mode(needed, declared.get('purpose', ''))
+        except na.NetworkAccessBlocked as exc:
+            return exc
+        return None
+
     def start_plugin(self, plugin_id: str) -> Dict[str, Any]:
         """
         Start a plugin.
@@ -983,30 +1133,35 @@ class PluginManager:
             logger.info(f"Plugin '{plugin_id}' (type={metadata.type}) marked ready — no service to start")
             return {'success': True, 'message': 'Enabled — runs on demand via the task queue (no server to start).'}
 
-        # The user's own Ollama is never started by Guaardvark. start.sh only
-        # checks that it answers; the card does the same instead of running
-        # plugins/ollama/scripts/start.sh (sudo systemctl start, ollama serve).
-        if plugin_id == 'ollama' and ollama_is_external():
+        # A service the user runs themselves is never started by Guaardvark.
+        # start.sh only checks that it answers; the card does the same instead
+        # of running the plugin's start script (systemctl or ollama serve for
+        # Ollama, this checkout's ComfyUI tree for ComfyUI).
+        if plugin_is_external(plugin_id):
             if self._check_service_running(metadata):
                 self._plugin_status[plugin_id] = PluginStatus.RUNNING
                 self._save_running()
                 self._broadcast_plugins_status(f"start:{plugin_id}:external")
                 return {
                     'success': True,
-                    'message': 'Using the Ollama you run yourself (Guaardvark never starts or stops it)',
+                    'message': (
+                        f'Using the {_EXTERNAL_SWITCHES[plugin_id][0]} you run yourself '
+                        f'(Guaardvark never starts or stops it)'
+                    ),
                     'external': True,
                 }
             self._plugin_status[plugin_id] = PluginStatus.STOPPED
             self._broadcast_plugins_status(f"start:{plugin_id}:external")
             return {
                 'success': False,
-                'error': (
-                    f'Nothing answers at {self._service_url(metadata)} and the Ollama card has '
-                    f'"{OLLAMA_EXTERNAL_SWITCH}" on. Start your Ollama, or turn that switch off '
-                    f'to let Guaardvark start it.'
-                ),
+                'error': external_down_message(plugin_id, self._service_url(metadata)),
                 'external': True,
             }
+
+        refused = self._network_refusal(metadata)
+        if refused is not None:
+            logger.info(f"Plugin '{plugin_id}' not started: {refused.message}")
+            return {'success': False, 'error': refused.message, 'network_access': refused.to_dict()}
 
         # ── Traffic light: rate-limit rapid clicks and enforce GPU exclusivity ──
         acquired, cooldown, reason = self._gate.try_acquire(plugin_id)
@@ -1050,9 +1205,10 @@ class PluginManager:
                         plugin_id, {'success': False, 'error': f'Not started: {problem}'}
                     )
 
-            # Set status to starting
+            # Set status to starting; pages showing the plugin follow the push.
             self._plugin_status[plugin_id] = PluginStatus.STARTING
             self._clear_start_warnings(plugin_id)
+            self._broadcast_plugins_status(f"start:{plugin_id}:starting")
 
             # Try to find and run start script
             start_script = plugin_dir / 'scripts' / 'start.sh'
@@ -1075,6 +1231,9 @@ class PluginManager:
                 if not result.get('ok'):
                     self._plugin_status[plugin_id] = PluginStatus.ERROR
                     err = result.get('error', 'unknown error')
+                    tail = _script_output_tail(result.get('stdout'), result.get('stderr'))
+                    if tail:
+                        err = f"{err}. Last output:\n{tail}"
                     logger.error(f"Failed to start plugin {plugin_id}: {err}")
                     return self._fail_plugin_start(
                         plugin_id, {'success': False, 'error': f'Start script failed: {err}'}
@@ -1128,16 +1287,15 @@ class PluginManager:
                 # Check if process is still running
                 # (Simple check: if we can't connect after retries, assume failure)
                 self._plugin_status[plugin_id] = PluginStatus.ERROR
-                return self._fail_plugin_start(
-                    plugin_id,
-                    {
-                        'success': False,
-                        'error': (
-                            f'Not started: {problem}' if problem
-                            else 'Plugin started but health check failed (timeout)'
-                        ),
-                    },
-                )
+                if problem:
+                    error = f'Not started: {problem}'
+                else:
+                    error = 'Plugin started but health check failed (timeout)'
+                    tail = _script_output_tail(result.get('stdout'), result.get('stderr'))
+                    if tail:
+                        error = f"{error}. Start script output:\n{tail}"
+                    logger.error(f"Failed to start plugin {plugin_id}: {error}")
+                return self._fail_plugin_start(plugin_id, {'success': False, 'error': error})
 
             except Exception as e:
                 self._plugin_status[plugin_id] = PluginStatus.ERROR
@@ -1176,13 +1334,13 @@ class PluginManager:
             self._broadcast_plugins_status(f"stop:{plugin_id}:disabled")
             return {'success': True, 'message': 'Plugin is disabled'}
 
-        # The user's own Ollama is never stopped by Guaardvark: the top-level
-        # stop.sh honours the switch, and so does the card. Without this the
-        # card's Off ran plugins/ollama/scripts/stop.sh (sudo systemctl stop,
-        # kill by port) against a daemon the switch promised to leave alone.
-        if plugin_id == 'ollama' and ollama_is_external():
+        # A service the user runs themselves is never stopped by Guaardvark:
+        # the top-level stop.sh honours the switch, and so does the card. The
+        # plugin's stop script and the kill by port below would otherwise reach
+        # a server the switch promised to leave alone.
+        if plugin_is_external(plugin_id):
             self._broadcast_plugins_status(f"stop:{plugin_id}:external")
-            return _ollama_external_refusal('stopped')
+            return external_refusal(plugin_id, 'stopped')
 
         # ── Traffic light: rate-limit rapid clicks and enforce GPU exclusivity ──
         acquired, cooldown, reason = self._gate.try_acquire(plugin_id)
@@ -1400,13 +1558,13 @@ class PluginManager:
         if not self.registry.is_registered(plugin_id):
             return {'success': False, 'error': f'Plugin not found: {plugin_id}'}
 
-        # Off on the Ollama card unloads its models and stops the daemon. With
-        # "I run Ollama myself" on, neither is Guaardvark's to do, and a card
-        # reading Disabled over a daemon still serving would be a lie, so the
-        # toggle is refused with the reason instead.
-        if plugin_id == "ollama" and ollama_is_external():
+        # Off stops the service (and, for Ollama, unloads its models). With the
+        # card's "I run it myself" switch on, neither is Guaardvark's to do, and
+        # a card reading Disabled over a server still serving would be a lie,
+        # so the toggle is refused with the reason instead.
+        if plugin_is_external(plugin_id):
             self._broadcast_plugins_status(f"disable:{plugin_id}:external")
-            return _ollama_external_refusal('turned off')
+            return external_refusal(plugin_id, 'turned off')
 
         # ComfyUI disable must also kill in-flight VideoGen batches even when the
         # sidecar is already stopped — the backend worker can still be spinning.
@@ -1521,11 +1679,8 @@ class PluginManager:
         
         if metadata.type == 'service':
             health_endpoint = metadata.endpoints.get('health', '/health')
-            service_url = metadata.config.service_url
-            
-            if not service_url and metadata.port:
-                service_url = f"http://localhost:{metadata.port}"
-            
+            service_url = self._service_url(metadata)
+
             if not service_url:
                 return {'status': 'error', 'error': 'No service URL configured'}
             
@@ -1625,6 +1780,12 @@ class PluginManager:
             result.append(plugin_info)
 
         return result
+
+
+def _start_in_flight(manager, plugin_id: str) -> bool:
+    """True while a start of ``plugin_id`` still holds the manager's gate."""
+    in_progress = getattr(getattr(manager, '_gate', None), 'in_progress', None)
+    return bool(in_progress and in_progress(plugin_id))
 
 
 # Global manager instance

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -41,7 +42,7 @@ def get_layout():
             return jsonify(layout), 200
         else:
             logger.warning(
-                f"API: Layout file not found at {LAYOUT_FILE}. Returning 404."
+                f"API: Layout file not found at {LAYOUT_FILE}. Returning null."
             )
             return jsonify([]), 200
     except json.JSONDecodeError as e:
@@ -127,9 +128,9 @@ def get_dashboard_state():
             return jsonify(state), 200
         else:
             logger.warning(
-                f"API: Dashboard state file not found at {DASHBOARD_STATE_FILE}. Returning 404."
+                f"API: Dashboard state file not found at {DASHBOARD_STATE_FILE}. Returning null."
             )
-            return jsonify({"error": "Dashboard state not found."}), 404
+            return jsonify(None), 200  # never saved: the page uses its defaults
     except json.JSONDecodeError as e:
         logger.error(
             f"API Error (GET /dashboard): Error decoding JSON from {DASHBOARD_STATE_FILE}: {e}",
@@ -240,7 +241,7 @@ def get_folder_state():
             # Missing on first load is normal — the file gets created on first
             # save. Don't pollute the log with WARNING for the empty-state case.
             logger.info(
-                f"API: Folder state file not yet created at {FOLDER_STATE_FILE}. Returning 404."
+                f"API: Folder state file not yet created at {FOLDER_STATE_FILE}. Returning null."
             )
             return jsonify({"error": "Folder state not found."}), 404
     except json.JSONDecodeError as e:
@@ -351,9 +352,9 @@ def get_documents_windows_state():
             return jsonify(state), 200
         else:
             logger.warning(
-                f"API: Documents windows state file not found at {DOCUMENTS_WINDOWS_STATE_FILE}. Returning 404."
+                f"API: Documents windows state file not found at {DOCUMENTS_WINDOWS_STATE_FILE}. Returning null."
             )
-            return jsonify({"error": "Documents windows state not found."}), 404
+            return jsonify(None), 200  # never saved: the page uses its defaults
     except json.JSONDecodeError as e:
         logger.error(
             f"API Error (GET /documents-windows-v2): Error decoding JSON from {DOCUMENTS_WINDOWS_STATE_FILE}: {e}",
@@ -449,7 +450,7 @@ def get_images_windows_state():
                 state = json.load(f)
             return jsonify(state), 200
         else:
-            return jsonify({"error": "Images windows state not found."}), 404
+            return jsonify(None), 200  # never saved: the page uses its defaults
     except json.JSONDecodeError as e:
         logger.error(
             f"API Error (GET /images-windows): Error decoding JSON: {e}",
@@ -503,9 +504,9 @@ def get_code_editor_state():
             return jsonify(state), 200
         else:
             logger.warning(
-                f"API: Code editor state file not found at {CODE_EDITOR_STATE_FILE}. Returning 404."
+                f"API: Code editor state file not found at {CODE_EDITOR_STATE_FILE}. Returning null."
             )
-            return jsonify({"error": "Code editor state not found"}), 404
+            return jsonify(None), 200  # never saved: the page uses its defaults
 
     except json.JSONDecodeError as e:
         logger.error(
@@ -575,7 +576,7 @@ def get_code_editor_session():
             return jsonify(session), 200
         else:
             logger.warning(
-                f"API: Code editor session file not found at {CODE_EDITOR_SESSION_FILE}. Returning 404."
+                f"API: Code editor session file not found at {CODE_EDITOR_SESSION_FILE}. Returning null."
             )
             return jsonify({"error": "Code editor session not found"}), 404
 
@@ -656,7 +657,7 @@ def get_video_editor_state():
         if os.path.exists(VIDEO_EDITOR_STATE_FILE):
             with open(VIDEO_EDITOR_STATE_FILE, "r", encoding="utf-8") as f:
                 return jsonify(json.load(f)), 200
-        return jsonify({"error": "Video editor state not found"}), 404
+        return jsonify(None), 200  # never saved: the page uses its defaults
     except json.JSONDecodeError as e:
         logger.error(f"API Error (GET /video-editor): invalid JSON: {e}", exc_info=True)
         return jsonify({"error": "Invalid JSON in video editor state file", "details": str(e)}), 500
@@ -725,7 +726,7 @@ def get_sticky_notes_state():
                 state = json.load(f)
             return jsonify(state), 200
         else:
-            return jsonify({"error": "Sticky notes state not found."}), 404
+            return jsonify(None), 200  # never saved: the page uses its defaults
     except json.JSONDecodeError as e:
         logger.error(
             f"API Error (GET /sticky-notes): Error decoding JSON: {e}",
@@ -765,3 +766,61 @@ def save_sticky_notes_state():
             exc_info=True,
         )
         return jsonify({"error": "Failed to save sticky notes state.", "details": str(e)}), 500
+
+
+# One saved arrangement per card workspace (a page made of cards), named by the
+# page. The name becomes a file name, so it is held to a fixed alphabet.
+BOARD_STATE_DIR = os.path.join(STORAGE_DIR, "boards")
+_BOARD_KEY = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_BOARD_STATE_MAX_BYTES = 256 * 1024
+
+
+def _board_state_file(key):
+    return os.path.join(BOARD_STATE_DIR, f"{key}.json") if _BOARD_KEY.match(key or "") else None
+
+
+@state_bp.route("/board/<key>", methods=["GET"])
+def get_board_state(key):
+    """The saved card arrangement of one workspace: layout, colours, minimized cards.
+
+    A board that has never been arranged answers 200 with ``null``: every card
+    page on a fresh install starts that way, so it is not an error.
+    """
+    logger = current_app.logger if current_app else logging.getLogger(__name__)
+    path = _board_state_file(key)
+    if path is None:
+        return jsonify({"error": "Invalid board name."}), 400
+    try:
+        if not os.path.exists(path):
+            return jsonify(None), 200
+        with open(path, "r", encoding="utf-8") as f:
+            return jsonify(json.load(f)), 200
+    except json.JSONDecodeError as e:
+        logger.error(f"API Error (GET /board/{key}): invalid JSON: {e}", exc_info=True)
+        return jsonify({"error": "Failed to decode board state.", "details": str(e)}), 500
+    except Exception as e:
+        logger.error(f"API Error (GET /board/{key}): {e}", exc_info=True)
+        return jsonify({"error": "Failed to read board state.", "details": str(e)}), 500
+
+
+@state_bp.route("/board/<key>", methods=["POST"])
+def save_board_state(key):
+    logger = current_app.logger if current_app else logging.getLogger(__name__)
+    path = _board_state_file(key)
+    if path is None:
+        return jsonify({"error": "Invalid board name."}), 400
+    if not request.is_json:
+        return jsonify({"error": "Request must be JSON"}), 400
+    if (request.content_length or 0) > _BOARD_STATE_MAX_BYTES:
+        return jsonify({"error": "Board state is too large."}), 413
+    try:
+        state_data = request.get_json()
+        if not isinstance(state_data, dict):
+            return jsonify({"error": "Invalid state format. Request body must be a JSON object."}), 400
+        os.makedirs(BOARD_STATE_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state_data, f, indent=2, ensure_ascii=False)
+        return jsonify({"message": "Board state saved."}), 200
+    except Exception as e:
+        logger.error(f"API Error (POST /board/{key}): {e}", exc_info=True)
+        return jsonify({"error": "Failed to save board state.", "details": str(e)}), 500

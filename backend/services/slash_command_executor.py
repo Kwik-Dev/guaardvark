@@ -18,6 +18,7 @@ SLASH_COMMAND_TOOL_MAP: Dict[str, str] = {
     "video": "generate_video",
     "music-video": "generate_music_video",
     "film-crew": "start_film_crew",
+    "varkvid": "generate_varkvid",
     "remember": "save_memory",
     "gpu": "inspect_gpu",
     "logs": "read_logs",
@@ -27,6 +28,7 @@ SLASH_COMMAND_TOOL_MAP: Dict[str, str] = {
     "outpaint": "outpaint_image",
     "identity": "generate_identity",
     "inpaint": "inpaint_image",
+    "3d": "generate_3d_model",
 }
 
 
@@ -42,10 +44,13 @@ def resolve_slash_direct_tool(
     if not isinstance(params, dict):
         params = {}
 
-    if tool:
+    slash = (options.get("slash_command") or "").strip().lstrip("/").lower()
+    # The browser names the slash command's tool but leaves its arguments in
+    # slash_args; parse them here rather than run the tool without them.
+    if tool and not (slash and not params and SLASH_COMMAND_TOOL_MAP.get(slash) == tool
+                     and (options.get("slash_args") or options.get("slash_prompt"))):
         return tool, dict(params)
 
-    slash = (options.get("slash_command") or "").strip().lstrip("/").lower()
     if not slash:
         return None, {}
 
@@ -103,6 +108,11 @@ def resolve_slash_direct_tool(
         if params.get("video_model"):
             out["video_model"] = params["video_model"]
         return mapped, out
+    if slash == "varkvid":
+        brief = params.get("brief") or args
+        if not brief:
+            return None, {}
+        return mapped, {**params, "brief": brief}
     if slash == "remember":
         content = params.get("content") or args
         if not content:
@@ -121,11 +131,21 @@ def resolve_slash_direct_tool(
             out["query"] = args
         return mapped, out
     if slash == "sysmap":
-        return mapped, {"refresh": args.lower() in ("refresh", "--refresh", "1", "true")}
+        # /sysmap and /sysmap refresh report the map; anything else is a
+        # question for the query tool: /sysmap module backend/app.py,
+        # /sysmap what calls run_chat_turn, /sysmap where is the seed box.
+        if not args or args.lower() in ("refresh", "--refresh", "1", "true"):
+            return mapped, {"refresh": bool(args)}
+        return "system_map_query", {"q": args}
     if slash == "swarm":
         return mapped, {"swarm_id": args} if args else {}
     if slash == "removebg":
         return mapped, dict(params)
+    if slash == "3d":
+        out = dict(params)
+        if args and args.strip().isdigit() and "seed" not in out:
+            out["seed"] = int(args.strip())
+        return mapped, out
     if slash == "outpaint":
         out = dict(params)
         if args and not out.get("instruction"):
@@ -169,14 +189,16 @@ def run_direct_tool_turn(
     app,
     project_id: Optional[int] = None,
     log_tag: str = "chat",
+    image_data: Any = None,
 ) -> bool:
     """Run a slash command or direct_tool as the whole turn, before any routing.
 
     The one pre-router bypass for POST /api/chat/unified and Socket.IO
     chat:send: the named registry tool runs through the engine's direct path
-    (approval card, tool events, history) with no model involved. Returns
-    False when the options name no direct tool, True once the turn has run.
-    Errors propagate to the caller.
+    (approval card, tool events, history) with no model involved. ``image_data``
+    is the turn's attached picture, which photo tools (/removebg, /outpaint,
+    /inpaint, /identity) work on. Returns False when the options name no direct
+    tool, True once the turn has run. Errors propagate to the caller.
     """
     tool_name, params = resolve_slash_direct_tool(options)
     if not tool_name:
@@ -191,12 +213,15 @@ def run_direct_tool_turn(
     registry = initialize_all_tools()
     llm = None
     try:
-        llm = get_llm_for_startup()
+        # The active model is read from the database, which needs the app context.
+        with app.app_context():
+            llm = get_llm_for_startup()
     except Exception:
         pass  # the direct path does not call the model
     engine = UnifiedChatEngine(tool_registry=registry, llm_instance=llm or object())
     engine.app = app
     engine._project_id = project_id
+    engine._image_data = image_data
     request_id = str(uuid.uuid4())
     display = message or f"/{options.get('slash_command', tool_name)}"
     try:

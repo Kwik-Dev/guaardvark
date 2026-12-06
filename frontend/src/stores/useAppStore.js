@@ -4,6 +4,8 @@ import brand from "../config/brand";
 import { DEFAULT_PROFILE } from "../config/profile";
 import { extensionStoreSlices } from "../extensions";
 import { DEFAULT_ACTIVATION_MODE, isActivationMode } from "../config/voiceDefaults";
+import { translate } from "../i18n";
+import { postAgentScreen } from "../utils/agentScreenChannel";
 
 // Extensions may add state (extensions/<id>/frontend/index.jsx storeSlice);
 // their persisted keys join partialize below.
@@ -23,7 +25,7 @@ const createUISlice = (set, get) => ({
   setSidebarExpanded: (expanded) => set({ sidebarExpanded: expanded }),
   toggleSidebar: () => set((state) => ({ sidebarExpanded: !state.sidebarExpanded })),
 
-  navChrome: "sidebar",
+  navChrome: "software",
   setNavChrome: (chrome) => {
     if (chrome !== "sidebar" && chrome !== "software") return;
     set({ navChrome: chrome });
@@ -47,6 +49,11 @@ const createUISlice = (set, get) => ({
 
   trainerOpen: false,
   setTrainerOpen: (open) => set({ trainerOpen: open }),
+  // Counts the changes the Trainer makes to demonstrations (a replay ending,
+  // a Lesson saved), so the Training page's table reloads when it does.
+  demonstrationsVersion: 0,
+  bumpDemonstrationsVersion: () =>
+    set((state) => ({ demonstrationsVersion: state.demonstrationsVersion + 1 })),
 
   // Keyboard → Agent Screen forwarding. When true, a global keydown listener
   // forwards keystrokes to :99 via /api/agent-control/learn/input. Mirrored
@@ -75,6 +82,23 @@ const createUISlice = (set, get) => ({
   agentScreenOpen: false,
   setAgentScreenOpen: (open) => set({ agentScreenOpen: open }),
 
+  // True while the Agent Screen shows in its own window (/agent-screen)
+  // instead of the floating viewer. agentScreenOpen stays true meanwhile:
+  // the screen is still in view, which is what the chat sender reads.
+  agentScreenPopout: false,
+  setAgentScreenPopout: (popout) => set({ agentScreenPopout: popout }),
+  // The sidebar's Agent Screen button. While the screen is in its own
+  // window, it brings the screen back into the page and closes the window;
+  // otherwise it opens or closes the floating viewer.
+  toggleAgentScreen: () => {
+    if (get().agentScreenPopout) {
+      set({ agentScreenPopout: false, agentScreenOpen: true });
+      postAgentScreen('dock');
+    } else {
+      set((state) => ({ agentScreenOpen: !state.agentScreenOpen }));
+    }
+  },
+
   // Modal session mode — per-session "chat" | "agent". Backend at
   // /api/chat-sessions/<id>/mode is the source of truth; this is just a
   // cache so ChatInput can render visual chrome and route messages without
@@ -87,6 +111,16 @@ const createUISlice = (set, get) => ({
       sessionModes: { ...state.sessionModes, [sessionId]: mode },
     })),
   getSessionMode: (sessionId) => (get().sessionModes[sessionId] || "chat"),
+
+  // Per-session plan mode (research first, act on an approved plan), cached
+  // the same way: the session row at /api/chat-sessions/<id>/mode is the
+  // source of truth, ChatInput hydrates it, /plan and the toggle update both.
+  sessionPlanModes: {},
+  setSessionPlanMode: (sessionId, on) =>
+    set((state) => ({
+      sessionPlanModes: { ...state.sessionPlanModes, [sessionId]: Boolean(on) },
+    })),
+  getSessionPlanMode: (sessionId) => Boolean(get().sessionPlanModes[sessionId]),
 
   // Per-session "thinking" override for thinking-capable models (gemma4:12b,
   // qwen3, ...), toggled via the /thinking command. Value is true/false when the
@@ -159,7 +193,7 @@ const createDataSlice = (set, get) => ({
       const res = await fetch("/api/settings/branding", { signal: controller.signal });
       clearTimeout(timer);
       if (!res.ok) {
-        throw new Error(`Failed to fetch branding: ${res.status}`);
+        throw new Error(translate("messages.appStore.brandingFailed", { status: res.status }));
       }
       
       const response = await res.json();

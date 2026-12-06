@@ -77,6 +77,15 @@ _PATTERNS = {
 
 # Alias mappings
 _PATTERNS["typescript"] = _PATTERNS["javascript"]
+
+# Words the patterns can catch that never name a definition: "the function
+# return (x)" in a comment reads as `function return(`.
+_KEYWORDS = frozenset({
+    "return", "if", "else", "for", "while", "do", "switch", "case", "catch", "try", "finally",
+    "function", "new", "typeof", "instanceof", "await", "async", "yield", "delete", "void",
+    "in", "of", "this", "super", "class", "const", "let", "var", "import", "export", "from",
+    "default", "with", "not", "and", "or", "is", "lambda", "pass", "def", "None", "True", "False",
+})
 _PATTERNS["cpp"] = _PATTERNS["c"]
 _PATTERNS["c_sharp"] = _PATTERNS["java"]  # Close enough for extraction
 _PATTERNS["swift"] = _PATTERNS["java"]
@@ -109,6 +118,12 @@ def extract_symbols(code: str, language: str) -> List[Dict]:
                 continue
 
             raw_name = groups[0].strip()
+            # Count lines up to the name, not the match: a pattern that begins
+            # with whitespace starts on the line before the definition.
+            name_start = next(
+                match.start(i) for i in range(1, len(match.groups()) + 1)
+                if match.group(i) is not None
+            )
 
             # For imports, may have comma-separated names
             if output_type == "import":
@@ -116,14 +131,16 @@ def extract_symbols(code: str, language: str) -> List[Dict]:
                     name = name.strip().split(" as ")[0].strip()
                     name = name.split(".")[-1].strip()
                     if name and name not in ("*",):
-                        line_num = code[:match.start()].count("\n") + 1
+                        line_num = code[:name_start].count("\n") + 1
                         symbols.append({
                             "name": name,
                             "type": "import",
                             "line": line_num,
                         })
             else:
-                line_num = code[:match.start()].count("\n") + 1
+                if raw_name in _KEYWORDS:
+                    continue
+                line_num = code[:name_start].count("\n") + 1
                 symbols.append({
                     "name": raw_name,
                     "type": output_type,

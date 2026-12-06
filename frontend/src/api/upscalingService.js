@@ -2,6 +2,7 @@
 // API service for the Upscaling plugin
 
 import { BASE_URL as API_BASE_URL, handleResponse } from "./apiClient";
+import { translate } from "../i18n";
 
 const BASE_URL = `${API_BASE_URL}/upscaling`;
 
@@ -47,6 +48,25 @@ export const uploadAndUpscale = async (file, options = {}) => {
     body: formData,
   });
   return handleResponse(response);
+};
+
+// Upload a video without starting it. Resolves to the request a scheduled
+// upscale sends later ({ request, filename }).
+export const uploadForLater = async (file, options = {}) => {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("save_for_later", "true");
+  if (options.model) formData.append("model", options.model);
+  if (options.scale) formData.append("scale", String(options.scale));
+  if (options.target_width) formData.append("target_width", String(options.target_width));
+  if (options.two_pass) formData.append("two_pass", "true");
+  if (options.face_enhance) formData.append("face_enhance", "true");
+  if (options.double_fps) formData.append("double_fps", "true");
+  if (options.sharpen !== undefined) formData.append("sharpen", String(options.sharpen));
+  if (options.denoise_strength !== undefined) formData.append("denoise_strength", String(options.denoise_strength));
+  const response = await fetch(`${BASE_URL}/upload`, { method: "POST", body: formData });
+  const parsed = await handleResponse(response);
+  return parsed?.data ?? parsed;
 };
 
 const appendImageOptions = (formData, options) => {
@@ -110,7 +130,7 @@ export const previewImage = async (blob, options = {}) => {
         data.error?.message ||
         (typeof data.error === "string" && data.error) ||
         data.message ||
-        "Failed to generate preview";
+        translate("messages.upscaling.previewFailed");
     } catch {
       error = response.statusText;
     }
@@ -132,6 +152,21 @@ export const upscaleVideo = async (inputPath, options = {}) => {
       scale: options.scale,
       suffix: options.suffix || "upscaled",
     }),
+  });
+  return handleResponse(response);
+};
+
+/**
+ * Upscale a library image or video; the result is filed beside it.
+ * @param {number} documentId
+ * @param {{model?: string, scale?: number, target_width?: number}} [options] target_width: output long edge in px
+ * @returns {Promise<Object>} image: {document_id, filename}; video: the queued job with output_file
+ */
+export const upscaleDocument = async (documentId, options = {}) => {
+  const response = await fetch(`${BASE_URL}/upscale/document`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ document_id: documentId, ...options }),
   });
   return handleResponse(response);
 };
@@ -161,9 +196,11 @@ export default {
   getModels,
   downloadModel,
   uploadAndUpscale,
+  uploadForLater,
   upscaleImage,
   upscaleImages,
   upscaleVideo,
+  upscaleDocument,
   listJobs,
   getJob,
   cancelJob,

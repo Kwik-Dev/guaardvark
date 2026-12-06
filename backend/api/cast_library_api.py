@@ -11,6 +11,8 @@ from flask import Blueprint, current_app, request, jsonify, send_file
 from werkzeug.utils import secure_filename
 
 from backend.config import STORAGE_DIR
+from backend.utils.path_guard import contained_path
+from backend.utils.display_paths import display_path, display_text
 from backend.celery_dispatch import TaskNotStarted, mark_progress_not_started
 from backend.models import db, Subject, SubjectSample
 from backend.services.cast_lora_selection import (
@@ -36,34 +38,69 @@ VALID_KINDS = {"character", "environment", "prop"}
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _resolve_ref_path(p: str) -> str | None:
-    """Return an on-disk absolute path for a stored ref image, or None.
-    Tries the value as-is (abs or cwd-relative), then relative to the repo root,
-    then relative to the data/STORAGE_DIR — covers training-dir refs and cast_refs
-    uploads. The resolved path MUST live under one of those roots: ref_image_paths
-    can be set via the create-API body, so this is the guard against a crafted
-    '../../etc/passwd' reaching send_file."""
-    if not p:
-        return None
+def _cast_refs_root() -> Path:
+    """The folder reference uploads are saved in (see :func:`_cast_ref_dir`)."""
+    try:
+        base = current_app.config.get("STORAGE_DIR")  # registered key (NOT "DATA_DIR")
+    except RuntimeError:
+        base = None
+    return Path(base or STORAGE_DIR) / "cast_refs"
+
+
+def _ref_candidates(p: str) -> list[str]:
+    """Where a stored ref may be on disk: as given (absolute or cwd-relative),
+    then relative to the repo root and to STORAGE_DIR. Absolute paths always,
+    since Flask's send_file raises on a relative one."""
     roots = [_PROJECT_ROOT]
     try:
-        storage = current_app.config.get("STORAGE_DIR")  # registered key (NOT "DATA_DIR")
+        storage = current_app.config.get("STORAGE_DIR")
         if storage:
             roots.append(Path(storage).resolve())
     except RuntimeError:
-        pass  # outside app context (shouldn't happen on a request, but be safe)
-    candidates = [p] + [str(r / p) for r in roots]
-    for c in candidates:
+        pass
+    return [os.path.abspath(c) for c in [p] + [str(r / p) for r in roots]]
+
+
+def _is_image_name(p) -> bool:
+    return os.path.splitext(str(p))[1].lower() in _ALLOWED_REF_EXTS
+
+
+def _resolve_ref_path(p: str) -> str | None:
+    """The real file a stored ref image or sample names, or None.
+
+    Served only from the Cast Library's reference folder, the uploads folder
+    and the output folders (where samples are written), with symlinks and
+    ``..`` followed, so a stored path or an image-named link cannot reach a
+    key or other state elsewhere under the install. ref_image_paths is
+    settable through the API, so this is the only gate before send_file."""
+    if not p or not _is_image_name(p):
+        return None
+    from backend.services.document_path_resolver import servable_file
+    for c in _ref_candidates(p):
+        real = servable_file(c, str(_cast_refs_root()))
+        if real is not None and _is_image_name(real):
+            return str(real)
+    return None
+
+
+def _owned_ref_path(p: str) -> str | None:
+    """The stored ref's own path when it, and the file it leads to, sit in the
+    Cast Library's reference folder; else None. Removing a ref deletes only
+    what the Cast Library saved: a sample or Library upload used as a ref
+    keeps its file, and a link is removed rather than what it points at."""
+    if not p or not _is_image_name(p):
+        return None
+    root = os.path.realpath(_cast_refs_root())
+    for c in _ref_candidates(p):
         try:
-            if not os.path.isfile(c):
+            real = os.path.realpath(c)
+            if not os.path.isfile(real):
                 continue
-            # Always hand send_file an ABSOLUTE path — Flask raises on a relative one.
-            ap = os.path.abspath(c)
-            # Containment: the file must sit inside an allowed root, else skip it.
-            if any(os.path.commonpath([ap, str(r)]) == str(r) for r in roots):
-                return ap
-        except (OSError, ValueError):
+            contained_path(root, real)
+            contained_path(root, os.path.realpath(os.path.dirname(c)))
+        except (OSError, ValueError):  # PathEscapesRoot is a ValueError
             continue
+        return c
     return None
 
 # Standard image formats — anything else is rejected at upload time.
@@ -87,6 +124,20 @@ def _cast_ref_dir(subject_id: int) -> Path:
     return target
 
 
+def _effective_training_settings(s: Subject) -> dict:
+    from backend.services.lora_training_settings import settings_for_subject
+    try:
+        return settings_for_subject(s)
+    except Exception:  # noqa: BLE001 — a listing never fails on one member's settings
+        return {}
+
+
+def _shown_path(path):
+    """A stored path as a page prints it (checkout-relative or ``~/...``).
+    The sibling field keeps the real path for anything sent back."""
+    return display_path(path) if path else path
+
+
 def _serialize(s: Subject) -> dict:
     try:
         from backend.services.media_model_registry import (
@@ -98,6 +149,7 @@ def _serialize(s: Subject) -> dict:
     except Exception:
         base_id = "zimage-turbo"
         base_prof = {}
+    training_error = getattr(s, 'training_error', None)
     return {
         "id": s.id, "kind": s.kind, "name": s.name,
         "description": s.description,
@@ -109,16 +161,23 @@ def _serialize(s: Subject) -> dict:
         # Every LoRA this member holds, one row per import/train per base; the
         # Versions tab groups these by base. Newest version of each base first.
         "lora_versions": sorted(
-            (r.to_dict() for r in (s.lora_versions or [])),
+            ({**r.to_dict(), "display": {"lora_path": _shown_path(r.lora_path)}}
+             for r in (s.lora_versions or [])),
             key=lambda r: (r["base_model_id"], -r["version"]),
         ),
         "training_status": s.training_status,
-        "training_error": getattr(s, 'training_error', None),
+        "training_error": training_error,
+        "display": {
+            "lora_path": _shown_path(s.lora_path),
+            "training_error": display_text(training_error) if training_error else training_error,
+        },
         "current_training_job_id": getattr(s, 'current_training_job_id', None),
         "last_trained_image_paths": getattr(s, 'last_trained_image_paths', None) or [],
         "last_trained_at": getattr(s, 'last_trained_at', None).isoformat() if getattr(s, 'last_trained_at', None) else None,
         "bible": getattr(s, 'bible', None),
         "training_settings_json": getattr(s, "training_settings_json", None) or {},
+        # What a run started now would use: stored values over the base's recipe.
+        "training_settings": _effective_training_settings(s),
         # Media model registry — LoRA train/inference base (Z-Image default; SDXL legacy)
         "base_model_id": base_id,
         "base_model_name": base_prof.get("name"),
@@ -126,8 +185,8 @@ def _serialize(s: Subject) -> dict:
         "train_ready": bool(base_prof.get("train_ready")),
         "train_status_note": base_prof.get("train_status_note"),
         "caption_coverage": _caption_coverage_for(s),
-        "smoke_identity": ((s.training_settings_json or {}).get("smoke_identity")
-                           if getattr(s, "training_settings_json", None) else None),
+        "smoke_identity": _smoke_identity_for(s),
+        "training_note": _training_note(s),
         "bible_vision_grounded": bool(
             (getattr(s, "training_settings_json", None) or {}).get("bible_vision_grounded")
         ),
@@ -141,6 +200,69 @@ def _serialize(s: Subject) -> dict:
             (getattr(s, "training_settings_json", None) or {}).get("class_token") or None
         ),
     }
+
+
+def _smoke_identity_for(s: Subject) -> dict | None:
+    """The stored smoke-render record, with ``current`` saying whether it scored
+    the member's default LoRA.
+
+    A killed or failed smoke render leaves the previous LoRA's record in place,
+    and an import or a version switch changes the default without a render.
+    """
+    rec = (getattr(s, "training_settings_json", None) or {}).get("smoke_identity")
+    if not isinstance(rec, dict):
+        return None
+    rec = dict(rec)
+    default = s.lora_path
+    scored = rec.get("lora_path")
+    if not default:
+        rec["current"] = False
+    elif scored:
+        rec["current"] = scored == default
+    else:
+        # A record from before the LoRA path was stored. A saved-LoRA note means
+        # the default's own render never finished; otherwise go by file times.
+        rec["current"] = _training_note(s) is None and _legacy_smoke_scored(s, rec.get("path"))
+    return rec
+
+
+def _legacy_smoke_scored(s: Subject, still: str | None) -> bool:
+    """Whether a record without a LoRA path can only have scored the default.
+
+    The still is written after the LoRA it tested, so the default must be the
+    member's newest LoRA file and no newer than the still. Anything else (an
+    older version made default, a missing file) cannot be told apart.
+    """
+    try:
+        default_mtime = os.path.getmtime(s.lora_path)
+        if os.path.getmtime(still) < default_mtime:
+            return False
+    except (TypeError, OSError):
+        return False
+    for row in getattr(s, "lora_versions", None) or []:
+        if row.lora_path == s.lora_path:
+            continue
+        try:
+            if os.path.getmtime(row.lora_path) > default_mtime:
+                return False
+        except (TypeError, OSError):
+            continue
+    return True
+
+
+def _training_note(s: Subject) -> str | None:
+    """The code of a note the Cast page shows on a 'trained' member, or None.
+
+    The note is about one LoRA: switching the default away hides it. An error
+    text with no note record belongs to an earlier failed run and is not shown.
+    """
+    if s.training_status != "trained" or not getattr(s, "training_error", None):
+        return None
+    from backend.tasks.lora_trainer_tasks import TRAINING_NOTE_KEY
+    note = (getattr(s, "training_settings_json", None) or {}).get(TRAINING_NOTE_KEY)
+    if not isinstance(note, dict) or not s.lora_path or note.get("lora_path") != s.lora_path:
+        return None
+    return note.get("code") or None
 
 
 def _identity_marks_for_captions(s: Subject) -> str:
@@ -342,13 +464,12 @@ def delete_subject_ref(subject_id: int, index: int):
     s.ref_image_paths = paths
     db.session.commit()
 
-    # Best-effort disk cleanup — only delete files that resolve INSIDE an allowed
-    # root (same containment guard as serving), so a crafted stored path can't
-    # make us unlink something outside cast_refs/.
+    # Best-effort disk cleanup of the Cast Library's own copy only, so a
+    # crafted stored path can't make us unlink something outside cast_refs/.
     try:
-        resolved = _resolve_ref_path(removed)
-        if resolved and os.path.isfile(resolved):
-            os.remove(resolved)
+        owned = _owned_ref_path(removed)
+        if owned:
+            os.remove(owned)
     except OSError as e:
         log.warning("delete_subject_ref: could not unlink %s: %s", removed, e)
 
@@ -467,6 +588,7 @@ def upload_subject_refs(subject_id):
                 trigger=token,
                 identity_marks=marks,
                 class_token=resolve_class_token(s),
+                kind=s.kind or "character",
             )
         except Exception as e:
             caption_summary = {"error": str(e)[:200]}
@@ -774,6 +896,26 @@ def sample_image(subject_id: int, sample_id: int):
     return send_file(resolved, max_age=3600)
 
 
+@bp.get("/train-adapter")
+def train_adapter_status():
+    """Whether the train base needs a training adapter and has it (Cast page)."""
+    from backend.services import cast_train_adapter
+    from backend.services.media_model_registry import get_cast_train_base_setting
+    base_id = request.args.get("base_model_id") or get_cast_train_base_setting()
+    return jsonify(cast_train_adapter.status(base_id)), 200
+
+
+@bp.post("/train-adapter/install")
+def train_adapter_install():
+    """Download the base's training adapter (Cast page > Install). Training never does."""
+    from backend.services import cast_train_adapter
+    from backend.services.media_model_registry import get_cast_train_base_setting
+    body = request.get_json(silent=True) or {}
+    base_id = body.get("base_model_id") or get_cast_train_base_setting()
+    result = cast_train_adapter.start_install(base_id)
+    return jsonify(result), (409 if result.get("error") else 202)
+
+
 @bp.post("/subjects/<int:subject_id>/train")
 def dispatch_train(subject_id: int):
     """Dispatch a LoRA training run for this subject directly from the Cast Studio
@@ -864,6 +1006,7 @@ def dispatch_train(subject_id: int):
             trigger=token,
             identity_marks=marks,
             class_token=resolve_class_token(s),
+            kind=s.kind or "character",
         )
     except Exception:
         pass
@@ -1264,6 +1407,7 @@ def import_subject_lora(subject_id):
     )
     s.lora_version = next_import_seq
     s.training_status = "trained"
+    s.training_error = None
     became_default = s.lora_path == resolved_path
     if became_default:
         # Member-level fields are the default LoRA's own — only touch them when

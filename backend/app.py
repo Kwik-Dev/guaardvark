@@ -202,40 +202,47 @@ LOG_FILE_PATH = os.path.join(LOG_DIR, "backend.log")
 
 root_logger = logging.getLogger()
 
-for handler in root_logger.handlers[:]:
-    root_logger.removeHandler(handler)
-    handler.close()
+# A Celery worker imports this module lazily, inside the first task that needs
+# the app. Celery already logs through the root logger to the worker's own
+# --logfile at its --loglevel; stripping those handlers and pinning the root to
+# WARNING here silenced the worker's log from that task on. The worker keeps
+# the logging Celery set up; only the web process installs backend.log.
+_celery_worker = os.environ.get("CELERY_WORKER_MODE", "false").lower() == "true"
+if not _celery_worker:
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+        handler.close()
 
-file_event_handler = TimedRotatingFileHandler(
-    LOG_FILE_PATH,
-    when="midnight",
-    interval=1,
-    backupCount=10,
-    encoding="utf-8",
-    delay=False,
-    utc=False,
-)
-formatter = logging.Formatter(
-    "%(asctime)s %(levelname)s %(name)s [PID:%(process)d TID:%(thread)d] : %(message)s"
-)
-file_event_handler.setFormatter(formatter)
-_adv_debug = os.getenv("ADVANCED_DEBUG", "false").lower() == "true"
-debug_env = os.getenv("FLASK_DEBUG", "false").lower() == "true" or _adv_debug
-log_level_env = os.getenv("BACKEND_LOG_LEVEL")
-base_log_level = (
-    getattr(logging, log_level_env.upper(), logging.INFO)
-    if log_level_env
-    else (logging.DEBUG if debug_env else logging.WARNING)
-)
-file_event_handler.setLevel(base_log_level)
+    file_event_handler = TimedRotatingFileHandler(
+        LOG_FILE_PATH,
+        when="midnight",
+        interval=1,
+        backupCount=10,
+        encoding="utf-8",
+        delay=False,
+        utc=False,
+    )
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s [PID:%(process)d TID:%(thread)d] : %(message)s"
+    )
+    file_event_handler.setFormatter(formatter)
+    _adv_debug = os.getenv("ADVANCED_DEBUG", "false").lower() == "true"
+    debug_env = os.getenv("FLASK_DEBUG", "false").lower() == "true" or _adv_debug
+    log_level_env = os.getenv("BACKEND_LOG_LEVEL")
+    base_log_level = (
+        getattr(logging, log_level_env.upper(), logging.INFO)
+        if log_level_env
+        else (logging.DEBUG if debug_env else logging.WARNING)
+    )
+    file_event_handler.setLevel(base_log_level)
 
-root_logger.addHandler(file_event_handler)
-root_logger.setLevel(base_log_level)
+    root_logger.addHandler(file_event_handler)
+    root_logger.setLevel(base_log_level)
 
-console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setFormatter(formatter)
-console_handler.setLevel(base_log_level)
-root_logger.addHandler(console_handler)
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+    console_handler.setLevel(base_log_level)
+    root_logger.addHandler(console_handler)
 
 werkzeug_level = os.getenv("WERKZEUG_LOG_LEVEL")
 if werkzeug_level:
@@ -395,6 +402,7 @@ try:
         LLM_REQUEST_TIMEOUT,
         OLLAMA_BASE_URL,
         OUTPUT_DIR,
+        mask_dsn,
         SECRET_KEY,
         STORAGE_DIR,
         UPLOAD_FOLDER,
@@ -483,7 +491,7 @@ def _initialize_app_components(app):
         if app.debug:
             app.logger.warning("Debug mode is enabled - this should only be used in development")
     
-    app.logger.info(f"Using database URL: {DATABASE_URL}")
+    app.logger.info(f"Using database URL: {mask_dsn(DATABASE_URL)}")
     
     app.config.update(
         {
@@ -668,12 +676,37 @@ def _initialize_app_components(app):
                     return False
                 if metadata.get("status") in TERMINAL_STATUSES:
                     return False
+                message = _stale_error_message(metadata, comfyui_down)
+                # An indexing job past the full timeout leaves its document at
+                # INDEXING, where no catch-up looks; return it to the queue. Not
+                # on the shorter Redis-outage bound, where the task may be alive.
+                if metadata.get("process_type") == "indexing" and threshold >= float(STALE_THRESHOLD):
+                    try:
+                        with app.app_context():
+                            from backend.tasks.index_resume_tasks import release_reaped_indexing_job
+                            if release_reaped_indexing_job(metadata) == "PENDING":
+                                message = "Timed out; the document was returned to the indexing queue"
+                    except Exception as release_exc:
+                        app.logger.warning("Could not return a reaped indexing document: %s", release_exc)
                 metadata["status"] = "error"
-                metadata["message"] = _stale_error_message(metadata, comfyui_down)
+                metadata["message"] = message
                 metadata["is_complete"] = True
                 metadata["completion_time_utc"] = utcnow().isoformat()
                 with open(metadata_file, "w") as f:
                     json.dump(metadata, f, indent=4)
+                # The page drops the row only when it hears the job ended.
+                try:
+                    socketio.emit("job_progress", {
+                        "job_id": metadata.get("job_id", "unknown"),
+                        "progress": metadata.get("progress", 0),
+                        "message": message,
+                        "status": "error",
+                        "process_type": metadata.get("process_type", "unknown"),
+                        "timestamp": metadata["completion_time_utc"],
+                        **(metadata.get("additional_data") or {}),
+                    }, to="global_progress")
+                except Exception:
+                    pass
                 if metadata.get("process_type") == "video_render":
                     _cleanup_orphaned_video_job(metadata)
                 app.logger.info(
@@ -892,7 +925,11 @@ def _initialize_app_components(app):
             relay_thread.start()
             preview_relay_thread = threading.Thread(target=relay_redis_preview, daemon=True)
             preview_relay_thread.start()
-            app.logger.info("Started Redis progress and preview relay threads")
+            from backend.utils import live_changes
+            threading.Thread(
+                target=live_changes.relay_forever, args=(socketio, app.logger), daemon=True
+            ).start()
+            app.logger.info("Started Redis progress, preview and change relay threads")
         else:
             app.logger.info("Redis progress relay thread already running, skipping")
 
@@ -944,6 +981,15 @@ def _initialize_app_components(app):
     # (backend/utils/cross_site_guard.py). Runs before the auth guard and every view.
     from backend.utils.cross_site_guard import refuse_cross_site_request
     app.before_request(refuse_cross_site_request)
+
+    # Network Access: other devices are refused when the mode keeps them out
+    # (first of the before_request hooks), a NetworkAccessBlocked a route lets
+    # through answers 409, and this process's sockets follow the mode.
+    from backend.utils import network_access as _network_access
+    _network_access.init_app(app)
+    if config.GUAARDVARK_MODE != "test":
+        from backend.utils import network_access_guard
+        network_access_guard.install()
 
     # Protect sensitive endpoints (code execution, backup restore/delete)
     from backend.utils.auth_guard import check_endpoint_auth
@@ -1020,9 +1066,13 @@ def _initialize_app_components(app):
                 module = getattr(view, "__module__", "") or ""
             except Exception:
                 module = ""
-            get_tracker().record_hit(
+            tracker = get_tracker()
+            tracker.record_hit(
                 symbol_id, "route", endpoint, module, MODE_FLASK_ROUTE,
             )
+            # Nothing else drains this process's buffer; write it out once a
+            # minute on a background thread.
+            tracker.maybe_flush_async(app, interval_s=60.0)
         except Exception:  # never fail a request over an audit record
             logger_module.warning("Failed to record route liveness (non-fatal)", exc_info=True)
             pass
@@ -1157,6 +1207,8 @@ def _initialize_app_components(app):
             app.logger.error("extension %s: no routes mounted under %s — check its api/ imports", _e.id, ", ".join(_missing))
     for _ext_id, _err in _ext.register_inbound_guard(_extensions).items():
         _ext.record(_ext_id, "inbound_guard", _err is None, _err)
+    for _ext_id, _err in _ext.register_outbound_policy(_extensions).items():
+        _ext.record(_ext_id, "outbound_policy", _err is None, _err)
 
     # Resume any in-flight video projects (productions + music videos, + future kinds)
     # after a crash. DB-driven — no in-memory state to lose. One registry-driven pass,
@@ -1258,7 +1310,9 @@ def _initialize_app_components(app):
     # otherwise starts with the first request that needs it.
     try:
         from backend.services.chat_keep_ready import keep_ready_on
-        if keep_ready_on() and os.environ.get("CELERY_WORKER_MODE", "false").lower() != "true":
+        from backend.utils.process_role import one_shot_command
+        if (keep_ready_on() and os.environ.get("CELERY_WORKER_MODE", "false").lower() != "true"
+                and not one_shot_command()):
             from backend.services.gpu_memory_orchestrator import get_orchestrator
             get_orchestrator()
     except Exception as e:
@@ -1406,6 +1460,12 @@ try:
                 ("production_subjects", "cast_required", "ALTER TABLE production_subjects ADD COLUMN IF NOT EXISTS cast_required BOOLEAN"),
                 # Local source folder for swarm/agent code runs (added Phase 2).
                 ("websites", "local_path", "ALTER TABLE websites ADD COLUMN IF NOT EXISTS local_path VARCHAR(2048)"),
+                # A project's folder on disk, read in place by its chats.
+                ("projects", "root_path", "ALTER TABLE projects ADD COLUMN IF NOT EXISTS root_path VARCHAR(2048)"),
+                # Plan mode (2026-10-26): research first, act after an approved plan.
+                ("llm_sessions", "plan_mode", "ALTER TABLE llm_sessions ADD COLUMN IF NOT EXISTS plan_mode BOOLEAN NOT NULL DEFAULT FALSE"),
+                # The night shift's drag order for jobs scheduled for later.
+                ("tasks", "queue_rank", "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queue_rank DOUBLE PRECISION"),
                 # Autoresearch 2.0 (2026-08-10): honest eval pairs + experiment
                 # provenance + candidate/promoted config lifecycle.
                 ("eval_pairs", "is_active", "ALTER TABLE eval_pairs ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"),
@@ -1429,6 +1489,10 @@ try:
                 ("publish_records", "edited_at", "ALTER TABLE publish_records ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP"),
                 ("publish_records", "edited_by", "ALTER TABLE publish_records ADD COLUMN IF NOT EXISTS edited_by VARCHAR(64)"),
                 ("publish_records", "edited_fields", "ALTER TABLE publish_records ADD COLUMN IF NOT EXISTS edited_fields TEXT"),
+                # The post or comment an outreach draft answers, shown beside the draft.
+                ("social_outreach_log", "source_json", "ALTER TABLE social_outreach_log ADD COLUMN IF NOT EXISTS source_json TEXT"),
+                # The infographic an outreach draft posts with.
+                ("social_outreach_log", "media_json", "ALTER TABLE social_outreach_log ADD COLUMN IF NOT EXISTS media_json TEXT"),
             ):
                 try:
                     from sqlalchemy import text as _sa_text
@@ -1553,6 +1617,15 @@ try:
             except Exception as ext_err:
                 app.logger.error(f"Extension migrations failed: {ext_err}")
 
+            # Network Access is recorded before this start creates its default
+            # folders, which are how it tells an updated install from a new one.
+            if config.GUAARDVARK_MODE != "test":
+                try:
+                    from backend.utils.network_access import ensure_mode_recorded
+                    app.logger.info(f"Network Access: {ensure_mode_recorded(db.engine)}")
+                except Exception as na_err:
+                    app.logger.warning(f"Network Access could not be recorded yet: {na_err}")
+
             # Create default OS-style folders (Images/, Videos/, Code/) so
             # generated outputs land somewhere DocumentsPage can see them
             try:
@@ -1561,6 +1634,18 @@ try:
                 app.logger.info("Default folders verified (Images, Videos, Code)")
             except Exception as folder_err:
                 app.logger.warning(f"Default folder setup skipped: {folder_err}")
+
+            # The shipped persona, rules and lessons (backend/rule_bundles,
+            # backend/lesson_bundles); never over what a person changed.
+            try:
+                from backend.services.shipped_bundles import apply_shipped_bundles
+                apply_shipped_bundles()
+            except Exception as bundle_err:
+                app.logger.warning(f"Shipped bundles skipped: {bundle_err}")
+                try:
+                    db.session.rollback()
+                except Exception:
+                    pass
 
             try:
                 for _ext_id, _outcome in _ext.run_seeds(_extensions, app).items():
@@ -1618,6 +1703,31 @@ try:
                         _stale_runs)
             except Exception as e:
                 app.logger.warning("[SELF-IMPROVEMENT] stale run recovery failed: %s", e)
+
+            # ---- Plan runs a restart cut short --------------------------------------
+            # Server only: plan runs live on the server's chat threads. They are
+            # paused, never resumed on their own; the person continues them.
+            if os.environ.get("CELERY_WORKER_MODE", "false").lower() != "true":
+                from backend.services.plan_executor import sweep_interrupted
+                sweep_interrupted(app)
+
+            # ---- CSV jobs whose writer thread the restart ended ---------------------
+            # Server only: the writer runs in the server's own threads.
+            if os.environ.get("CELERY_WORKER_MODE", "false").lower() != "true":
+                from backend.services.csv_job import fail_interrupted
+                fail_interrupted(app)
+
+            # ---- Changes Guaardvark made to its own code ----------------------------
+            # The server got this far with them in place, so they are live; a
+            # start that fails before here has start.sh put them back.
+            if os.environ.get("CELERY_WORKER_MODE", "false").lower() != "true":
+                try:
+                    from backend.services.self_edit import confirm_boot
+                    _live = confirm_boot()
+                    if _live:
+                        app.logger.info("[SELF-EDIT] %d change(s) to Guaardvark's own code are live", _live)
+                except Exception as e:
+                    app.logger.warning("[SELF-EDIT] could not confirm pending changes: %s", e)
 
             # ---- Documents left INDEXING with nothing indexing them ---------------
             # Server only: Celery workers build this app too, and the worker
@@ -1721,6 +1831,7 @@ def initialize_llm_and_index_async():
             except Exception:
                 _ollama_enabled = True  # Fail-open — better to warm up than leave a real user without chat
 
+            from backend.utils.process_role import one_shot_command as _one_shot_command
             # A cloud chat provider makes the warm-up pointless AND harmful. The startup
             # LLM comes from get_llm_for_startup(), which is deliberately local-only, so
             # is_local_ollama_llm(llm) below is always True and the "not local Ollama"
@@ -1740,17 +1851,30 @@ def initialize_llm_and_index_async():
                 # render that has just evicted Ollama; a warm-up here takes
                 # the card back mid-render. The web process warms chat.
                 app.logger.info("[LLM-Init] Step 5/6: Skipping model warmup in the Celery worker")
+            elif _one_shot_command():
+                # flask db upgrade, flask shell: gone before a load finishes.
+                app.logger.info("[LLM-Init] Step 5/6: Skipping model warmup in a one-shot command")
             elif _ollama_enabled and llm_service.is_local_ollama_llm(llm) and not _cloud_chat:
                 app.logger.info("[LLM-Init] Step 5/6: Warming up model...")
                 try:
                     model_name = getattr(llm, "model", "unknown")
                     app.logger.info(f"[LLM-Init] Warming up model '{model_name}' (loading into GPU)...")
                     warmup_start = time.time()
-                    llm.complete("warmup")
+                    from backend.utils.ollama_resource_manager import load_in_flight
+                    with load_in_flight(model_name, getattr(llm, "context_window", None)):
+                        llm.complete("warmup")
                     warmup_duration = time.time() - warmup_start
                     app.logger.info(f"[LLM-Init] Model warmup completed in {warmup_duration:.1f}s — ready for chat")
                 except Exception as e:
-                    app.logger.error(f"[LLM-Init] Model warmup FAILED: {e} — first chat will be slow", exc_info=True)
+                    if "timed out" in str(e).lower():
+                        # A slow disk or a CPU-only PC reaches the request
+                        # timeout while the model loads; nothing is broken.
+                        app.logger.warning(
+                            f"[LLM-Init] Model warmup did not finish in {time.time() - warmup_start:.0f}s "
+                            f"({model_name}); the first chat will be slow"
+                        )
+                    else:
+                        app.logger.error(f"[LLM-Init] Model warmup FAILED: {e} — first chat will be slow", exc_info=True)
             elif _cloud_chat:
                 app.logger.info(
                     "[LLM-Init] Step 5/6: Skipping model warmup — a cloud provider is the "
@@ -2106,6 +2230,16 @@ def health_check():
         payload.update(update_state.restart_state(project_root, __version__))
     except Exception:
         app.logger.debug("restart state unavailable for /health", exc_info=True)
+    # A GPU fault kills this process's CUDA context: image work fails until a
+    # restart, so the page offers one. Read from the generator only if it exists.
+    try:
+        _img_mod = sys.modules.get("backend.services.offline_image_generator")
+        _img_gen = getattr(_img_mod, "_generator_instance", None) if _img_mod else None
+        _fault = getattr(_img_gen, "_gpu_fault", None) if _img_gen is not None else None
+        if _fault:
+            payload["gpu_fault"] = {k: _fault.get(k) for k in ("at", "where", "error")}
+    except Exception:
+        app.logger.debug("gpu fault state unavailable for /health", exc_info=True)
     return jsonify(payload), 200
 
 @app.route("/api/health/db")
@@ -2113,46 +2247,41 @@ def health_db():
     from backend.utils import migration_utils
 
     status = migration_utils.get_health()
+    if status.get("status") == "db_unreachable":
+        return jsonify({**status, "message": f"Database unreachable: {status.get('error')}"}), 503
     return jsonify(status), 200
 
 
 @app.route("/api/health/frontend")
 def health_frontend():
-    """Report the built frontend's version and build timestamp.
+    """Report what frontend/dist holds: a finished, current production build or not.
 
     Version is the shared repo-root VERSION (frontend and backend ship from one
-    tree). Build time is derived from the mtime of the Vite build's index.html.
-    Returns 503 if no build output exists (e.g. running the dev server only).
+    tree). Statuses and how they are determined: backend/utils/frontend_build_status.py.
     """
-    from datetime import datetime, timezone
+    from backend.utils.frontend_build_status import frontend_build_status
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    index_path = os.path.join(repo_root, "frontend", "dist", "index.html")
-    if not os.path.exists(index_path):
-        return (
-            jsonify(
-                {
-                    "status": "unavailable",
-                    "error": "no frontend build found (frontend/dist/index.html missing)",
-                }
-            ),
-            503,
-        )
-    build_dt = datetime.fromtimestamp(os.path.getmtime(index_path), tz=timezone.utc)
-    return (
-        jsonify(
-            {
-                "status": "ok",
-                "version": __version__,
-                "build_timestamp": build_dt.isoformat().replace("+00:00", "Z"),
-            }
-        ),
-        200,
-    )
+    payload, code = frontend_build_status(repo_root)
+    payload["version"] = __version__
+    return jsonify(payload), code
 
 
+# The last Celery check as (payload, HTTP status), and when it was made.
 _celery_health_cache = {"data": None, "timestamp": 0}
 _HEALTH_CACHE_DURATION = 30
+# A "down" answer is renewed sooner, so a worker that has just started shows as up.
+_HEALTH_CACHE_DURATION_DOWN = 5
+# Held while a check runs, so there is one at a time.
+_celery_health_lock = threading.Lock()
+
+
+def _celery_health_is_fresh() -> bool:
+    cached = _celery_health_cache["data"]
+    if cached is None:
+        return False
+    keep = _HEALTH_CACHE_DURATION_DOWN if cached[0].get("status") == "down" else _HEALTH_CACHE_DURATION
+    return time.time() - _celery_health_cache["timestamp"] < keep
 
 # The queue this endpoint's liveness ping is sent to. A worker answering the broadcast
 # while consuming only another queue (e.g. the idle `training` worker) must not read as
@@ -2162,11 +2291,12 @@ HEALTH_QUEUE = "health"
 
 def _celery_worker_snapshot(celery, timeout: float = 2.0) -> dict:
     """Best-effort worker state for health/busy reporting."""
-    insp = celery.control.inspect(timeout=timeout)
-    stats = insp.stats() or {}
-    active = insp.active() or {}
-    scheduled = insp.scheduled() or {}
-    reserved = insp.reserved() or {}
+    from backend.utils.celery_inspect import inspect_workers
+
+    stats = inspect_workers(celery, "stats", timeout)
+    active = inspect_workers(celery, "active", timeout)
+    scheduled = inspect_workers(celery, "scheduled", timeout)
+    reserved = inspect_workers(celery, "reserved", timeout)
     active_count = sum(len(v or []) for v in active.values())
     queued_count = sum(
         len(v or []) for v in list(scheduled.values()) + list(reserved.values())
@@ -2305,34 +2435,8 @@ def _celery_health_diagnosis(probe: dict, error_msg: str, queue: str = HEALTH_QU
     }
 
 
-@app.route("/api/health/celery")
-def health_celery():
-    import time
-
-    current_time = time.time()
-    if (_celery_health_cache["data"] is not None and
-        current_time - _celery_health_cache["timestamp"] < _HEALTH_CACHE_DURATION):
-        return _celery_health_cache["data"]
-
-    previous_status = None
-    if _celery_health_cache["data"] is not None:
-        try:
-            previous_status = _celery_health_cache["data"][0].get_json().get("status")
-        except Exception:
-            app.logger.warning("Failed to read previous celery health status (non-fatal)", exc_info=True)  # noqa: BLE001
-
-    def _cache_and_return(response_tuple, status_key: str):
-        if previous_status != status_key:
-            try:
-                from backend.socketio_events import emit_health_status_change
-                payload = response_tuple[0].get_json()
-                emit_health_status_change("celery", status_key, payload)
-            except Exception as e:
-                app.logger.warning(f"Failed to emit health status change: {e}")
-        _celery_health_cache["data"] = response_tuple
-        _celery_health_cache["timestamp"] = current_time
-        return response_tuple
-
+def _check_celery() -> tuple[dict, int]:
+    """Ping the worker through its queue and describe it: (payload, HTTP status)."""
     try:
         from backend.celery_app import celery
         result = celery.send_task('backend.celery_tasks_isolated.ping', queue=HEALTH_QUEUE)
@@ -2341,21 +2445,20 @@ def health_celery():
         status = result.get(timeout=3)
 
         snap = _celery_worker_snapshot(celery)
-        worker_info = {
+        return {
+            "status": "up",
             "active_tasks": snap["active_tasks"],
             "queued_tasks": snap["queued_tasks"],
             "workers": snap["workers"],
             "result": status,
-        }
-
-        return _cache_and_return((jsonify({"status": "up", **worker_info}), 200), "up")
+        }, 200
     except TaskNotStarted as exc:
         # Redis itself did not answer; asking the workers would go through it too.
-        return _cache_and_return((jsonify({
+        return {
             "status": "down",
             "error": str(exc),
             "suggestion": "Start Redis and the Celery worker (./start.sh starts both).",
-        }), 503), "down")
+        }, 503
     except Exception as exc:
         # No answer from the ping. Ask the broker who is registered -- and which queue they
         # consume -- before blaming the worker: "no worker", "busy worker" and "wrong worker"
@@ -2366,9 +2469,9 @@ def health_celery():
         logger_module.warning("Celery health ping did not answer (%s); probing the workers", exc)
         diagnosis = _celery_health_diagnosis(_celery_worker_probe(celery), str(exc))
         status_key = diagnosis["status"]
-        return _cache_and_return(
-            (jsonify(diagnosis), 200 if status_key == "busy" else 503), status_key
-        )
+        # _refresh_celery_health owns the cache and the status-change event upstream
+        # moved out of the endpoint, so hand it the payload and the code only.
+        return diagnosis, 200 if status_key == "busy" else 503
 
 
 @app.route("/api/version")
@@ -2837,6 +2940,32 @@ def db_health_cli():
 
     status = migration_utils.get_health()
     print(json.dumps(status, indent=2))
+
+
+@app.cli.command("repair-overlay-records")
+@click.option("--apply", "apply_changes", is_flag=True,
+              help="Make the changes. Without it the command only prints what it would change.")
+def repair_overlay_records_cli(apply_changes):
+    """Point old text-overlay Library records at their files.
+
+    Prints the plan; nothing is written without --apply. Records that several
+    files fit are listed and left alone."""
+    from pathlib import Path
+
+    from backend.config import GUAARDVARK_ROOT, UPLOAD_DIR
+    from backend.models import Document
+    from backend.services import overlay_record_repair as repair
+
+    rows = [{"id": d.id, "filename": d.filename, "path": d.path, "file_metadata": d.file_metadata}
+            for d in db.session.query(Document.id, Document.filename, Document.path, Document.file_metadata)]
+    plan = repair.plan_repair(rows, root=Path(GUAARDVARK_ROOT), upload_dir=Path(UPLOAD_DIR),
+                              overlay_dirs=repair.overlay_dirs(Path(GUAARDVARK_ROOT)))
+    print(repair.format_plan(plan))
+    if not apply_changes:
+        print("Dry run: nothing was changed. Run again with --apply to repoint the records marked ->.")
+        return
+    done = repair.apply_plan(plan, db.session, Document)
+    print(f"Repointed {done['repointed']} record(s); {done['skipped']} skipped because they changed since the plan.")
 
 
 @app.cli.command("celery-health")

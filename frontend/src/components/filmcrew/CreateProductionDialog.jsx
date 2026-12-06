@@ -12,17 +12,28 @@ import {
   InputLabel,
   Select,
   MenuItem,
-  Typography,
-  Stack
+  Chip,
+  Stack,
+  Typography
 } from '@mui/material';
 import UploadFileIcon from '@mui/icons-material/UploadFile';
 import { getProjects } from '../../api/projectService';
+import ScheduleRequestButton from '../jobs/ScheduleRequestButton';
+import { useUiTranslation } from '../../i18n';
+import {
+  SCRIPT_TEMPLATES,
+  getTemplate,
+  renderTemplate,
+  suggestedName,
+  unfilledPlaceholders,
+} from './scriptTemplates';
 import { listScriptTemplates, loadScriptTemplate } from '../../api/productionService';
 import CollapsibleAlert from "../common/CollapsibleAlert";
 
 const API_BASE = '/api';
 
 const CreateProductionDialog = ({ open, onClose, onCreated }) => {
+  const { t } = useUiTranslation();
   const [name, setName] = useState('');
   const [scriptText, setScriptText] = useState('');
   const [projectId, setProjectId] = useState(null);
@@ -41,6 +52,39 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
   const fileInputRef = useRef(null);
   // Frame shape for the storyboard stills and clips; empty sends nothing, so the backend default (16:9) applies.
   const [aspectRatio, setAspectRatio] = useState('');
+  // A starting script (scriptTemplates.js). While the script is the template's
+  // own text the fields write into it; a hand edit hands the script over.
+  const [templateId, setTemplateId] = useState('');
+  const [templateValues, setTemplateValues] = useState({});
+  const [scriptEdited, setScriptEdited] = useState(false);
+  const [nameEdited, setNameEdited] = useState(false);
+
+  const template = getTemplate(templateId);
+  const unfilled = template ? unfilledPlaceholders(t, templateId, scriptText) : [];
+
+  const chooseTemplate = (id) => {
+    // "Blank script" with no template chosen must not wipe a script typed by hand.
+    if (id === templateId && !scriptEdited) return;
+    if (!id && !templateId) return;
+    setTemplateId(id);
+    setTemplateValues({});
+    setScriptEdited(false);
+    setScriptText(id ? renderTemplate(t, id, {}) : '');
+  };
+
+  const setTemplateValue = (field, value) => {
+    const next = { ...templateValues, [field]: value };
+    setTemplateValues(next);
+    setScriptText(renderTemplate(t, templateId, next));
+    if (!nameEdited) setName(suggestedName(t, templateId, next));
+  };
+
+  const resetTemplate = () => {
+    setTemplateId('');
+    setTemplateValues({});
+    setScriptEdited(false);
+    setNameEdited(false);
+  };
 
   useEffect(() => {
     if (open) {
@@ -68,6 +112,20 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
     if (Array.isArray(data)) {
       setProjects(data);
     }
+  };
+
+  // What Create sends now and a scheduled production sends later.
+  const productionPayload = () => {
+    const settings = {
+      ...(videoModel ? { video_model: videoModel } : {}),
+      ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+    };
+    return {
+      name,
+      script_text: scriptText,
+      project_id: projectId?.id || null,
+      ...(Object.keys(settings).length ? { settings } : {})
+    };
   };
 
   const loadTemplates = async () => {
@@ -138,23 +196,14 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
 
   const handleSubmit = async () => {
     if (!name || !scriptText) {
-      setError('Name and Script Text are required.');
+      setError(t('filmCrew.create.required'));
       return;
     }
 
     setLoading(true);
     setError(null);
     try {
-      const settings = {
-        ...(videoModel ? { video_model: videoModel } : {}),
-        ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
-      };
-      const payload = {
-        name,
-        script_text: scriptText,
-        project_id: projectId?.id || null,
-        ...(Object.keys(settings).length ? { settings } : {})
-      };
+      const payload = productionPayload();
       await onCreated(payload);
       onClose();
       // Reset form
@@ -165,8 +214,9 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
       setSelectedTemplate(null);
       setUploadedFileName(null);
       setAspectRatio('');
+      resetTemplate();
     } catch (err) {
-      setError(err.message || 'Failed to create production');
+      setError(err.message || t('filmCrew.create.failed'));
     } finally {
       setLoading(false);
     }
@@ -174,43 +224,46 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
-      <DialogTitle>New Production</DialogTitle>
+      <DialogTitle>{t('filmCrew.create.title')}</DialogTitle>
       <DialogContent>
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, mt: 1 }}>
           {error && <CollapsibleAlert severity="error">{error}</CollapsibleAlert>}
           <TextField
-            label="Production Name"
+            label={t('filmCrew.create.name')}
             fullWidth
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameEdited(true);
+            }}
             required
           />
           <Autocomplete
             options={projects}
             getOptionLabel={(option) => option.name || ''}
-            renderInput={(params) => <TextField {...params} label="Project (Optional)" />}
+            renderInput={(params) => <TextField {...params} label={t('filmCrew.create.project')} />}
             value={projectId}
             onChange={(_, newValue) => setProjectId(newValue)}
           />
           {videoModels.length > 0 && (
             <FormControl fullWidth size="small">
-              <InputLabel>Video model</InputLabel>
+              <InputLabel>{t('filmCrew.create.videoModel')}</InputLabel>
               <Select
                 value={videoModel}
                 onChange={(e) => setVideoModel(e.target.value)}
-                label="Video model"
+                label={t('filmCrew.create.videoModel')}
               >
-                <MenuItem value="">Default (Wan 2.2 image-to-video, silent clips + narration)</MenuItem>
+                <MenuItem value="">{t('filmCrew.create.defaultVideoModel')}</MenuItem>
                 {videoModels.map((m) => (
                   <MenuItem key={m.id} value={m.id} disabled={!m.is_ready}>
                     <Box>
                       <Typography variant="body2">
-                        {m.name}{m.is_ready ? '' : ' (not installed)'}
+                        {m.name}{m.is_ready ? '' : ` ${t('filmCrew.create.notInstalled')}`}
                       </Typography>
-                      <Typography variant="caption" color="text.secondary">
+                      <Typography variant="caption" sx={{ color: "text.secondary" }}>
                         {m.capabilities.audio_out
-                          ? 'Renders each scene as one clip with spoken lines and sound'
-                          : 'Silent clips per shot, narration added by the editor'}
+                          ? t('filmCrew.create.audioModelHint')
+                          : t('filmCrew.create.silentModelHint')}
                         {m.license?.attribution ? ` · ${m.license.attribution}` : ''}
                       </Typography>
                     </Box>
@@ -262,44 +315,113 @@ const CreateProductionDialog = ({ open, onClose, onCreated }) => {
             </Typography>
           </Box>
           <FormControl fullWidth size="small">
-            <InputLabel>Frame</InputLabel>
+            <InputLabel>{t('filmCrew.create.frame')}</InputLabel>
             <Select
               value={aspectRatio}
               onChange={(e) => setAspectRatio(e.target.value)}
-              label="Frame"
+              label={t('filmCrew.create.frame')}
             >
-              <MenuItem value="">Wide 16:9</MenuItem>
-              <MenuItem value="9:16">Tall 9:16</MenuItem>
-              <MenuItem value="1:1">Square 1:1</MenuItem>
+              <MenuItem value="">{t('filmCrew.create.frameWide')}</MenuItem>
+              <MenuItem value="9:16">{t('filmCrew.create.frameTall')}</MenuItem>
+              <MenuItem value="1:1">{t('filmCrew.create.frameSquare')}</MenuItem>
             </Select>
           </FormControl>
+          <Box>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                {t('filmCrew.templates.startFrom')}
+              </Typography>
+              <Chip
+                label={t('filmCrew.templates.blank')}
+                size="small"
+                color={templateId ? 'default' : 'primary'}
+                variant={templateId ? 'outlined' : 'filled'}
+                onClick={() => chooseTemplate('')}
+              />
+              {SCRIPT_TEMPLATES.map((tpl) => (
+                <Chip
+                  key={tpl.id}
+                  label={t(`filmCrew.templates.${tpl.id}.label`)}
+                  size="small"
+                  color={templateId === tpl.id ? 'primary' : 'default'}
+                  variant={templateId === tpl.id ? 'filled' : 'outlined'}
+                  onClick={() => chooseTemplate(tpl.id)}
+                  data-testid={`script-template-${tpl.id}`}
+                />
+              ))}
+            </Box>
+            {template && (
+              <>
+                <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', mt: 0.75 }}>
+                  {t(`filmCrew.templates.${templateId}.help`)}
+                </Typography>
+                {scriptEdited ? (
+                  <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', mt: 0.75 }}>
+                    {t('filmCrew.templates.editedHint')}
+                  </Typography>
+                ) : (
+                  <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.5, mt: 1.5 }}>
+                    {template.fields.map((field) => (
+                      <TextField
+                        key={field}
+                        size="small"
+                        label={t(`filmCrew.templates.${templateId}.fields.${field}`)}
+                        value={templateValues[field] || ''}
+                        onChange={(e) => setTemplateValue(field, e.target.value)}
+                      />
+                    ))}
+                  </Box>
+                )}
+              </>
+            )}
+          </Box>
 
           <TextField
-            label="Script Text"
+            label={t('filmCrew.create.script')}
             fullWidth
             multiline
             rows={10}
             value={scriptText}
-            onChange={(e) => setScriptText(e.target.value)}
+            onChange={(e) => {
+              setScriptText(e.target.value);
+              if (templateId) setScriptEdited(true);
+            }}
             required
-            placeholder="INT. ROOM - DAY..."
-            helperText={
-              "Casting markup (optional): [[Name]] pins a recurring cast member that gets its own " +
-              "trained LoRA · [[Name:prop]] pins with a kind · {{Name:prop}} keeps something as set " +
-              "dressing generated inline. By default only characters are cast; props & locations " +
-              "are generated inline."
-            }
+            placeholder={t('filmCrew.create.scriptPlaceholder')}
+            // The markup tokens go in as values: they are syntax the screenwriter
+            // parses, and a literal {{…}} in the string would be read as a placeholder.
+            helperText={t('filmCrew.create.castingMarkup', {
+              pin: '[[Name]]',
+              pinKind: '[[Name:prop]]',
+              inline: '{{Name:prop}}',
+            })}
           />
+          {unfilled.length > 0 && (
+            <CollapsibleAlert severity="info" data-testid="script-template-unfilled">
+              {t('filmCrew.templates.unfilled', { placeholders: unfilled.join(', ') })}
+            </CollapsibleAlert>
+          )}
         </Box>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose} disabled={loading}>Cancel</Button>
+        <Button onClick={onClose} disabled={loading}>{t('filmCrew.create.cancel')}</Button>
+        <ScheduleRequestButton
+          disabled={loading || !name || !scriptText || unfilled.length > 0}
+          tooltip={t('filmCrew.schedule.startHelp')}
+          onScheduled={onClose}
+          job={() => ({
+            type: 'film_crew',
+            variant: 'start',
+            name: t('filmCrew.schedule.startName', { name }),
+            request: productionPayload(),
+          })}
+        />
         <Button 
           onClick={handleSubmit} 
           variant="contained" 
-          disabled={loading || !name || !scriptText}
+          disabled={loading || !name || !scriptText || unfilled.length > 0}
         >
-          {loading ? 'Creating...' : 'Roll Cameras'}
+          {loading ? t('filmCrew.create.creating') : t('filmCrew.create.submit')}
         </Button>
       </DialogActions>
     </Dialog>

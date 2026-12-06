@@ -22,20 +22,35 @@ import RecordVoiceOverIcon from "@mui/icons-material/RecordVoiceOver";
 import CloudDownloadIcon from "@mui/icons-material/CloudDownload";
 import CheckCircleIcon from "@mui/icons-material/CheckCircle";
 import axios from "axios";
+import { translate, useUiTranslation } from "../../i18n";
+import {
+  CommercialBlockChip,
+  CommercialBlockNote,
+  isCommercialBlocked,
+  useCommercialAckRefresh,
+} from "../models/CommercialBlock";
+import { useDownloadStatus, useModelDownloadsStore, useModelsChanged } from "../../stores/useModelDownloadsStore";
+import { offerNetworkAccess } from "../../api/networkAccess";
+
+const IDLE_DOWNLOAD = {
+  is_downloading: false,
+  current_model: null,
+  model_type: null,
+  progress: 0,
+  status: "idle",
+  speed_mbps: 0,
+  downloaded_mb: 0,
+  total_mb: 0,
+};
 
 const VoiceModelsModal = ({ open, onClose, showMessage }) => {
+  const { t } = useUiTranslation();
   const [models, setModels] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [downloadStatus, setDownloadStatus] = useState({
-    is_downloading: false,
-    current_model: null,
-    model_type: null,
-    progress: 0,
-    status: "idle",
-    speed_mbps: 0,
-    downloaded_mb: 0,
-    total_mb: 0,
-  });
+  // Followed by the shared store, so the dialog can close mid-download.
+  const downloadStatus = useDownloadStatus("voice", IDLE_DOWNLOAD);
+  const refreshDownload = useModelDownloadsStore((s) => s.refresh);
+  const markStarted = useModelDownloadsStore((s) => s.markStarted);
   const [error, setError] = useState(null);
 
   const fetchModels = useCallback(async () => {
@@ -45,60 +60,31 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
       if (res.data.success) {
         setModels(res.data.data.models);
       } else {
-        setError("Failed to load voice models");
+        setError(translate("models.voiceModels.failedToLoad"));
       }
     } catch (err) {
-      setError(err.message || "Error fetching voice models");
+      setError(err.message || translate("models.voiceModels.errorFetching"));
     } finally {
       setLoading(false);
     }
   }, []);
-
-  const fetchDownloadStatus = useCallback(async () => {
-    try {
-      const res = await axios.get("/api/voice/models/download-status");
-      if (res.data.success) {
-        const status = res.data.data;
-        setDownloadStatus(status);
-        if (!status.is_downloading && status.status === "completed") {
-          showMessage?.("Voice model download completed!", "success");
-          fetchModels();
-          setDownloadStatus((prev) => ({
-            ...prev,
-            status: "idle",
-            current_model: null,
-          }));
-        } else if (!status.is_downloading && status.status === "failed") {
-          showMessage?.(`Download failed: ${status.error}`, "error");
-          setDownloadStatus((prev) => ({
-            ...prev,
-            status: "idle",
-            current_model: null,
-          }));
-        }
-      }
-    } catch (err) {
-      console.error("Failed to fetch voice download status", err);
-    }
-  }, [fetchModels, showMessage]);
+  // A licence confirmed in a row opens up every row under it.
+  useCommercialAckRefresh(fetchModels);
 
   useEffect(() => {
     if (open) {
       fetchModels();
-      fetchDownloadStatus();
+      refreshDownload("voice");
     } else {
       setModels([]);
       setError(null);
     }
-  }, [open, fetchModels, fetchDownloadStatus]);
+  }, [open, fetchModels, refreshDownload]);
 
-  useEffect(() => {
-    let interval;
-    if (open && downloadStatus.is_downloading) {
-      interval = setInterval(fetchDownloadStatus, 1000);
-    }
-    return () => clearInterval(interval);
-  }, [open, downloadStatus.is_downloading, fetchDownloadStatus]);
+  // A download ended (the store toasts how): show the new install state.
+  useModelsChanged("voice", () => {
+    if (open) fetchModels();
+  });
 
   const handleDownload = async (modelId, modelType) => {
     try {
@@ -111,27 +97,30 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
           (m) => m.id === modelId && m.model_type === modelType
         );
         showMessage?.(
-          `Started downloading ${model?.name || modelId}...`,
+          t("models.shared.startedDownloadingDots", { name: model?.name || modelId }),
           "info"
         );
-        setDownloadStatus({
-          is_downloading: true,
-          current_model: modelId,
-          model_type: modelType,
-          progress: 0,
-          status: "starting",
-          speed_mbps: 0,
-          downloaded_mb: 0,
-          total_mb: model?.size_mb || 0,
-        });
+        markStarted(
+          "voice",
+          {
+            ...IDLE_DOWNLOAD,
+            is_downloading: true,
+            current_model: modelId,
+            model_type: modelType,
+            status: "starting",
+            total_mb: model?.size_mb || 0,
+          },
+          model?.name || modelId,
+        );
       } else {
-        showMessage?.(res.data.error || "Failed to start download", "error");
+        showMessage?.(res.data.error || t("models.shared.failedToStartDownload"), "error");
       }
     } catch (err) {
+      if (offerNetworkAccess(err, () => handleDownload(modelId, modelType))) return;
       if (err.response?.status === 409) {
-        showMessage?.("A download is already in progress.", "warning");
+        showMessage?.(t("models.shared.downloadInProgress"), "warning");
       } else {
-        showMessage?.(err.message || "Error starting download", "error");
+        showMessage?.(err.message || t("models.shared.errorStartingDownload"), "error");
       }
     }
   };
@@ -158,7 +147,7 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
         <ListItemText
           primary={
             <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-              <Typography variant="body1" fontWeight={500}>
+              <Typography variant="body1" sx={{ fontWeight: 500 }}>
                 {model.name}
               </Typography>
               {model.size_mb > 0 && (
@@ -174,7 +163,12 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
               )}
             </Box>
           }
-          secondary={model.description}
+          secondary={
+            <>
+              {model.description}
+              <CommercialBlockNote row={model} sx={{ mt: 0 }} />
+            </>
+          }
         />
 
         <Box sx={{ ml: 2, minWidth: 120, textAlign: "right" }}>
@@ -182,27 +176,32 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
             <Box sx={{ width: 130 }}>
               <Typography variant="caption" noWrap>
                 {downloadStatus.status === "starting"
-                  ? "Starting..."
-                  : `${downloadStatus.progress}% \u2014 ${downloadStatus.speed_mbps} MB/s`}
+                  ? t("models.shared.startingDots")
+                  : t("models.shared.progressSpeed", { progress: downloadStatus.progress, speed: downloadStatus.speed_mbps })}
               </Typography>
               <LinearProgress
                 variant={downloadStatus.progress > 0 ? "determinate" : "indeterminate"}
                 value={downloadStatus.progress}
                 sx={{ mt: 0.5 }}
               />
-              <Typography variant="caption" color="text.secondary">
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
                 {(downloadStatus.downloaded_mb || 0).toFixed(0)} /{" "}
                 {(downloadStatus.total_mb || 0).toFixed(0)} MB
               </Typography>
             </Box>
           ) : model.is_downloaded ? (
-            <Chip
-              icon={<CheckCircleIcon />}
-              label="Installed"
-              color="success"
-              size="small"
-              variant="outlined"
-            />
+            <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 0.5 }}>
+              <Chip
+                icon={<CheckCircleIcon />}
+                label={t("models.shared.installed")}
+                color="success"
+                size="small"
+                variant="outlined"
+              />
+              <CommercialBlockChip row={model} />
+            </Box>
+          ) : isCommercialBlocked(model) ? (
+            <CommercialBlockChip row={model} />
           ) : (
             <Button
               variant="outlined"
@@ -211,7 +210,7 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
               onClick={() => handleDownload(model.id, model.model_type)}
               disabled={isDownloading}
             >
-              Install
+              {t("dialogs.shared.install")}
             </Button>
           )}
         </Box>
@@ -222,20 +221,25 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
   return (
     <Dialog
       open={open}
-      onClose={() => !isDownloading && onClose()}
+      onClose={onClose}
       maxWidth="sm"
       fullWidth
     >
-      <DialogTitle>Manage Voice Models</DialogTitle>
+      <DialogTitle>{t("models.voiceModels.title")}</DialogTitle>
       <DialogContent dividers>
+        {isDownloading && (
+          <Typography variant="caption" component="p" sx={{ color: "text.secondary", mb: 1 }}>
+            {t("models.shared.continuesInBackground")}
+          </Typography>
+        )}
         {error && (
-          <Box mb={2}>
+          <Box sx={{ mb: 2 }}>
             <Typography color="error">{error}</Typography>
           </Box>
         )}
 
         {loading ? (
-          <Box display="flex" justifyContent="center" p={3}>
+          <Box sx={{ display: "flex", justifyContent: "center", p: 3 }}>
             <CircularProgress />
           </Box>
         ) : (
@@ -243,10 +247,9 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
             {/* Whisper STT section */}
             <Typography
               variant="subtitle2"
-              color="text.secondary"
-              sx={{ mt: 1, mb: 0.5, px: 1 }}
+              sx={{ color: "text.secondary", mt: 1, mb: 0.5, px: 1 }}
             >
-              Speech-to-Text (Whisper)
+              {t("models.voiceModels.whisperSection")}
             </Typography>
             <List disablePadding>
               {whisperModels.map(renderModel)}
@@ -257,10 +260,9 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
             {/* Piper TTS section */}
             <Typography
               variant="subtitle2"
-              color="text.secondary"
-              sx={{ mb: 0.5, px: 1 }}
+              sx={{ color: "text.secondary", mb: 0.5, px: 1 }}
             >
-              Text-to-Speech (Piper)
+              {t("models.voiceModels.piperSection")}
             </Typography>
             <List disablePadding>
               {piperModels.map(renderModel)}
@@ -273,16 +275,14 @@ const VoiceModelsModal = ({ open, onClose, showMessage }) => {
                 align="center"
                 sx={{ py: 3 }}
               >
-                No voice models configured.
+                {t("models.voiceModels.noModels")}
               </Typography>
             )}
           </>
         )}
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose} disabled={isDownloading}>
-          {isDownloading ? "Downloading..." : "Close"}
-        </Button>
+        <Button onClick={onClose}>{t("dialogs.shared.close")}</Button>
       </DialogActions>
     </Dialog>
   );

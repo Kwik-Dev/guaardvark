@@ -2,10 +2,11 @@
   "data": {
     "jobs": [
       {
-        "name": "Render",
-        "status": "running",
-        "task_id": "t1",
-        "type": "video"
+        "id": "t1",
+        "kind": "video",
+        "label": "Render",
+        "progress": 40,
+        "status": "running"
       }
     ]
   },

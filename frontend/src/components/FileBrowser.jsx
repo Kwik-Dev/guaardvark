@@ -32,7 +32,6 @@ import {
   Info as InfoIcon,
 } from '@mui/icons-material';
 import { BASE_URL, handleResponse } from '../api/apiClient';
-import copyText from '../utils/copyText';
 import CollapsibleAlert from "./common/CollapsibleAlert";
 
 const FileBrowser = ({ onFileSelect, _onClose }) => {
@@ -105,10 +104,12 @@ const FileBrowser = ({ onFileSelect, _onClose }) => {
 
   // Copy file content to clipboard
   const copyToClipboard = async () => {
-    // copyText falls back to execCommand: navigator.clipboard is absent over plain http on the LAN.
-    const ok = await copyText(fileContent);
-    // Could add a success notification here
-    if (!ok) console.error('Failed to copy to clipboard');
+    try {
+      await navigator.clipboard.writeText(fileContent);
+      // Could add a success notification here
+    } catch (err) {
+      console.error('Failed to copy to clipboard:', err);
+    }
   };
 
   // Handle file selection for LLM

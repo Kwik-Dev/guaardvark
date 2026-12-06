@@ -16,8 +16,10 @@ import CollapsibleAlert from "../common/CollapsibleAlert";
 import FolderOpenIcon from "@mui/icons-material/FolderOpen";
 import DirectoryPicker from "../common/DirectoryPicker";
 import { startParseJob } from "../../api";
+import { useUiTranslation } from "../../i18n";
 
 const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) => {
+  const { t } = useUiTranslation();
   const [formData, setFormData] = useState({
     name: "",
     input_path: "",
@@ -48,7 +50,7 @@ const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) =
 
   const handleSave = async () => {
     if (!formData.input_path.trim()) {
-      setFormError("Input path is required.");
+      setFormError(t("dialogs.parseJob.pathRequired"));
       return;
     }
     setFormError(null);
@@ -64,7 +66,7 @@ const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) =
       }
       onClose();
     } catch (err) {
-      setFormError(err.message || "Failed to start parse job");
+      setFormError(err.message || t("dialogs.parseJob.startFailed"));
     } finally {
       setIsSaving(false);
     }
@@ -75,57 +77,59 @@ const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) =
   return (
     <>
       <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
-        <DialogTitle>Parse Transcripts</DialogTitle>
+        <DialogTitle>{t("dialogs.parseJob.title")}</DialogTitle>
         <DialogContent dividers>
           {formError && (
             <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
               {formError}
             </CollapsibleAlert>
           )}
-          <Grid container spacing={2} sx={{ mt: 0 }}>
-            <Grid item xs={12}>
+          <Grid container spacing={2} sx={{ mt: 2 }}>
+            <Grid size={12}>
               <TextField
                 autoFocus
                 fullWidth
                 margin="dense"
-                label="Job Name (Optional)"
+                label={t("dialogs.parseJob.nameLabel")}
                 name="name"
                 value={formData.name}
                 onChange={handleInputChange}
                 disabled={saving}
-                helperText="Leave empty to auto-generate from path"
+                helperText={t("dialogs.parseJob.nameHelp")}
               />
             </Grid>
 
-            <Grid item xs={12}>
+            <Grid size={12}>
               <TextField
                 required
                 fullWidth
                 margin="dense"
-                label="Input Path"
+                label={t("dialogs.parseJob.pathLabel")}
                 name="input_path"
                 value={formData.input_path}
                 onChange={handleInputChange}
                 disabled={saving}
-                InputProps={{
-                  endAdornment: (
-                    <InputAdornment position="end">
-                      <IconButton
-                        onClick={() => setDirectoryPickerOpen(true)}
-                        edge="end"
-                        disabled={saving}
-                        title="Browse for directory"
-                      >
-                        <FolderOpenIcon />
-                      </IconButton>
-                    </InputAdornment>
-                  ),
+                helperText={t("dialogs.parseJob.pathHelp")}
+                slotProps={{
+                  input: {
+                    endAdornment: (
+                      <InputAdornment position="end">
+                        <IconButton
+                          onClick={() => setDirectoryPickerOpen(true)}
+                          edge="end"
+                          disabled={saving}
+                          title={t("dialogs.parseJob.browse")}
+                        >
+                          <FolderOpenIcon />
+                        </IconButton>
+                      </InputAdornment>
+                    ),
+                  }
                 }}
-                helperText="Directory or file containing transcript files"
               />
             </Grid>
 
-            <Grid item xs={12}>
+            <Grid size={12}>
               <FormControlLabel
                 control={
                   <Checkbox
@@ -135,17 +139,17 @@ const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) =
                     disabled={saving}
                   />
                 }
-                label="Recursive (search subdirectories)"
+                label={t("dialogs.parseJob.recursive")}
               />
             </Grid>
           </Grid>
         </DialogContent>
         <DialogActions>
           <Button onClick={onClose} disabled={saving}>
-            Cancel
+            {t("dialogs.shared.cancel")}
           </Button>
           <Button onClick={handleSave} variant="contained" disabled={saving}>
-            Start Parsing
+            {t("dialogs.parseJob.start")}
           </Button>
         </DialogActions>
       </Dialog>
@@ -158,7 +162,7 @@ const ParseJobModal = ({ open, onClose, onSuccess, isSaving: externalSaving }) =
           setDirectoryPickerOpen(false);
         }}
         initialPath={formData.input_path || "~"}
-        title="Select Transcript Directory"
+        title={t("dialogs.parseJob.pickerTitle")}
       />
     </>
   );

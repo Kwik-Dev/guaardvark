@@ -1,44 +1,53 @@
 // What the progress footer shows, built from both progress feeds:
 // activeProcesses (job_progress: image batches, indexing, a clip's ComfyUI
 // steps as video_render) and unifiedJobs (job:event: video batches, whose
-// queued / GPU-wait / keyframe / post stages only arrive there).
+// queued / GPU-wait / keyframe / post stages only arrive there). Model
+// downloads come from useModelDownloadsStore through downloadEntries.
 
 import { videoGenStageLabel } from "../videogen/stageLabels";
+import { translate } from "../../i18n";
 
-export const PROCESS_TYPE_LABELS = {
-  production: "Production",
-  lora_train: "Training Subject",
-  indexing: "Indexing",
-  image_generation: "Image Gen",
-  video_gen: "Video Gen",
-  video_render: "Video Gen",
-  upscale: "Upscale",
-  csv_processing: "CSV Gen",
-  file_generation: "File Gen",
-  analysis: "Analysis",
-  upload: "Upload",
-  llm_processing: "LLM",
-  web_scraping: "Web Scrape",
-  backup: "Backup",
-  training: "Training",
-  task_processing: "Task",
-  voice_processing: "Voice",
-  document_processing: "Documents",
-  wordpress_pull: "WP Pull",
-  wordpress_push: "WP Push",
-  wordpress_processing: "WordPress",
-  outreach: "Outreach",
-  code: "Code",
-  processing: "Processing",
-  unknown: "Working",
-};
+/** Friendly names for process types, in the interface's language. */
+export const processTypeLabels = () => ({
+  production: translate("layout.progressFooter.types.production"),
+  lora_train: translate("layout.progressFooter.types.lora_train"),
+  indexing: translate("layout.progressFooter.types.indexing"),
+  image_generation: translate("layout.progressFooter.types.image_generation"),
+  video_gen: translate("layout.progressFooter.types.video_gen"),
+  video_render: translate("layout.progressFooter.types.video_render"),
+  upscale: translate("layout.progressFooter.types.upscale"),
+  model_download: translate("layout.progressFooter.types.model_download"),
+  csv_processing: translate("layout.progressFooter.types.csv_processing"),
+  file_generation: translate("layout.progressFooter.types.file_generation"),
+  analysis: translate("layout.progressFooter.types.analysis"),
+  upload: translate("layout.progressFooter.types.upload"),
+  llm_processing: translate("layout.progressFooter.types.llm_processing"),
+  web_scraping: translate("layout.progressFooter.types.web_scraping"),
+  backup: translate("layout.progressFooter.types.backup"),
+  training: translate("layout.progressFooter.types.training"),
+  task_processing: translate("layout.progressFooter.types.task_processing"),
+  voice_processing: translate("layout.progressFooter.types.voice_processing"),
+  document_processing: translate("layout.progressFooter.types.document_processing"),
+  wordpress_pull: translate("layout.progressFooter.types.wordpress_pull"),
+  wordpress_push: translate("layout.progressFooter.types.wordpress_push"),
+  wordpress_processing: translate("layout.progressFooter.types.wordpress_processing"),
+  outreach: translate("layout.progressFooter.types.outreach"),
+  code: translate("layout.progressFooter.types.code"),
+  processing: translate("layout.progressFooter.types.processing"),
+  unknown: translate("layout.progressFooter.types.unknown"),
+});
 
 // Chip prefixes for the generation kinds people queue side by side.
-const CHIP_LABELS = { image_generation: "Image", video_gen: "Video", video_render: "Video", upscale: "Upscale" };
+const chipLabels = () => ({
+  image_generation: translate("layout.progressFooter.chips.image"),
+  video_gen: translate("layout.progressFooter.chips.video"),
+  video_render: translate("layout.progressFooter.chips.video"),
+  upscale: translate("layout.progressFooter.chips.upscale"),
+});
 
 // Which running job leads when several run at once; waiting jobs always follow running ones.
 const PRIORITY = [
-  "production", "indexing", "video_gen", "video_render", "image_generation", "upscale", "csv_processing",
+  "production", "indexing", "video_gen", "video_render", "image_generation", "upscale", "model_download", "csv_processing",
   "file_generation", "analysis", "upload", "llm_processing", "web_scraping", "outreach", "backup",
   "training", "lora_train", "task_processing", "voice_processing", "document_processing",
   "wordpress_pull", "wordpress_push", "wordpress_processing", "code", "processing",
@@ -55,7 +64,7 @@ export function processType(p) {
 
 /** Friendly name for a process type. */
 export function typeLabel(type) {
-  return PROCESS_TYPE_LABELS[type] || type;
+  return processTypeLabels()[type] || type;
 }
 
 function values(collection) {
@@ -103,8 +112,8 @@ function videoJobEntry(job) {
   const waiting = Boolean(reason) || stage === "gpu_wait" || stage === "queued" || job.status === "pending";
   const done = (md.completed_videos || 0) + (md.failed_videos || 0);
   const total = md.total_videos || 0;
-  let text = videoGenStageLabel(stage) || "Rendering";
-  if (waiting) text = reason || (stage === "gpu_wait" ? "Waiting for GPU" : "Queued");
+  let text = videoGenStageLabel(stage) || translate("layout.progressFooter.rendering");
+  if (waiting) text = reason || (stage === "gpu_wait" ? translate("layout.progressFooter.waitingForGpu") : translate("layout.progressFooter.queued"));
   return {
     key: job.id,
     type: "video_gen",
@@ -130,13 +139,15 @@ function processEntry(p) {
     name: "",
     waiting,
     waitKind: waiting ? waitKind(reason, "queue") : null,
-    text: p.message || "Processing...",
+    text: p.message || translate("layout.progressFooter.processing"),
     progress: clampPct(p.progress) ?? 0,
     itemCount:
       ad.generated_count != null && ad.target_count != null
         ? { current: ad.generated_count, total: ad.target_count }
         : null,
     timestamp: p.timestamp || 0,
+    // Opened by the backend only so GPU work is never invisible (footer_jobs.ensure).
+    fallback: Boolean(ad.fallback),
   };
 }
 
@@ -145,15 +156,90 @@ function rank(type) {
   return i === -1 ? PRIORITY.length : i;
 }
 
+// Each uploaded file indexes under its own progress record, so a dropped
+// folder lists one row per file. Two or more fold into one line that says how
+// many are running and how many wait; a single indexing job is unchanged.
+function foldIndexingEntries(entries) {
+  const indexing = entries.filter((e) => e.type === "indexing");
+  if (indexing.length <= 1) return entries;
+  const rest = entries.filter((e) => e.type !== "indexing");
+  const running = indexing.filter((e) => !e.waiting && (e.progress ?? 0) > 0);
+  const lead = running.length
+    ? running.reduce((best, e) => (e.timestamp > best.timestamp ? e : best))
+    : null;
+  const waitingCount = indexing.length - running.length;
+  const folded = {
+    key: "indexing-batch",
+    type: "indexing",
+    name: "",
+    waiting: running.length === 0,
+    waitKind: running.length === 0 ? "queue" : null,
+    text: running.length
+      ? translate("layout.progressFooter.indexingRunning", { text: lead.text, running: running.length, waiting: waitingCount })
+      : translate("layout.progressFooter.documentsWaiting", { count: indexing.length }),
+    progress: running.length ? lead.progress : 0,
+    itemCount: null,
+    timestamp: indexing.reduce((max, e) => Math.max(max, e.timestamp || 0), 0),
+  };
+  return [...rest, folded];
+}
+
+// Footer types that name the same kind of work: a video batch reports as video_gen,
+// its GPU claim's fallback as video_render.
+const WORK_KINDS = { video_gen: "video", video_render: "video" };
+const workKind = (type) => WORK_KINDS[type] || type;
+
+const sizeText = (value, unit) =>
+  `${(Number(value) || 0).toFixed(unit === "MB" ? 0 : 1)} ${unit}`;
+
+/**
+ * One entry per model download in flight.
+ * @param {Object<string, object|null>} statuses  useModelDownloadsStore statuses, by kind
+ * @param {Object<string, string|null>} names     display names, by kind
+ * @param {boolean} videoMirrored  another kind reports the video downloader's run
+ * @param {(kind: string, status: object) => string|null} modelOf  the model a status names
+ * @returns {Array<object>} footer entries of type model_download
+ */
+export function downloadEntries(statuses, names, videoMirrored, modelOf) {
+  const entries = [];
+  for (const [kind, st] of Object.entries(statuses || {})) {
+    if (!st?.is_downloading) continue;
+    if (kind === "video" && videoMirrored) continue;
+    const name = names?.[kind] || modelOf?.(kind, st) || "";
+    // Voice and upscaling report megabytes, the others gigabytes.
+    const mb = st.total_mb != null || st.downloaded_mb != null;
+    const done = mb ? sizeText(st.downloaded_mb, "MB") : sizeText(st.downloaded_gb, "GB");
+    const total = mb ? sizeText(st.total_mb, "MB") : sizeText(st.total_gb, "GB");
+    let text;
+    if (st.status === "starting") text = translate("layout.progressFooter.downloadStarting", { name });
+    else if (st.status === "installing") text = translate("layout.progressFooter.downloadInstalling", { name });
+    else text = translate("layout.progressFooter.downloadProgress", { name, done, total });
+    entries.push({
+      key: `model-download-${kind}`,
+      type: "model_download",
+      name,
+      waiting: false,
+      waitKind: null,
+      text,
+      progress: clampPct(st.progress) ?? 0,
+      itemCount: null,
+      timestamp: (Number(st.updated_at) || 0) * 1000,
+    });
+  }
+  return entries;
+}
+
 /**
  * One entry per job in flight, running ones first. A clip's video_render steps
  * fold into their batch, matched by batch_id or by the batch's current item.
+ * Fallback entries (GPU work with no report of its own) show unless an entry of the same kind of work does.
  * @param {Iterable<object>} processes  activeProcesses values
  * @param {Array<object>} videoJobs     activeVideoJobs(...)
+ * @param {Array<object>} [downloads]   downloadEntries(...)
  * @returns {Array<object>} {key, type, name, waiting, waitKind, text, progress, itemCount, timestamp}
  */
-export function buildFooterEntries(processes, videoJobs) {
-  const entries = [];
+export function buildFooterEntries(processes, videoJobs, downloads = []) {
+  const entries = [...downloads];
   const byBatch = new Map();
   const byItem = new Map();
   for (const job of videoJobs || []) {
@@ -179,7 +265,13 @@ export function buildFooterEntries(processes, videoJobs) {
     }
     entries.push(processEntry(p));
   }
-  return entries.sort(
+  // A fallback entry stands in for GPU work that reports nothing else. While an
+  // entry of the same kind of work shows (a video batch's own job beside the
+  // fallback its GPU claim opened), it would be that work listed twice; beside
+  // unrelated work it is the only sign of its job, so it stays.
+  const reportedKinds = new Set(entries.filter((e) => !e.fallback).map((e) => workKind(e.type)));
+  const shown = entries.filter((e) => !e.fallback || !reportedKinds.has(workKind(e.type)));
+  return foldIndexingEntries(shown).sort(
     (a, b) => Number(a.waiting) - Number(b.waiting) || rank(a.type) - rank(b.type) || b.timestamp - a.timestamp,
   );
 }
@@ -189,19 +281,21 @@ export function statusLine(entry) {
   const label = typeLabel(entry.type);
   const lower = entry.text.toLowerCase();
   const named = lower.includes(entry.type.replace(/_/g, " ")) || lower.includes(label.toLowerCase());
-  return named ? entry.text : `${label}: ${entry.text}`;
+  return named ? entry.text : translate("layout.progressFooter.labelled", { label, text: entry.text });
 }
 
 /** Compact text for a job that is not the bar's: "Video: denoising 12/30 · 40%", "Image: waiting for GPU". */
 export function chipText(entry) {
-  const label = CHIP_LABELS[entry.type] || typeLabel(entry.type);
+  const label = chipLabels()[entry.type] || typeLabel(entry.type);
   if (entry.waiting) {
-    const why = { gpu: "waiting for GPU", system: "waiting for the system" }[entry.waitKind] || "queued";
-    return `${label}: ${why}`;
+    if (entry.waitKind === "gpu") return translate("layout.progressFooter.chipWaitingGpu", { label });
+    if (entry.waitKind === "system") return translate("layout.progressFooter.chipWaitingSystem", { label });
+    return translate("layout.progressFooter.chipQueued", { label });
   }
   const text = entry.text.length > CHIP_TEXT_MAX ? `${entry.text.slice(0, CHIP_TEXT_MAX - 1).trimEnd()}…` : entry.text;
-  const pct = entry.progress != null ? ` · ${Math.round(entry.progress)}%` : "";
-  return `${label}: ${text}${pct}`;
+  return entry.progress != null
+    ? translate("layout.progressFooter.chipProgress", { label, text, percent: Math.round(entry.progress) })
+    : translate("layout.progressFooter.labelled", { label, text });
 }
 
 /**

@@ -19,8 +19,9 @@ This document is the comprehensive reference of everything Guaardvark can do (mo
 - [MCP Integration](#mcp-integration)
 - [Image & Video Generation](#image--video-generation)
 - [Audio Studio (Audio Foundry)](#audio-studio-audio-foundry)
-- [Video Editor — Shotcut-lite](#video-editor--shotcut-lite)
+- [Video Editor](#video-editor)
 - [Outreach System](#outreach-system)
+- [Social Accounts and Posts](#social-accounts-and-posts)
 - [Swarm Orchestrator & Film Crew](#swarm-orchestrator--film-crew)
 - [GPU Image & Video Upscaling](#gpu-image--video-upscaling)
 - [Content Generation Pipelines](#content-generation-pipelines)
@@ -57,6 +58,13 @@ Guaardvark's chat system is the primary interface for interacting with your AI. 
 - **Visible cue** — agent-mode sessions show an orange chip above the chat input
 - **Speak AND act** — agent-mode messages still route through the chat LLM, so the model narrates briefly, calls `agent_task_execute`, and summarizes the result
 
+### Plan Mode (`/plan`)
+- **Look first, then act** — with plan mode on, a request is researched with read-only tools; a question is answered, and anything that would change something comes back as a plan card (goal, steps, checks, risks, questions)
+- **Approval** — Approve (asks before each action), Approve and allow these actions, Keep planning, Edit, Reject
+- **Step by step** — approved steps run one at a time with live status; a failed step pauses with Retry, Skip, Replan or Stop
+- **Measured per model** — offered on a chat model only once it passes the plan-mode test (`scripts/eval_plan_mode.py`, recorded in `model_capability_data.PLAN_MODE_MEASURED`); below the line the toggle is off and shows the model's score
+- **Where** — the plan tile in the chat box's feature grid, `/plan`, Settings → Chat (start new chats in plan mode), and the CLI (`/plan`); `/orchestrate` runs the multi-agent orchestrator
+
 ### Per-Iteration Thinking Display
 - **Live reasoning trail** — for screen-control tasks, the agent loop's per-step thinking streams into the chat as it happens (no more 30+ second blackouts followed by a single "completed" line)
 - **What you see** — each iteration shows action label + full reasoning ("Step 8 — click: I see the address bar and want to clear it…")
@@ -64,6 +72,7 @@ Guaardvark's chat system is the primary interface for interacting with your AI. 
 - **Persists in history** — the trail stays in the message after streaming completes, so you can scroll back and audit the run
 
 ### Model Management
+- **Default model by hardware** — a fresh install pulls `gemma4:12b` when the GPU has 12 GB (or an Apple silicon Mac has 16 GB), `qwen3.5:4b` otherwise and `qwen3.5:2b` at 5 GB of RAM or less (`hardware_policy.model_tier`, with the measurements behind it)
 - **Runtime model switching** — change the active LLM through Settings; the old model is unloaded from VRAM before the new one loads (prevents OOM)
 - **Embedding model switching** — swap embedding models via dropdown; triggers re-indexing confirmation since vector spaces are incompatible across models
 - **Live health detection** — dashboard probes Ollama on every request to show actual model availability (not a stale startup flag)
@@ -167,6 +176,12 @@ Guaardvark can autonomously test itself, find bugs, and fix them.
 - **Run history** — all runs recorded in database with status, duration, changes made, and test results
 - **Pending fixes queue** — proposed changes can require user approval before applying
 
+### Self-Analysis and Self-Edits
+- **Questions about its own code** — "how does X work in you", "where do you handle Y" start from the System Map: the likely files, the functions read by name, their callers, routes and tests; every `file:line` in the answer is checked against the file
+- **Self-edits** — planned first; a restore point of the touched files (`backups/self_edits/<id>/`), an exact write, then a syntax check (Python, JSON, JS/JSX), an import check and the tests that cover the files, undone automatically when one fails
+- **Revert** — on the chat card and in the Self-improvement page's list of changes Guaardvark made to itself; `/api/self-edits`
+- **Never quietly reaching outside** — a self-edit that names an outside host, imports a hosted AI client, turns off TLS checks or opens a raw socket shows an approval card every time, even inside an approved plan
+
 ### Live Progress
 - **Socket.IO events** at each stage: `starting`, `testing`, `analyzed`, `fixing`, `complete`, `error`
 - **Dashboard card** shows real-time progress bar with color-coded stages
@@ -181,6 +196,8 @@ A user-curated memory system that captures successful agent runs and makes them 
 ### Begin / End Lesson
 - **Bracket a successful run** — slash commands or buttons mark the start and end of a teachable sequence
 - **Distiller** — at End Lesson, an LLM summarizes what happened into a single durable lesson
+- **Learns from what you asked** — each step is written from your request on a thumbs-up turn; a thumbs-down becomes an "Avoid" step, advice you type ("next time, press End") becomes a "Remember" step, and clicks, keys and scrolls you make on the Agent Screen during the lesson are recorded as steps
+- **Pictures in screen tasks** — attach a picture to a screen request ("click the icon that looks like this") and the agent reads it before the first step; the step trail shows how it was read
 - **Saved as AgentMemory** — lessons of type `lesson_summary` get loaded into the system prompt next session
 - **Editable rows** — fix or remove a misperceived lesson without re-recording
 
@@ -250,6 +267,8 @@ A ReACT-loop agent that can autonomously work with code and the system.
 - **Fallback suggestions** — when a tool fails, the system suggests alternative approaches
 - **Iteration limits** — configurable maximum iterations per agent run
 - **Tool approval gates** — dangerous tools (file write, shell exec) can require human approval per call
+- **No network for model-run code** — `execute_python` and `execute_javascript` run inside a bubblewrap network namespace on Linux, or not at all where none can be made, unless Web access and its "+ Code it runs" option are both on in Settings → Chat (Web access off or the kill switch turns the option off too)
+- **Web requests only where the chat points** — `fetch_url`, `analyze_website`, `browser_navigate` and a URL in a `web_search` query go only to hosts named in the chat, in an approved plan, or in a search's results in that chat
 
 ### Code Editor Page
 - **Monaco Editor** — VS Code-quality editing in the browser with syntax highlighting for 50+ languages
@@ -287,13 +306,28 @@ Guaardvark speaks Model Context Protocol — both as a server (exposing its tool
 ## Image & Video Generation
 
 ### Image Generation
-- **Stable Diffusion** via Diffusers library — runs directly on your GPU
+- **Nine model families** — Z-Image, Krea 2, FLUX.1, FLUX 3 Klein, MOSS-Image, Qwen-Image 2.1, SDXL, Sana Sprint and Stable Diffusion 1.5, through Diffusers or ComfyUI per family
 - **Batch generation** — queue multiple prompts with different parameters
 - **Auto-registration** — generated images are automatically added to the Documents/Files system under `/Images/`
 - **Celery background processing** — generation runs as async jobs with progress tracking
 - **Image library** — dedicated page with thumbnail grid, lightbox preview, keyboard navigation, batch operations
-- **Image model management** — ImageModelsModal for downloading and managing Stable Diffusion checkpoints
+- **Image model management** — ImageModelsModal installs models and adds checkpoints or LoRAs from a Hugging Face URL
 - **Inline images in chat** — when the chat generates an image, it appears inline and persists in history with the assistant message
+- **Infographic page** — picks Krea 2 Turbo, then MOSS-Image, then Z-Image Turbo, whichever is installed first; Qwen-Image 2.1 is offered and labelled non-commercial
+
+### Image Edit
+- **New scene, same face** — keeps the face from up to three photos and puts the person in a scene you describe (PuLID-FLUX, with a FLUX.1 Kontext restage as an option); each photo gets a face check and a consent step, and the result gets a measured likeness score
+- **One face in a group** — renders the scene, numbers its faces, and puts the person on the one you pick
+- **Edit the photo** — changes by instruction and keeps the rest (Qwen-Image-Edit, FLUX.1 Kontext, MOSS-Image Edit LoRA)
+- **Expand** — extends the picture past its edges and fills the new area to match
+- **Remove background** — BiRefNet or u2net, with a transparent result
+- **Seeds** — photo edits take a seed, so a result can be repeated
+
+### Image to 3D
+- **One picture, one textured 3D model** — TRELLIS.2 cuts the subject out, builds its full shape and bakes a 4096 px PBR texture into a .glb, in about two minutes on a 16 GB card
+- **From an upload, the Media Library or a Cast sample** — approved Cast samples are picked on the member's page with Make 3D model
+- **Viewer** — orbit, zoom, front/side/back, clay and turntable in the Studio's 3D tab; downloads of the textured and vertex-colour GLBs
+- **Chat and MCP** — the `generate_3d_model` tool and `/3d` in chat
 
 ### Video Generation
 
@@ -310,6 +344,7 @@ Full video generation pipeline running locally via ComfyUI with multiple model b
 - **HunyuanVideo 13B T2V / I2V** (GGUF Q5) — Tencent HunyuanVideo, 24fps, ~3s clips, LLaVA encoder on CPU on 16GB cards
 - **MiniMax H3** (pruned Int8, 16GB; unpruned Int8 and BF16 rungs for 24GB and 48GB cards) — omni-modal: picture and native 32 kHz stereo audio in one pass (dialogue in 11 languages with lip sync, ambience, score), 24fps, 3–15s. Modes: text, first frame, last frame, first+last frame, and image or audio anchors at any frame. Speed profiles through the vendor's distilled LoRAs (8-step, 4-step at 768p). Ten style embeddings. Prompts are compiled into the model's structured format by `backend/services/h3_prompt_compiler.py`. Community license with territory terms shown in the Video Models modal.
 - **MiniMax H3 Reference** — the same model's reference build: up to 9 images, 3 clips and 3 audio files lock identity, motion, camera and voice, or edit and continue a clip; shares the encoder, VAEs and embeddings.
+- **PAN 2** (Int8 for RTX 30/40, NVFP4 for RTX 50; 16GB) — IFM's 29B world model for text-to-video and image-to-video, 1248×704 @ 24fps, ~5s clips, motion that follows the prompt beat by beat. Prompts are compiled into its structured JSON caption by `backend/services/pan2_prompt_compiler.py`. Apache 2.0.
 
 #### Generation Modes
 - **Text-to-Video** — describe a scene in natural language and generate video from scratch
@@ -354,13 +389,16 @@ Local audio generation for voiceover, music, ambience, and effects. Shipped as t
 
 ### Voiceover
 - **Chatterbox** — expressive neural TTS with style/emotion control
-- **Kokoro-82M** — fast, light, multilingual TTS (English + Spanish voices, more languages on the model side)
+- **Kokoro-82M** — fast, light TTS with 53 built-in voices in nine languages (American and British English, Spanish, French, Hindi, Italian, Brazilian Portuguese, Japanese, Mandarin Chinese); narrates on the CPU when there is no NVIDIA GPU
 - **Piper** — local neural TTS fallback for environments where the heavier engines aren't appropriate
 - **Streaming output** — audio chunks stream to the browser as the engine produces them
+- **Speech in chat** — "say this out loud" makes `generate_speech` speak the line and plays it in the reply (music stays on the Audio Studio page)
 
 ### Music Generation
 - **ACE-Step v1 (3.5B)** — full-song generation with vocals; runs locally on GPU
-- **Suno-compatible workflow** — same prompt shape as Suno's hosted service, but local
+- **Tag chips** — pick genre, mood and instruments; the wand by the style box turns them and plain English into tags you can read and edit before composing
+- **ACE-Step 1.5** (optional install) — your style and lyrics go to the model as typed, so the same text and seed give the same song; Polish, on by default, fills in tempo, key, meter, language and length without changing your words, and under Advanced Settings ACE-Step's own planner can rewrite the song into an arrangement you edit before it composes
+- **MiniMax Music 3** (optional install, through ComfyUI) — songs with vocals from a caption and tagged lyrics, up to about 5 minutes
 
 ### Sound Effects / Ambience
 - **Stable Audio Open** — generate sound effects and ambience tracks via diffusion
@@ -378,32 +416,21 @@ Local audio generation for voiceover, music, ambience, and effects. Shipped as t
 
 ---
 
-## Video Editor — Shotcut-lite
+## Video Editor
 
-A non-linear video editor built into Guaardvark for assembling generated clips into finished videos.
+Montage assembly built into Guaardvark: put clips in a bin, pick a song, and an Art Director plans the cut.
 
-### Timeline
-- **Multi-track timeline** — video, audio, overlay
-- **Drag-and-drop clips** from the Media Library directly onto the timeline
-- **Trim, split, ripple-delete** standard timeline operations
-- **Keyboard shortcuts** — J/K/L playback, arrow-key nudging, etc.
-- **1-step undo** with on-screen indicator
+### Workflow
+- **Bin and song** — drag clips from the Media Library or drop files from your computer, and pick a song the same way
+- **Plan** — clips are scanned for the ranges worth keeping, the song for beats and sections, and a vision model reads sampled frames from each clip (cached) to arrange the cut
+- **Style Recipes** — Default, Grunge, Dark, Cinematic and Music Video; each biases the Art Director and limits its filters and transitions
+- **Director's Notes** — per clip: subject, energy, palette, motion and mood, a filter from the catalog, or a fresh analysis
+- **Filters and transitions** — Color, Motion, Stylize and Glitch filters; hard cut, cross dissolve, dip to black, luma circle and luma wipe
+- **Render** — writes an MLT project and an MP4, both registered in Documents; **Quick Render** chains Plan and Render, and **Open in Shotcut** takes the project on for hand edits
+- **Undo** — Ctrl+Z steps back through the last timeline changes, and Space plays or pauses the preview
 
-### Audio
-- **Audio Foundry track** — generate voiceover or music directly into a timeline track
-- **Mix volume per clip / per track**
-
-### Media Library
-- **Project-scoped media bin** — clips from prior video generations show up automatically
-- **N+1 fix** — bulk-loaded thumbnails (no per-clip request storm)
-
-### Export
-- **Celery async render** — long renders run in the background, progress visible in the footer bar
-- **UUID-tracked jobs** — each render gets a stable ID for status polling
-- **MP4 / WebM** output
-
-### Orchestrator Integration
-- The video editor can be driven by the Production Pipeline (Film Crew) — agents drop generated clips into the timeline automatically
+### Film Crew
+- The Production Pipeline (Film Crew) can drive the editor, dropping generated clips into a project on its own
 
 **Linux & macOS:** `melt` (from Shotcut) is required for renders and is detected at runtime (supports Homebrew on macOS, apt/flatpak/snap on Linux). ffmpeg is installed by the platform bootstrap. See the plugin README for setup commands.
 
@@ -411,17 +438,19 @@ A non-linear video editor built into Guaardvark for assembling generated clips i
 
 ## Outreach System
 
-Supervised AI for social-media engagement. Production path: **recon → draft → human approve → dispatch** (cadence-gated). Natural language from chat, `/outreach …`, or `llx outreach "…"` queues the same jobs.
+Supervised AI for social-media engagement. Production path: **recon → draft → human approve → dispatch** (cadence-gated). Plain words after `/outreach` in chat, or `guaardvark outreach "…"`, queue the same jobs.
 
 ### Three Phases
-1. **Recon** — search for candidate posts/threads (YouTube keyword topics, Reddit subs, Discord channels). Outputs candidates; **never posts**
-2. **Content** — LLM drafts + grades in the user's voice. Outputs `drafted` rows; **never posts**
+1. **Recon** — search for candidate posts/threads (YouTube keyword topics, Reddit subs, Discord channels, the newest posts of the Facebook groups the signed-in account is in). Outputs candidates; **never posts**
+2. **Content** — LLM drafts + grades in the user's voice (a voice sheet the person keeps in `data/social_outreach/VOICE.md`, or `VOICE.<platform>.md` for one platform). Outputs `drafted` rows; **never posts**
 3. **Dispatch** — after approve, Reddit, YouTube and Facebook drafts are posted one at a time through the agent's browser when a person presses **Post now, I'm watching**, and Discord drafts by the Discord bot, with Redis cadence (at most 1 post per 30 min and 8 per 24 h, per platform)
 
 ### Natural language control
-- GUI Chat / slash: `/outreach comment on some youtube videos regarding Offline AI or ComfyUI`
-- CLI: `llx outreach "comment on youtube videos regarding Offline AI or ComfyUI"`
-- Chat tools: `outreach_execute_intent`, `outreach_run_pass` (youtube + topics), approve/reject/status/queue
+- GUI Chat: `/outreach reply to some posts on Reddit about ComfyUI`, `/outreach reply to posts in my Facebook groups`, `/outreach reply to the new comments on our YouTube videos`, or `/outreach <link to a post or a Facebook group>`. The drafts come back into the chat one at a time, each with the post or comment it answers. Answer in words, typed or spoken: "yes" posts it, "skip" leaves it for later, "reject" discards it, "change it to …" or "make it shorter" edits it, "stop" closes the review. A spoken "yes" waits three seconds so "stop" can cancel it. `/outreach review` goes through everything that is waiting the same way. The Approve, Reject and Post now buttons are on each card too. Name no topic and the search uses the outreach profile's keywords.
+- Infographics: on the Outreach page, mark the infographics outreach may use. One is usable once a vision model has read its text back and every line asked for is on the picture. `/outreach post an infographic in my Facebook groups` (or `on r/<subreddit>`) drafts a post of your own with one attached, at most one per community a week, never the same picture twice in one place; while reviewing a Facebook reply, or a Reddit reply in a subreddit that allows images in comments, "add an infographic" attaches the best match and "without the image" takes it off. `/outreach make an infographic about <topic>` writes one from the pitch sheet, each line backed by a sentence of the sheet, and leaves it for you to mark.
+- A scout adds no drafts for a platform while ten wait for review there (`GUAARDVARK_OUTREACH_REVIEW_BACKLOG`, 0 for no limit). A draft a check turns away is shown with what the check said.
+- CLI: `guaardvark outreach "comment on youtube videos regarding Offline AI or ComfyUI"`
+- Chat tools, offered on a message that starts with `/outreach`: `outreach_execute_intent` (find posts and draft replies), `outreach_post_draft`, approve/reject/status/queue
 
 ### Safety
 - **Kill switch** — single toggle that halts all outreach activity immediately
@@ -436,7 +465,17 @@ Supervised AI for social-media engagement. Production path: **recon → draft �
 ### Surfaces
 - **Outreach Review page** at `/outreach` (port from `VITE_PORT`, default 5173)
 - **Activity feed** — Task-backed outreach jobs as `JobKind.OUTREACH`
-- **CLI** — `llx outreach status|queue|approve|<NL>`
+- **CLI** — `guaardvark outreach status|queue|approve|<NL>`
+
+---
+
+## Social Accounts and Posts
+
+Your own accounts, connected one panel per platform. This is separate from outreach and sends nothing until you approve it.
+
+- **Connections** — Bluesky, Discord, LinkedIn, Mastodon, Telegram and YouTube
+- **Posts** — wait for a person, can be edited before approval, and can be scheduled
+- **YouTube comments** — an approved outreach comment can go through YouTube's official API from a connected channel, still one click per comment
 
 ---
 
@@ -472,6 +511,7 @@ Dedicated upscaling plugin for sharpening generated content to 4K/8K.
 
 | Model | Scale | Size | Best For |
 |-------|-------|------|----------|
+| 4x Foolhardy Remacri (default) | 4x | 67 MB | Texture-focused upscaling |
 | HAT-L SRx4 | 4x | 159 MB | Maximum quality restoration |
 | RealESRGAN x4plus | 4x | 64 MB | General-purpose, photorealistic |
 | RealESRGAN x2plus | 2x | 64 MB | Mild upscaling |
@@ -480,7 +520,6 @@ Dedicated upscaling plugin for sharpening generated content to 4K/8K.
 | realesr-general-x4v3 | 4x | 6 MB | Lightweight general-purpose (Real-ESRGAN Compact) |
 | 4x-UltraSharp | 4x | 67 MB | Enhanced sharpness |
 | 4x NMKD-Superscale | 4x | 67 MB | Advanced super-scaling |
-| 4x Foolhardy Remacri | 4x | 67 MB | Texture-focused upscaling |
 
 ### Models
 - **Real-ESRGAN 2x / 4x** — proven anime/photo upscaler
@@ -604,8 +643,8 @@ Centralized configuration across six sections.
 - **Voice model selection** — choose TTS voice model
 
 ### Integrations
-- **Web search** — enable/disable web search tool
-- **Interconnector** — toggle and configure multi-machine sync
+- **Web access** — enable/disable the web, browser and address tools; "+ Code it runs" extends it to code the assistant runs
+- **Interconnector** — connect, disconnect and configure multi-machine sync, with a status line in Sync
 - **Pending updates banner** — shows when Interconnector has available updates
 
 ### Appearance
@@ -690,7 +729,7 @@ opens these routes to every device that can reach the backend.
 
 ## CLI (guaardvark)
 
-Full platform access from the terminal. Command is `guaardvark` (`llx` is a deprecated alias).
+Full platform access from the terminal. Command is `guaardvark`.
 
 ### Installation
 ```bash
@@ -722,7 +761,7 @@ guaardvark doctor --cli
 - Config: `~/.guaardvark/cli.json` (legacy `~/.llx/config.json` still read)
 
 ### Quality Roadmap (v2.5.3)
-- **Standardized JSON contracts** for all automation outputs
+- **JSON output** — `doctor`, `jobs watch`, `mcp install`, `mcp doctor`, `analyze`, `init`, `setup`, `start`, `stop`, `mcp config`, `mcp list-tools` and `launch --config` / `launch --full` take `--json` (or the global `guaardvark --json`) and print one `{status, data}` document; a failure prints `{status: "error", error: {code, message}}` and exits non-zero
 - **Quality gates** — every release runs the CLI against a fixture suite before publishing
 - **Cross-platform PATH handling** — wrapper scripts work on macOS, Linux, WSL
 
@@ -742,12 +781,12 @@ Each plugin lives in `plugins/<name>/` with a `plugin.json` manifest declaring i
 | Plugin | Port | Purpose |
 |---|---|---|
 | **Ollama** | 11434 | Local LLM and embedding inference (chat, RAG, agents) |
-| **ComfyUI** | 8188 | Image + video generation (Wan2.2, CogVideoX, LTX-2.3, LTX-2.5, RIFE, Real-ESRGAN) |
-| **Audio Foundry** | 8206 | Voiceover (Chatterbox / Kokoro / Piper), music (ACE-Step / Suno), SFX/ambience (Stable Audio Open). Dual-venv with torch isolation |
+| **ComfyUI** | 8188 | Image + video generation (Wan2.2, CogVideoX, LTX-2.3, LTX-2.5, HunyuanVideo, PAN 2, MiniMax H3; Qwen-Image 2.1, MOSS-Image, FLUX 3 Klein, H3 Stills; RIFE, Real-ESRGAN) |
+| **Audio Foundry** | 8206 | Voiceover (Chatterbox / Kokoro / Piper), music (ACE-Step), SFX/ambience (Stable Audio Open). Dual-venv with torch isolation |
 | **Upscaling** | 8202 | GPU image/video upscaling via spandrel + torch.compile |
 | **Vision Pipeline** | 8201 | Real-time scene narration, camera feed, video chat input |
 | **Swarm** | 8210 | Parallel agent orchestration in isolated worktrees |
-| **LoRA Trainer** | 8203 | Train character/environment/prop LoRAs for the Film Crew (CUDA, bf16) |
+| **LoRA Trainer** | — | Train character/environment/prop LoRAs for the Film Crew (CUDA, bf16); runs as a training job, not a server |
 | **Discord Bot** | 8200 | Discord bot integration — chat, image generation, search via Guaardvark backend |
 | **GPU Embedding** | 8204 | GPU-accelerated text embeddings for faster indexing (CPU fallback) |
 | **Video Editor** | 8207 | MLT/Shotcut + auto-editor timelines and renders for the Video Editor and music videos (CPU) |
@@ -774,47 +813,46 @@ Each plugin lives in `plugins/<name>/` with a `plugin.json` manifest declaring i
 - **Auto-switching** — the Video Generator page can automatically stop Ollama and start ComfyUI when needed
 
 ### Model Download Management
-- **VideoModelsModal** — download Wan2.2 GGUF checkpoints, CogVideoX weights, RIFE 4.9, Real-ESRGAN, and Wan VAE from HuggingFace
+- **VideoModelsModal** — download any model in the video model registry from Hugging Face: the Wan2.2, CogVideoX, LTX, HunyuanVideo, PAN 2 and MiniMax H3 video models with their text encoders and VAEs, the ComfyUI image models, Real-ESRGAN and face restoration
 - **ImageModelsModal** — download and manage Stable Diffusion model checkpoints
 - **VoiceModelsModal** — download and manage Piper TTS voice models
 - All modals show real-time download progress with speed (MB/s), downloaded/total size, and percentage
 - Accessible from Settings page and relevant generation pages
 
-### Plugin API
-Plugins can register:
-- New API endpoints
-- Background tasks
-- Tool extensions
-- Service hooks
+### Plugins and extensions
+A plugin is a sidecar process: a port, a health check, start and stop, a VRAM budget. Code that runs inside the backend (API blueprints, models, Celery tasks, tools, frontend routes) ships as an extension under `extensions/<id>/`; see [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 
 ---
 
 ## System Architecture
 
 ### Backend Stack
-- **Flask 3.0** — HTTP server with about 96 REST API modules (auto-discovered)
+- **Flask 3.1** — HTTP server with about 100 REST API modules (auto-discovered)
 - **SQLAlchemy + PostgreSQL** — ORM with about 67 models; Alembic migrations + a custom `schema_sync.py` (single master)
 - **Celery + Redis** — async task processing with two worker pools (main + training/GPU), plus a research worker that an autoresearch run starts for itself and stops when it is done
 - **LlamaIndex** — RAG pipeline with vector storage, entity extraction, hybrid retrieval
 - **Ollama** — local LLM and embedding model inference (managed plugin)
-- **ComfyUI** — video/image generation server supporting Wan2.2, CogVideoX, LTX-2.3, LTX-2.5, RIFE, Real-ESRGAN (managed plugin)
+- **ComfyUI** — video/image generation server supporting Wan2.2, CogVideoX, LTX-2.3, LTX-2.5, HunyuanVideo, PAN 2, MiniMax H3, Qwen-Image 2.1, MOSS-Image, FLUX 3 Klein, RIFE, Real-ESRGAN (managed plugin)
 - **Socket.IO** — real-time bidirectional communication for streaming and progress
-- **Ariadne** — GraphQL API layer
 
 ### Frontend Stack
-- **React 18** with Vite build system
-- **Material-UI v5** — component library with custom dark themes
+- **React 19** with Vite build system
+- **Material UI v9** — component library with custom dark themes
 - **Zustand** — lightweight state management
-- **Apollo Client** — GraphQL state management
 - **Monaco Editor** — code editing
 - **Socket.IO client** — real-time updates
 
 ### System Mapper
-- **Constellation view** — d3-force-driven visualization of the codebase (~712 nodes across the current repo)
-- **Dependency analysis** — Python import graph + JS module graph + cross-language references
-- **Reachability analysis** — flags files that are imported but never executed (stale candidates)
-- **Lifecycle tagging** — every file gets `live` / `dormant` / `stale` based on usage patterns
-- **Codebase audits** — generates reports that drive cleanup work
+- **What it reads** — every Python and JavaScript file git tracks in the checkout (about 2,600 in this repository), each parsed once per change; nothing is imported or run
+- **Constellation view** — d3-force layout of every module on the System Map page; imports made inside functions are drawn fainter than load-time imports
+- **Import graph** — load-time imports, imports inside functions and `TYPE_CHECKING` imports kept apart; relative imports, each plugin folder as its own import root, `importlib.import_module` calls, modules started by a script, and the frontend's `@/` alias are resolved; cycles and hub modules come from load-time imports only
+- **Inventories** — Flask routes and the frontend calls that reach them (a service's own base URL resolved), the endpoints each page reaches, Celery tasks, and every registered tool with its class, file and line, how the chat reaches it and whether MCP clients are offered it
+- **Symbols and calls** — definitions with line ranges, and call sites resolved through each file's imports, best effort: a call on an object of unknown type matches by name only, and the answer says so
+- **Subsystems** — 41 named areas defined in `backend/services/system_mapper/subsystems.json`; source files no subsystem claims are reported
+- **Lifecycle tags** — `active`, `auto-loaded`, `dormant` (nothing outside tests imports it, and no task, route, tool, plugin or script reaches it), `test`, `script`, `config`, `archived`
+- **Findings** — backend routes with no frontend caller and frontend calls with no route, URL collisions, import cycles, dormant and untested modules, unreachable or unregistered tools, backup files, functions referenced nowhere, and runtime-liveness drift; finding ids stay the same across rebuilds
+- **Questions** — `system_map_query` (chat, MCP, `/sysmap <question>`, `GET /api/system-map/query`) answers where a feature lives, what calls a function, what depends on a module and which tests to run after changing it
+- **Freshness** — the stored map is tied to the git HEAD, the file list and the newest file time; a read never rebuilds, and a changed tree is rebuilt in the background (about 7 s for this repository in a fresh process, about 1 s once its files have been read)
 
 ### Key Design Patterns
 - **Modular API layer** — each feature gets its own Flask blueprint, auto-discovered via `blueprint_discovery.py`
@@ -842,7 +880,7 @@ First run:
 5. Builds Whisper.cpp from source
 6. Runs database migrations
 7. Builds frontend
-8. Starts Flask, Celery workers, and Vite dev server
+8. Starts Flask, Celery workers, and the frontend server (the production build; `--dev-server` serves from source)
 9. Runs health checks
 10. Agent virtual display (`:99`) starts **on demand** when you open Agent Screen or when agent tools need it — not at boot (5-minute idle shutdown after the viewer closes)
 
@@ -878,7 +916,7 @@ All logs in `logs/`:
 - `celery_main.log` — Main Celery worker (indexing, generation, health)
 - `celery_training.log` — Training/GPU worker
 - `celery_research.log` — Research worker (autoresearch runs; present only once a run has been started)
-- `frontend.log` — Vite dev server
+- `frontend.log` — Frontend build and server
 - `setup.log` — Dependency installation
 - `xfce_agent.log` — Agent's XFCE session output
 - `x11vnc_agent.log` — VNC server for the agent display

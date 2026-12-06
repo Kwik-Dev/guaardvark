@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger, defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
-import rollupNodePolyFill from "rollup-plugin-polyfill-node";
+import { networkAccessGatePlugin } from "./networkAccessGate.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -96,6 +96,43 @@ const pauseHmrDuringSync = () => {
     },
   };
 };
+
+// The preview server answers any path it has no file for with index.html, which
+// is right for a page route and wrong for a build file: a tab opened before a
+// rebuild asks for a chunk that no longer exists and would get HTML with a 200.
+// Such a request gets a 404 here, which the page's stale-chunk reload handles
+// (src/main.jsx, src/utils/lazyWithReload.js). Build files carry a content hash
+// in their name, so the ones that exist never change and may be cached for good;
+// index.html, which names them, keeps the server's revalidate-every-time default.
+const BUILD_ASSETS_URL = "/assets/";
+const IMMUTABLE = "public, max-age=31536000, immutable";
+
+const servedBuildAssets = () => ({
+  name: "served-build-assets",
+  configurePreviewServer(server) {
+    const assetsDir = path.resolve(server.config.root, server.config.build.outDir, server.config.build.assetsDir);
+    server.middlewares.use((req, res, next) => {
+      const url = (req.url || "").split("?")[0];
+      if (!url.startsWith(BUILD_ASSETS_URL)) return next();
+      let file;
+      try {
+        file = path.resolve(assetsDir, decodeURIComponent(url.slice(BUILD_ASSETS_URL.length)));
+      } catch {
+        file = "";
+      }
+      const inside = file.startsWith(assetsDir + path.sep);
+      if (!inside || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.end("Not found");
+        return;
+      }
+      res.setHeader("Cache-Control", IMMUTABLE);
+      next();
+    });
+  },
+});
 
 // Socket.IO disconnects (page refresh, backend restart, transport retry) reset the
 // proxied TCP socket; Vite logs that as "ws proxy error: ECONNRESET" even though
@@ -200,7 +237,23 @@ const VENDOR_CHUNKS = Object.fromEntries([
   ...['zustand', 'react-grid-layout', 'react-markdown', 'react-syntax-highlighter'].map((n) => [n, 'utils']),
 ]);
 
-export default defineConfig(({ mode }) => {
+// Production bundles drop console.debug calls; error, warn and log stay.
+const PRODUCTION_TREESHAKE = { manualPureFunctions: ["console.debug"] };
+
+// If memory runs out during a build, the Linux OOM killer should stop the build
+// rather than the database, the backend or the browser: start.sh carries on
+// without the new bundle and the build can simply run again. Raising one's own
+// score needs no privileges; elsewhere the file is absent and this does nothing.
+function offerBuildToOomKiller() {
+  try {
+    fs.writeFileSync("/proc/self/oom_score_adj", "1000");
+  } catch {
+    // Not Linux, or /proc not writable.
+  }
+}
+
+export default defineConfig(({ mode, command }) => {
+  if (command === "build") offerBuildToOomKiller();
   const rootEnv = loadEnv(mode, REPO_ROOT, "");
   const { flaskPort, vitePort } = resolvePorts(mode);
   const allowedHosts = resolveAllowedHosts(rootEnv);
@@ -214,17 +267,13 @@ export default defineConfig(({ mode }) => {
 
   return {
   customLogger: viteLogger,
-  plugins: [react(), extensionsNodeModules(), pauseHmrDuringSync()],
+  // First, so a device Network Access keeps out is answered before anything is served.
+  plugins: [networkAccessGatePlugin(flaskPort), react(), extensionsNodeModules(), pauseHmrDuringSync(), servedBuildAssets()],
   resolve: {
     // `@` is core: extensions import it as `@/api/apiClient` instead of
     // counting `../` up to wherever core sits.
     alias: [
       { find: /^@\//, replacement: `${path.resolve(__dirname, "src")}/` },
-      // @mui/icons-material 5.x has no exports map, so `@mui/icons-material/Add`
-      // resolves to its CommonJS file. Vite 8's pre-bundler hands a default
-      // import of that file the module object, not the component ("Element type
-      // is invalid ... got: object"). Point every icon import at the ESM build.
-      { find: /^@mui\/icons-material(?!\/esm)(\/.*)?$/, replacement: "@mui/icons-material/esm$1" },
     ],
   },
   test: {
@@ -255,8 +304,8 @@ export default defineConfig(({ mode }) => {
     ],
     // Vite 8 pre-bundles with Rolldown, which takes no esbuild plugins: the
     // esbuild-only Node polyfill plugins made every dependency scan fail and
-    // left the dev server with no pre-bundled deps at all. The build keeps its
-    // rollup polyfill below; `global` is defined once at the top level.
+    // left the dev server with no pre-bundled deps at all. `global` is defined
+    // once at the top level for both the dev server and the build.
   },
   define: {
     global: "globalThis",
@@ -264,14 +313,21 @@ export default defineConfig(({ mode }) => {
   build: {
     chunkSizeWarningLimit: 1000,
     rollupOptions: {
-      plugins: [rollupNodePolyFill()],
-      // Rolldown's timing report names the terser pass on every build. That
-      // cost is expected for this bundle, so the report is only noise.
+      // No Node polyfill plugin here. rollup-plugin-polyfill-node swapped every
+      // `process` for a stub with an empty env, so React and the other libraries
+      // that branch on process.env.NODE_ENV shipped and ran their development
+      // builds; its pass over all ~17k modules also cost ~2.6 GB of build memory.
+      // Nothing in the bundle needs Node built-ins, and the dev server never had it.
+      treeshake: PRODUCTION_TREESHAKE,
+      // Keeps Rolldown's slow-plugin timing report out of the build log.
       checks: { bundlerTimings: false },
       output: {
         // Function form: Vite 8 bundles with Rolldown, which does not accept
         // the object form ("manualChunks is not a function"). Same groups.
         manualChunks: (id) => {
+          // MUI's locale packs load only when a language other than English
+          // is picked (src/i18n/muiLocale.js), so they stay their own chunk.
+          if (/[\\/]@mui[\\/]material[\\/]locale[\\/]/.test(id)) return undefined;
           const m = id.match(/[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)/);
           if (!m) return undefined;
           return VENDOR_CHUNKS[m[1]];
@@ -279,18 +335,17 @@ export default defineConfig(({ mode }) => {
       }
     },
     sourcemap: false,
-    minify: 'terser',
-    terserOptions: {
-      compress: {
-        drop_console: false,
-        drop_debugger: true,
-        pure_funcs: ['console.debug'],  // Only strip debug, keep error/warn/log
-      },
-    },
+    // Oxc, not terser. Measured on this bundle (Vite 8.3, 16 cores): terser
+    // peaked at 8.7 GB RSS in 29 s, oxc at 3.1 GB in 3 s, and oxc's output is
+    // ~2% smaller gzipped. Terser's worker pool grows with the core count and
+    // got the build OOM-killed on 8 GB machines. Oxc drops `debugger` and
+    // keeps console calls by default.
+    minify: 'oxc',
   },
   // Web workers are bundled separately and do not inherit build.rollupOptions.
   worker: {
     rolldownOptions: {
+      treeshake: PRODUCTION_TREESHAKE,
       checks: { bundlerTimings: false },
     },
   },

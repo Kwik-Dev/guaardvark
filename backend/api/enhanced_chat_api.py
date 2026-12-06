@@ -14,7 +14,7 @@ import time
 import threading
 from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timezone
-from flask import Blueprint, current_app, request, jsonify, Response, stream_with_context, send_file
+from flask import Blueprint, current_app, g, request, jsonify, Response, stream_with_context, send_file
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ except ImportError as e:
 # Smart Query Routing System
 try:
     from backend.utils.intent_classifier import (
-        classify_user_intent, IntentType, get_intent_context_limit, offer_web_search,
+        classify_user_intent, IntentType, get_intent_context_limit,
     )
     from backend.handlers.database_handler import create_database_handler
     logger.info("Smart routing system imported successfully")
@@ -65,7 +65,6 @@ except ImportError as e:
     classify_user_intent = None
     IntentType = None
     get_intent_context_limit = None
-    offer_web_search = None
     create_database_handler = None
     logger.warning(f"Smart routing system not available: {e}")
 
@@ -97,6 +96,8 @@ from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.llms import ChatMessage, MessageRole
 from llama_index.core import Settings
 from llama_index.core.schema import QueryBundle
+from backend.services.intent_service import whole_word_pattern
+from backend.utils import chat_file_context
 from backend.utils.path_guard import PathEscapesRoot, contained, contained_path
 
 enhanced_chat_bp = Blueprint("enhanced_chat", __name__, url_prefix="/api/enhanced-chat")
@@ -114,12 +115,79 @@ def _web_answer_source(search_results: Dict[str, Any]) -> str:
     return data.get("source") or data.get("url") or search_results.get("strategy_used", "unknown")
 
 
+_CONTEXT_OVERFLOW = re.compile(
+    r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"
+)
+
+
+def _context_overflow(error: BaseException) -> Optional[Tuple[int, int]]:
+    """(tokens sent, window) when Ollama refused a request for not fitting the
+    model's context window, else None. Ollama 0.40 answers such a request with
+    HTTP 400 instead of truncating it."""
+    match = _CONTEXT_OVERFLOW.search(str(error))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
 class StaticResponseStream:
     """Adapter wrapping a completed LLM response for stream-compatible callers."""
 
     def __init__(self, text: str):
         self.response_gen = [text]
         self.response = text
+
+
+def _build_render_time_llm(turn, chat_llm):
+    """The LLM a render-time turn (render_time_chat.for_turn) answers with.
+
+    Every request through it carries the turn's placement (``num_gpu: 0`` on
+    the CPU), window and keep_alive, as the web chat's render-time requests do,
+    with the default chat sampling and the chat LLM's request timeout.
+    """
+    from backend.config import LLM_REQUEST_TIMEOUT
+    from backend.utils.llm_service import _default_chat_sampling
+    from backend.utils.ollama_resource_manager import build_ollama, follow_loaded_window
+    temperature, sampling = _default_chat_sampling()
+    kwargs: Dict[str, Any] = {
+        "temperature": temperature,
+        "keep_alive": turn.keep_alive,
+        "request_timeout": getattr(chat_llm, "request_timeout", None) or min(LLM_REQUEST_TIMEOUT, 180.0),
+        "additional_kwargs": {**sampling, **turn.options},
+    }
+    if turn.num_ctx:
+        kwargs["context_window"] = turn.num_ctx
+    llm = build_ollama(turn.model, **kwargs)
+    if not turn.num_ctx:
+        follow_loaded_window(llm)
+    return llm
+
+
+def _render_time_llm():
+    """The LLM this request's turn answers with while a job holds the GPU, else None."""
+    try:
+        return g.get("render_time_llm")
+    except RuntimeError:  # no app context
+        return None
+
+
+def _chat_llm():
+    """The LLM this request's turn answers with: the chat model while rendering
+    when a render or training job held the GPU as the turn started, else the
+    app's chat LLM."""
+    return _render_time_llm() or current_app.config.get('LLAMA_INDEX_LLM')
+
+
+def _contains_whole(text: str, name: str) -> bool:
+    """Whether ``name`` occurs in ``text`` with no letter or digit touching
+    either end: "auth" in "auth.py" or "my_auth", not in "author"."""
+    if not name:
+        return False
+    start = text.find(name)
+    while start != -1:
+        end = start + len(name)
+        if (start == 0 or not text[start - 1].isalnum()) and (end == len(text) or not text[end].isalnum()):
+            return True
+        start = text.find(name, start + 1)
+    return False
 
 
 class EnhancedChatManager:
@@ -503,45 +571,117 @@ class EnhancedChatManager:
             logger.warning(f"Intent detection: Rule lookup failed: {e}, using fallback")
             return self._fallback_intent_detection(message)
 
-    def _fallback_intent_detection(self, message: str) -> str:
-        """Simple fallback when LLM is unavailable"""
-        msg_lower = message.lower()
+    # Keyword routing used when no "Intent Detection" rule is active. Every
+    # word matches whole: "check" is not in "checklist", "file" not in
+    # "profile", "make" not in "makeup".
+    _ANALYZE_WORDS = whole_word_pattern([
+        'analyze', 'analyse', 'review', 'examine', 'inspect', 'check',
+        'analyzing', 'analysing', 'reviewing', 'examining', 'inspecting', 'checking',
+    ])
+    _EXPLAIN_WORDS = whole_word_pattern(['what is', 'what does', 'explain', 'describe', 'tell me about'])
+    _FILE_WORDS = whole_word_pattern(['file', 'document', 'code', 'upload'])
+    _FILE_LISTING_WORDS = whole_word_pattern(['what files', 'what documents'])
+    _BULK_WORDS = whole_word_pattern(['bulk', 'batch'])
+    # What a bulk request produces: a table or a file of many items.
+    _BULK_OBJECT_WORDS = whole_word_pattern([
+        'csv', 'spreadsheet', 'rows', 'entries', 'records', 'dataset', 'data set', 'file', 'files',
+    ])
+    # "generate 50 product descriptions": a count of ten or more.
+    _BULK_COUNT_RE = re.compile(r"(?<![\w.,])(?:[1-9]\d{1,5}|[1-9]\d{0,2}(?:,\d{3})+)(?![\w.,])"
+                                r"|\b(?:hundreds?|thousands?|dozens)\b", re.IGNORECASE)
+    _GENERATE_WORDS = whole_word_pattern(['generate', 'create', 'make'])
+    _GENERATE_OBJECT_WORDS = whole_word_pattern(['file', 'csv'])
+    # A question about the product ("how many images can you generate a
+    # minute?", "how do I make a csv file?") is answered, not carried out.
+    _QUESTION_RE = re.compile(
+        r"\bhow\s+(?:many|much|fast|long|often|do|does|did|can|could|would|should)\b"
+        r"|^\s*(?:what|why|when|which|who|is|are|does|do|did)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    _IMPROVE_WORDS = whole_word_pattern(['improve', 'fix', 'optimize'])
+    _EXPORT_WORDS = whole_word_pattern(['save as', 'download as', 'export as'])
+    # Analysis and improvement act on files the person has, so a file word
+    # alone is not enough: "Claude Code" is a name and "I'm writing code later"
+    # is about nothing in the library. These need a file name (_FILENAME_RE),
+    # a file word the person points at ("my code", "this file", "the
+    # repository"; not "the code review"), or their uploads.
+    _POINTED_FILE_RE = re.compile(
+        r"\b(?:my|this|that|these|those|the|our|your|attached|uploaded)\s+"
+        r"(?:files?|documents?|code(?!\s+(?:reviews?|of\s+conduct)\b)|codebase|scripts?"
+        r"|repos?|repository|repositories|uploads)\b"
+        r"|\b(?:uploaded|uploads)\b",
+        re.IGNORECASE,
+    )
+    # name.ext with a code or text extension: "auth.py", "src/App.jsx".
+    _FILENAME_RE = re.compile(
+        r"(?<![\w./-])([\w./-]*\w)\.(jsx|js|py|html|css|json|csv|txt|md)(?![\w-])",
+        re.IGNORECASE,
+    )
+    # Libraries and frameworks whose names end in a file extension; "Vue.js"
+    # is something the person is talking about, not a file they have.
+    _NAMES_NOT_FILES = frozenset({
+        'vue', 'node', 'next', 'nuxt', 'react', 'express', 'three', 'd3', 'chart',
+        'angular', 'ember', 'backbone', 'alpine', 'preact', 'solid', 'deno', 'bun',
+        'p5', 'anime', 'phaser', 'pixi', 'babylon', 'paper', 'moment', 'ml5',
+        'brain', 'tensorflow', 'socket', 'reveal', 'leaflet', 'mapbox', 'aframe',
+    })
 
-        # ENHANCED: More specific file analysis detection to prevent auto-output
-        # Only trigger file_analysis if user explicitly asks for analysis
-        if any(w in msg_lower for w in ['analyze', 'review', 'examine', 'inspect', 'check']):
-            # A file named outside any typed link: "data.json" or "code" in
-            # https://example.com/code/data.json is part of the address.
-            outside_links = self._URL_RE.sub(" ", msg_lower)
-            has_file_reference = any(w in outside_links for w in ['file', 'document', 'code', 'upload']) or \
-                                any(ext in outside_links for ext in ['.jsx', '.js', '.py', '.html', '.css', '.json', '.csv', '.txt', '.md'])
-            if has_file_reference:
+    def _names_a_file(self, text: str) -> bool:
+        for match in self._FILENAME_RE.finditer(text):
+            stem = match.group(1).rsplit('/', 1)[-1].lower()
+            if stem and stem not in self._NAMES_NOT_FILES:
+                return True
+        return False
+
+    def _refers_to_file(self, text: str) -> bool:
+        """Whether ``text`` is about a file of the person's: one it names, one
+        it points at, or their uploads. A name inside a typed link ("data.json"
+        or "code" in https://example.com/code/data.json) is part of the
+        address, not a file."""
+        outside_links = self._URL_RE.sub(" ", text)
+        return bool(self._POINTED_FILE_RE.search(outside_links)) or self._names_a_file(outside_links)
+
+    def _asks_for_bulk_file(self, text: str) -> bool:
+        """A request to generate a file of many items: a generate verb, a table
+        or file to fill, and "bulk"/"batch" or a count of ten or more."""
+        return bool(
+            self._GENERATE_WORDS.search(text)
+            and self._BULK_OBJECT_WORDS.search(text)
+            and (self._BULK_WORDS.search(text) or self._BULK_COUNT_RE.search(text))
+        )
+
+    def _fallback_intent_detection(self, message: str) -> str:
+        """Route by keywords when no intent rule is active in the database."""
+        msg_lower = message.lower()
+        outside_links = self._URL_RE.sub(" ", msg_lower)
+        names_library_file = self._refers_to_file(msg_lower)
+        is_question = bool(self._QUESTION_RE.search(msg_lower))
+
+        if self._ANALYZE_WORDS.search(msg_lower):
+            if names_library_file:
                 return "file_analysis"
             # "analyze https://example.com" reads the page it names.
             if self._URL_RE.search(message):
                 return "website_analysis"
             return "general_chat"
-        elif any(w in msg_lower for w in ['what is', 'what does', 'explain', 'describe', 'tell me about']) and \
-             any(w in msg_lower for w in ['file', 'document', 'code', 'upload']):
-            # For general questions about files, use general_chat instead of auto-analysis
+        elif self._EXPLAIN_WORDS.search(msg_lower) and self._FILE_WORDS.search(msg_lower):
+            # Questions about files are answered by chat with retrieval, not a listing.
             return "general_chat"
-        elif 'what files' in msg_lower or 'what documents' in msg_lower:
-            # Force general chat for file listing questions to enable RAG
+        elif self._FILE_LISTING_WORDS.search(msg_lower):
             return "general_chat"
-        elif any(w in msg_lower for w in ['bulk', 'batch', 'many']) and \
-             any(w in msg_lower for w in ['csv', 'generate']):
+        elif not is_question and self._asks_for_bulk_file(outside_links):
             return "bulk_csv_generation"
         elif self._URL_RE.search(message):
             # Only a link the person typed. The words "website" or "url" are not
             # a link, and a bare name like settings.py reads as a domain.
             return "website_analysis"
-        elif any(w in msg_lower for w in ['generate', 'create', 'make']) and \
-             any(w in msg_lower for w in ['file', 'csv']):
+        elif (not is_question and self._GENERATE_WORDS.search(msg_lower)
+              and self._GENERATE_OBJECT_WORDS.search(msg_lower)):
             return "file_generation"
-        elif any(w in msg_lower for w in ['improve', 'fix', 'optimize']) and \
-             any(w in msg_lower for w in ['file', 'document', 'code']):
+        elif (self._IMPROVE_WORDS.search(msg_lower) and self._FILE_WORDS.search(outside_links)
+              and names_library_file):
             return "file_improvement"
-        elif any(w in msg_lower for w in ['save as', 'download as', 'export as']):
+        elif self._EXPORT_WORDS.search(msg_lower):
             return "explicit_file_generation"
         else:
             return "general_chat"
@@ -602,10 +742,32 @@ class EnhancedChatManager:
                 self._rag_chunker = None
         return self._rag_chunker
 
+    def _use_render_time_model(self) -> None:
+        """Answer this request's turn with the chat model while rendering when
+        a render or training job holds the GPU (render_time_chat), as the web
+        chat does; otherwise leave the turn as it is. The turn books no VRAM
+        and loads nothing onto the GPU.
+        """
+        try:
+            g.render_time_llm = None
+            from backend.services import render_time_chat
+            chat_llm = current_app.config.get('LLAMA_INDEX_LLM')
+            turn = render_time_chat.for_turn(self._get_active_model())
+            if turn is None:
+                return
+            llm = _build_render_time_llm(turn, chat_llm)
+            if turn.on_cpu:
+                from backend.utils.ollama_resource_manager import note_cpu_placement
+                note_cpu_placement(turn.model)
+        except Exception as e:  # noqa: BLE001 - the turn is then answered as usual
+            logger.warning(f"Chat model while rendering not used: {e}")
+            return
+        g.render_time_llm = llm
+
     def _get_active_model(self) -> str:
         """Get the currently active model"""
         try:
-            llm_instance = current_app.config.get('LLAMA_INDEX_LLM')
+            llm_instance = _chat_llm()
             if llm_instance and hasattr(llm_instance, 'model'):
                 return llm_instance.model
         except Exception as e:
@@ -628,7 +790,7 @@ class EnhancedChatManager:
         except Exception as e:
             logger.warning(f"Error getting DEFAULT_LLM: {e}")
 
-        return 'gemma4:e2b'  # Last resort fallback (vision-capable Gemma4 default)
+        return 'gemma4:12b'  # Last resort fallback (the standard default chat model)
 
     def _estimate_tokens(self, text: str) -> int:
         """Estimate token count for text"""
@@ -935,22 +1097,6 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                 "Retrieving uploaded file context "
                 f"(query_len={len(original_query)}, session_id={session_id})"
             )
-            # When user explicitly asks for a project file (e.g. "read backend/config.py"), inject actual file content
-            project_file_chunk = self._detect_and_read_project_file(original_query)
-            if project_file_chunk:
-                logger.debug("Injected project file context for query")
-            uploaded_file_context = self._retrieve_uploaded_files_context(original_query, session_id, project_id=project_id)
-            if project_file_chunk:
-                uploaded_file_context = [project_file_chunk] + uploaded_file_context
-            logger.debug(f"Retrieved {len(uploaded_file_context)} uploaded file contexts")
-            if uploaded_file_context:
-                logger.debug(
-                    "Uploaded file context sources: "
-                    f"{[f.get('source') for f in uploaded_file_context]}"
-                )
-            else:
-                logger.debug("No uploaded file contexts returned")
-
             # Try to get retriever from index manager for traditional RAG
             rag_context = []
             try:
@@ -1012,11 +1158,31 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             except Exception as index_error:
                 logger.info(f"Index not available or empty - checking uploaded files only: {index_error}")
 
+            # Whole-file context comes after the search so files can be ranked by it.
+            # When user explicitly asks for a project file (e.g. "read backend/config.py"), inject actual file content
+            project_file_chunk = self._detect_and_read_project_file(original_query)
+            if project_file_chunk:
+                logger.debug("Injected project file context for query")
+            uploaded_file_context = self._retrieve_uploaded_files_context(
+                original_query, session_id, project_id=project_id,
+                retrieved_ranks=chat_file_context.retrieval_ranks(
+                    [c for c in rag_context if c.get('content_type') != 'entity_summary']))
+            if project_file_chunk:
+                project_file_chunk.setdefault('metadata', {})['named'] = True
+                uploaded_file_context = [project_file_chunk] + uploaded_file_context
+            logger.debug(f"Retrieved {len(uploaded_file_context)} uploaded file contexts")
+            if uploaded_file_context:
+                logger.debug(
+                    "Uploaded file context sources: "
+                    f"{[f.get('source') for f in uploaded_file_context]}"
+                )
+            else:
+                logger.debug("No uploaded file contexts returned")
+
             # UNIVERSAL RAG: Combine all context types with entity context always included
-            # Priority: uploaded files > universal entity context > search entity context > documents
             additional_entity_chunks = []
             document_chunks = []
-            uploaded_file_chunks = uploaded_file_context  # These get highest priority
+            uploaded_file_chunks = uploaded_file_context
 
             for chunk in rag_context:
                 content_type = chunk.get('content_type', 'document')
@@ -1025,8 +1191,8 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                 else:
                     document_chunks.append(chunk)
 
-            # Combine contexts: uploaded files > universal entities > search entities > documents
-            all_contexts = uploaded_file_chunks + entity_context + additional_entity_chunks + document_chunks
+            all_contexts = chat_file_context.order_context(
+                uploaded_file_chunks, entity_context + additional_entity_chunks, document_chunks)
             context_chunks = all_contexts[:max_chunks]
             
             # Ensure uploaded file context is always included
@@ -1100,7 +1266,9 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
 
     def _create_chat_engine(self, session_id: str, model_name: str, web_search_context: str = "", chat_mode: str = None, voice_mode: bool = False, bypass_rules: bool = False, project_id: int = None):
         """Create or get cached chat engine for session with web search context"""
-        if session_id in self.chat_engines:
+        # A render-time turn's engine is built for that turn and not cached.
+        render_time = _render_time_llm() is not None
+        if session_id in self.chat_engines and not render_time:
             cached_project = getattr(self.chat_engines[session_id], '_project_id', None)
             if cached_project == project_id:
                 return self.chat_engines[session_id]
@@ -1112,7 +1280,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             model_config = self._get_model_config(model_name)
 
             # Derive memory token limit from actual LLM context window (not model config)
-            llm_instance = current_app.config.get('LLAMA_INDEX_LLM')
+            llm_instance = _chat_llm()
             actual_ctx = getattr(llm_instance, 'context_window', 8192) if llm_instance else 8192
             memory_token_limit = max(1024, int(actual_ctx * 0.6))
             logger.info(f"Chat engine memory limit: {memory_token_limit} (context_window={actual_ctx})")
@@ -1199,7 +1367,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                         retriever=retriever,
                         memory=memory,
                         system_prompt=system_prompt,
-                        llm=current_app.config.get('LLAMA_INDEX_LLM'),
+                        llm=_chat_llm(),
                         verbose=current_app.debug,
                         streaming=True
                     )
@@ -1211,7 +1379,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                     chat_engine = SimpleChatEngine.from_defaults(
                         memory=memory,
                         system_prompt=system_prompt,
-                        llm=current_app.config.get('LLAMA_INDEX_LLM'),
+                        llm=_chat_llm(),
                         verbose=current_app.debug
                     )
                     logger.info(f"Created basic chat engine (fallback) for session {session_id}")
@@ -1221,14 +1389,15 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                 chat_engine = SimpleChatEngine.from_defaults(
                     memory=memory,
                     system_prompt=system_prompt,
-                    llm=current_app.config.get('LLAMA_INDEX_LLM'),
+                    llm=_chat_llm(),
                     verbose=current_app.debug
                 )
                 logger.info(f"Created basic chat engine (no RAG) for session {session_id}")
 
             # Cache the engine with project_id tag
             chat_engine._project_id = project_id
-            self.chat_engines[session_id] = chat_engine
+            if not render_time:
+                self.chat_engines[session_id] = chat_engine
 
             return chat_engine
 
@@ -1258,9 +1427,67 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             logger.warning(f"Vector store validation failed: {e}")
             return False
     
+    # Characters per token assumed when fitting passages to a window. Measured
+    # 2026-11-03 on pages of a NASA review board PDF (prompt_eval_count, Ollama
+    # 0.40.13): 3.2-3.7 for front matter, 2.6-3.3 for prose, 2.30-2.51 for
+    # tables across qwen3.5:2b, granite4.2:3b and gemma4:12b. 2.25 sits under
+    # the densest of those.
+    _FIT_CHARS_PER_TOKEN = 2.25
+
+    def _answer_within_window(self, session_id: str, model_name: str, question: str,
+                              rag_context: List[Dict[str, Any]], overflow: Tuple[int, int],
+                              web_search_context: str, voice_mode: bool,
+                              bypass_rules: bool) -> List[str]:
+        """Answer again after Ollama refused the request for not fitting the window.
+
+        The retry uses the simple engine, so the chat engine's own retrieval adds
+        nothing, and sends passages search found ahead of whole uploaded files,
+        as many as fit in half the window, then the question. A second attempt
+        uses a quarter of the window, without web results and with fresh memory.
+        """
+        sent, window = overflow
+
+        def rank(chunk: Dict[str, Any]) -> int:
+            if (chunk.get("metadata") or {}).get("file_type") == "uploaded_file":
+                return 2
+            return 0 if chunk.get("content_type", "document") == "document" else 1
+
+        ordered = sorted((c for c in rag_context or [] if isinstance(c, dict)), key=rank)
+        last_error: Optional[BaseException] = None
+        for share, web_context in ((0.5, web_search_context), (0.25, "")):
+            budget = int(window * share * self._FIT_CHARS_PER_TOKEN)
+            parts, used = [], 0
+            for chunk in ordered:
+                room = budget - used
+                if room < 400:
+                    break
+                text = f"[RAG Source: {chunk.get('source', 'Unknown')}] {chunk.get('content', '')}"[:room]
+                parts.append(text)
+                used += len(text)
+            prompt = question
+            if parts:
+                prompt = ("=== KNOWLEDGE BASE CONTEXT ===\n" + "\n\n".join(parts)
+                          + "\n=== END KNOWLEDGE BASE CONTEXT ===\n\n" + f"User Question: {question}")
+            logger.warning(
+                "Enhanced chat: a %d-token request did not fit the %d-token window; "
+                "answering again with %d characters of passages", sent, window, used)
+            self.chat_engines.pop(session_id, None)
+            if share < 0.5:
+                self.session_memories.pop(session_id, None)
+            engine = self._create_simple_chat_engine(
+                session_id, model_name, web_context, voice_mode, bypass_rules)
+            try:
+                return list(engine.stream_chat(prompt).response_gen)
+            except Exception as error:
+                if not _context_overflow(error):
+                    raise
+                last_error = error
+        raise last_error
+
     def _create_simple_chat_engine(self, session_id: str, model_name: str, web_search_context: str = "", voice_mode: bool = False, bypass_rules: bool = False):
         """Create a simple chat engine without RAG capabilities but with web search context"""
-        if session_id in self.chat_engines:
+        render_time = _render_time_llm() is not None
+        if session_id in self.chat_engines and not render_time:
             return self.chat_engines[session_id]
 
         try:
@@ -1268,7 +1495,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             model_config = self._get_model_config(model_name)
 
             # Derive memory token limit from actual LLM context window (not model config)
-            llm_instance = current_app.config.get('LLAMA_INDEX_LLM')
+            llm_instance = _chat_llm()
             actual_ctx = getattr(llm_instance, 'context_window', 8192) if llm_instance else 8192
             memory_token_limit = max(1024, int(actual_ctx * 0.6))
             logger.info(f"Simple chat engine memory limit: {memory_token_limit} (context_window={actual_ctx})")
@@ -1322,7 +1549,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             from llama_index.core.chat_engine import SimpleChatEngine
 
             # Debug logging
-            llm_instance = current_app.config.get('LLAMA_INDEX_LLM')
+            llm_instance = _chat_llm()
             logger.info(f"Creating SimpleChatEngine with LLM: {llm_instance}")
             logger.info(f"System prompt length: {len(system_prompt) if system_prompt else 0}")
             logger.info(f"Memory: {memory}")
@@ -1336,7 +1563,8 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             logger.info(f"Created simple chat engine for session {session_id}")
 
             # Cache the engine
-            self.chat_engines[session_id] = chat_engine
+            if not render_time:
+                self.chat_engines[session_id] = chat_engine
 
             return chat_engine
 
@@ -1649,23 +1877,6 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
 
         return result
 
-    # _perform_web_search_safe outcomes that sent nothing to the search engine.
-    _WEB_SEARCH_NOT_SENT = ("disabled", "skipped_length")
-
-    def _web_search_offer(self, message: str, intent_type, web_search_result: Optional[Dict[str, Any]],
-                          reply: Optional[str] = None) -> Optional[Dict[str, str]]:
-        """The reply's offer to search the web for ``message`` (offer_web_search),
-        or None. A turn that sent a search offers nothing."""
-        if offer_web_search is None:
-            return None
-        if web_search_result and web_search_result.get("strategy_used") not in self._WEB_SEARCH_NOT_SENT:
-            return None
-        try:
-            return offer_web_search(message, intent_type=intent_type, reply=reply)
-        except Exception as e:
-            logger.debug(f"Web search offer skipped: {e}")
-            return None
-
     def _perform_web_search_safe(self, query: str) -> Dict[str, Any]:
         """BULLETPROOF: Safely perform web search with comprehensive error handling"""
         try:
@@ -1842,6 +2053,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
         self._cleanup_old_sessions()
 
         try:
+            self._use_render_time_model()
             # ── Media command shortcut: bypass LLM for play/pause/volume/status ──
             # NOTE: AgentBrain integration lives in unified_chat_api.py (Socket.IO path).
             # This REST endpoint uses synchronous LlamaIndex streaming, so AgentBrain
@@ -1901,10 +2113,14 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                     return self._handle_file_generation_request(session_id, enhanced_message, project_id=project_id)
                 elif detected_intent == "file_analysis":
                     logger.debug("Routing to file analysis handler")
-                    return self._handle_file_analysis_request(session_id, enhanced_message, project_id=project_id)
+                    analysis_result = self._handle_file_analysis_request(session_id, enhanced_message, project_id=project_id)
+                    if analysis_result is not None:
+                        return analysis_result
                 elif detected_intent == "file_improvement":
                     logger.debug("Routing to file improvement handler")
-                    return self._handle_file_improvement_request(session_id, enhanced_message, project_id=project_id)
+                    improvement_result = self._handle_file_improvement_request(session_id, enhanced_message, project_id=project_id)
+                    if improvement_result is not None:
+                        return improvement_result
                 elif detected_intent == "bulk_csv_generation":
                     logger.debug("Routing to bulk CSV generation handler")
                     return self._handle_file_generation_request(session_id, enhanced_message, project_id=project_id)
@@ -1933,10 +2149,12 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             logger.error(f"Enhanced chat: process_chat_message traceback:\n{traceback.format_exc()}")
             error_details = f"Error: {type(e).__name__}: {str(e)}"
             traceback_details = traceback.format_exc()
+            from backend.utils.ollama_resource_manager import missing_model_user_message
             return {
                 "success": False,
                 "error": str(e),
-                "response": f"Sorry, I encountered an error: {error_details}",
+                "response": missing_model_user_message(str(e))
+                or f"Sorry, I encountered an error: {error_details}",
                 "error_type": type(e).__name__,
                 "error_traceback": traceback_details[:500] if traceback_details else ""
             }
@@ -2084,47 +2302,22 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
 
         return (has_website and has_analysis) or has_url
 
-    def _handle_file_analysis_request(self, session_id: str, message: str, project_id: int = None) -> Dict[str, Any]:
-        """Handle file analysis requests"""
+    def _handle_file_analysis_request(self, session_id: str, message: str, project_id: int = None) -> Optional[Dict[str, Any]]:
+        """Ask which of several attached files a vague request is about.
+
+        Only when two or more files are attached to this chat and the message
+        names none of them. Otherwise this returns None and the message is
+        answered as ordinary chat, which reads the files the message names as
+        context and so gives the review or explanation that was asked for.
+        """
         start_time = datetime.now()
         try:
-            # First try session-specific documents
             documents = self._get_session_documents(session_id)
-
-            # If no session documents found, try enhanced file retrieval for any uploaded code files
-            if not documents:
-                logger.debug(
-                    f"No session documents found, trying enhanced file retrieval "
-                    f"(query_len={len(message)})"
-                )
-                file_contexts = self._retrieve_uploaded_files_context(message, session_id, project_id=project_id)
-
-                # Convert file contexts to document format
-                documents = []
-                for ctx in file_contexts:
-                    documents.append({
-                        'id': ctx['metadata'].get('file_id'),
-                        'filename': ctx['metadata'].get('source_document'),
-                        'type': ctx['metadata'].get('source_document', '').split('.')[-1] if '.' in ctx['metadata'].get('source_document', '') else 'unknown',
-                        'index_status': 'STORED',  # Files from enhanced retrieval are available
-                        'uploaded_at': ctx['metadata'].get('uploaded_at'),
-                        'tags': [],
-                        'content': ctx['content']
-                    })
-                logger.info(f"Enhanced file retrieval found {len(documents)} documents")
-
-            if not documents:
-                return {
-                    "success": True,
-                    "response": "I don't see any uploaded files to analyze. Please upload some files first and then ask me to analyze them.",
-                    "model_used": self._get_active_model(),
-                    "response_time": (datetime.now() - start_time).total_seconds(),
-                    "session_id": session_id,
-                    "file_analysis": {
-                        "documents_found": 0,
-                        "analysis_type": "none"
-                    }
-                }
+            if len(documents) < 2:
+                return None
+            msg_lower = message.lower()
+            if any(_contains_whole(msg_lower, (doc.get('filename') or '').lower()) for doc in documents):
+                return None
 
             # ENHANCED: More conversational response that asks user intent
             analysis_parts = []
@@ -2294,7 +2487,10 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
 
             # Enhanced file type detection - support many more formats
             file_type = "txt"
-            if any(ext in message_lower for ext in ['.js', 'javascript']):
+            # Checked first: CSV and spreadsheet requests rarely spell the extension.
+            if re.search(r"\b(?:csv|spreadsheets?)\b", message_lower):
+                file_type = "csv"
+            elif any(ext in message_lower for ext in ['.js', 'javascript']):
                 file_type = "js"
             elif any(ext in message_lower for ext in ['.jsx', 'react']):
                 file_type = "jsx"
@@ -2355,7 +2551,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                 filename = f"generated_file_{timestamp}.{file_type}"
 
             # Simple, clean prompt - trust the LLM
-            llm = current_app.config.get('LLAMA_INDEX_LLM')
+            llm = _chat_llm()
             if not llm:
                 return {
                     "success": False,
@@ -2453,25 +2649,15 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
 
         return result
 
-    def _handle_file_improvement_request(self, session_id: str, message: str, project_id: int = None) -> Dict[str, Any]:
-        """Handle file improvement requests"""
+    def _handle_file_improvement_request(self, session_id: str, message: str, project_id: int = None) -> Optional[Dict[str, Any]]:
+        """Improve the files attached to this chat. With none attached this
+        returns None and the message is answered as ordinary chat."""
         start_time = datetime.now()
         try:
-            # Get uploaded documents for this session
             documents = self._get_session_documents(session_id)
 
             if not documents:
-                return {
-                    "success": True,
-                    "response": "I don't see any uploaded files to improve. Please upload some files first and then ask me to improve them.",
-                    "model_used": self._get_active_model(),
-                    "response_time": (datetime.now() - start_time).total_seconds(),
-                    "session_id": session_id,
-                    "file_improvement": {
-                        "documents_found": 0,
-                        "improvement_type": "none"
-                    }
-                }
+                return None
 
             # Generate improvements for each document
             improvement_results = []
@@ -2761,7 +2947,7 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
             """
 
             # Use LLM to generate improvements
-            llm = current_app.config.get('LLAMA_INDEX_LLM')
+            llm = _chat_llm()
             if llm:
                 improved_content = llm_service.run_llm_chat_prompt(
                     improvement_prompt,
@@ -2963,8 +3149,6 @@ Context: {context_info.get('total_contexts', 0)} conversation contexts available
                     "Web search not triggered "
                     f"(simple_mode={simple_mode}, should_use={self._should_use_web_search(message) if not simple_mode else False})"
                 )
-
-            web_search_offer = None if simple_mode else self._web_search_offer(message, intent_type, web_search_result)
 
             # Retrieve relevant RAG context if enabled and not in simple mode
             rag_context = []
@@ -3296,7 +3480,11 @@ You are analyzing code files. When responding to questions about code:
             try:
                 response_stream = chat_engine.stream_chat(enhanced_message_with_context)
             except ValueError as ve:
-                if "available context size" in str(ve):
+                if _context_overflow(ve):
+                    response_stream = StaticResponseStream("".join(self._answer_within_window(
+                        session_id, model_name, enhanced_message, rag_context, _context_overflow(ve),
+                        web_search_context, voice_mode, bypass_rules)))
+                elif "available context size" in str(ve):
                     logger.warning(f"Context window overflow: {ve}. Clearing cached engine and retrying with fresh memory.")
                     # Clear stale cached engine/memory for this session
                     self.chat_engines.pop(session_id, None)
@@ -3339,8 +3527,7 @@ You are analyzing code files. When responding to questions about code:
                             # Use direct LLM with minimal context
                             logger.info("Attempting direct LLM with context recovery")
                             from backend.utils.llm_service import run_llm_chat_prompt
-                            from flask import current_app
-                            llm_instance = current_app.config.get("LLAMA_INDEX_LLM")
+                            llm_instance = _chat_llm()
 
                             if llm_instance:
                                 # Prepare minimal context
@@ -3367,8 +3554,7 @@ You are analyzing code files. When responding to questions about code:
                             # Use direct LLM with just the user message
                             logger.info("Attempting direct LLM minimal recovery")
                             from backend.utils.llm_service import run_llm_chat_prompt
-                            from flask import current_app
-                            llm_instance = current_app.config.get("LLAMA_INDEX_LLM")
+                            llm_instance = _chat_llm()
 
                             if llm_instance:
                                 direct_response = run_llm_chat_prompt(
@@ -3398,8 +3584,7 @@ You are analyzing code files. When responding to questions about code:
                 if 'response_stream' not in locals():
                     logger.error("All recovery strategies failed, using original fallback")
                     from backend.utils.llm_service import run_llm_chat_prompt
-                    from flask import current_app
-                    llm_instance = current_app.config.get("LLAMA_INDEX_LLM")
+                    llm_instance = _chat_llm()
                 
                 try:
                     # Generate response using direct LLM (no RAG/vector store)
@@ -3418,6 +3603,14 @@ You are analyzing code files. When responding to questions about code:
                     simple_mode = True
                     chat_engine = self._create_simple_chat_engine(session_id, model_name, web_search_context, voice_mode)
                     response_stream = chat_engine.stream_chat(enhanced_message_with_context)
+            except Exception as call_error:
+                # The condense step calls the model at once when there is history.
+                overflow = _context_overflow(call_error)
+                if not overflow:
+                    raise
+                response_stream = StaticResponseStream("".join(self._answer_within_window(
+                    session_id, model_name, enhanced_message, rag_context, overflow,
+                    web_search_context, voice_mode, bypass_rules)))
             logger.info(f"Enhanced chat: Response stream obtained")
             logger.debug("Got response_stream from chat_engine")
 
@@ -3427,9 +3620,14 @@ You are analyzing code files. When responding to questions about code:
             try:
                 for chunk in response_stream.response_gen:
                     response_chunks.append(chunk)
-            except ValueError as ve:
-                if "multiple blocks" in str(ve) and response_chunks:
-                    logger.warning(f"LlamaIndex multi-block error during history write (non-critical, {len(response_chunks)} chunks collected): {ve}")
+            except Exception as stream_error:
+                overflow = None if response_chunks else _context_overflow(stream_error)
+                if overflow:
+                    response_chunks = self._answer_within_window(
+                        session_id, model_name, enhanced_message, rag_context, overflow,
+                        web_search_context, voice_mode, bypass_rules)
+                elif isinstance(stream_error, ValueError) and "multiple blocks" in str(stream_error) and response_chunks:
+                    logger.warning(f"LlamaIndex multi-block error during history write (non-critical, {len(response_chunks)} chunks collected): {stream_error}")
                 else:
                     raise
             logger.info(f"Enhanced chat: Collected {len(response_chunks)} response chunks")
@@ -3445,7 +3643,7 @@ You are analyzing code files. When responding to questions about code:
 
                 # Implement multiple fallback strategies
                 fallback_success = False
-                llm = current_app.config.get('LLAMA_INDEX_LLM')
+                llm = _chat_llm()
 
                 if llm:
                     # Strategy 1: Minimal context with conversation history
@@ -3497,17 +3695,9 @@ You are analyzing code files. When responding to questions about code:
                     simple_mode = True
                     rag_context = []
 
-            # The reply can show the model lacks current facts; ask again with it.
-            if not simple_mode:
-                web_search_offer = self._web_search_offer(message, intent_type, web_search_result,
-                                                          reply=full_response)
-
             # Save assistant response
             logger.info(f"Enhanced chat: Saving assistant response...")
-            self._save_message(
-                session_id, 'assistant', full_response, project_id=project_id,
-                extra_data={'web_search_offer': web_search_offer} if web_search_offer else None,
-            )
+            self._save_message(session_id, 'assistant', full_response, project_id=project_id)
             logger.info(f"Enhanced chat: Assistant response saved")
 
             # Commit database changes
@@ -3597,7 +3787,6 @@ You are analyzing code files. When responding to questions about code:
                 'web_search_used': web_search_used,
                 'web_search_successful': web_search_result.get("success", False) if web_search_result else False,
                 'web_search_strategy': web_search_result.get("strategy_used", "none") if web_search_result else "none",
-                'web_search_offer': web_search_offer,
                 'token_usage': {
                     'estimated_input_tokens': self._estimate_tokens(enhanced_message_with_context),
                     'estimated_output_tokens': self._estimate_tokens(full_response)
@@ -3795,7 +3984,7 @@ You are analyzing code files. When responding to questions about code:
             """
 
             # Use LLM to generate improved content
-            llm = current_app.config.get('LLAMA_INDEX_LLM')
+            llm = _chat_llm()
             if not llm:
                 return {
                     "success": False,
@@ -3997,12 +4186,58 @@ You are analyzing code files. When responding to questions about code:
             logger.debug(f"Could not read project file {path}: {e}")
             return None
 
-    def _retrieve_uploaded_files_context(self, query: str, session_id: str, project_id: int = None) -> List[Dict[str, Any]]:
-        """ENHANCED: Retrieve complete file content from uploaded files with RulesPage integration for analysis."""
+    # Named or to-be-analysed PDF/Office files whose passages are looked up per
+    # turn; each lookup is one more retriever call, and the prompt uses 3 chunks.
+    MAX_FILE_PASSAGE_LOOKUPS = 3
+
+    def _indexed_file_passages(self, query: str, filename: str, project_id: Optional[int], max_chars: int) -> Optional[str]:
+        """The passages of one indexed file most relevant to the query, as extracted text.
+
+        This is the only readable text of a PDF or Office file: the parser's
+        output lives in the vector index, not in documents.content.
+        """
+        try:
+            from backend.services.indexing_service import search_with_llamaindex
+            results = search_with_llamaindex(
+                query, max_chunks=8, project_id=project_id, filters={"source_filename": filename})
+        except Exception as e:
+            logger.warning(f"[ENHANCED_FILE_ANALYSIS] Passage lookup failed for {filename}: {e}")
+            return None
+        passages, used = [], 0
+        for result in results or []:
+            text = (result.get('text') or '').strip()
+            if not text:
+                continue
+            if used + len(text) > max_chars:
+                break
+            passages.append(text)
+            used += len(text) + 2
+        return "\n\n".join(passages) or None
+
+    # Words that ask for work on a file, for _retrieve_uploaded_files_context.
+    _FILE_REQUEST_WORDS = whole_word_pattern([
+        'analyze', 'analysis', 'review', 'examine', 'inspect', 'look at',
+        'what does', 'tell me about', 'show me',
+        'discuss', 'understand', 'read', 'go through', 'summarize', 'breakdown',
+        'improve', 'optimize', 'fix', 'debug', 'enhance', 'refactor', 'rewrite',
+    ])
+
+    def _retrieve_uploaded_files_context(self, query: str, session_id: str, project_id: int = None,
+                                         retrieved_ranks: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
+        """Whole-file context for stored files the question refers to.
+
+        Files are ranked by relevance (chat_file_context.rank_candidates);
+        ``retrieved_ranks`` is each file's best position in the vector search for
+        the same question. Text files contribute their stored content. PDF and
+        Office files contribute their indexed passages, and only when the
+        question names the file or asks for an analysis.
+        """
         try:
             import os
             import re
             from datetime import datetime, timedelta
+            from sqlalchemy.orm import defer
+            from backend.utils import file_kinds
             from backend.models import Document as DBDocument, db
 
             # Prevent document upload notifications from being processed as queries
@@ -4056,8 +4291,15 @@ You are analyzing code files. When responding to questions about code:
 
             # Get all uploaded files with content (recent first), scoped to project if available
             try:
-                file_query = db.session.query(DBDocument).filter(
-                    DBDocument.content.isnot(None),
+                # Content is loaded per file once it is chosen, not for the whole library.
+                # An indexed PDF or Office file has no stored content and still counts:
+                # its text is read from the index.
+                parsed_and_indexed = db.and_(
+                    DBDocument.index_status == "INDEXED",
+                    db.func.lower(DBDocument.type).in_(sorted(file_kinds.PARSED_DOCUMENT_EXTENSIONS)),
+                )
+                file_query = db.session.query(DBDocument).options(defer(DBDocument.content)).filter(
+                    db.or_(DBDocument.content.isnot(None), parsed_and_indexed),
                     DBDocument.index_status.in_(["STORED", "INDEXED"])
                 )
                 # Scope to project if project_id provided (include unscoped docs as fallback)
@@ -4079,26 +4321,19 @@ You are analyzing code files. When responding to questions about code:
                 return []
 
             file_contexts = []
+            candidates = []
 
-            # ENHANCED ANALYSIS KEYWORDS - comprehensive file analysis detection
-            # NOTE: Removed overly generic words like 'check', 'what is', 'explain' to prevent false positives
-            analysis_keywords = [
-                'analyze', 'analysis', 'review', 'examine', 'inspect', 'look at',
-                'what does', 'tell me about', 'show me',
-                'discuss', 'understand', 'read', 'go through', 'summarize', 'breakdown',
-                'improve', 'optimize', 'fix', 'debug', 'enhance', 'refactor', 'rewrite'
-            ]
-
-            file_keywords = [
-                'file', 'files', 'code', 'script', 'uploaded', 'document', 'content',
-                'python', 'javascript', 'jsx', 'tsx', 'html', 'css', 'json', 'csv', 'txt',
-                'xml', 'yaml', 'yml', 'md', 'sh', 'dockerfile', 'java', 'c', 'cpp', 'go'
-            ]
-
-            # Check if this is a file analysis request
-            has_analysis_intent = any(keyword in query_lower for keyword in analysis_keywords)
-            has_file_reference = any(keyword in query_lower for keyword in file_keywords)
-            is_analysis_request = has_analysis_intent and has_file_reference
+            # A request to work on files needs an analysis word and a reference
+            # to a file of the person's (_refers_to_file). Words match whole:
+            # "read" is not in "already", "fix" not in "prefix", and "Claude
+            # Code" is a name, not a file. A message that names a file is about
+            # that file, so the analysis and file-type bonuses, which every
+            # file gets, apply only when none is named.
+            has_analysis_intent = bool(self._FILE_REQUEST_WORDS.search(query_lower))
+            has_file_reference = self._refers_to_file(query_lower)
+            names_file = self._names_a_file(self._URL_RE.sub(" ", query_lower))
+            is_analysis_request = has_analysis_intent and has_file_reference and not names_file
+            query_tokens = set(re.findall(r"[a-z0-9]+", query_lower))
 
             logger.info(f"[ENHANCED_FILE_ANALYSIS] Analysis intent: {has_analysis_intent}, File reference: {has_file_reference}")
 
@@ -4107,32 +4342,32 @@ You are analyzing code files. When responding to questions about code:
                 filename_base = os.path.splitext(filename_lower)[0]
                 file_extension = os.path.splitext(filename_lower)[1]
 
-                # ENHANCED MATCHING SCORING
                 match_score = 0.0
                 match_reasons = []
 
-                # 1. EXACT FILENAME MATCHING (Highest priority)
-                if filename_lower in query_lower:
+                # 1. The whole filename ("auth.py", not inside "oauth.py").
+                if _contains_whole(query_lower, filename_lower):
                     match_score += 15.0
                     match_reasons.append("exact_filename")
 
-                # 2. BASE NAME MATCHING (High priority)
-                if filename_base in query_lower and len(filename_base) > 3:
+                # 2. The name without its extension.
+                if len(filename_base) > 3 and _contains_whole(query_lower, filename_base):
                     match_score += 12.0
                     match_reasons.append("base_name")
 
-                # 3. PARTIAL FILENAME MATCHING (Medium priority)
+                # 3. A word of the name ("apollo" in Apollo_13_Report.pdf).
                 filename_parts = re.split(r'[._-]', filename_base)
                 for part in filename_parts:
-                    if len(part) > 3 and part in query_lower:
+                    if len(part) > 3 and _contains_whole(query_lower, part):
                         match_score += 8.0
                         match_reasons.append(f"partial_name:{part}")
 
-                # 4. EXTENSION-BASED MATCHING (Medium priority)
+                # 4. The file's type, in a message about the person's files
+                # ("which of my files are in go?"); "go" or "c" alone is an
+                # ordinary word.
                 supported_extensions = ['.jsx', '.js', '.ts', '.tsx', '.py', '.php', '.css', '.html', '.json', '.xml', '.yaml', '.yml', '.md', '.sh', '.dockerfile', '.java', '.c', '.cpp', '.h', '.go', '.rs', '.rb', '.swift', '.kt', '.sql', '.csv', '.txt']
-                if file_extension in supported_extensions:
-                    ext_name = file_extension.replace('.', '')
-                    if ext_name in query_lower or file_extension in query_lower:
+                if file_extension in supported_extensions and has_file_reference and not names_file:
+                    if file_extension[1:] in query_tokens:
                         match_score += 6.0
                         match_reasons.append("extension")
 
@@ -4141,15 +4376,8 @@ You are analyzing code files. When responding to questions about code:
                     match_score += 10.0
                     match_reasons.append("analysis_request")
 
-                # 6. GENERAL FILE KEYWORDS (Lower priority)
-                general_file_indicators = ['uploaded', 'code', 'script', 'file', 'document']
-                for indicator in general_file_indicators:
-                    if indicator in query_lower:
-                        match_score += 3.0
-                        match_reasons.append(f"general:{indicator}")
-
-                # 7. RECENT UPLOAD BONUS
-                if file_doc.uploaded_at:
+                # 6. Recent uploads, when the message is about the person's files.
+                if file_doc.uploaded_at and has_file_reference:
                     hours_since_upload = (datetime.now() - file_doc.uploaded_at.replace(tzinfo=None)).total_seconds() / 3600
                     if hours_since_upload < 24:
                         match_score += 5.0
@@ -4163,211 +4391,249 @@ You are analyzing code files. When responding to questions about code:
                 has_medium_match = match_score >= 6.0
                 logger.info(f"[ENHANCED_FILE_ANALYSIS] {file_doc.filename} - score: {match_score:.1f}, analysis_request: {is_analysis_request}, strong_match: {has_strong_match}, medium_match: {has_medium_match}")
 
-                # Add context length limits to prevent massive context injection
-                # Adaptive context limits based on query complexity (REDUCED 10x for better performance)
-                query_words = len(query.lower().split())
-                if query_words <= 5 and any(word in query.lower() for word in ['read', 'show', 'what']):
-                    # Simple queries - smaller context
-                    max_context_length = 5000   # 5KB per file for simple queries
-                    max_total_context = 15000   # 15KB total for simple queries
-                elif query_words <= 10:
-                    # Medium complexity queries
-                    max_context_length = 10000  # 10KB per file
-                    max_total_context = 30000   # 30KB total
-                else:
-                    # Complex analysis queries
-                    max_context_length = 20000  # 20KB per file for complex analysis
-                    max_total_context = 50000   # 50KB total for complex analysis
-
-                logger.info(f"[ENHANCED_FILE_ANALYSIS] Using adaptive context limits - per file: {max_context_length}, total: {max_total_context} (query words: {query_words})")
-
                 # FIXED: Stricter matching to prevent irrelevant files from being included
                 # Require either strong match (>=10), medium match (>=6), OR explicit filename match
                 # Removed generic "is_analysis_request" and low threshold (>= 1.0) to prevent false positives
                 if has_strong_match or has_medium_match or match_score >= 8.0:
-                    # ENHANCED: Get complete file content for analysis
-                    raw_file_content = file_doc.content
-                    if raw_file_content:
-                        # ENHANCED RAG CHUNKER INTEGRATION: Use intelligent chunking for code files
-                        file_content = raw_file_content
-                        if self.rag_chunker and has_strong_match:
-                            try:
-                                # Determine file type for chunking strategy
-                                if '.' in file_doc.filename:
-                                    file_extension = file_doc.filename.split('.')[-1].lower()
-                                else:
-                                    # Try to determine type from filename patterns
-                                    filename_lower = file_doc.filename.lower()
-                                    if any(pattern in filename_lower for pattern in ['readme', 'makefile', 'dockerfile', 'jenkinsfile']):
-                                        file_extension = 'text'
-                                    else:
-                                        file_extension = 'txt'
-                                
-                                # Use enhanced chunking for code and structured files
-                                # Normalize file extension to handle both .jsx and jsx formats
-                                normalized_ext = file_extension.lstrip('.')
-                                if normalized_ext in ['jsx', 'js', 'ts', 'tsx', 'py', 'php', 'java', 'cpp', 'c', 'go', 'rs', 'rb', 'swift', 'css', 'html', 'json', 'xml', 'yaml', 'sql']:
-                                    logger.info(f"[ENHANCED_RAG] Applying intelligent chunking to {file_doc.filename} ({file_extension})")
-                                    
-                                    # Create chunking strategy optimized for code analysis
-                                    from backend.utils.enhanced_rag_chunking import ChunkingStrategy
-                                    code_strategy = ChunkingStrategy(
-                                        name=f"code_analysis_{file_extension}",
-                                        max_chunk_size=2000,  # Larger chunks for code context
-                                        overlap_size=300,     # More overlap for code continuity
-                                        use_semantic_splitting=True,
-                                        preserve_structure=True,
-                                        chunk_by_content_type=True
-                                    )
-                                    
-                                    # Apply query-aware chunking to get most relevant sections
-                                    from llama_index.core import Document as LlamaDocument
-                                    temp_document = LlamaDocument(
-                                        text=raw_file_content,
-                                        metadata={
-                                            'filename': file_doc.filename,
-                                            'file_type': file_extension,
-                                            'query': query
-                                        }
-                                    )
-                                    
-                                    chunked_nodes = self.rag_chunker.chunk_documents(
-                                        documents=[temp_document],
-                                        strategy_name='adaptive'  # Use the correct parameter name and a valid strategy
-                                    )
-                                    
-                                    if chunked_nodes and len(chunked_nodes) > 0:
-                                        # Extract text from top relevant chunks (limit to 8 chunks)
-                                        relevant_chunks = []
-                                        query_words = set(query.lower().split())
-                                        
-                                        # Score chunks by query relevance
-                                        scored_chunks = []
-                                        for node in chunked_nodes[:16]:  # Consider up to 16 chunks
-                                            chunk_text = node.text.lower()
-                                            relevance_score = sum(1 for word in query_words if word in chunk_text)
-                                            scored_chunks.append((relevance_score, node.text))
-                                        
-                                        # Sort by relevance and take top chunks
-                                        scored_chunks.sort(key=lambda x: x[0], reverse=True)
-                                        relevant_chunks = [chunk[1] for chunk in scored_chunks[:8]]
-                                        
-                                        if relevant_chunks:
-                                            file_content = "\n\n".join(relevant_chunks)
-                                            logger.info(f"[ENHANCED_RAG] Chunked {file_doc.filename}: {len(raw_file_content)} chars -> {len(file_content)} chars ({len(relevant_chunks)} relevant chunks)")
-                                        else:
-                                            logger.warning(f"[ENHANCED_RAG] No relevant chunks found for {file_doc.filename}, using original content")
-                                    else:
-                                        logger.warning(f"[ENHANCED_RAG] Chunking failed for {file_doc.filename}, using original content")
-                                        
-                            except Exception as e:
-                                logger.warning(f"RAG chunking error for {file_doc.filename}: {e}")
-
-                                # Use fallback chunking strategies when adaptive chunking fails.
-                                logger.debug("Using chunking fallback strategies")
-
-                                # Strategy 1: Simple text splitting by paragraphs
-                                try:
-                                    paragraphs = file_content.split('\n\n')
-                                    if len(paragraphs) > 1:
-                                        # Take first few paragraphs that fit in length limit
-                                        fallback_content = ""
-                                        for para in paragraphs[:5]:  # Limit to first 5 paragraphs
-                                            if len(fallback_content + para) < max_context_length:
-                                                fallback_content += para + "\n\n"
-                                            else:
-                                                break
-
-                                        if fallback_content.strip():
-                                            file_content = fallback_content.strip()
-                                            logger.debug(
-                                                f"Used paragraph-based fallback for {file_doc.filename}"
-                                            )
-                                        else:
-                                            raise Exception("Paragraph fallback failed")
-                                    else:
-                                        raise Exception("No paragraphs found")
-
-                                except Exception as para_error:
-                                    # Strategy 2: Simple character truncation with word boundary
-                                    try:
-                                        logger.warning(f"Paragraph fallback failed: {para_error}")
-                                        if len(file_content) > max_context_length:
-                                            # Find last word boundary before the limit
-                                            truncate_point = max_context_length - 100  # Leave some buffer
-                                            last_space = file_content.rfind(' ', 0, truncate_point)
-                                            if last_space > max_context_length // 2:  # Make sure we don't truncate too much
-                                                file_content = file_content[:last_space] + "\n\n[Content truncated due to length limits]"
-                                            else:
-                                                file_content = file_content[:truncate_point] + "\n\n[Content truncated due to length limits]"
-
-                                        logger.debug(f"Used truncation fallback for {file_doc.filename}")
-
-                                    except Exception as truncate_error:
-                                        # Strategy 3: Emergency minimal content
-                                        logger.error(f"All chunking strategies failed: {truncate_error}")
-                                        file_content = f"File: {file_doc.filename}\nSize: {len(file_content)} characters\nContent type: {getattr(file_doc, 'content_type', 'unknown')}\n\n[Content could not be processed due to technical difficulties. File is available but chunking failed.]"
-                                        logger.debug(f"Used emergency minimal content for {file_doc.filename}")
-
-                                # Log the final fallback strategy used
-                                logger.debug(
-                                    f"Recovered from chunking error for {file_doc.filename}, "
-                                    f"final content length={len(file_content)}"
-                                )
-                        
-                        # Enforce context length limits with user notification
-                        if len(file_content) > max_context_length:
-                            truncation_warning = f"\n\n[WARNING: File {file_doc.filename} was truncated from {len(file_content)} to {max_context_length} characters due to length limits. Consider splitting large files for better analysis.]"
-                            logger.warning(f"[ENHANCED_FILE_ANALYSIS] File {file_doc.filename} exceeds length limit ({len(file_content)} > {max_context_length}), truncating")
-                            # Account for warning message length in truncation
-                            adjusted_limit = max_context_length - len(truncation_warning)
-                            file_content = file_content[:adjusted_limit] + truncation_warning
-
-                        # Check total context length
-                        current_total_length = sum(len(ctx.get('content', '')) for ctx in file_contexts)
-                        if current_total_length + len(file_content) > max_total_context:
-                            logger.warning(f"[ENHANCED_FILE_ANALYSIS] Total context length limit reached ({current_total_length + len(file_content)} > {max_total_context}), skipping additional files")
-                            continue
-
-                        # ENHANCED: Preprocess content for better LLM understanding
-                        processed_content = self._preprocess_file_content(file_content, file_doc.filename, file_extension)
-
-                        file_contexts.append({
-                            'content': processed_content,  # Use processed content
-                            'metadata': {
-                                'source_document': file_doc.filename,
-                                'file_type': 'uploaded_file',
-                                'file_id': file_doc.id,
-                                'uploaded_at': file_doc.uploaded_at.isoformat() if file_doc.uploaded_at else None,
-                                'size': len(file_content),
-                                'original_size': len(file_content),
-                                'match_score': match_score,
-                                'match_reasons': match_reasons,
-                                'is_code_file': file_doc.is_code_file,
-                                'file_extension': file_extension
-                            },
-                            'score': min(match_score / 15.0, 1.0),  # Normalize to 0-1 range
-                            'source': f"Complete File: {file_doc.filename}",
-                            'content_type': 'uploaded_file',
-                            'entity_type': 'file'
-                        })
-
-                        logger.info(f"[ENHANCED_FILE_ANALYSIS] Matched file {file_doc.filename} (score: {match_score:.1f}, size: {len(file_content)} chars)")
-                    else:
-                        logger.warning(f"[ENHANCED_FILE_ANALYSIS] File {file_doc.filename} has no content")
+                    candidates.append({
+                        'file_doc': file_doc,
+                        'filename': file_doc.filename,
+                        'match_score': match_score,
+                        'match_reasons': match_reasons,
+                        'file_extension': file_extension,
+                    })
                 else:
                     logger.debug(f"[ENHANCED_FILE_ANALYSIS] Skipped file {file_doc.filename} (score: {match_score:.1f})")
 
-            # Sort by match score (highest first)
-            file_contexts.sort(key=lambda x: x['metadata']['match_score'], reverse=True)
+            # Add context length limits to prevent massive context injection
+            # Adaptive context limits based on query complexity (REDUCED 10x for better performance)
+            query_words = len(query.lower().split())
+            if query_words <= 5 and any(word in query.lower() for word in ['read', 'show', 'what']):
+                # Simple queries - smaller context
+                max_context_length = 5000   # 5KB per file for simple queries
+                max_total_context = 15000   # 15KB total for simple queries
+            elif query_words <= 10:
+                # Medium complexity queries
+                max_context_length = 10000  # 10KB per file
+                max_total_context = 30000   # 30KB total
+            else:
+                # Complex analysis queries
+                max_context_length = 20000  # 20KB per file for complex analysis
+                max_total_context = 50000   # 50KB total for complex analysis
+
+            logger.info(f"[ENHANCED_FILE_ANALYSIS] Using adaptive context limits - per file: {max_context_length}, total: {max_total_context} (query words: {query_words})")
+
+            retrieved_ranks = retrieved_ranks or {}
+            any_named = any(chat_file_context.is_named(c['match_reasons']) for c in candidates)
+            passage_lookups = 0
+            for candidate in chat_file_context.rank_candidates(candidates, retrieved_ranks):
+                file_doc = candidate['file_doc']
+                match_score = candidate['match_score']
+                match_reasons = candidate['match_reasons']
+                file_extension = candidate['file_extension']
+                has_strong_match = match_score >= 10.0
+                named = chat_file_context.is_named(match_reasons)
+
+                is_excerpt = False
+                raw_file_content = None
+                if chat_file_context.has_stored_text(file_doc.filename):
+                    raw_file_content = chat_file_context.stored_text(file_doc.filename, file_doc.content)
+                elif (chat_file_context.is_parsed_format(file_doc.filename)
+                      and (named or (is_analysis_request and not any_named))
+                      and passage_lookups < self.MAX_FILE_PASSAGE_LOOKUPS):
+                    # A word shared with the filename is not enough to spend a lookup
+                    # on: the main search already covers the file's passages. Nor is
+                    # an analysis request once it names the files it is about.
+                    passage_lookups += 1
+                    raw_file_content = self._indexed_file_passages(
+                        query, file_doc.filename, project_id, max_context_length - 200)
+                    is_excerpt = True
+                if raw_file_content:
+                    # ENHANCED RAG CHUNKER INTEGRATION: Use intelligent chunking for code files
+                    file_content = raw_file_content
+                    if self.rag_chunker and has_strong_match:
+                        try:
+                            # Determine file type for chunking strategy
+                            if '.' in file_doc.filename:
+                                file_extension = file_doc.filename.split('.')[-1].lower()
+                            else:
+                                # Try to determine type from filename patterns
+                                filename_lower = file_doc.filename.lower()
+                                if any(pattern in filename_lower for pattern in ['readme', 'makefile', 'dockerfile', 'jenkinsfile']):
+                                    file_extension = 'text'
+                                else:
+                                    file_extension = 'txt'
+                                
+                            # Use enhanced chunking for code and structured files
+                            # Normalize file extension to handle both .jsx and jsx formats
+                            normalized_ext = file_extension.lstrip('.')
+                            if normalized_ext in ['jsx', 'js', 'ts', 'tsx', 'py', 'php', 'java', 'cpp', 'c', 'go', 'rs', 'rb', 'swift', 'css', 'html', 'json', 'xml', 'yaml', 'sql']:
+                                logger.info(f"[ENHANCED_RAG] Applying intelligent chunking to {file_doc.filename} ({file_extension})")
+                                    
+                                # Create chunking strategy optimized for code analysis
+                                from backend.utils.enhanced_rag_chunking import ChunkingStrategy
+                                code_strategy = ChunkingStrategy(
+                                    name=f"code_analysis_{file_extension}",
+                                    max_chunk_size=2000,  # Larger chunks for code context
+                                    overlap_size=300,     # More overlap for code continuity
+                                    use_semantic_splitting=True,
+                                    preserve_structure=True,
+                                    chunk_by_content_type=True
+                                )
+                                    
+                                # Apply query-aware chunking to get most relevant sections
+                                from llama_index.core import Document as LlamaDocument
+                                temp_document = LlamaDocument(
+                                    text=raw_file_content,
+                                    metadata={
+                                        'filename': file_doc.filename,
+                                        'file_type': file_extension,
+                                        'query': query
+                                    }
+                                )
+                                    
+                                chunked_nodes = self.rag_chunker.chunk_documents(
+                                    documents=[temp_document],
+                                    strategy_name='adaptive'  # Use the correct parameter name and a valid strategy
+                                )
+                                    
+                                if chunked_nodes and len(chunked_nodes) > 0:
+                                    # Extract text from top relevant chunks (limit to 8 chunks)
+                                    relevant_chunks = []
+                                    query_words = set(query.lower().split())
+                                        
+                                    # Score chunks by query relevance
+                                    scored_chunks = []
+                                    for node in chunked_nodes[:16]:  # Consider up to 16 chunks
+                                        chunk_text = node.text.lower()
+                                        relevance_score = sum(1 for word in query_words if word in chunk_text)
+                                        scored_chunks.append((relevance_score, node.text))
+                                        
+                                    # Sort by relevance and take top chunks
+                                    scored_chunks.sort(key=lambda x: x[0], reverse=True)
+                                    relevant_chunks = [chunk[1] for chunk in scored_chunks[:8]]
+                                        
+                                    if relevant_chunks:
+                                        file_content = "\n\n".join(relevant_chunks)
+                                        logger.info(f"[ENHANCED_RAG] Chunked {file_doc.filename}: {len(raw_file_content)} chars -> {len(file_content)} chars ({len(relevant_chunks)} relevant chunks)")
+                                    else:
+                                        logger.warning(f"[ENHANCED_RAG] No relevant chunks found for {file_doc.filename}, using original content")
+                                else:
+                                    logger.warning(f"[ENHANCED_RAG] Chunking failed for {file_doc.filename}, using original content")
+                                        
+                        except Exception as e:
+                            logger.warning(f"RAG chunking error for {file_doc.filename}: {e}")
+
+                            # Use fallback chunking strategies when adaptive chunking fails.
+                            logger.debug("Using chunking fallback strategies")
+
+                            # Strategy 1: Simple text splitting by paragraphs
+                            try:
+                                paragraphs = file_content.split('\n\n')
+                                if len(paragraphs) > 1:
+                                    # Take first few paragraphs that fit in length limit
+                                    fallback_content = ""
+                                    for para in paragraphs[:5]:  # Limit to first 5 paragraphs
+                                        if len(fallback_content + para) < max_context_length:
+                                            fallback_content += para + "\n\n"
+                                        else:
+                                            break
+
+                                    if fallback_content.strip():
+                                        file_content = fallback_content.strip()
+                                        logger.debug(
+                                            f"Used paragraph-based fallback for {file_doc.filename}"
+                                        )
+                                    else:
+                                        raise Exception("Paragraph fallback failed")
+                                else:
+                                    raise Exception("No paragraphs found")
+
+                            except Exception as para_error:
+                                # Strategy 2: Simple character truncation with word boundary
+                                try:
+                                    logger.warning(f"Paragraph fallback failed: {para_error}")
+                                    if len(file_content) > max_context_length:
+                                        # Find last word boundary before the limit
+                                        truncate_point = max_context_length - 100  # Leave some buffer
+                                        last_space = file_content.rfind(' ', 0, truncate_point)
+                                        if last_space > max_context_length // 2:  # Make sure we don't truncate too much
+                                            file_content = file_content[:last_space] + "\n\n[Content truncated due to length limits]"
+                                        else:
+                                            file_content = file_content[:truncate_point] + "\n\n[Content truncated due to length limits]"
+
+                                    logger.debug(f"Used truncation fallback for {file_doc.filename}")
+
+                                except Exception as truncate_error:
+                                    # Strategy 3: Emergency minimal content
+                                    logger.error(f"All chunking strategies failed: {truncate_error}")
+                                    file_content = f"File: {file_doc.filename}\nSize: {len(file_content)} characters\nContent type: {getattr(file_doc, 'content_type', 'unknown')}\n\n[Content could not be processed due to technical difficulties. File is available but chunking failed.]"
+                                    logger.debug(f"Used emergency minimal content for {file_doc.filename}")
+
+                            # Log the final fallback strategy used
+                            logger.debug(
+                                f"Recovered from chunking error for {file_doc.filename}, "
+                                f"final content length={len(file_content)}"
+                            )
+                        
+                    # Enforce context length limits with user notification
+                    if len(file_content) > max_context_length:
+                        truncation_warning = f"\n\n[WARNING: File {file_doc.filename} was truncated from {len(file_content)} to {max_context_length} characters due to length limits. Consider splitting large files for better analysis.]"
+                        logger.warning(f"[ENHANCED_FILE_ANALYSIS] File {file_doc.filename} exceeds length limit ({len(file_content)} > {max_context_length}), truncating")
+                        # Account for warning message length in truncation
+                        adjusted_limit = max_context_length - len(truncation_warning)
+                        file_content = file_content[:adjusted_limit] + truncation_warning
+
+                    # Check total context length
+                    current_total_length = sum(len(ctx.get('content', '')) for ctx in file_contexts)
+                    if current_total_length + len(file_content) > max_total_context:
+                        logger.warning(f"[ENHANCED_FILE_ANALYSIS] Total context length limit reached ({current_total_length + len(file_content)} > {max_total_context}), skipping additional files")
+                        continue
+
+                    # ENHANCED: Preprocess content for better LLM understanding
+                    processed_content = self._preprocess_file_content(
+                        file_content, file_doc.filename, file_extension, is_excerpt=is_excerpt)
+
+                    file_contexts.append({
+                        'content': processed_content,  # Use processed content
+                        'metadata': {
+                            'source_document': file_doc.filename,
+                            'file_type': 'uploaded_file',
+                            'file_id': file_doc.id,
+                            'uploaded_at': file_doc.uploaded_at.isoformat() if file_doc.uploaded_at else None,
+                            'size': len(file_content),
+                            'original_size': len(file_content),
+                            'match_score': match_score,
+                            'match_reasons': match_reasons,
+                            'is_code_file': file_doc.is_code_file,
+                            'file_extension': file_extension,
+                            'named': named,
+                            'retrieved': file_doc.filename in retrieved_ranks,
+                            'is_excerpt': is_excerpt
+                        },
+                        'score': min(match_score / 15.0, 1.0),  # Normalize to 0-1 range
+                        'source': f"{'File passages' if is_excerpt else 'Complete File'}: {file_doc.filename}",
+                        'content_type': 'uploaded_file',
+                        'entity_type': 'file'
+                    })
+
+                    logger.info(f"[ENHANCED_FILE_ANALYSIS] Matched file {file_doc.filename} (score: {match_score:.1f}, size: {len(file_content)} chars)")
+                else:
+                    logger.debug(f"[ENHANCED_FILE_ANALYSIS] No readable text for {file_doc.filename}")
 
             # ENHANCED: Include fallback files for explicit analysis requests
             explicit_file_analysis = is_analysis_request and has_file_reference
             if not file_contexts and explicit_file_analysis and uploaded_files:
                 logger.info("[ENHANCED_FILE_ANALYSIS] Explicit file analysis request - including recent files as fallback")
-                for file_doc in uploaded_files[:3]:  # Include up to 3 most recent files
-                    if file_doc.content:
-                        processed_content = self._preprocess_file_content(file_doc.content, file_doc.filename, os.path.splitext(file_doc.filename.lower())[1])
+                for file_doc in uploaded_files:
+                    if len(file_contexts) >= 3:  # Include up to 3 most recent files
+                        break
+                    if not chat_file_context.has_stored_text(file_doc.filename):
+                        continue
+                    fallback_text = chat_file_context.stored_text(file_doc.filename, file_doc.content)
+                    if fallback_text:
+                        fallback_text = fallback_text[:max_context_length]
+                        processed_content = self._preprocess_file_content(fallback_text, file_doc.filename, os.path.splitext(file_doc.filename.lower())[1])
                         file_contexts.append({
                             'content': processed_content,
                             'metadata': {
@@ -4375,8 +4641,8 @@ You are analyzing code files. When responding to questions about code:
                                 'file_type': 'uploaded_file',
                                 'file_id': file_doc.id,
                                 'uploaded_at': file_doc.uploaded_at.isoformat() if file_doc.uploaded_at else None,
-                                'size': len(file_doc.content),
-                                'original_size': len(file_doc.content),
+                                'size': len(fallback_text),
+                                'original_size': len(fallback_text),
                                 'match_score': 1.0,
                                 'match_reasons': ['fallback_recent'],
                                 'is_code_file': file_doc.is_code_file,
@@ -4401,8 +4667,9 @@ You are analyzing code files. When responding to questions about code:
             logger.error(f"Full traceback: {traceback.format_exc()}")
             return []
 
-    def _preprocess_file_content(self, content: str, filename: str, file_extension: str) -> str:
-        """ENHANCED: Preprocess file content for better LLM understanding and analysis."""
+    def _preprocess_file_content(self, content: str, filename: str, file_extension: str, is_excerpt: bool = False) -> str:
+        """Frame file text for the model. ``is_excerpt`` marks indexed passages of
+        a file rather than the whole of it, so the model is not told it has it all."""
         try:
             if not content:
                 return ""
@@ -4411,7 +4678,10 @@ You are analyzing code files. When responding to questions about code:
             header = f"=== FILE: {filename} ===\n"
             header += f"=== TYPE: {file_extension.upper()} ===\n"
             header += f"=== SIZE: {len(content)} characters ===\n"
-            header += "=== COMPLETE FILE CONTENT ===\n\n"
+            if is_excerpt:
+                header += "=== MOST RELEVANT PASSAGES (extracted text, not the whole file) ===\n\n"
+            else:
+                header += "=== COMPLETE FILE CONTENT ===\n\n"
 
             # For code files, add syntax highlighting context
             if file_extension in ['.py', '.js', '.jsx', '.ts', '.tsx', '.html', '.css', '.sh', '.dockerfile', '.java', '.c', '.cpp', '.h', '.go', '.rs', '.rb', '.swift', '.kt', '.sql']:
@@ -4438,8 +4708,11 @@ You are analyzing code files. When responding to questions about code:
 
             # Add footer with analysis instructions
             footer = "\n\n=== ANALYSIS INSTRUCTIONS ===\n"
-            footer += "Please analyze this complete file content thoroughly.\n"
-            footer += "Consider every line, function, and character.\n"
+            if is_excerpt:
+                footer += "These are passages from the file, not the complete file.\n"
+            else:
+                footer += "Please analyze this complete file content thoroughly.\n"
+                footer += "Consider every line, function, and character.\n"
             footer += "Provide detailed insights about structure, functionality, and potential improvements.\n"
             footer += "=== END FILE ===\n"
 
@@ -4638,6 +4911,7 @@ def enhanced_chat_stream():
         def generate_stream():
             try:
                 chat_manager = get_chat_manager()
+                chat_manager._use_render_time_model()
                 # Get or create session
                 session = chat_manager._get_or_create_session(session_id, project_id=project_id)
 
@@ -4683,7 +4957,7 @@ def enhanced_chat_stream():
                     logger.warning("Streaming: LlamaIndex returned 'Empty Response' - using direct LLM fallback.")
                     try:
                         # Direct LLM call for streaming
-                        llm = current_app.config.get('LLAMA_INDEX_LLM')
+                        llm = _chat_llm()
                         if llm:
                             msg_lower = message.lower().strip()
                             if len(message) < 50 and any(word in msg_lower for word in ['hello', 'hi', 'hey', 'how are you']):
@@ -4863,6 +5137,9 @@ def get_chat_history(session_id: str):
 
         # Apply limit and get messages
         messages = query.limit(limit).all()
+        # A clip that finished while no one was waiting for it lands now.
+        from backend.services.chat_media_followup import resolve_history
+        resolve_history(messages)
 
         # Convert to frontend format
         formatted_messages = []
@@ -4883,7 +5160,7 @@ def get_chat_history(session_id: str):
                              'relatedImageUrl', 'imageAnalysis', 'analysisDetails',
                              'generatedImages', 'agentThinkingSteps',
                              'orchestratorPlan', 'orchestratorPlanId',
-                             'web_search_offer')
+                             'pendingMedia')
                 for key in flattened:
                     if key in msg.extra_data:
                         msg_data[key] = msg.extra_data[key]

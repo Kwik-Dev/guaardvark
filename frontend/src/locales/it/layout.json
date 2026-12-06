@@ -1,0 +1,171 @@
+{
+  "notAvailable": "N/A",
+  "modelStatus": {
+    "loaded": "Caricato",
+    "notLoaded": "Non caricato",
+    "textModel": "Modello Testo: {{model}}",
+    "textNotAvailable": "Testo: N/A",
+    "visionModel": "Modello Visione: {{model}} ({{status}})",
+    "vision": "Visione",
+    "imageGenModel": "Modello Gen Immagini: {{model}} ({{status}})",
+    "imageGen": "Gen Immagini"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "Produzione",
+      "lora_train": "Soggetto Addestramento",
+      "indexing": "Indicizzazione",
+      "image_generation": "Gen Immagini",
+      "video_gen": "Gen Video",
+      "video_render": "Gen Video",
+      "upscale": "Upscale",
+      "model_download": "Download modello",
+      "csv_processing": "Gen CSV",
+      "file_generation": "Gen File",
+      "analysis": "Analisi",
+      "upload": "Caricamento",
+      "llm_processing": "LLM",
+      "web_scraping": "Web Scrape",
+      "backup": "Backup",
+      "training": "Addestramento",
+      "task_processing": "Attività",
+      "voice_processing": "Voce",
+      "document_processing": "Documenti",
+      "wordpress_pull": "WP Pull",
+      "wordpress_push": "WP Push",
+      "wordpress_processing": "WordPress",
+      "outreach": "Outreach",
+      "code": "Codice",
+      "processing": "Elaborazione",
+      "unknown": "In corso"
+    },
+    "chips": {
+      "image": "Immagine",
+      "video": "Video",
+      "upscale": "Upscale"
+    },
+    "rendering": "Rendering",
+    "waitingForGpu": "In attesa di GPU",
+    "queued": "In coda",
+    "processing": "Elaborazione...",
+    "indexingRunning": "{{text}} ({{running}} in corso, {{waiting}} in attesa)",
+    "documentsWaiting": "{{count}} documenti in attesa di iniziare",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: in attesa di GPU",
+    "chipWaitingSystem": "{{label}}: in attesa del sistema",
+    "chipQueued": "{{label}}: in coda",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "Inattivo",
+    "failedWithReason": "{{label}}: Fallito — {{reason}}",
+    "failedNoReason": "{{label}}: Fallito — nessun motivo fornito",
+    "complete": "{{label}}: Completato",
+    "itemCount": "{{current}} di {{total}} ({{percent}}%)",
+    "showJobs": "Mostra ogni lavoro in corso",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — in attesa",
+    "downloadProgress": "{{name}} · {{done}} di {{total}}",
+    "downloadStarting": "{{name}} · avvio",
+    "downloadInstalling": "{{name}} · configurazione",
+    "renderError": "Errore barra di avanzamento - controlla la console"
+  },
+  "systemMetrics": {
+    "fetchFailed": "Impossibile recuperare le Metriche di Sistema: {{message}}",
+    "connecting": "CONNESSIONE IN CORSO...",
+    "memory": "MEM",
+    "utilization": "UTL",
+    "temperature": "TMP",
+    "noGpuTools": "NESSUNI STRUMENTI GPU"
+  },
+  "taskQueue": {
+    "fetchFailed": "Impossibile recuperare i dati della coda",
+    "summary": "Coda attività: {{running}} in corso, {{pending}} in attesa",
+    "runningCount": "{{count}} in corso",
+    "title": "Coda attività",
+    "runningChip": "{{count}} In corso",
+    "pendingChip": "{{count}} In attesa",
+    "todayChip": "{{count}} Oggi",
+    "failedChip": "{{count}} Falliti",
+    "activeTasks": "Attività attive",
+    "nextScheduled": "Prossima pianificata: {{handler}} alle {{time}}",
+    "byHandler": "Per gestore",
+    "empty": "Nessuna attività attiva nella coda"
+  },
+  "windowControls": {
+    "closeHint": "Per chiudere l'applicazione, premi Alt+F4 o usa i controlli della finestra del tuo Sistema.",
+    "restore": "Clicca per ripristinare la finestra",
+    "exitKiosk": "Esci dalla modalità Kiosk (F11)",
+    "minimize": "Minimizza finestra (Nascondi contenuto)",
+    "close": "Chiudi applicazione (Ctrl+Q o Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "Ripristina layout schede",
+    "layout": "Layout",
+    "cards": {
+      "prompt": "Prompt",
+      "settings": "Impostazioni",
+      "queue": "Coda",
+      "results": "Risultati",
+      "status": "Stato"
+    },
+    "queueEmpty": "Nessun elemento in coda o in fase di rendering.",
+    "useLayout": "Layout: {{name}}",
+    "layouts": {
+      "columns": "Colonne",
+      "library": "Libreria ampia",
+      "compose": "Composizione",
+      "tiles": "Piastrelle",
+      "stacked": "Impilati"
+    },
+    "status": {
+      "model": "Modello",
+      "size": "Dimensione",
+      "steps": "Passaggi",
+      "queue": "Coda",
+      "idle": "Inattivo",
+      "active": "{{count}} attivi",
+      "running": "In esecuzione",
+      "queued": "In coda",
+      "none": "Nessuno selezionato"
+    },
+    "fullScreen": "Schermo intero",
+    "exitFullScreen": "Esci schermo intero"
+  },
+  "power": {
+    "button": "Alimentazione",
+    "runningNow": "In esecuzione ora",
+    "gpuJob": "Un lavoro sta usando la GPU",
+    "failed": "Operazione non riuscita",
+    "keeps": "documenti, chat, media, regole e impostazioni.",
+    "shutdown": {
+      "label": "Spegni",
+      "hint": "Ferma tutti i servizi",
+      "title": "Spegni Guaardvark",
+      "description": "Ferma il backend, i worker, ComfyUI e questa interfaccia. Ogni generazione, lavoro di indicizzazione e risposta in chat in corso va perso. Guaardvark resta spento finché non viene riavviato da un terminale.",
+      "confirm": "Spegni ora"
+    },
+    "restart": {
+      "label": "Riavvia",
+      "hint": "Riavvio completo: controlla i pacchetti e ricompila l'interfaccia",
+      "title": "Riavvia Guaardvark",
+      "description": "Riavvia il backend, i worker e ComfyUI, controllando i pacchetti e ricompilando l'interfaccia durante l'avvio. Ogni generazione, lavoro di indicizzazione e risposta in chat in corso va perso, e questa pagina si disconnette finché i servizi non tornano attivi.",
+      "confirm": "Riavvia ora"
+    },
+    "fast": {
+      "label": "Riavvio rapido",
+      "hint": "Salta i controlli dei pacchetti e la compilazione dell'interfaccia",
+      "title": "Riavvio rapido",
+      "description": "Riavvia il backend, i worker e ComfyUI con i pacchetti installati così come sono e senza ricompilare l'interfaccia. Ogni generazione, lavoro di indicizzazione e risposta in chat in corso va perso, e questa pagina si disconnette finché i servizi non tornano attivi.",
+      "confirm": "Riavvia ora"
+    },
+    "stopped": {
+      "title": "Guaardvark è spento",
+      "description": "Tutti i servizi sono stati fermati. Per riavviarlo, esegui questo comando in un terminale sulla macchina che lo ospita:",
+      "reload": "Ricarica questa pagina quando è di nuovo in esecuzione."
+    }
+  },
+  "savedSettings": {
+    "reset": "Reimposta impostazioni",
+    "resetHint": "Riporta le impostazioni di questa pagina ai valori predefiniti. Le tue scelte qui vengono ricordate finché non lo fai.",
+    "resetDone": "Le impostazioni sono tornate ai valori predefiniti."
+  }
+}

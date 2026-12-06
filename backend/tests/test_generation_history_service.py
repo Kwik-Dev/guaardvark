@@ -1,8 +1,9 @@
 """Delete History removes batch-image, batch-video and audio history — files
 and their database mirrors — and nothing else in the same folders.
 
-Scope is structural: a batch is a directory carrying batch_metadata.json, an
-audio generation is a uuid-hex-named file. Hand-named audio, editor renders,
+Scope is structural: a batch is a directory carrying batch_metadata.json
+wherever it was moved to, a single render or infographic is a file named as
+its generator names it, an audio generation is a uuid-hex-named file. Hand-named audio, editor renders,
 root folders, indexing job history and running batches must all survive.
 
 ComfyUI's output/ and input/ are emptied too (they duplicate what the batch
@@ -82,6 +83,22 @@ def comfy(tmp_path, monkeypatch):
     (root / "input" / "example.png").write_bytes(b"ships-with-comfyui")
     monkeypatch.setattr(svc, "_comfyui_dir", lambda d=None: Path(d) if d is not None else root)
     return root
+
+
+@pytest.fixture(autouse=True)
+def outputs(tmp_path, monkeypatch):
+    """Outputs and cache trees the service resolves by default, and a ComfyUI
+    history call that goes nowhere, so no test can reach the real ones."""
+    out = tmp_path / "outputs"
+    cache = tmp_path / "cache"
+    out.mkdir()
+    cache.mkdir()
+    cleared = []
+    monkeypatch.setattr(svc, "_output_roots", lambda d=None: [Path(d) if d is not None else out])
+    monkeypatch.setattr(svc, "_cache_dir", lambda d=None: Path(d) if d is not None else cache)
+    monkeypatch.setattr(svc, "_comfyui_clear_history", lambda: cleared.append(True))
+    monkeypatch.setattr(svc, "_upscales_running", lambda: 0)
+    return {"out": out, "cache": cache, "history_cleared": cleared}
 
 
 def _seed_comfy_scratch(root):
@@ -300,6 +317,7 @@ def test_comfyui_scratch_is_counted_and_purged_except_example(seeded, comfy, no_
     assert counts["comfyui"] == {
         "output": {"files": 2, "bytes": 330},
         "input": {"files": 2, "bytes": 90},
+        "staging": {"files": 0, "bytes": 0},
         "files": 4, "bytes": 420, "running": [],
     }
     img_bytes = _tree(seeded / "Images" / "ImageBatch_x")[1]
@@ -309,7 +327,9 @@ def test_comfyui_scratch_is_counted_and_purged_except_example(seeded, comfy, no_
     result = svc.delete_generation_history(upload_dir=seeded, triggered_by="test")
     assert result["success"], result["errors"]
     assert result["skipped"]["comfyui"] == []
-    assert result["deleted"]["comfyui"] == {"output": {"files": 2, "bytes": 330}, "input": {"files": 2, "bytes": 90}}
+    assert result["deleted"]["comfyui"] == {
+        "output": {"files": 2, "bytes": 330}, "input": {"files": 2, "bytes": 90}, "staging": {"files": 0, "bytes": 0},
+    }
     assert result["bytes_freed"] == img_bytes + vid_bytes + 52 + 420
     assert sorted(p.name for p in (comfy / "output").iterdir()) == []
     assert sorted(p.name for p in (comfy / "input").iterdir()) == ["example.png"]
@@ -342,7 +362,9 @@ def test_comfyui_in_flight_defers_both_scratch_folders(seeded, comfy, no_generat
     result = svc.delete_generation_history(upload_dir=seeded)
     assert result["success"], result["errors"]
     assert result["skipped"]["comfyui"] == ["prompt-a", "prompt-b"]
-    assert result["deleted"]["comfyui"] == {"output": {"files": 0, "bytes": 0}, "input": {"files": 0, "bytes": 0}}
+    assert result["deleted"]["comfyui"] == {
+        "output": {"files": 0, "bytes": 0}, "input": {"files": 0, "bytes": 0}, "staging": {"files": 0, "bytes": 0},
+    }
     assert (comfy / "output" / "wan22_i2v_00001.mp4").exists()
     assert (comfy / "input" / "3d" / "model.glb").exists()
     # Batch history still went.
@@ -377,7 +399,9 @@ def test_comfyui_queue_error_leaves_scratch_alone_and_is_reported(seeded, comfy,
 def test_comfyui_dir_without_scratch_folders_is_a_no_op(app, tmp_path, no_generators, sidecar_down):
     result = svc.delete_generation_history(upload_dir=tmp_path, comfyui_dir=tmp_path / "nowhere")
     assert result["success"] and result["bytes_freed"] == 0
-    assert result["deleted"]["comfyui"] == {"output": {"files": 0, "bytes": 0}, "input": {"files": 0, "bytes": 0}}
+    assert result["deleted"]["comfyui"] == {
+        "output": {"files": 0, "bytes": 0}, "input": {"files": 0, "bytes": 0}, "staging": {"files": 0, "bytes": 0},
+    }
 
 
 def test_spoken_clips_in_the_voice_subfolder_are_history(seeded, no_generators, sidecar_down):
@@ -406,3 +430,302 @@ def test_spoken_clips_in_the_voice_subfolder_are_history(seeded, no_generators, 
     assert f"Audio/Voice/{HEX_B}.wav" not in remaining_docs
     assert "Audio/Voice/my intro.wav" in remaining_docs
     assert Folder.query.filter_by(path="Audio/Voice").count() == 1
+
+
+def _seed_moved_and_single(upload):
+    """A batch moved into a user folder, single renders, infographics, and hand-placed files beside them."""
+    moved = upload / "Images" / "Keepers" / "ImageBatch_moved"
+    (moved / "images").mkdir(parents=True)
+    (moved / "batch_metadata.json").write_text(json.dumps({"status": "completed"}))
+    (moved / "images" / "m.png").write_bytes(b"m" * 10)
+    (upload / "Images" / "Keepers" / "holiday.png").write_bytes(b"h" * 5)
+    images = upload / "Images"
+    (images / "ImageGen_10-31-2026_045727_047.png").write_bytes(b"1" * 7)
+    (images / "guaardvark-moss-image_00224_.png").write_bytes(b"2" * 8)
+    (images / "guaardvark-moss-image_00229_ (2).png").write_bytes(b"3" * 9)
+    (images / "yapper.jpeg").write_bytes(b"y" * 4)
+    info = images / "Infographics"
+    info.mkdir()
+    (info / "infographic_20261113_111852_319420.png").write_bytes(b"i" * 11)
+    (info / "my-chart.png").write_bytes(b"c" * 3)
+
+    images_root = Folder.query.filter_by(path="Images").one()
+    keepers = Folder(name="Keepers", path="Images/Keepers", parent_id=images_root.id)
+    info_folder = Folder(name="Infographics", path="Images/Infographics", parent_id=images_root.id)
+    db.session.add_all([keepers, info_folder])
+    db.session.flush()
+    moved_folder = Folder(name="ImageBatch_moved", path="Images/Keepers/ImageBatch_moved", parent_id=keepers.id)
+    db.session.add(moved_folder)
+    db.session.flush()
+    db.session.add_all([
+        Document(filename="m.png", path="Images/Keepers/ImageBatch_moved/images/m.png", folder_id=moved_folder.id),
+        Document(filename="holiday.png", path="Images/Keepers/holiday.png", folder_id=keepers.id),
+        Document(filename="ImageGen_10-31-2026_045727_047.png", path="Images/ImageGen_10-31-2026_045727_047.png", folder_id=images_root.id),
+        Document(filename="guaardvark-moss-image_00224_.png", path="Images/guaardvark-moss-image_00224_.png", folder_id=images_root.id),
+        Document(filename="yapper.jpeg", path="Images/yapper.jpeg", folder_id=images_root.id),
+        Document(filename="infographic_20261113_111852_319420.png",
+                 path="Images/Infographics/infographic_20261113_111852_319420.png", folder_id=info_folder.id),
+        Document(filename="my-chart.png", path="Images/Infographics/my-chart.png", folder_id=info_folder.id),
+    ])
+    db.session.commit()
+
+
+def test_moved_batches_single_renders_and_infographics_are_history(seeded, no_generators, sidecar_down):
+    _seed_moved_and_single(seeded)
+    counts = svc.count_generation_history(upload_dir=seeded)
+    assert counts["images"]["batches"] == 2
+    assert counts["loose"] == {"files": 3, "bytes": 24}
+    assert counts["infographics"] == {"files": 1, "bytes": 11}
+
+    result = svc.delete_generation_history(upload_dir=seeded, triggered_by="test")
+    assert result["success"], result["errors"]
+    assert result["deleted"]["images"]["batches"] == 2
+    assert result["deleted"]["loose"] == {"files": 3, "bytes": 24}
+    assert result["deleted"]["infographics"] == {"files": 1, "bytes": 11}
+
+    images = seeded / "Images"
+    assert not (images / "Keepers" / "ImageBatch_moved").exists()
+    assert sorted(p.name for p in images.iterdir()) == ["Infographics", "Keepers", "yapper.jpeg"]
+    assert [p.name for p in (images / "Infographics").iterdir()] == ["my-chart.png"]
+    assert [p.name for p in (images / "Keepers").iterdir()] == ["holiday.png"]
+
+    remaining_folders = {f.path for f in Folder.query.all()}
+    assert remaining_folders == {
+        "Images", "Videos", "Audio", "Videos/Editor Renders", "Images/Keepers", "Images/Infographics",
+    }
+    remaining_docs = {d.path for d in Document.query.all()}
+    assert remaining_docs == {
+        "Videos/Editor Renders/r.mp4", "Audio/NARRATOR.wav",
+        "Images/Keepers/holiday.png", "Images/yapper.jpeg", "Images/Infographics/my-chart.png",
+    }
+    kinds = {r.kind for r in RetentionAudit.query.all()}
+    assert {"generation_history_loose", "generation_history_infographics"} <= kinds
+
+
+def _names(path):
+    return sorted(p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file())
+
+
+def _seed_outputs(out, cache):
+    gen = out / "generated_images"
+    gen.mkdir()
+    (gen / "gen_20261101_120000_0a1b2c3d.png").write_bytes(b"g" * 10)
+    (gen / "edit_20261101_120001_0a1b2c3d.png").write_bytes(b"e" * 20)
+    (gen / "girl1_take1_lastframe.png").write_bytes(b"keep")
+    src = out / "edit_inputs"
+    src.mkdir()
+    (src / "page_src_0123456789ab.png").write_bytes(b"s" * 5)
+    (src / "page_src_0123456789ab.png.consent").write_text("{}")
+    (out / "consent").mkdir()
+    (out / "consent" / ("a" * 64 + ".consent")).write_text("{}")
+    (out / "narrations").mkdir()
+    (out / "narrations" / "narration_20261101_120000.wav").write_bytes(b"n" * 40)
+    up = out / "upscaling"
+    (up / "input" / "images").mkdir(parents=True)
+    (up / "output").mkdir()
+    (up / "input" / "images" / "a_0a1b2c3d.png").write_bytes(b"u" * 7)
+    (up / "output" / "a_upscaled.mp4").write_bytes(b"U" * 70)
+    (out / "productions" / "p1").mkdir(parents=True)
+    (out / "productions" / "p1" / "final.mp4").write_bytes(b"keep")
+    thumbs = cache / "thumbnails" / "ab"
+    thumbs.mkdir(parents=True)
+    (thumbs / ("ab" + "0" * 38 + ".webp")).write_bytes(b"t" * 3)
+    staging = cache / "generated_videos" / "h3_refs"
+    staging.mkdir(parents=True)
+    (staging / (HEX_A + ".mp4")).write_bytes(b"r" * 9)
+    (cache / "nltk_data").mkdir()
+    (cache / "nltk_data" / "punkt.zip").write_bytes(b"keep")
+
+
+def test_tool_outputs_narrations_upscales_and_previews_are_history(
+    app, tmp_path, outputs, no_generators, sidecar_down
+):
+    out, cache = outputs["out"], outputs["cache"]
+    _seed_outputs(out, cache)
+    upload = tmp_path / "uploads"
+    upload.mkdir()
+
+    counts = svc.count_generation_history(upload_dir=upload)
+    assert counts["tool_outputs"] == {"files": 4, "bytes": 37}
+    assert counts["narrations"] == {"files": 1, "bytes": 40}
+    assert counts["upscales"] == {"files": 2, "bytes": 77, "running": 0}
+    assert counts["previews"] == {"files": 1, "bytes": 3}
+    assert counts["comfyui"]["staging"] == {"files": 1, "bytes": 9}
+
+    result = svc.delete_generation_history(upload_dir=upload)
+    assert result["success"], result["errors"]
+    assert result["deleted"]["tool_outputs"]["files"] == 4
+    assert result["deleted"]["upscales"]["files"] == 2
+    assert outputs["history_cleared"] == [True]
+    assert _names(out) == sorted([
+        "consent/" + "a" * 64 + ".consent",
+        "generated_images/girl1_take1_lastframe.png",
+        "productions/p1/final.mp4",
+    ])
+    assert (out / "upscaling" / "input").is_dir() and not (out / "upscaling" / "input" / "images").exists()
+    assert _names(cache) == ["nltk_data/punkt.zip"]
+
+
+def test_upscales_are_left_alone_while_one_runs(app, tmp_path, outputs, no_generators, sidecar_down, monkeypatch):
+    _seed_outputs(outputs["out"], outputs["cache"])
+    monkeypatch.setattr(svc, "_upscales_running", lambda: 1)
+    upload = tmp_path / "uploads"
+    upload.mkdir()
+    result = svc.delete_generation_history(upload_dir=upload)
+    assert result["skipped"]["upscales"] == 1
+    assert result["deleted"]["upscales"] == {"files": 0, "bytes": 0}
+    assert (outputs["out"] / "upscaling" / "output" / "a_upscaled.mp4").exists()
+
+
+def test_library_rows_for_folders_already_gone_are_removed(app, tmp_path, no_generators, sidecar_down):
+    upload = tmp_path / "uploads"
+    (upload / "Images" / "Kept").mkdir(parents=True)
+    (upload / "Images" / "Kept" / "mine.png").write_bytes(b"k")
+    root = Folder(name="Images", path="Images")
+    db.session.add(root)
+    db.session.flush()
+    gone = Folder(name="ImageBatch_gone", path="Images/ImageBatch_gone", parent_id=root.id)
+    kept = Folder(name="Kept", path="Images/Kept", parent_id=root.id)
+    elsewhere = Folder(name="Elsewhere", path="Images/Elsewhere", parent_id=root.id)
+    db.session.add_all([gone, kept, elsewhere])
+    db.session.flush()
+    db.session.add_all([
+        Document(filename="a.png", path="Images/ImageBatch_gone/images/a.png", folder_id=gone.id),
+        Document(filename="mine.png", path="Images/Kept/mine.png", folder_id=kept.id),
+        # Filed in a folder with no directory, but its file exists somewhere else.
+        Document(filename="mine2.png", path=str(upload / "Images" / "Kept" / "mine.png"), folder_id=elsewhere.id),
+    ])
+    db.session.commit()
+
+    result = svc.delete_generation_history(upload_dir=upload)
+    assert result["success"], result["errors"]
+    assert result["deleted"]["folders"] == 1 and result["deleted"]["documents"] == 1
+    assert {f.path for f in Folder.query.all()} == {"Images", "Images/Kept", "Images/Elsewhere"}
+    assert {d.filename for d in Document.query.all()} == {"mine.png", "mine2.png"}
+
+
+def test_minimax_music_and_library_upscales_are_history(seeded, no_generators, sidecar_down):
+    upload = seeded
+    (upload / "Audio" / "minimax_music3_0a1b2c3d_00001.flac").write_bytes(b"m" * 11)
+    (upload / "Images" / "wan22_i2v_00007__upscaled.png").write_bytes(b"u" * 13)
+    result = svc.delete_generation_history(upload_dir=upload)
+    assert not (upload / "Audio" / "minimax_music3_0a1b2c3d_00001.flac").exists()
+    assert not (upload / "Images" / "wan22_i2v_00007__upscaled.png").exists()
+    assert (upload / "Audio" / "NARRATOR.wav").exists()
+    assert result["deleted"]["loose"]["files"] >= 1
+
+
+def _seed_projects(out):
+    from backend.models import MusicVideo, Production, Subject, SubjectSample
+
+    done = Production(name="done", script_text="x", status="complete", current_stage="complete")
+    busy = Production(name="busy", script_text="x", status="rendering", current_stage="rendering")
+    db.session.add_all([done, busy])
+    db.session.flush()
+    for prod in (done, busy):
+        for sub in ("productions", "storyboards"):
+            d = out / sub / str(prod.id)
+            d.mkdir(parents=True)
+            (d / "shot.png").write_bytes(b"p" * 10)
+    root = Folder(name="orphan", path="orphan")
+    db.session.add(root)
+    db.session.flush()
+    leaf = Folder(name="final", path=f"orphan/productions/{done.id}/final", parent_id=root.id)
+    db.session.add(leaf)
+    db.session.flush()
+    film = out / "productions" / str(done.id) / "final.mp4"
+    film.write_bytes(b"f" * 30)
+    db.session.add(Document(filename="final.mp4", path=str(film), folder_id=leaf.id))
+
+    renders = out / "videos" / "editor-renders"
+    renders.mkdir(parents=True)
+    (renders / "arrangement_aa.mp4").write_bytes(b"m" * 50)
+    (renders / "mine.mp4").write_bytes(b"keep")
+    output = Document(filename="arrangement_aa.mp4", path="Videos/arrangement_aa.mp4")
+    db.session.add(output)
+    db.session.flush()
+    mv = MusicVideo(name="mv", style_prompt="x", status="complete", current_stage="complete",
+                    output_document_id=output.id)
+    db.session.add(mv)
+    db.session.flush()
+    clips = out / "videos" / f"music_video_{mv.id}" / "clips"
+    clips.mkdir(parents=True)
+    (clips / "clip_0_ab.mp4").write_bytes(b"c" * 20)
+
+    samples = out / "character_samples" / "1"
+    samples.mkdir(parents=True)
+    for i in range(2):
+        (samples / f"sample_{i}.png").write_bytes(b"s" * 5)
+        (samples / f"sample_{i}.txt").write_text("cap")
+    subject = Subject(kind="character", name="Sage", ref_image_paths=[str(samples / "sample_0.png")])
+    db.session.add(subject)
+    db.session.flush()
+    db.session.add_all([
+        SubjectSample(subject_id=subject.id, index=0, image_path=str(samples / "sample_0.png"),
+                      status="done", promoted_to_training=True),
+        SubjectSample(subject_id=subject.id, index=1, image_path=str(samples / "sample_1.png"), status="done"),
+    ])
+    db.session.commit()
+    return {"done": done.id, "busy": busy.id, "mv": mv.id}
+
+
+def test_projects_are_kept_unless_named(app, tmp_path, outputs, no_generators, sidecar_down):
+    from backend.models import MusicVideo, Production, SubjectSample
+
+    out = outputs["out"]
+    ids = _seed_projects(out)
+    upload = tmp_path / "uploads"
+    upload.mkdir()
+    before = _names(out)
+
+    counts = svc.count_generation_history(upload_dir=upload)["optional"]
+    assert counts["productions"]["items"] == 1 and counts["productions"]["running"] == 1
+    assert counts["music_videos"] == {"items": 1, "files": 2, "bytes": 70, "running": 0}
+    assert counts["cast_samples"]["items"] == 1 and counts["cast_samples"]["files"] == 2
+
+    result = svc.delete_generation_history(upload_dir=upload)
+    assert result["success"], result["errors"]
+    assert result["deleted"]["optional"] == {}
+    assert _names(out) == before
+    assert Production.query.count() == 2 and MusicVideo.query.count() == 1 and SubjectSample.query.count() == 2
+
+    result = svc.delete_generation_history(upload_dir=upload, include=list(svc.OPTIONAL_KINDS))
+    assert result["success"], result["errors"]
+    assert result["deleted"]["optional"]["productions"]["skipped"] == 1
+    # The production an agent is rendering, the sample that became training
+    # data, and the editor render no music video owns are all still there.
+    assert _names(out) == sorted([
+        "character_samples/1/sample_0.png",
+        "character_samples/1/sample_0.txt",
+        f"productions/{ids['busy']}/shot.png",
+        f"storyboards/{ids['busy']}/shot.png",
+        "videos/editor-renders/mine.mp4",
+    ])
+    assert [p.id for p in Production.query.all()] == [ids["busy"]]
+    assert MusicVideo.query.count() == 0
+    assert [s.index for s in SubjectSample.query.all()] == [0]
+    assert Document.query.count() == 0
+    assert {f.path for f in Folder.query.all()} == {"orphan"}
+
+
+def test_render_records_whose_file_is_gone_are_removed(app, tmp_path, no_generators, sidecar_down):
+    upload = tmp_path / "uploads"
+    (upload / "Videos" / "clips").mkdir(parents=True)
+    (upload / "Videos" / "clips" / "here.mp4").write_bytes(b"v")
+    root = Folder(name="Videos", path="Videos")
+    db.session.add(root)
+    db.session.flush()
+    clips = Folder(name="clips", path="Videos/clips", parent_id=root.id)
+    db.session.add(clips)
+    db.session.flush()
+    meta = json.dumps({"source": "comfyui", "prompt": "a horse"})
+    db.session.add_all([
+        Document(filename="wan22_i2v_00001.mp4", path="Videos/clips/wan22_i2v_00001.mp4",
+                 folder_id=clips.id, file_metadata=meta),
+        Document(filename="here.mp4", path="Videos/clips/here.mp4", folder_id=clips.id, file_metadata=meta),
+        Document(filename="arrangement.mp4", path="Videos/arrangement.mp4", folder_id=root.id),
+    ])
+    db.session.commit()
+    svc.delete_generation_history(upload_dir=upload)
+    assert {d.filename for d in Document.query.all()} == {"here.mp4", "arrangement.mp4"}
+

@@ -7,7 +7,6 @@ import React, { useEffect, useState } from "react";
 import PageLayout from "../components/layout/PageLayout";
 import CollapsibleAlertSnackbar from "../components/common/CollapsibleAlertSnackbar";
 import {
-  Alert,
   Box,
   Typography,
   Grid,
@@ -25,8 +24,6 @@ import {
   DialogContent,
   DialogActions,
   Paper,
-  Tabs,
-  Tab,
   Divider,
   InputAdornment,
   ToggleButtonGroup,
@@ -43,7 +40,6 @@ import CollapsibleAlert from "../components/common/CollapsibleAlert";
 import {
   Refresh,
   PlayArrow,
-  Code,
   Search,
   ContentCopy,
   CheckCircle,
@@ -65,6 +61,8 @@ import copyText from "../utils/copyText";
 import { ApiKeyRefusalAlert } from "../components/common/ApiKeyRefusalNotice";
 import { useStatus } from "../contexts/StatusContext";
 import { ContextualLoader } from "../components/common/LoadingStates";
+import { CardWorkspace } from "../components/board";
+import { useUiTranslation } from "../i18n";
 
 // A parameter the test dialog has no value for yet. A false checkbox or a
 // 0 counts as a value; only an empty field does not.
@@ -79,6 +77,7 @@ const missingRequiredParams = (tool, params) =>
     .map(([name]) => name);
 
 const ToolsPage = () => {
+  const { t } = useUiTranslation();
   const { activeModel, isLoadingModel, modelError } = useStatus();
   // State
   const [tools, setTools] = useState([]);
@@ -93,7 +92,6 @@ const ToolsPage = () => {
   const [schemaFormat, setSchemaFormat] = useState("xml");
   const [schemas, setSchemas] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [activeTab, setActiveTab] = useState(0);
   const [snackbar, setSnackbar] = useState({
     open: false,
     message: "",
@@ -120,10 +118,10 @@ const ToolsPage = () => {
       if (response.success) {
         setTools(response.tools || []);
       } else {
-        setError(response.error || "Failed to load tools");
+        setError(response.error || t("tools.loadFailed"));
       }
     } catch (err) {
-      setError(err.message || "Failed to load tools");
+      setError(err.message || t("tools.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -152,10 +150,8 @@ const ToolsPage = () => {
   };
 
   useEffect(() => {
-    if (activeTab === 1) {
-      loadSchemas(schemaFormat);
-    }
-  }, [activeTab, schemaFormat]);
+    loadSchemas(schemaFormat);
+  }, [schemaFormat]);
 
   const handleTestTool = (tool) => {
     setSelectedTool(tool);
@@ -203,13 +199,13 @@ const ToolsPage = () => {
       if (response.success && response.result?.success) {
         setSnackbar({
           open: true,
-          message: "Tool executed successfully",
+          message: t("tools.test.succeeded"),
           severity: "success",
         });
       } else {
         setSnackbar({
           open: true,
-          message: response.result?.error || "Tool execution failed",
+          message: response.result?.error || t("tools.test.executionFailed"),
           severity: "error",
         });
       }
@@ -220,7 +216,7 @@ const ToolsPage = () => {
       if (!err.authRefused) {
         setSnackbar({
           open: true,
-          message: err.message || "Tool execution failed",
+          message: err.message || t("tools.test.executionFailed"),
           severity: "error",
         });
       }
@@ -234,7 +230,7 @@ const ToolsPage = () => {
     const ok = await copyText(text);
     setSnackbar({
       open: true,
-      message: ok ? "Copied to clipboard" : "Could not copy to the clipboard",
+      message: ok ? t("tools.copied") : t("tools.copyFailed"),
       severity: ok ? "success" : "error",
     });
   };
@@ -325,28 +321,38 @@ const ToolsPage = () => {
         <CardContent sx={{ flexGrow: 1 }}>
           <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
             <Build fontSize="small" color="action" />
-            <Typography variant="h6" component="div" sx={{ flexGrow: 1 }}>
-              {tool.name}
+            <Typography variant="h6" component="div" sx={{ flexGrow: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+              {/* A long name wraps after an underscore rather than mid-word. */}
+              {tool.name.split("_").map((part, idx) => (
+                <React.Fragment key={idx}>
+                  {idx > 0 && (
+                    <>
+                      _<wbr />
+                    </>
+                  )}
+                  {part}
+                </React.Fragment>
+              ))}
             </Typography>
             <Chip
               label={category}
               size="small"
               color={getCategoryColor(category)}
+              sx={{ flexShrink: 0 }}
             />
           </Box>
 
           <Typography
             variant="body2"
-            color="text.secondary"
-            sx={{ mb: 2, minHeight: 40 }}
+            sx={{ color: "text.secondary", mb: 2, minHeight: 40 }}
           >
             {tool.description}
           </Typography>
 
           <Divider sx={{ my: 1 }} />
 
-          <Typography variant="caption" color="text.secondary">
-            Parameters:
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("tools.parameters")}:
           </Typography>
 
           <Box sx={{ mt: 1 }}>
@@ -387,9 +393,9 @@ const ToolsPage = () => {
             onClick={() => handleTestTool(tool)}
             variant="contained"
           >
-            Test
+            {t("tools.card.test")}
           </Button>
-          <Tooltip title="Copy tool name">
+          <Tooltip title={t("tools.copyName")}>
             <IconButton size="small" onClick={() => copyToClipboard(tool.name)}>
               <ContentCopy fontSize="small" />
             </IconButton>
@@ -412,7 +418,7 @@ const ToolsPage = () => {
                   direction={orderBy === "name" ? order : "asc"}
                   onClick={() => handleSortRequest("name")}
                 >
-                  Name
+                  {t("tools.table.name")}
                 </TableSortLabel>
               </TableCell>
               <TableCell sx={{ fontWeight: "bold", width: 120 }}>
@@ -421,21 +427,21 @@ const ToolsPage = () => {
                   direction={orderBy === "category" ? order : "asc"}
                   onClick={() => handleSortRequest("category")}
                 >
-                  Category
+                  {t("tools.table.category")}
                 </TableSortLabel>
               </TableCell>
-              <TableCell sx={{ fontWeight: "bold" }}>Description</TableCell>
+              <TableCell sx={{ fontWeight: "bold" }}>{t("tools.table.description")}</TableCell>
               <TableCell sx={{ fontWeight: "bold", width: 100 }}>
                 <TableSortLabel
                   active={orderBy === "params"}
                   direction={orderBy === "params" ? order : "asc"}
                   onClick={() => handleSortRequest("params")}
                 >
-                  Params
+                  {t("tools.table.params")}
                 </TableSortLabel>
               </TableCell>
               <TableCell sx={{ fontWeight: "bold", width: 120 }} align="right">
-                Actions
+                {t("tools.table.actions")}
               </TableCell>
             </TableRow>
           </TableHead>
@@ -460,7 +466,7 @@ const ToolsPage = () => {
                   <TableCell>
                     <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                       <Build fontSize="small" color="action" />
-                      <Typography variant="body2" fontWeight="medium">
+                      <Typography variant="body2" sx={{ fontWeight: "medium" }}>
                         {tool.name}
                       </Typography>
                     </Box>
@@ -475,12 +481,12 @@ const ToolsPage = () => {
                   <TableCell>
                     <Typography
                       variant="body2"
-                      color="text.secondary"
                       sx={{
+                        color: "text.secondary",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
-                        maxWidth: 400,
+                        maxWidth: 400
                       }}
                     >
                       {tool.description}
@@ -492,12 +498,12 @@ const ToolsPage = () => {
                         <Box>
                           {requiredParams.length > 0 && (
                             <Box>
-                              Required: {requiredParams.map(([n]) => n).join(", ")}
+                              {t("tools.table.requiredList", { params: requiredParams.map(([n]) => n).join(", ") })}
                             </Box>
                           )}
                           {optionalParams.length > 0 && (
                             <Box>
-                              Optional: {optionalParams.map(([n]) => n).join(", ")}
+                              {t("tools.table.optionalList", { params: optionalParams.map(([n]) => n).join(", ") })}
                             </Box>
                           )}
                         </Box>
@@ -506,7 +512,7 @@ const ToolsPage = () => {
                       <Box sx={{ display: "flex", gap: 0.5 }}>
                         {requiredParams.length > 0 && (
                           <Chip
-                            label={`${requiredParams.length} req`}
+                            label={t("tools.table.requiredCount", { count: requiredParams.length })}
                             size="small"
                             color="error"
                             variant="outlined"
@@ -514,14 +520,14 @@ const ToolsPage = () => {
                         )}
                         {optionalParams.length > 0 && (
                           <Chip
-                            label={`${optionalParams.length} opt`}
+                            label={t("tools.table.optionalCount", { count: optionalParams.length })}
                             size="small"
                             variant="outlined"
                           />
                         )}
                         {totalParams === 0 && (
-                          <Typography variant="body2" color="text.secondary">
-                            None
+                          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                            {t("tools.table.noParams")}
                           </Typography>
                         )}
                       </Box>
@@ -529,7 +535,7 @@ const ToolsPage = () => {
                   </TableCell>
                   <TableCell align="right">
                     <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 0.5 }}>
-                      <Tooltip title="Test tool">
+                      <Tooltip title={t("tools.table.testTool")}>
                         <IconButton
                           size="small"
                           color="primary"
@@ -538,7 +544,7 @@ const ToolsPage = () => {
                           <PlayArrow fontSize="small" />
                         </IconButton>
                       </Tooltip>
-                      <Tooltip title="Copy tool name">
+                      <Tooltip title={t("tools.copyName")}>
                         <IconButton
                           size="small"
                           onClick={() => copyToClipboard(tool.name)}
@@ -554,8 +560,8 @@ const ToolsPage = () => {
             {sortedFilteredTools.length === 0 && (
               <TableRow>
                 <TableCell colSpan={5} align="center" sx={{ py: 4 }}>
-                  <Typography color="text.secondary">
-                    No tools found matching &quot;{searchQuery}&quot;
+                  <Typography sx={{ color: "text.secondary" }}>
+                    {t("tools.noMatch", { query: searchQuery })}
                   </Typography>
                 </TableCell>
               </TableRow>
@@ -568,7 +574,7 @@ const ToolsPage = () => {
 
   return (
     <PageLayout
-      title="Agent Tools"
+      title={t("tools.title")}
       variant="standard"
       actions={
         <Button
@@ -577,23 +583,12 @@ const ToolsPage = () => {
           onClick={loadTools}
           disabled={loading}
         >
-          Refresh
+          {t("common.refresh")}
         </Button>
       }
       modelStatus
-      activeModel={isLoadingModel ? "Loading..." : modelError ? "Error" : activeModel}
+      activeModel={isLoadingModel ? t("common.loading") : modelError ? t("common.error") : activeModel}
     >
-      {/* Tabs */}
-      <Tabs
-        value={activeTab}
-        onChange={(e, v) => setActiveTab(v)}
-        sx={{ mb: 3 }}
-      >
-        <Tab label={`Tools (${tools.length})`} icon={<Build />} iconPosition="start" />
-        <Tab label="Schemas" icon={<Code />} iconPosition="start" />
-        <Tab label="Categories" icon={<Category />} iconPosition="start" />
-      </Tabs>
-
       {/* Error Display */}
       {error && (
         <CollapsibleAlert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
@@ -601,22 +596,31 @@ const ToolsPage = () => {
         </CollapsibleAlert>
       )}
 
-      {/* Tab Content */}
-      {activeTab === 0 && (
-        <>
+      {/* The three sections are cards on the shared board. */}
+      <CardWorkspace
+        boardKey="tools"
+        cards={[
+          {
+            id: "tools",
+            title: t("tools.tabs.tools", { count: tools.length }),
+            layout: { x: 0, y: 0, w: 110, h: 90 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
           {/* Search and View Toggle */}
           <Box sx={{ display: "flex", gap: 2, mb: 3, alignItems: "center" }}>
             <TextField
               fullWidth
-              placeholder="Search tools..."
+              placeholder={t("tools.searchPlaceholder")}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              InputProps={{
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <Search />
-                  </InputAdornment>
-                ),
+              slotProps={{
+                input: {
+                  startAdornment: (
+                    <InputAdornment position="start">
+                      <Search />
+                    </InputAdornment>
+                  ),
+                }
               }}
             />
             <ToggleButtonGroup
@@ -624,15 +628,15 @@ const ToolsPage = () => {
               exclusive
               onChange={handleViewModeChange}
               size="small"
-              aria-label="view mode"
+              aria-label={t("tools.view.label")}
             >
-              <ToggleButton value="card" aria-label="card view">
-                <Tooltip title="Card View">
+              <ToggleButton value="card" aria-label={t("tools.view.cardLabel")}>
+                <Tooltip title={t("tools.view.card")}>
                   <ViewModule />
                 </Tooltip>
               </ToggleButton>
-              <ToggleButton value="list" aria-label="list view">
-                <Tooltip title="List View">
+              <ToggleButton value="list" aria-label={t("tools.view.listLabel")}>
+                <Tooltip title={t("tools.view.list")}>
                   <ViewList />
                 </Tooltip>
               </ToggleButton>
@@ -642,23 +646,21 @@ const ToolsPage = () => {
           {/* Tools Display */}
           {loading ? (
             <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
-              <ContextualLoader loading message="Loading tools..." showProgress={false} inline />
+              <ContextualLoader loading message={t("tools.loading")} showProgress={false} inline />
             </Box>
           ) : viewMode === "card" ? (
             <Grid container spacing={3}>
               {sortedFilteredTools.map((tool) => (
-                <Grid item xs={12} sm={6} md={4} key={tool.name}>
+                <Grid key={tool.name} size={{ xs: 12, sm: 6, md: 4 }}>
                   {renderToolCard(tool)}
                 </Grid>
               ))}
               {sortedFilteredTools.length === 0 && (
-                <Grid item xs={12}>
+                <Grid size={12}>
                   <Typography
-                    color="text.secondary"
-                    textAlign="center"
-                    sx={{ py: 4 }}
+                    sx={{ color: "text.secondary", textAlign: "center", py: 4 }}
                   >
-                    No tools found matching &quot;{searchQuery}&quot;
+                    {t("tools.noMatch", { query: searchQuery })}
                   </Typography>
                 </Grid>
               )}
@@ -666,10 +668,15 @@ const ToolsPage = () => {
           ) : (
             renderToolTable()
           )}
-        </>
-      )}
-
-      {activeTab === 1 && (
+              </Box>
+            ),
+          },
+          {
+            id: "schemas",
+            title: t("tools.tabs.schemas"),
+            layout: { x: 110, y: 0, w: 65, h: 45 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
         <Box>
           <Box sx={{ display: "flex", gap: 2, mb: 2 }}>
             <Button
@@ -689,7 +696,7 @@ const ToolsPage = () => {
               startIcon={<ContentCopy />}
               onClick={() => copyToClipboard(schemas)}
             >
-              Copy All
+              {t("tools.schemas.copyAll")}
             </Button>
           </Box>
           <Paper
@@ -704,15 +711,21 @@ const ToolsPage = () => {
               overflow: "auto",
             }}
           >
-            {schemas || "Loading schemas..."}
+            {schemas || t("tools.schemas.loading")}
           </Paper>
         </Box>
-      )}
-
-      {activeTab === 2 && (
+              </Box>
+            ),
+          },
+          {
+            id: "categories",
+            title: t("tools.tabs.categories"),
+            layout: { x: 110, y: 45, w: 65, h: 45 },
+            body: (
+              <Box sx={{ p: 1.5 }}>
         <Grid container spacing={3}>
           {Object.entries(categories).map(([category, toolList]) => (
-            <Grid item xs={12} md={6} key={category}>
+            <Grid key={category} size={{ xs: 12, md: 6 }}>
               <Card>
                 <CardContent>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 2 }}>
@@ -745,7 +758,11 @@ const ToolsPage = () => {
             </Grid>
           ))}
         </Grid>
-      )}
+              </Box>
+            ),
+          },
+        ]}
+      />
 
       <EntityContextMenu
         anchorPosition={toolMenu.anchorPosition}
@@ -753,12 +770,12 @@ const ToolsPage = () => {
         actions={
           toolMenu.payload
             ? [
-                { label: "Test…", onClick: () => handleTestTool(toolMenu.payload) },
+                { label: t("tools.menu.test"), onClick: () => handleTestTool(toolMenu.payload) },
                 {
-                  label: "Copy tool name",
+                  label: t("tools.copyName"),
                   onClick: () =>
                     copyText(toolMenu.payload.name).then(
-                      (ok) => ok && setSnackbar({ open: true, message: "Copied to clipboard", severity: "success" }),
+                      (ok) => ok && setSnackbar({ open: true, message: t("tools.copied"), severity: "success" }),
                     ),
                 },
               ]
@@ -774,24 +791,23 @@ const ToolsPage = () => {
         fullWidth
       >
         <DialogTitle>
-          Test Tool: {selectedTool?.name}
+          {t("tools.test.title", { name: selectedTool?.name })}
         </DialogTitle>
         <DialogContent>
           {selectedTool && (
             <>
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
+              <Typography variant="body2" sx={{ color: "text.secondary", mb: 3 }}>
                 {selectedTool.description}
               </Typography>
 
               {selectedTool.requires_approval && (
-                <Alert severity="warning" sx={{ mb: 3 }}>
-                  Execute runs this tool for real, right away, without the
-                  approval step chat asks for first.
-                </Alert>
+                <CollapsibleAlert severity="warning" sx={{ mb: 3 }}>
+                  {t("tools.test.noApprovalWarning")}
+                </CollapsibleAlert>
               )}
 
               <Typography variant="subtitle2" sx={{ mb: 2 }}>
-                Parameters
+                {t("tools.parameters")}
               </Typography>
 
               {Object.entries(selectedTool.parameters || {}).map(
@@ -804,7 +820,7 @@ const ToolsPage = () => {
                       label={`${name}${param.required ? " *" : ""}`}
                       helperText={
                         missing
-                          ? `Required. ${param.description} (${param.type})`
+                          ? t("tools.test.requiredHelper", { description: param.description, type: param.type })
                           : `${param.description} (${param.type})`
                       }
                       error={missing}
@@ -831,7 +847,7 @@ const ToolsPage = () => {
               {testResult && !testResult.authRefused && (
                 <Box sx={{ mt: 3 }}>
                   <Typography variant="subtitle2" sx={{ mb: 1 }}>
-                    Result
+                    {t("tools.test.result")}
                   </Typography>
                   <CollapsibleAlert
                     severity={testResult.result?.success ? "success" : "error"}
@@ -845,8 +861,8 @@ const ToolsPage = () => {
                     sx={{ mb: 2 }}
                   >
                     {testResult.result?.success
-                      ? "Tool executed successfully"
-                      : testResult.result?.error || "Execution failed"}
+                      ? t("tools.test.succeeded")
+                      : testResult.result?.error || t("tools.test.failed")}
                   </CollapsibleAlert>
                   <Paper
                     sx={{
@@ -868,14 +884,14 @@ const ToolsPage = () => {
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setTestDialogOpen(false)}>Close</Button>
+          <Button onClick={() => setTestDialogOpen(false)}>{t("common.close")}</Button>
           <Button
             variant="contained"
             onClick={handleExecuteTest}
             disabled={testLoading || missingParams.length > 0}
             startIcon={testLoading ? <CircularProgress size={16} /> : <PlayArrow />}
           >
-            Execute
+            {t("tools.test.execute")}
           </Button>
         </DialogActions>
       </Dialog>

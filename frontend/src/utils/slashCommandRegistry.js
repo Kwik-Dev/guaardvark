@@ -4,11 +4,14 @@
  * Built-in commands are always available. DB commands (COMMAND_RULE type)
  * are fetched from the backend and cached with a 60-second TTL.
  */
+import { translate } from "../i18n";
 
 const BUILT_IN_COMMANDS = [
     {
     name: "/imagine",
-    description: "Generate an image from a text prompt",
+    get description() {
+      return translate("options.slashCommands.imagine");
+    },
     usage: "/imagine <prompt>",
     category: "generation",
     args: "required",
@@ -17,7 +20,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/removebg",
-    description: "Remove the background from the attached photo (transparent PNG)",
+    get description() {
+      return translate("options.slashCommands.removebg");
+    },
     usage: "/removebg",
     category: "generation",
     args: "none",
@@ -25,8 +30,21 @@ const BUILT_IN_COMMANDS = [
     ruleId: null,
   },
   {
+    name: "/3d",
+    get description() {
+      return translate("options.slashCommands.model3d");
+    },
+    usage: "/3d [seed]",
+    category: "generation",
+    args: "optional",
+    handler: "builtin",
+    ruleId: null,
+  },
+  {
     name: "/inpaint",
-    description: "Change or remove something in the attached photo",
+    get description() {
+      return translate("options.slashCommands.inpaint");
+    },
     usage: "/inpaint <instruction>",
     category: "generation",
     args: "required",
@@ -35,8 +53,10 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/outpaint",
-    description: "Extend the attached photo and fill the new canvas",
-    usage: "/outpaint [left|right|top|bottom|all] [instruction]",
+    get description() {
+      return translate("options.slashCommands.outpaint");
+    },
+    usage: "/outpaint [left|right|top|bottom|all] [pixels] [instruction]",
     category: "generation",
     args: "optional",
     handler: "builtin",
@@ -44,7 +64,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/video",
-    description: "Queue a video clip from a text prompt",
+    get description() {
+      return translate("options.slashCommands.video");
+    },
     usage: "/video <prompt>",
     category: "generation",
     args: "required",
@@ -52,8 +74,21 @@ const BUILT_IN_COMMANDS = [
     ruleId: null,
   },
   {
+    name: "/schedule",
+    get description() {
+      return translate("options.slashCommands.schedule");
+    },
+    usage: "/schedule <what to make> <when> | list",
+    category: "generation",
+    args: "optional",
+    handler: "builtin",
+    ruleId: null,
+  },
+  {
     name: "/music-video",
-    description: "Start a music-video plan from a song (approve in Studio before clips render)",
+    get description() {
+      return translate("options.slashCommands.musicVideo");
+    },
     usage: "/music-video <song-path-or-id> <style>",
     category: "generation",
     args: "required",
@@ -62,7 +97,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/film-crew",
-    description: "Start a Film Crew production from a screenplay (renders wait in Studio)",
+    get description() {
+      return translate("options.slashCommands.filmCrew");
+    },
     usage: "/film-crew <screenplay>",
     category: "generation",
     args: "required",
@@ -70,8 +107,21 @@ const BUILT_IN_COMMANDS = [
     ruleId: null,
   },
   {
+    name: "/varkvid",
+    get description() {
+      return translate("options.slashCommands.varkvid");
+    },
+    usage: "/varkvid <what the video is about, or its script>",
+    category: "generation",
+    args: "required",
+    handler: "builtin",
+    ruleId: null,
+  },
+  {
     name: "/imagemodel",
-    description: "Switch chat image model (generation + editing) or show current",
+    get description() {
+      return translate("options.slashCommands.imagemodel");
+    },
     usage: "/imagemodel [model-name]",
     category: "model",
     args: "optional",
@@ -80,7 +130,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/model",
-    description: "Switch LLM chat model or show current",
+    get description() {
+      return translate("options.slashCommands.model");
+    },
     usage: "/model [model-name]",
     category: "model",
     args: "optional",
@@ -89,7 +141,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/websearch",
-    description: "Search the web, audit one page (site:<address>) or list a sitemap (sitemap:<url>)",
+    get description() {
+      return translate("options.slashCommands.websearch");
+    },
     usage: "/websearch <query> | site:<address> | sitemap:<url>",
     category: "utility",
     args: "required",
@@ -98,7 +152,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/gpu",
-    description: "Inspect live GPU lock, VRAM slots, and running plugins",
+    get description() {
+      return translate("options.slashCommands.gpu");
+    },
     usage: "/gpu",
     category: "utility",
     args: "none",
@@ -107,7 +163,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/logs",
-    description: "Tail a Guaardvark log (optional filename and grep)",
+    get description() {
+      return translate("options.slashCommands.logs");
+    },
     usage: "/logs [backend.log] [query]",
     category: "utility",
     args: "optional",
@@ -116,8 +174,10 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/sysmap",
-    description: "Run the System Mapper (same snapshot as /system-map)",
-    usage: "/sysmap [refresh]",
+    get description() {
+      return translate("options.slashCommands.sysmap");
+    },
+    usage: "/sysmap [refresh | where … | module … | symbol … | impact …]",
     category: "utility",
     args: "optional",
     handler: "builtin",
@@ -125,7 +185,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/swarm",
-    description: "Swarm orchestrator status (plugin must be running)",
+    get description() {
+      return translate("options.slashCommands.swarm");
+    },
     usage: "/swarm [swarm-id]",
     category: "utility",
     args: "optional",
@@ -134,8 +196,10 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/outreach",
-    description: "Outreach status, short verbs, or natural-language scout/draft (e.g. YouTube topics)",
-    usage: "/outreach [status|reddit|self_share|recon|draft|youtube| <natural language>]",
+    get description() {
+      return translate("options.slashCommands.outreach");
+    },
+    usage: "/outreach <what to do, in plain words> | <link> | review | status",
     category: "outreach",
     args: "optional",
     handler: "builtin",
@@ -143,8 +207,21 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/plan",
-    description: "Create an orchestrator plan",
-    usage: "/plan <request>",
+    get description() {
+      return translate("options.slashCommands.plan");
+    },
+    usage: "/plan [on|off|<request>]",
+    category: "agent",
+    args: "optional",
+    handler: "builtin",
+    ruleId: null,
+  },
+  {
+    name: "/orchestrate",
+    get description() {
+      return translate("options.slashCommands.orchestrate");
+    },
+    usage: "/orchestrate <request>",
     category: "utility",
     args: "required",
     handler: "builtin",
@@ -152,7 +229,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/training",
-    description: "Run the agent in training mode — full 1000-iteration loop, bypasses chat LLM decomposition",
+    get description() {
+      return translate("options.slashCommands.training");
+    },
     usage: "/training <task>",
     category: "agent",
     args: "required",
@@ -161,7 +240,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/agent",
-    description: "Switch this chat into agent mode — every message becomes a screen-control task. Optional <task> fires immediately.",
+    get description() {
+      return translate("options.slashCommands.agent");
+    },
     usage: "/agent [task]",
     category: "agent",
     args: "optional",
@@ -170,7 +251,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/chat",
-    description: "Switch this chat back to chat mode (exits agent mode)",
+    get description() {
+      return translate("options.slashCommands.chat");
+    },
     usage: "/chat",
     category: "agent",
     args: "none",
@@ -179,7 +262,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/thinking",
-    description: "Toggle step-by-step reasoning for thinking models (gemma4:12b, qwen3) in this chat. Off = faster. Bare /thinking shows current state.",
+    get description() {
+      return translate("options.slashCommands.thinking");
+    },
     usage: "/thinking [on|off]",
     category: "model",
     args: "optional",
@@ -188,7 +273,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/exit",
-    description: "Exit agent mode (alias for /chat)",
+    get description() {
+      return translate("options.slashCommands.exit");
+    },
     usage: "/exit",
     category: "agent",
     args: "none",
@@ -197,7 +284,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/voice",
-    description: "Toggle voice chat on/off",
+    get description() {
+      return translate("options.slashCommands.voice");
+    },
     usage: "/voice",
     category: "utility",
     args: "none",
@@ -206,7 +295,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/vision",
-    description: "Show Vision Pipeline plugin status (start/stop from the Plugins page)",
+    get description() {
+      return translate("options.slashCommands.vision");
+    },
     usage: "/vision",
     category: "utility",
     args: "none",
@@ -215,7 +306,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/clear",
-    description: "Start a fresh chat (the current one stays under All chats)",
+    get description() {
+      return translate("options.slashCommands.clear");
+    },
     usage: "/clear",
     category: "utility",
     args: "none",
@@ -224,7 +317,9 @@ const BUILT_IN_COMMANDS = [
   },
   {
     name: "/help",
-    description: "Show available commands",
+    get description() {
+      return translate("options.slashCommands.help");
+    },
     usage: "/help",
     category: "utility",
     args: "none",
@@ -273,7 +368,9 @@ async function fetchDbCommands() {
       .filter((r) => r.command_label)
       .map((r) => ({
         name: r.command_label.startsWith("/") ? r.command_label : `/${r.command_label}`,
-        description: r.description || r.name || "Custom command",
+        get description() {
+          return r.description || r.name || translate("options.slashCommands.custom");
+        },
         usage: r.command_label,
         category: "custom",
         args: "optional",

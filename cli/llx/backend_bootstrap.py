@@ -1,7 +1,8 @@
-"""Ensure the real Flask backend is running (Postgres + Redis + backend.app).
+"""Ensure this install's Flask backend is running.
 
-Used by bare `guaardvark`, the REPL, and `guaardvark start --backend-only`.
-Prefers `./start.sh --backend-only --fast` when the install root is found.
+Used by bare `guaardvark` and the REPL. When the backend is not answering it runs
+`./start.sh --fast --no-voice`, which starts the whole stack: start.sh has no
+backend-only mode.
 """
 from __future__ import annotations
 
@@ -41,8 +42,27 @@ def read_flask_port_from_env(root: Path | None = None) -> int | None:
     return None
 
 
+def _env_file_has(root: Path, key: str) -> bool:
+    try:
+        return any(line.strip().startswith(f"{key}=") for line in (root / ".env").read_text().splitlines())
+    except OSError:
+        return False
+
+
+def is_docker_checkout(root: Path) -> bool:
+    """A checkout that runs Guaardvark with ./start-docker.sh: its .env holds the
+    database password start-docker.sh writes, and start.sh has never built
+    backend/venv there. Starting start.sh in it would set up a second, native
+    install next to the containers."""
+    return _env_file_has(root, "GUAARDVARK_POSTGRES_PASSWORD") and not (root / "backend" / "venv").exists()
+
+
 def resolve_flask_port(root: Path | None = None) -> int:
-    """Resolution order: env → repo .env → runtime.json → default 5000."""
+    """Resolution order: env → repo .env → runtime.json → default 5000.
+
+    runtime.json is one file per user; with ``root`` given, a port it records for
+    another install is skipped.
+    """
     env_port = os.environ.get("FLASK_PORT") or os.environ.get("FLASK_RUN_PORT")
     if env_port:
         try:
@@ -58,12 +78,35 @@ def resolve_flask_port(root: Path | None = None) -> int:
         try:
             runtime = json.loads(RUNTIME_FILE.read_text())
             port = runtime.get("backend_port")
-            if port:
+            if port and not _runtime_for_other_root(runtime, root):
                 return int(port)
-        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        except (json.JSONDecodeError, OSError, ValueError, TypeError, AttributeError):
             pass
 
     return DEFAULT_FLASK_PORT
+
+
+def _runtime_for_other_root(runtime: dict, root: Path | None) -> bool:
+    recorded = runtime.get("root")
+    if root is None or not recorded:
+        return False
+    return Path(recorded).resolve() != Path(root).resolve()
+
+
+def other_install_on_port(root: Path, port: int) -> tuple[int, Path] | None:
+    """The listener on ``port`` when it belongs to a Guaardvark install other than
+    ``root`` (a worktree nested inside it included), as (pid, that install's root).
+
+    None when the listener is this install's, or when nothing tells whose it is
+    (no listener this user can see, such as a container's port proxy).
+    """
+    from llx.port_owner import other_install_holders
+
+    try:
+        held = other_install_holders(root, [port])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (held[0]["pid"], Path(held[0]["install"])) if held else None
 
 
 def server_url_for_port(port: int) -> str:
@@ -136,14 +179,35 @@ def ensure_backend_running(console=None, quiet: bool = False) -> tuple[str, bool
     server_url = server_url_for_port(port)
 
     if is_backend_healthy(server_url):
+        other = other_install_on_port(root, port)
+        if other is not None:
+            pid, other_root = other
+            raise RuntimeError(
+                f"Port {port} is answered by the Guaardvark install at {other_root} (PID {pid}), "
+                f"not this one at {root}. Stop that install, or give this one its own "
+                f"FLASK_PORT in {root / '.env'}."
+            )
         return server_url, False
 
     start_script = root / "start.sh"
     if not start_script.is_file():
+        if os.environ.get("GUAARDVARK_DOCKER") == "1":
+            # Inside the backend container: the API is this container's own
+            # process and Docker restarts it, so there is nothing to start here.
+            raise RuntimeError(
+                f"The backend is not answering at {server_url}. It runs in this container; "
+                "on the host, `docker compose logs backend` shows why, and ./start-docker.sh starts it again."
+            )
         raise RuntimeError(f"start.sh not found at {root}")
+    if is_docker_checkout(root):
+        raise RuntimeError(
+            f"The backend is not answering at {server_url}. {root} runs Guaardvark in Docker: "
+            "start it with ./start-docker.sh there, and if its API is published on another "
+            "port, set GUAARDVARK_SERVER to it."
+        )
 
     if console and not quiet:
-        console.print(f"[llx.dim]Starting backend (Postgres, Redis, Flask) on port {port}...[/llx.dim]")
+        console.print(f"[llx.dim]Starting Guaardvark (./start.sh --fast) on port {port}...[/llx.dim]")
 
     env = {
         **os.environ,
@@ -152,7 +216,7 @@ def ensure_backend_running(console=None, quiet: bool = False) -> tuple[str, bool
         "FLASK_PORT": str(port),
     }
     result = subprocess.run(
-        ["bash", str(start_script), "--backend-only", "--fast", "--no-voice"],
+        ["bash", str(start_script), "--fast", "--no-voice"],
         cwd=str(root),
         env=env,
     )

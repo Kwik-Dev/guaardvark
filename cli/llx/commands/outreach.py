@@ -7,7 +7,7 @@ from typing import List
 import typer
 from typer.core import TyperGroup
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 from llx import output
@@ -35,8 +35,8 @@ outreach_app = typer.Typer(
 @outreach_app.callback(invoke_without_command=True)
 def outreach_root(
     ctx: typer.Context,
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Say what to do in plain words, e.g. outreach "comment on youtube videos about offline AI".
     Without arguments, show status."""
@@ -51,8 +51,8 @@ def outreach_root(
 @outreach_app.command("say", hidden=True)
 def outreach_say(
     words: List[str] = typer.Argument(..., help="What to do, in plain words"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Run a natural-language outreach request."""
     server = server or get_global_server()
@@ -66,12 +66,13 @@ def outreach_say(
             "/api/social-outreach/intent",
             json={"text": text, "created_by": "cli"},
         )
-    except (LlxError, LlxConnectionError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
     if json_out:
         output.print_json(data)
+        if data.get("refused") or not data.get("ok"):
+            raise typer.Exit(1)
         return
     msg = data.get("message") or data.get("error") or str(data)
     if data.get("refused"):
@@ -85,8 +86,8 @@ def outreach_say(
 
 @outreach_app.command("status")
 def outreach_status(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show kill switch, supervised mode, and cadence."""
     server = server or get_global_server()
@@ -99,9 +100,9 @@ def outreach_status(
 @outreach_app.command("queue")
 def outreach_queue(
     status: str = typer.Option("drafted", "--status", help="drafted|approved|posted|rejected"),
-    limit: int = typer.Option(10, "--limit", "-n"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    limit: int = typer.Option(10, "--limit", "-n", help="How many drafts to show"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List outreach drafts (defaults to pending drafted)."""
     server = server or get_global_server()
@@ -117,9 +118,8 @@ def outreach_queue(
             rows = client.get("/api/social-outreach/audit", limit=200)
             if isinstance(rows, list):
                 rows = [r for r in rows if r.get("status") == status][:limit]
-    except (LlxError, LlxConnectionError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
     if not isinstance(rows, list):
         rows = []
@@ -128,7 +128,7 @@ def outreach_queue(
         output.print_json(rows)
         return
     if not rows:
-        output.print_warning(f"No rows with status={status}")
+        output.print_hint(f"Nothing in the outreach queue with status '{status}'.")
         return
     table = []
     for r in rows:
@@ -145,8 +145,8 @@ def outreach_queue(
 @outreach_app.command("approve")
 def outreach_approve(
     draft_id: int = typer.Argument(..., help="SocialOutreachLog id"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Approve a drafted row for the next process-approved tick."""
     server = server or get_global_server()
@@ -155,9 +155,8 @@ def outreach_approve(
     client = get_client(server)
     try:
         data = client.post(f"/api/social-outreach/approve/{draft_id}", json={})
-    except (LlxError, LlxConnectionError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
     if json_out:
         output.print_json(data)
     else:
@@ -167,9 +166,8 @@ def outreach_approve(
 def _print_status(client, json_out: bool) -> None:
     try:
         data = client.get("/api/social-outreach/status")
-    except (LlxError, LlxConnectionError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
     if json_out:
         output.print_json(data)
         return

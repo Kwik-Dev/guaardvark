@@ -4,6 +4,9 @@
 # Pinned boot feed: palette, mascot, phase board. See scripts/lib/terminal_ui.sh.
 # shellcheck source=scripts/lib/terminal_ui.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/lib/terminal_ui.sh"
+# Startup progress for the desktop app; does nothing unless --progress-file is given.
+# shellcheck source=scripts/lib/start_progress.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/lib/start_progress.sh"
 
 START_TIME=$(date +%s)
 export START_TIME
@@ -16,8 +19,10 @@ VOICE_CHECK=1
 VOICE_AVAILABLE=1
 PARALLEL_CHECKS=0
 FORCE_PORTS=1
+FORCE_PORTS_TYPED=0
 BUILD_CHECK=1
 AUTO_BUILD_FRONTEND=1
+DEV_SERVER_FLAG=0
 LAUNCH_BROWSER=0
 if [ "${GUAARDVARK_APP_MODE}" = "true" ] || [ "${GUAARDVARK_APP_MODE}" = "1" ]; then
   LAUNCH_BROWSER=1
@@ -26,9 +31,18 @@ REQUESTED_PROFILE=""
 EXPECT_PROFILE=0
 VOICE_FLAG_GIVEN=0
 EXTERNAL_OLLAMA_FLAG=0
+# Set only by --allow-downloads, never inherited: a value left in the environment
+# would quietly let every start download past Network Access.
+GV_START_ALLOW_DOWNLOADS=0
+unset GV_START_NETWORK
+PROGRESS_FILE="${GUAARDVARK_PROGRESS_FILE:-}"
+EXPECT_PROGRESS_FILE=0
 for arg in "$@"; do
   if [ "$EXPECT_PROFILE" = 1 ]; then
     REQUESTED_PROFILE="$arg"; EXPECT_PROFILE=0; continue
+  fi
+  if [ "$EXPECT_PROGRESS_FILE" = 1 ]; then
+    PROGRESS_FILE="$arg"; EXPECT_PROGRESS_FILE=0; continue
   fi
   case "$arg" in
     --help|-h)
@@ -49,6 +63,12 @@ for arg in "$@"; do
       echo "  --no-build-check    Skip build verification"
       echo "  --build-frontend   Enable automatic frontend rebuild"
       echo "  --no-auto-build    Disable automatic frontend rebuild"
+      echo "  --dev-server       Serve the interface from source with the Vite dev server, so an"
+      echo "                     edit to frontend/src shows in open pages at once (for working on"
+      echo "                     the interface; GUAARDVARK_FRONTEND_SERVE=dev in .env keeps it on)"
+      echo "  --allow-downloads  Let this start download what it needs (packages, Ollama, the default"
+      echo "                     models) even when Network Access is not set to Internet. Changes"
+      echo "                     nothing in Settings"
       echo "  --skip-migrations  Skip database migration checks"
       echo "  --skip-postgres    Skip PostgreSQL setup (for external DB users)"
       echo "  --external-ollama  Use an Ollama you run yourself: never start it, never stop it"
@@ -59,30 +79,48 @@ for arg in "$@"; do
       echo "  --plugins          Start all enabled plugins after backend is up"
       echo "  --profile NAME     Select a profile (workstation, creator, or an extension's);"
       echo "                     written to .env so it persists. See backend/profiles/README.md"
+      echo "  --wsl-keep-alive   WSL only: keep Guaardvark running after the terminal closes"
+      echo "                     (writes two idle timeouts to your Windows .wslconfig, then exits)"
+      echo "  --progress-file PATH  Also write startup progress to PATH as JSON Lines, for the"
+      echo "                     desktop app's loading screen (see desktop/PROTOCOL.md)"
       echo "  --help, -h         Show this help"
       exit 0
       ;;
     --fast) FAST_START=1 ;;
     --clean) FORCE_CLEAN=1 ;;
     --external-ollama) EXTERNAL_OLLAMA_FLAG=1 ;;
+    --wsl-keep-alive) WSL_KEEP_ALIVE_FLAG=1 ;;
     --test) TEST_MODE=1 ;;
     --no-voice) VOICE_CHECK=0; VOICE_FLAG_GIVEN=1 ;;
     --profile) EXPECT_PROFILE=1 ;;
     --profile=*) REQUESTED_PROFILE="${arg#--profile=}" ;;
     --parallel) PARALLEL_CHECKS=1 ;;
-    --force-ports) FORCE_PORTS=1 ;;
+    --force-ports) FORCE_PORTS=1; FORCE_PORTS_TYPED=1 ;;
     --no-force-ports) FORCE_PORTS=0 ;;
     --no-build-check) BUILD_CHECK=0 ;;
     --build-frontend) AUTO_BUILD_FRONTEND=1 ;;
     --no-auto-build) AUTO_BUILD_FRONTEND=0 ;;
+    --dev-server) DEV_SERVER_FLAG=1 ;;
+    --allow-downloads) GV_START_ALLOW_DOWNLOADS=1 ;;
     --skip-migrations) export GUAARDVARK_SKIP_MIGRATIONS=1 ;;
     --skip-postgres) export GUAARDVARK_SKIP_POSTGRES=1 ;;
     --app-mode) LAUNCH_BROWSER=1 ;;
     --no-browser) LAUNCH_BROWSER=0 ;;
     --discord) START_DISCORD=1 ;;
     --plugins) START_ALL_PLUGINS=1 ;;
+    --progress-file) EXPECT_PROGRESS_FILE=1 ;;
+    --progress-file=*) PROGRESS_FILE="${arg#--progress-file=}" ;;
   esac
 done
+if [ "$EXPECT_PROGRESS_FILE" = 1 ]; then
+  echo "--progress-file needs a path" >&2
+  exit 1
+fi
+if [ -n "$PROGRESS_FILE" ]; then
+  progress_init "$PROGRESS_FILE"
+  trap 'progress_on_exit' EXIT
+  progress_step preflight "Checking this computer" 2
+fi
 
 # GUAARDVARK_CI_BOOT=1 is the CI job that boots the app on purpose (ci.yml, macos-boot).
 if { [ -n "$CI" ] || [ -n "$CODEX_ENV" ]; } && [ "${GUAARDVARK_CI_BOOT:-0}" != 1 ]; then
@@ -111,35 +149,69 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 # + npm + ollama pulls) saturate the link until systemd-resolved DNS lookups
 # time out (Observed on the 24.04 client box install: registry.ollama.ai i/o
 # timeout on 127.0.0.53 while cudnn/nccl wheels pulled at 40MB/s).
-# PID file + liveness check rather than flock: daemons we spawn would inherit
-# a lock fd and block legitimate restarts after this script exits.
-# stop.sh reaps this lock (including Ctrl+Z / STAT=T leftovers). A stopped or
-# foreign pidfile is not a live overlap — take it over.
+# The run lock is a kernel lock where flock exists (scripts/lib/start_lock.sh);
+# the pidfile names the running start.sh for this message and for stop.sh, and
+# is the guard by itself where flock does not exist (macOS). The lock is held
+# until Guaardvark is ready; a start.sh run after that restarts it.
+# A stopped (Ctrl+Z) or foreign pidfile is not a live overlap — take it over.
 START_PID_FILE="$SCRIPT_DIR/.start_cache/start.sh.pid"
 mkdir -p "$SCRIPT_DIR/.start_cache"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$SCRIPT_DIR/scripts/lib/proc_owner.sh"
 # shellcheck source=scripts/lib/start_lock.sh
 . "$SCRIPT_DIR/scripts/lib/start_lock.sh"
 . "$SCRIPT_DIR/scripts/lib/venv_pins.sh"
+. "$SCRIPT_DIR/scripts/lib/frontend_build_fp.sh"   # frontend_build_fp
+. "$SCRIPT_DIR/scripts/lib/apt_install.sh"   # gv_apt_install
+# Downloads start.sh makes on its own follow Network Access (gv_may_download):
+# the installation itself and ./start.sh --allow-downloads may download; an
+# ordinary start downloads only when the mode is Internet.
+# shellcheck source=scripts/lib/network_access.sh
+. "$SCRIPT_DIR/scripts/lib/network_access.sh"
+GV_START_CONTEXT=1
+export GV_START_ALLOW_DOWNLOADS
 # shellcheck source=scripts/lib/ollama_lifecycle.sh
 . "$SCRIPT_DIR/scripts/lib/ollama_lifecycle.sh"   # ollama_flag_on
-if [ -f "$START_PID_FILE" ]; then
-    _prev_pid=$(cat "$START_PID_FILE" 2>/dev/null)
-    if [ "$(start_lock_guard_decision "$_prev_pid")" = "live" ]; then
-        vader_error "Another ./start.sh (PID $_prev_pid) is still running — refusing to overlap."
-        vader_error "Concurrent runs corrupt installs and starve DNS while big downloads compete."
-        vader_info "Wait for it to finish (watch: tail -f logs/setup.log), or stop everything first: ./stop.sh"
-        exit 1
-    fi
-    if [ -n "$_prev_pid" ] && [ "$_prev_pid" != "$$" ] \
-       && start_lock_is_our_script "$_prev_pid"; then
-        # Abandoned (stopped/zombie) copy of this script — reap so the pid
-        # cannot race us after we write the new pidfile.
+start_lock_acquire
+_prev_pid=$(cat "$START_PID_FILE" 2>/dev/null)
+if [ "$START_LOCK_HELD" = busy ]; then
+    _lock_owner=$(start_lock_owner)
+    [ -n "$_lock_owner" ] && _prev_pid=$_lock_owner
+    if [ -n "$_prev_pid" ] && start_lock_is_our_script "$_prev_pid" && ! start_lock_is_runnable "$_prev_pid"; then
+        # A stopped start.sh still holds the lock through its helper.
         start_lock_kill_pid "$_prev_pid"
+        start_lock_kill_orphan_helper
         vader_info "Reaped abandoned start.sh (PID $_prev_pid)."
+        start_lock_acquire
     fi
 fi
+if [ "$START_LOCK_HELD" = busy ] || [ "$(start_lock_guard_decision "$_prev_pid")" = "live" ]; then
+    start_lock_release
+    vader_error "Another ./start.sh${_prev_pid:+ (PID $_prev_pid)} is still running — refusing to overlap."
+    vader_error "Concurrent runs corrupt installs and starve DNS while big downloads compete."
+    vader_info "Wait for it to finish (watch: tail -f logs/setup.log), or stop everything first: ./stop.sh"
+    progress_failed "Guaardvark is already starting" \
+        "Another start.sh${_prev_pid:+ (PID $_prev_pid)} is starting Guaardvark from this folder. Wait for it to finish, or run ./stop.sh to stop it, then start again."
+    exit 1
+fi
+if [ -n "$_prev_pid" ] && [ "$_prev_pid" != "$$" ] \
+   && start_lock_is_our_script "$_prev_pid"; then
+    # Abandoned (stopped/zombie) copy of this script — reap so the pid
+    # cannot race us after we write the new pidfile.
+    start_lock_kill_pid "$_prev_pid"
+    vader_info "Reaped abandoned start.sh (PID $_prev_pid)."
+fi
 echo $$ > "$START_PID_FILE"
-trap '_vader_fx_stop; rm -f "$START_PID_FILE" 2>/dev/null' EXIT
+trap 'progress_on_exit; _vader_fx_stop; start_lock_drop_pidfile; start_lock_release' EXIT
+
+# Run by the desktop app, nobody can answer a sudo password prompt: sudo never
+# asks in this script and its setup scripts (scripts/lib/sudo_no_prompt.sh), and
+# progress_failed names what was refused.
+# shellcheck source=scripts/lib/sudo_no_prompt.sh
+. "$SCRIPT_DIR/scripts/lib/sudo_no_prompt.sh"
+if [ "$GV_SUDO_NO_PROMPT" = 1 ] && [ -z "${GUAARDVARK_SELF_EDIT_RETRY:-}" ]; then
+    : > "$GV_SUDO_REFUSED_FILE"
+fi
 
 vader_boot_banner
 
@@ -153,6 +225,19 @@ if [ -f "$SCRIPT_DIR/scripts/platform/detect.sh" ]; then
     source "$SCRIPT_DIR/scripts/platform/detect.sh"
     detect_platform
     [ -f "$GUAARDVARK_PLATFORM_BACKEND" ] && source "$GUAARDVARK_PLATFORM_BACKEND"
+fi
+
+# WSL stops the distribution when its last terminal closes; see scripts/platform/wsl.sh.
+if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ] && [ -f "$SCRIPT_DIR/scripts/platform/wsl.sh" ]; then
+    source "$SCRIPT_DIR/scripts/platform/wsl.sh"
+fi
+if [ "${WSL_KEEP_ALIVE_FLAG:-0}" = 1 ]; then
+    if [ "${GUAARDVARK_IS_WSL:-0}" != 1 ]; then
+        echo "--wsl-keep-alive only applies inside WSL; nothing changed."
+        exit 0
+    fi
+    wsl_keep_alive_enable
+    exit $?
 fi
 
 # is_macos - single source of truth for "are we on Darwin?". Prefers the
@@ -187,8 +272,10 @@ if [ -f "$MANAGER_SCRIPT" ]; then
     if [ -x "$VENV_PY" ] && "$VENV_PY" -c "import numpy, flask, celery" >/dev/null 2>&1; then
         if ! "$MANAGER_SCRIPT" check "$SCRIPT_DIR"; then
             vader_warn "Environment issues detected by System Manager."
-            vader_info "Auto-repairing environment..."
-            "$MANAGER_SCRIPT" repair "$SCRIPT_DIR" || vader_warn "Auto-repair had issues, continuing with startup..."
+            if gv_may_download "the packages System Manager would reinstall"; then
+                vader_info "Auto-repairing environment..."
+                "$MANAGER_SCRIPT" repair "$SCRIPT_DIR" || vader_warn "Auto-repair had issues, continuing with startup..."
+            fi
         fi
     else
         # No usable venv: step 5 (ensure_python_env) creates it with the Python
@@ -202,7 +289,7 @@ if [ -f "$MANAGER_SCRIPT" ]; then
 fi
 
 # Interpreter used for the version gate and venv creation. Override when the
-# system `python3` isn't 3.12 (e.g. deadsnakes installs `python3.12` side-by-side
+# system `python3` isn't 3.12 (e.g. an apt or uv `python3.12` installed side-by-side
 # without repointing the symlink): `PYTHON_CMD=python3.12 ./start.sh` (or set it in .env).
 PYTHON_CMD="${PYTHON_CMD:-python3}"
 NPM_CMD="npm"
@@ -217,6 +304,7 @@ LOGS_DIR="$SCRIPT_DIR/logs"
 mkdir -p "$LOGS_DIR"
 SETUP_LOG="$LOGS_DIR/setup.log"
 _vader_set_log "$SETUP_LOG"
+progress_log "$SETUP_LOG"
 
 if [ -n "$GUAARDVARK_ROOT" ] && [ "$GUAARDVARK_ROOT" != "$SCRIPT_DIR" ]; then
   vader_warn "Ignoring GUAARDVARK_ROOT override ('$GUAARDVARK_ROOT'); using script directory '$SCRIPT_DIR'."
@@ -301,7 +389,7 @@ if [ -z "$SECRET_KEY" ]; then
     if grep -q '^SECRET_KEY=' "$SCRIPT_DIR/.env" 2>/dev/null; then
       # Line exists but is empty (e.g. stripped by code-release sanitizer or
       # a commented-out variant). Replace in place.
-      sed -i "s|^SECRET_KEY=.*|SECRET_KEY=$_generated_key|" "$SCRIPT_DIR/.env"
+      sed -i.bak "s|^SECRET_KEY=.*|SECRET_KEY=$_generated_key|" "$SCRIPT_DIR/.env" && rm -f "$SCRIPT_DIR/.env.bak"
     else
       echo "SECRET_KEY=$_generated_key" >> "$SCRIPT_DIR/.env"
     fi
@@ -346,11 +434,12 @@ export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 
 # Libraries and tools stay quiet in every process started from here (backend,
 # Celery, the research worker, plugin services): no usage telemetry from the
-# Hugging Face client, TRL or Unsloth, and no pip or npm checks for their own
+# Hugging Face client, ONNX Runtime, TRL or Unsloth, and no pip or npm checks for their own
 # newer versions. Install downloads are unaffected. Keep start_celery.sh and
 # backend/mcp/__main__.py in step.
 export HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"
 export DO_NOT_TRACK="${DO_NOT_TRACK:-1}"
+export ORT_DISABLE_TELEMETRY="${ORT_DISABLE_TELEMETRY:-1}"
 export UNSLOTH_DISABLE_STATISTICS="${UNSLOTH_DISABLE_STATISTICS:-1}"
 export PIP_DISABLE_PIP_VERSION_CHECK="${PIP_DISABLE_PIP_VERSION_CHECK:-1}"
 export NPM_CONFIG_UPDATE_NOTIFIER="${NPM_CONFIG_UPDATE_NOTIFIER:-false}"
@@ -373,15 +462,12 @@ FLASK_PROCESS_PATTERN="python.*backend[./]app|flask run"
 # empty if it can't be determined. Every "is this process from THIS checkout?" guard funnels
 # through here — without the lsof fallback, the cwd check silently returned empty on macOS and
 # our own stale frontend/backend/celery were never reaped (issue #41: zombie vite on :4173).
-_proc_cwd() {
-    local pid="$1" cwd=""
-    if [ -e "/proc/$pid/cwd" ]; then
-        cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null)
-    elif command -v lsof >/dev/null 2>&1; then
-        cwd=$(lsof -a -d cwd -p "$pid" -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
-    fi
-    printf '%s' "$cwd"
-}
+_proc_cwd() { proc_cwd "$1"; }
+
+# True when PID runs from this checkout and not from another install, a worktree
+# nested inside this one included (scripts/lib/proc_owner.sh). "cwd" judges by the
+# working directory alone, for sweeps that match on a command-line pattern.
+_ours() { proc_in_install "$1" "$SCRIPT_DIR" "${2:-}"; }
 
 FLASK_DEBUG_FLAG=""
 if [[ " $* " == *" --debug "* ]]; then
@@ -407,13 +493,20 @@ fi
 
 # host_resolves NAME: does the system resolver answer for NAME? `getent` is glibc
 # only; macOS has none, so without the fallbacks every Mac start reported broken DNS.
-# True when package installs can reach their index. GUAARDVARK_OFFLINE=1 forces
-# "no" (Flight Mode, or a known outage). Behind a proxy, local DNS is the wrong
-# probe (see ensure_backend_python_environment), so a proxy counts as reachable.
+# install_network_up HOST WHAT: may this start download WHAT from HOST's index,
+# and can it? Network Access first (gv_may_download says why not); GUAARDVARK_OFFLINE=1
+# forces "no" (Flight Mode, or a known outage). Behind a proxy, local DNS is the
+# wrong probe (see ensure_backend_python_environment), so a proxy counts as reachable.
 install_network_up() {
-    [ "${GUAARDVARK_OFFLINE:-0}" = "1" ] && return 1
+    if [ "${GUAARDVARK_OFFLINE:-0}" = "1" ]; then
+        vader_warn "GUAARDVARK_OFFLINE=1 is set, so start.sh did not download ${2:-anything}."
+        return 1
+    fi
+    gv_may_download "${2:-packages from $1}" || return 1
     [ -n "${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}" ] && return 0
-    host_resolves "$1"
+    host_resolves "$1" && return 0
+    vader_warn "$1 is unreachable, so start.sh did not download ${2:-anything}."
+    return 1
 }
 
 # Fingerprint of the checkout: HEAD, uncommitted edits to tracked files, and the
@@ -531,7 +624,7 @@ check_python_version() {
     case "${GUAARDVARK_OS:-linux}/${GUAARDVARK_ARCH:-x86_64}" in
         macos/*) py_hint="macOS: 'brew install python@3.12', then re-run with 'PYTHON_CMD=python3.12 ./start.sh'." ;;
         */arm64) py_hint="Raspberry Pi / ARM (no apt python3.12): 'uv python install 3.12' (or pyenv), then 'PYTHON_CMD=\$(uv python find 3.12) ./start.sh'." ;;
-        *)       py_hint="On Ubuntu 26.04+ ./start.sh installs Python 3.12 automatically (deadsnakes or uv). Manual: 'sudo apt-get install -y python3.12 python3.12-venv python3.12-dev' or uv python install 3.12." ;;
+        *)       py_hint="On Ubuntu 26.04+ ./start.sh installs Python 3.12 automatically (uv). Manual: 'sudo apt-get install -y python3.12 python3.12-venv python3.12-dev' or uv python install 3.12." ;;
     esac
     if [ "$major" -ne 3 ] || [ "$minor" -lt 12 ]; then
         vader_error "Python 3.12 is required (found $ver). $py_hint"
@@ -556,7 +649,7 @@ check_node_version() {
         if is_macos; then
             vader_info "Upgrade with: brew upgrade node"
         else
-            vader_info "Install Node.js 22 LTS from https://nodejs.org, then re-run."
+            vader_info "Install Node.js 26 LTS from https://nodejs.org, then re-run."
         fi
         return 1
     fi
@@ -695,11 +788,10 @@ kill_process() {
         local port_pids=$(lsof -i TCP:"$port" -sTCP:LISTEN -t 2>/dev/null)
         if [ -n "$port_pids" ]; then
             for pid in $port_pids; do
-                local proc_cwd=$(_proc_cwd "$pid")
-                if [ -n "$proc_cwd" ] && [[ "$proc_cwd" == "$SCRIPT_DIR"* ]]; then
+                if _ours "$pid"; then
                     kill -15 "$pid" 2>/dev/null
                     sleep 1
-                    if kill -0 "$pid" 2>/dev/null; then
+                    if proc_alive "$pid"; then
                         kill -9 "$pid" 2>/dev/null
                     fi
                     confirmed_stopped=1
@@ -709,24 +801,18 @@ kill_process() {
     fi
 
     if [ "$confirmed_stopped" -eq 0 ]; then
-        if [ -f "$SCRIPT_DIR/pids/backend.pid" ] && [ "$name" = "Flask backend" ]; then
-            local saved_pid=$(cat "$SCRIPT_DIR/pids/backend.pid" 2>/dev/null)
-            if [ -n "$saved_pid" ] && kill -0 "$saved_pid" 2>/dev/null; then
+        local pid_file=""
+        case "$name" in
+            "Flask backend") pid_file="$SCRIPT_DIR/pids/backend.pid" ;;
+            "Vite frontend") pid_file="$SCRIPT_DIR/pids/frontend.pid" ;;
+        esac
+        if [ -n "$pid_file" ] && [ -f "$pid_file" ]; then
+            local saved_pid=$(cat "$pid_file" 2>/dev/null)
+            # A pid file outlives a crash or reboot; its number may now be someone else's.
+            if [ -n "$saved_pid" ] && proc_alive "$saved_pid" && _ours "$saved_pid"; then
                 kill -15 "$saved_pid" 2>/dev/null
                 sleep 2
-                if kill -0 "$saved_pid" 2>/dev/null; then
-                    kill -9 "$saved_pid" 2>/dev/null
-                fi
-                confirmed_stopped=1
-            fi
-        fi
-
-        if [ -f "$SCRIPT_DIR/pids/frontend.pid" ] && [ "$name" = "Vite frontend" ]; then
-            local saved_pid=$(cat "$SCRIPT_DIR/pids/frontend.pid" 2>/dev/null)
-            if [ -n "$saved_pid" ] && kill -0 "$saved_pid" 2>/dev/null; then
-                kill -15 "$saved_pid" 2>/dev/null
-                sleep 2
-                if kill -0 "$saved_pid" 2>/dev/null; then
+                if proc_alive "$saved_pid"; then
                     kill -9 "$saved_pid" 2>/dev/null
                 fi
                 confirmed_stopped=1
@@ -739,8 +825,7 @@ kill_process() {
         if [ -n "$pid_list" ]; then
             local env_pids=""
             for pid in $pid_list; do
-                local proc_cwd=$(_proc_cwd "$pid")
-                if [ -n "$proc_cwd" ] && [[ "$proc_cwd" == "$SCRIPT_DIR"* ]]; then
+                if _ours "$pid" cwd; then
                     env_pids="$env_pids $pid"
                 fi
             done
@@ -751,7 +836,7 @@ kill_process() {
                 done
                 sleep 2
                 for pid in $env_pids; do
-                    if kill -0 "$pid" 2>/dev/null; then
+                    if proc_alive "$pid"; then
                         kill -9 "$pid" 2>/dev/null
                     fi
                 done
@@ -790,30 +875,48 @@ start_service() {
     fi
 }
 
-port_owned_elsewhere() {
-    local port=$1
-    local owner_cwd=""
-    local owner_pid=""
+# One line per listener on $1 that is not this checkout's: "pid|install|cwd", where
+# install is the other Guaardvark install's root, or empty for any other program.
+port_foreign_listeners() {
+    local pid
+    for pid in $(port_listener_pids "$1"); do
+        _ours "$pid" && continue
+        printf '%s|%s|%s\n' "$pid" "$(proc_install_root "$pid")" "$(_proc_cwd "$pid")"
+    done
+}
 
-    if command_exists lsof; then
-        owner_pid=$(lsof -i TCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -1)
-        if [ -n "$owner_pid" ]; then
-            owner_cwd=$(_proc_cwd "$owner_pid")
-        fi
-    elif command_exists ss; then
-        owner_pid=$(ss -tlpn 2>/dev/null | awk -v p=":$port" '$4 ~ p {print $NF}' | sed 's/users://;s/"//g' | cut -d',' -f2 | cut -d'=' -f2 | head -1)
-        if [ -n "$owner_pid" ]; then
-            owner_cwd=$(_proc_cwd "$owner_pid")
-        fi
-    fi
-
-    if [ -n "$owner_pid" ] && [ -n "$owner_cwd" ]; then
-        case "$owner_cwd" in
-            "$GUAARDVARK_ROOT"|"$GUAARDVARK_ROOT"/*) return 1 ;;
-            *) echo "$owner_pid|$owner_cwd"; return 0 ;;
-        esac
-    fi
-    return 1
+# Free the given ports of listeners that are not this checkout's, or refuse (return 1).
+# Another Guaardvark install is never stopped unless --force-ports was typed; any other
+# program is stopped under FORCE_PORTS (the default) as before.
+free_ports_or_refuse() {
+    local port pid root cwd
+    for port in "$@"; do
+        while IFS='|' read -r pid root cwd; do
+            [ -n "$pid" ] || continue
+            if [ -n "$root" ]; then
+                if [ "${FORCE_PORTS_TYPED:-0}" = 1 ]; then
+                    vader_warn "Port $port is held by the Guaardvark install at $root (PID $pid). Stopping it, as --force-ports asks."
+                else
+                    vader_error "Port $port is held by another Guaardvark install at $root (PID $pid). Leaving it running."
+                    vader_info "Stop that install with $root/stop.sh, or give this one other ports (FLASK_PORT and VITE_PORT in $SCRIPT_DIR/.env)."
+                    return 1
+                fi
+            elif [ -z "$cwd" ]; then
+                continue
+            elif [ "${FORCE_PORTS:-0}" -eq 1 ]; then
+                vader_warn "Port $port is in use by PID $pid from '$cwd' (outside $GUAARDVARK_ROOT). Forcing stop."
+            else
+                vader_error "Port $port is in use by PID $pid from '$cwd' (outside $GUAARDVARK_ROOT). Stop that process or rerun with --force-ports."
+                return 1
+            fi
+            kill -15 "$pid" 2>/dev/null
+            sleep 1
+            if proc_alive "$pid"; then
+                kill -9 "$pid" 2>/dev/null
+            fi
+        done < <(port_foreign_listeners "$port")
+    done
+    return 0
 }
 
 check_frontend_build() {
@@ -821,6 +924,14 @@ check_frontend_build() {
 
     if [ ! -f "$dist_index" ]; then
         return 2
+    fi
+
+    # A matching stamp means the inputs are exactly those of the last good
+    # build, whatever the mtimes say (a sync or checkout rewrites them).
+    local fp
+    fp="$(frontend_build_fp)"
+    if [ -n "$fp" ] && [ "$(cat "$FRONTEND_DIR/dist/.build_fp" 2>/dev/null)" = "$fp" ]; then
+        return 0
     fi
 
     local src_mtime
@@ -836,6 +947,48 @@ check_frontend_build() {
     fi
 
     return 0
+}
+
+# Records a production build attempt for /api/health/frontend in
+# .start_cache/frontend_build.json: running, skipped (dist already matches the
+# code), 0 for success, or the failing exit code. On success the dist stamp is
+# written last, so a dist without .build_fp comes from a build that did not finish.
+frontend_build_record() {
+    local what="$1" fp state rc=null skipped=false out="$SCRIPT_DIR/.start_cache/frontend_build.json"
+    fp="$(frontend_build_fp)"
+    fp="${fp:-unfingerprinted}"
+    case "$what" in
+        running) state=running ;;
+        skipped) state=ok; rc=0; skipped=true ;;
+        0) state=ok; rc=0 ;;
+        *) state=failed; rc="$what" ;;
+    esac
+    mkdir -p "$SCRIPT_DIR/.start_cache"
+    printf '{"state":"%s","exit_code":%s,"at":"%s","fingerprint":"%s","skipped":%s}\n' \
+        "$state" "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$fp" "$skipped" > "$out.tmp" \
+        && mv -f "$out.tmp" "$out"
+    if [ "$what" = 0 ] && [ -f "$FRONTEND_DIR/dist/index.html" ]; then
+        printf '%s\n' "$fp" > "$FRONTEND_DIR/dist/.build_fp.tmp" \
+            && mv -f "$FRONTEND_DIR/dist/.build_fp.tmp" "$FRONTEND_DIR/dist/.build_fp"
+    fi
+    return 0
+}
+
+# Explains a failed production build. Exit 137 means the process was killed,
+# almost always by the kernel for lack of memory; vite.config.js makes the
+# build the first thing the kernel picks, so the database and backend survive.
+frontend_build_failure_note() {
+    local rc="$1"
+    if [ "$rc" = 137 ]; then
+        vader_warn "The frontend build ran out of memory and was stopped (exit 137)."
+        if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ]; then
+            vader_warn "Give WSL more memory (memory= under [wsl2] in %UserProfile%\\.wslconfig, then wsl --shutdown) or close other programs, and start again."
+        else
+            vader_warn "Close other programs to free memory and start again."
+        fi
+    elif [ -n "$rc" ]; then
+        vader_warn "The frontend build exited with code $rc."
+    fi
 }
 
 # get_lan_ips - return space-separated list of private LAN IPv4 addresses suitable
@@ -958,11 +1111,8 @@ repo_listener_pids() {
     [ -z "$pids" ] && return 0
     local out="" matched=0
     for pid in $pids; do
-        local proc_cwd=$(_proc_cwd "$pid")
-        if [ -n "$proc_cwd" ]; then
-            if [[ "$proc_cwd" == "$SCRIPT_DIR"* ]]; then
-                out="$out $pid"; matched=1
-            fi
+        if _ours "$pid" cwd; then
+            out="$out $pid"; matched=1
         fi
     done
     # No /proc available anywhere (couldn't verify any cwd) -> trust the raw listeners.
@@ -991,7 +1141,7 @@ relaunch_backend_if_dead() {
     nohup env GUAARDVARK_ROOT="$SCRIPT_DIR" FLASK_PORT="$port" VITE_PORT="$VITE_PORT" GUAARDVARK_MIGRATIONS_VERIFIED="${GUAARDVARK_MIGRATIONS_VERIFIED:-}" "$VENV_DIR/bin/python" -m backend.app >> "$BACKEND_STARTUP_LOG_FILE" 2>&1 &
     local spawned=$!
     if ! is_port_listening "$port" 90 "Backend (self-heal)"; then
-        if [ -n "$spawned" ] && kill -0 "$spawned" 2>/dev/null; then
+        if [ -n "$spawned" ] && proc_alive "$spawned"; then
             kill -9 "$spawned" > /dev/null 2>&1
         fi
         return 1
@@ -1442,8 +1592,8 @@ pip_install_requirements() {
             vader_warn "pip failed building a native wheel: Python dev headers missing (Python.h)."
             if command_exists apt-get; then
                 vader_info "Auto-fix: installing python3.12-dev via apt, then retrying $(basename "$req")..."
-                _vader_sudo_v || true
-                _vader_run "$SETUP_LOG" -- sudo apt-get install -y python3.12-dev python3.12-venv || true
+                _vader_sudo_v "install the Python 3.12 headers" || true
+                _vader_run "$SETUP_LOG" -- gv_apt_install python3.12-dev python3.12-venv || true
                 devheaders_fixed=1
                 continue
             fi
@@ -1455,8 +1605,8 @@ pip_install_requirements() {
             vader_warn "pip failed building a native wheel: no C compiler or kernel headers on this system."
             if command_exists apt-get; then
                 vader_info "Auto-fix: installing build-essential via apt, then retrying $(basename "$req")..."
-                _vader_sudo_v || true
-                _vader_run "$SETUP_LOG" -- sudo apt-get install -y build-essential || true
+                _vader_sudo_v "install a C compiler" || true
+                _vader_run "$SETUP_LOG" -- gv_apt_install build-essential || true
                 compiler_fixed=1
                 continue
             fi
@@ -1507,10 +1657,15 @@ ensure_backend_python_environment() {
 
     # A working venv whose requirements changed is updated when the network is
     # there; without it, start on what is installed rather than refuse to start.
-    if [ "$needed" -eq 1 ] && [ "${VENV_REQS_STALE:-0}" -eq 1 ] && ! install_network_up pypi.org; then
-        vader_warn "Requirements changed since the last install, but the package index is unreachable."
-        vader_info "Starting on the installed packages; the next ./start.sh with a network connection updates them."
+    if [ "$needed" -eq 1 ] && [ "${VENV_REQS_STALE:-0}" -eq 1 ] \
+       && ! install_network_up pypi.org "the Python packages that changed since the last install"; then
+        vader_info "Starting on the installed packages; the next ./start.sh that may download updates them."
         return 0
+    fi
+
+    if [ "$needed" -eq 1 ] && ! gv_may_download "the Python packages Guaardvark needs"; then
+        vader_error "The Python environment is incomplete and this start may not download its packages."
+        return 1
     fi
 
     if [ "$needed" -eq 1 ]; then
@@ -1553,6 +1708,7 @@ ensure_backend_python_environment() {
         fi
         unset _gv_proxy
         vader_info "Python environment incomplete or first-time setup — bootstrapping dependencies (logged to $SETUP_LOG)..."
+        progress_info "Installing Python packages. The first run takes several minutes."
         source "$VENV_DIR/bin/activate" || { vader_error "Failed to activate venv for bootstrap"; return 1; }
 
         # MUST precede every pip call below (requirements-base, requirements,
@@ -1617,6 +1773,7 @@ ensure_backend_python_environment() {
         # gracefully if the policy module or backend venv is not ready yet.
         if [ -f "$SCRIPT_DIR/scripts/install_pytorch.sh" ]; then
             _VADER_ACTIVITY="installing PyTorch"
+            progress_info "Installing PyTorch"
             GUAARDVARK_TORCH_CHANNEL="$("$VENV_DIR/bin/python" -m backend.services.hardware_policy torch_channel 2>/dev/null || true)" \
                 _vader_run "$SETUP_LOG" -- bash "$SCRIPT_DIR/scripts/install_pytorch.sh"
             local _pt_rc=$?
@@ -1660,6 +1817,7 @@ ensure_backend_python_environment() {
         # passed" over a half-installed venv).
         if [ -x "$VENV_DIR/bin/python" ]; then
             _VADER_ACTIVITY="reconciling dependencies"
+            progress_info "Checking the installed Python packages"
             if ! _vader_run "$SETUP_LOG" -- "$VENV_DIR/bin/python" "$SCRIPT_DIR/scripts/dep_reconciler.py" --force --only backend_venv,cli_venv --repo-root "$SCRIPT_DIR"; then
                 vader_error "Dependency reconciler FAILED:"
                 tail -n 200 "$SETUP_LOG" | grep -A4 "Reconciliation failed for:" | sed 's/^/      /'
@@ -1728,11 +1886,16 @@ ensure_frontend_deps() {
         # npm ci deletes node_modules before downloading, so offline it would
         # leave the UI with nothing. Keep the installed tree until the registry
         # is reachable; the stamp stays old, so the next online start updates it.
-        if [ -d "$nm" ] && ! install_network_up registry.npmjs.org; then
-            vader_warn "Frontend lockfile changed, but the npm registry is unreachable — keeping the installed node_modules."
+        if [ -d "$nm" ] && ! install_network_up registry.npmjs.org "the interface's changed npm packages"; then
+            vader_info "Keeping the installed node_modules; the next ./start.sh that may download updates them."
             return 0
         fi
+        if ! gv_may_download "the interface's npm packages"; then
+            vader_error "The interface's packages (frontend/node_modules) are missing and this start may not download them."
+            return 1
+        fi
         vader_info "Ensuring frontend dependencies (using npm ci for lockfile safety)..."
+        progress_info "Installing the interface's packages (npm ci)"
         if _vader_run "$SETUP_LOG" -- bash -c 'cd "$1" && npm ci' _ "$FRONTEND_DIR"; then
             printf '%s\n' "$cur_node" > "$stamp" 2>/dev/null || true
             GUAARDVARK_NODE_REPLACED=0
@@ -1764,24 +1927,7 @@ fi
 echo "--- Log Start: $(date) ---" > "$BACKEND_STARTUP_LOG_FILE"
 echo "--- Log Start: $(date) ---" > "$FRONTEND_LOG_FILE"
 
-for port_check in "$FLASK_PORT" "$VITE_PORT"; do
-  conflict=$(port_owned_elsewhere "$port_check")
-  if [ -n "$conflict" ]; then
-    conflict_pid="${conflict%%|*}"
-    conflict_cwd="${conflict#*|}"
-    if [ "${FORCE_PORTS:-0}" -eq 1 ]; then
-      vader_warn "Port $port_check is in use by PID $conflict_pid from '$conflict_cwd' (outside $GUAARDVARK_ROOT). Forcing stop."
-      kill -15 "$conflict_pid" 2>/dev/null
-      sleep 1
-      if kill -0 "$conflict_pid" 2>/dev/null; then
-        kill -9 "$conflict_pid" 2>/dev/null
-      fi
-    else
-      vader_error "Port $port_check is in use by PID $conflict_pid from '$conflict_cwd' (outside $GUAARDVARK_ROOT). Stop that process or rerun with --force-ports."
-      exit 1
-    fi
-  fi
-done
+free_ports_or_refuse "$FLASK_PORT" "$VITE_PORT" || exit 1
 
 vader_step 1 "Stopping previous application servers..."
 if [ -f "$SCRIPT_DIR/stop.sh" ]; then
@@ -1800,12 +1946,11 @@ wait "$_kp_flask" "$_kp_vite"
 
 if [ -f "$SCRIPT_DIR/pids/celery.pid" ]; then
     celery_pid=$(cat "$SCRIPT_DIR/pids/celery.pid" 2>/dev/null)
-    if [ -n "$celery_pid" ] && kill -0 "$celery_pid" 2>/dev/null; then
-        proc_cwd=$(_proc_cwd "$celery_pid")
-        if [ -n "$proc_cwd" ] && [[ "$proc_cwd" == "$SCRIPT_DIR"* ]]; then
+    if [ -n "$celery_pid" ] && proc_alive "$celery_pid"; then
+        if _ours "$celery_pid"; then
             kill -15 "$celery_pid" 2>/dev/null
             sleep 2
-            if kill -0 "$celery_pid" 2>/dev/null; then
+            if proc_alive "$celery_pid"; then
                 kill -9 "$celery_pid" 2>/dev/null
             fi
         fi
@@ -1817,11 +1962,10 @@ fi
 celery_pids=$(pgrep -f "celery.*(worker|beat)" 2>/dev/null)
 if [ -n "$celery_pids" ]; then
     for pid in $celery_pids; do
-        proc_cwd=$(_proc_cwd "$pid")
-        if [ -n "$proc_cwd" ] && [[ "$proc_cwd" == "$SCRIPT_DIR"* ]]; then
+        if _ours "$pid" cwd; then
             kill -15 "$pid" 2>/dev/null
             sleep 1
-            if kill -0 "$pid" 2>/dev/null; then
+            if proc_alive "$pid"; then
                 kill -9 "$pid" 2>/dev/null
             fi
         fi
@@ -1829,6 +1973,7 @@ if [ -n "$celery_pids" ]; then
 fi
 vader_separator
 
+progress_step system_packages "Checking system packages" 5
 # ── macOS bootstrap (Darwin only — NO-OP on Linux / Pi / WSL) ────────────────
 # Can't use apt/systemd on a Mac. Ensure Python 3.12 (Homebrew) BEFORE the gate
 # below, install system deps via brew + start pg/redis as brew services, and skip
@@ -1844,6 +1989,7 @@ fi
 # ── Linux bootstrap (auto Python 3.12 + node/npm before version gates) ───────
 if [ "${GUAARDVARK_OS:-linux}" = linux ] && [ -f "$SCRIPT_DIR/scripts/platform/linux.sh" ]; then
     vader_info "Linux detected — ensuring Python 3.12..."
+    command_exists python3.12 || progress_info "Installing Python 3.12"
     if platform_ensure_python; then
         rm -f "$CACHE_DIR/python_check" 2>/dev/null || true
     else
@@ -1866,6 +2012,7 @@ if ! check_with_cache "python_check" check_python_version; then
     exit 1
 fi
 if [ "${GUAARDVARK_OS:-linux}" = linux ] && declare -F ensure_node_npm >/dev/null 2>&1; then
+    command_exists node || progress_info "Installing Node.js"
     ensure_node_npm || { vader_error "Node.js/npm setup failed. Exiting."; exit 1; }
     rm -f "$CACHE_DIR/node_check" "$CACHE_DIR/npm_check" 2>/dev/null || true
 fi
@@ -1888,15 +2035,37 @@ if ollama_flag_on "${GUAARDVARK_OLLAMA_EXTERNAL:-}" \
 fi
 if ! command_exists "ollama"; then
     vader_warn "ollama command line tool not found."
-    if command_exists apt-get && [ "$FAST_START" -ne 1 ] && [ "$OLLAMA_INSTALL_WANTED" -eq 1 ]; then
+    if command_exists apt-get && [ "$FAST_START" -ne 1 ] && [ "$OLLAMA_INSTALL_WANTED" -eq 1 ] \
+       && gv_may_download "Ollama (ollama.com/install.sh)"; then
         # Ollama installer's tarball is zstd-compressed — extraction silently fails on minimal images without it.
+        progress_info "Installing Ollama"
+        _vader_sudo_v "install Ollama" || true
         if ! command_exists zstd; then
             vader_info "Installing zstd (required by ollama installer)..."
-            sudo apt-get install -y zstd >/dev/null 2>&1 || vader_warn "zstd install failed; ollama install likely will too."
+            gv_apt_install zstd >>"$SETUP_LOG" 2>&1 || vader_warn "zstd install failed; ollama install likely will too."
         fi
-        _vader_sudo_v || true
-        _vader_run "$SETUP_LOG" -- bash -c 'curl -fsSL https://ollama.com/install.sh | sh' || OLLAMA_AVAILABLE=0
-        command_exists "ollama" || OLLAMA_AVAILABLE=0
+        # Judge the result by the binary, not the installer's exit code: the
+        # installer puts ollama in place and starts its service before it fetches
+        # the optional GPU add-ons (ROCm, JetPack), and a failed add-on download
+        # exits non-zero. Treating that as "no Ollama" skipped the model pull
+        # and left a fresh box with nothing to chat with.
+        # The installer is saved under logs/ before it runs, so the script that
+        # ran can be read afterwards.
+        _ollama_installer="$LOGS_DIR/ollama-install.sh"
+        _ollama_install_rc=0
+        mkdir -p "$LOGS_DIR"
+        _vader_run "$SETUP_LOG" -- curl -fsSL https://ollama.com/install.sh -o "$_ollama_installer" \
+            && _vader_run "$SETUP_LOG" -- gv_sudo_external bash "$SCRIPT_DIR/scripts/run_ollama_installer.sh" "$_ollama_installer" \
+            || _ollama_install_rc=$?
+        hash -r
+        if command_exists "ollama"; then
+            if [ "$_ollama_install_rc" -ne 0 ]; then
+                vader_warn "Ollama is installed, but its installer reported an error after that (often a GPU add-on download); see $SETUP_LOG. Continuing with the installed Ollama."
+            fi
+        else
+            vader_warn "Ollama could not be installed (see $SETUP_LOG). Chat needs it: install it from https://ollama.com/download, then run ./start.sh again."
+            OLLAMA_AVAILABLE=0
+        fi
     else
         OLLAMA_AVAILABLE=0
     fi
@@ -1906,10 +2075,18 @@ if ! command_exists curl || ! command_exists wget || ! command_exists git; then
     vader_warn "Some system dependencies missing (curl, wget, git)"
 fi
 
-if ! command_exists ffmpeg; then
-    vader_warn "FFmpeg not found. Voice features require FFmpeg."
-    if command_exists apt-get && [ "$FAST_START" -ne 1 ]; then
-        _vader_sudo_v || true
+# torchaudio reads and writes audio files through TorchCodec, which loads FFmpeg's
+# shared libraries (libavcodec and friends); a static ffmpeg binary is not enough.
+_ffmpeg_libs_missing() {
+    local ldc
+    ldc="$(command -v ldconfig || echo /sbin/ldconfig)"
+    [ -x "$ldc" ] && ! "$ldc" -p 2>/dev/null | grep -q 'libavcodec\.so\.'
+}
+if ! command_exists ffmpeg || _ffmpeg_libs_missing; then
+    if command_exists apt-get && [ "$FAST_START" -ne 1 ] && gv_may_download "FFmpeg"; then
+        vader_info "Installing FFmpeg (voice features and audio file I/O need it)"
+        progress_info "Installing FFmpeg"
+        _vader_sudo_v "install ffmpeg" || true
         if _vader_run "$SETUP_LOG" -- sudo apt-get update && _vader_run "$SETUP_LOG" -- sudo apt-get install -y ffmpeg; then
             vader_success "FFmpeg installed successfully"
         else
@@ -1917,7 +2094,7 @@ if ! command_exists ffmpeg; then
             VOICE_AVAILABLE=0
         fi
     else
-        vader_warn "FFmpeg not available. Voice features will be unavailable. Install FFmpeg to enable voice."
+        vader_warn "FFmpeg or its shared libraries not found. Voice features and audio file I/O will be unavailable until FFmpeg is installed."
         VOICE_AVAILABLE=0
     fi
 fi
@@ -1961,9 +2138,9 @@ mitigate_nic_quirks() {
         vader_info "Skipping NIC quirk mitigation (GUAARDVARK_SKIP_NIC_FIX=1)."
         return 0
     fi
-    local netdir iface drv _sudo="sudo"
-    # Never hang a non-interactive boot (systemd/cron) on a sudo password prompt.
-    [ -t 0 ] || _sudo="sudo -n"
+    # Always sudo -n: a password, when one is needed, is asked once below with the
+    # board paused, and a non-interactive boot (systemd/cron) never waits on one.
+    local netdir iface drv _sudo="sudo -n" _asked=0
     for netdir in /sys/class/net/*; do
         [ -e "$netdir/device" ] || continue   # skip lo/veth/docker/bridges
         drv="$(basename "$(readlink -f "$netdir/device/driver" 2>/dev/null)" 2>/dev/null)"
@@ -1975,8 +2152,12 @@ mitigate_nic_quirks() {
         fi
         vader_warn "NIC $iface is an Intel e1000e (I217/I218/I219 family) — known to hang under sustained download load."
         vader_info "Applying known fix: disabling TSO/GSO/GRO offloads + EEE on $iface (runtime-only, reapplied each start; skip with GUAARDVARK_SKIP_NIC_FIX=1)."
+        if [ "$_asked" -eq 0 ] && [ -t 0 ]; then
+            _vader_sudo_v "apply the network card fix" || true
+            _asked=1
+        fi
         if ! command_exists ethtool; then
-            $_sudo apt-get install -y ethtool >> "$SETUP_LOG" 2>&1 \
+            GV_APT_SUDO="$_sudo" gv_apt_install ethtool >> "$SETUP_LOG" 2>&1 \
                 || { vader_warn "ethtool unavailable — cannot apply NIC fix. Manual: sudo ethtool -K $iface tso off gso off gro off"; continue; }
         fi
         if $_sudo ethtool -K "$iface" tso off gso off gro off >> "$SETUP_LOG" 2>&1; then
@@ -1992,8 +2173,9 @@ mitigate_nic_quirks
 
 vader_separator
 
+progress_step redis "Starting Redis" 10
 vader_step 3 "Ensuring Redis service is running..."
-_vader_run "$SETUP_LOG" -- "$(dirname "$0")/start_redis.sh" || { vader_error "Redis failed to start"; exit 1; }
+_vader_run "$SETUP_LOG" -- env GV_START_CONTEXT=1 "$(dirname "$0")/start_redis.sh" || { vader_error "Redis failed to start"; exit 1; }
 # start_redis.sh rewrites REDIS_URL when an alt port dies — pick it up immediately
 # so later Celery / backend exports match a live broker.
 if [ -f "$SCRIPT_DIR/.env" ]; then
@@ -2003,11 +2185,12 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
 fi
 # Fail closed: never continue into Celery with a dead REDIS_URL.
 _redis_check_url="${CELERY_BROKER_URL:-${REDIS_URL:-redis://localhost:6379/0}}"
-_redis_check_port=$(echo "$_redis_check_url" | sed -E 's|^redis://([^@]*@)?[^:]+:([0-9]+).*|\2|')
+_redis_check_port=$(echo "$_redis_check_url" | sed -nE 's|^redis://([^@]*@)?[^:]+:([0-9]+).*|\2|p')
 _redis_check_pass=$(echo "$_redis_check_url" | sed -n 's|^redis://:\([^@]*\)@.*|\1|p')
 [ -n "$_redis_check_port" ] || _redis_check_port=6379
 if [ -n "$_redis_check_pass" ]; then
-  _redis_pong=$(redis-cli -p "$_redis_check_port" -a "$_redis_check_pass" --no-auth-warning ping 2>/dev/null || true)
+  # REDISCLI_AUTH, not -a: an argument shows the password in every user's ps.
+  _redis_pong=$(REDISCLI_AUTH="$_redis_check_pass" redis-cli -p "$_redis_check_port" ping 2>/dev/null || true)
 else
   _redis_pong=$(redis-cli -p "$_redis_check_port" ping 2>/dev/null || true)
 fi
@@ -2019,8 +2202,9 @@ fi
 vader_success "Redis broker PING ok (:${_redis_check_port})"
 vader_separator
 
+progress_step postgres "Starting the database" 14
 vader_step 4 "Ensuring PostgreSQL database is ready..."
-_vader_run "$SETUP_LOG" -- "$(dirname "$0")/start_postgres.sh" || { vader_error "PostgreSQL setup failed"; exit 1; }
+_vader_run "$SETUP_LOG" -- env GV_START_CONTEXT=1 "$(dirname "$0")/start_postgres.sh" || { vader_error "PostgreSQL setup failed"; exit 1; }
 if [ -f "$SCRIPT_DIR/.env" ]; then
   set -a
   . "$SCRIPT_DIR/.env"
@@ -2028,6 +2212,7 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
 fi
 vader_separator
 
+progress_step python_env "Setting up the Python environment" 18
 vader_step 5 "Setting up Python environment..."
 ensure_venv_python_version
 FIRST_SETUP_DONE=1
@@ -2035,6 +2220,8 @@ if [ ! -d "$VENV_DIR" ]; then
     FIRST_SETUP_DONE=0
     vader_info "Creating Python venv at $VENV_DIR"
     $PYTHON_CMD -m venv "$VENV_DIR" || { vader_error "Failed to create venv"; exit 1; }
+    # No venv until now: this run installs Guaardvark, so its downloads go ahead.
+    GV_START_NETWORK=allowed
 fi
 
 if [ "$FIRST_SETUP_DONE" -eq 0 ]; then
@@ -2076,7 +2263,8 @@ CLI_DIR="$SCRIPT_DIR/cli"
 CLI_VENV_DIR="$VENV_DIR"
 if [ -d "$CLI_DIR" ] && [ -f "$CLI_DIR/setup.py" ]; then
     if [ -d "$CLI_VENV_DIR" ]; then
-        if [ ! -f "$CLI_VENV_DIR/bin/guaardvark" ] && [ -x "$CLI_VENV_DIR/bin/python" ]; then
+        if [ ! -f "$CLI_VENV_DIR/bin/guaardvark" ] && [ -x "$CLI_VENV_DIR/bin/python" ] \
+           && gv_may_download "the packages the guaardvark command needs"; then
             vader_info "CLI binary missing — installing editable cli package..."
             if _vader_run "$SETUP_LOG" -- "$CLI_VENV_DIR/bin/python" "$SCRIPT_DIR/scripts/dep_reconciler.py" --only cli_venv --force --repo-root "$SCRIPT_DIR"; then
                 vader_success "CLI tool installed"
@@ -2142,11 +2330,16 @@ if [ "$FAST_START" -ne 1 ]; then
                 ;;
             1)
                 if [ "$AUTO_BUILD_FRONTEND" -eq 1 ]; then
+                    frontend_build_record running
                     vader_info "Frontend changes detected - rebuilding..."
+                    progress_step frontend_build "Building the interface"
                     if (cd "$FRONTEND_DIR" && $NPM_CMD run build >> "$SETUP_LOG" 2>&1); then
                         vader_success "Frontend rebuilt successfully"
+                        frontend_build_record 0
                     else
+                        frontend_build_record $?
                         vader_warn "Frontend rebuild failed. See $SETUP_LOG"
+                        progress_end fail "The build failed here; it runs again before the interface starts."
                     fi
                 else
                     vader_warn "Frontend build is stale (src newer than dist). Run: (cd frontend && npm run build)"
@@ -2154,11 +2347,16 @@ if [ "$FAST_START" -ne 1 ]; then
                 ;;
             2)
                 if [ "$AUTO_BUILD_FRONTEND" -eq 1 ]; then
+                    frontend_build_record running
                     vader_info "Frontend dist missing - building..."
+                    progress_step frontend_build "Building the interface"
                     if (cd "$FRONTEND_DIR" && $NPM_CMD run build >> "$SETUP_LOG" 2>&1); then
                         vader_success "Frontend built successfully"
+                        frontend_build_record 0
                     else
+                        frontend_build_record $?
                         vader_warn "Frontend build failed. See $SETUP_LOG"
+                        progress_end fail "The build failed here; it runs again before the interface starts."
                     fi
                 else
                     vader_warn "Frontend dist missing. Run: (cd frontend && npm run build)"
@@ -2183,6 +2381,7 @@ if is_macos && [ -f "$SCRIPT_DIR/scripts/platform/strip_appledouble.sh" ]; then
 fi
 vader_separator
 
+progress_step ollama "Starting Ollama" 45
 vader_step 6 "Ensuring Ollama service is running..."
 
 # Set up passwordless Ollama + nvidia-smi control (one-time, during first-run setup)
@@ -2190,21 +2389,36 @@ vader_step 6 "Ensuring Ollama service is running..."
 OLLAMA_SUDOERS="/etc/sudoers.d/ollama-guaardvark"
 GPU_SUDOERS="/etc/sudoers.d/gpu-guaardvark"
 
-if [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ ! -f "$OLLAMA_SUDOERS" ]; then
+# Ask once, with the reason in the prompt and the board paused, then use the
+# cached timestamp (sudo -n): a bare sudo here would prompt under the board,
+# where the prompt is painted over.
+_sudoers_setup_ready=0
+if { { [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ ! -f "$OLLAMA_SUDOERS" ] && [ -f "/etc/systemd/system/ollama.service" ]; } \
+     || { command_exists nvidia-smi && [ ! -f "$GPU_SUDOERS" ]; }; } && command_exists sudo; then
+    if sudo -n true 2>/dev/null; then
+        _sudoers_setup_ready=1
+    elif [ -t 0 ]; then
+        vader_info "One-time setup: your password lets Guaardvark start and stop Ollama and set GPU power without asking again."
+        _vader_sudo_v "set up Ollama and GPU control (one-time)" && _sudoers_setup_ready=1
+    fi
+    [ "$_sudoers_setup_ready" -eq 1 ] || vader_info "Skipped one-time Ollama/GPU control setup (no password given); it is offered again next start."
+fi
+
+if [ "$_sudoers_setup_ready" -eq 1 ] && [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ ! -f "$OLLAMA_SUDOERS" ]; then
     OLLAMA_BIN=$(command -v ollama 2>/dev/null)
     SYSTEMCTL_BIN=$(command -v systemctl 2>/dev/null)
     if [ -n "$SYSTEMCTL_BIN" ] && [ -f "/etc/systemd/system/ollama.service" ]; then
         vader_info "Setting up passwordless Ollama control (one-time)..."
         CURRENT_USER=$(whoami)
         SUDOERS_LINE="$CURRENT_USER ALL=(ALL) NOPASSWD: $SYSTEMCTL_BIN start ollama, $SYSTEMCTL_BIN stop ollama, $SYSTEMCTL_BIN restart ollama, $SYSTEMCTL_BIN status ollama, $SYSTEMCTL_BIN is-active ollama"
-        echo "$SUDOERS_LINE" | sudo tee "$OLLAMA_SUDOERS" > /dev/null 2>&1
+        echo "$SUDOERS_LINE" | sudo -n tee "$OLLAMA_SUDOERS" > /dev/null 2>&1
         if [ -f "$OLLAMA_SUDOERS" ]; then
-            sudo chmod 440 "$OLLAMA_SUDOERS" 2>/dev/null
-            if sudo visudo -c -f "$OLLAMA_SUDOERS" >/dev/null 2>&1; then
+            sudo -n chmod 440 "$OLLAMA_SUDOERS" 2>/dev/null
+            if sudo -n visudo -c -f "$OLLAMA_SUDOERS" >/dev/null 2>&1; then
                 vader_success "Ollama passwordless control configured"
             else
                 vader_warn "Sudoers syntax invalid, removing..."
-                sudo rm -f "$OLLAMA_SUDOERS" 2>/dev/null
+                sudo -n rm -f "$OLLAMA_SUDOERS" 2>/dev/null
             fi
         else
             vader_info "Could not set up passwordless Ollama (non-critical, will use direct process)"
@@ -2213,20 +2427,20 @@ if [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ ! -f "$OLLAMA_SUDOERS" ]; then
 fi
 
 # Set up passwordless nvidia-smi for GPU power management (one-time)
-if command_exists nvidia-smi && [ ! -f "$GPU_SUDOERS" ]; then
+if [ "$_sudoers_setup_ready" -eq 1 ] && command_exists nvidia-smi && [ ! -f "$GPU_SUDOERS" ]; then
     NVIDIA_SMI_BIN=$(command -v nvidia-smi 2>/dev/null)
     if [ -n "$NVIDIA_SMI_BIN" ]; then
         vader_info "Setting up passwordless GPU power management (one-time)..."
         CURRENT_USER=$(whoami)
         GPU_SUDOERS_LINE="$CURRENT_USER ALL=(ALL) NOPASSWD: $NVIDIA_SMI_BIN -pl *, $NVIDIA_SMI_BIN -pm *"
-        echo "$GPU_SUDOERS_LINE" | sudo tee "$GPU_SUDOERS" > /dev/null 2>&1
+        echo "$GPU_SUDOERS_LINE" | sudo -n tee "$GPU_SUDOERS" > /dev/null 2>&1
         if [ -f "$GPU_SUDOERS" ]; then
-            sudo chmod 440 "$GPU_SUDOERS" 2>/dev/null
-            if sudo visudo -c -f "$GPU_SUDOERS" >/dev/null 2>&1; then
+            sudo -n chmod 440 "$GPU_SUDOERS" 2>/dev/null
+            if sudo -n visudo -c -f "$GPU_SUDOERS" >/dev/null 2>&1; then
                 vader_success "GPU passwordless power management configured"
             else
                 vader_warn "GPU sudoers syntax invalid, removing..."
-                sudo rm -f "$GPU_SUDOERS" 2>/dev/null
+                sudo -n rm -f "$GPU_SUDOERS" 2>/dev/null
             fi
         else
             vader_info "Could not set up passwordless GPU control (non-critical)"
@@ -2253,6 +2467,11 @@ if [ "${GUAARDVARK_OLLAMA_TUNING:-1}" != "0" ]; then
             # Parse the Environment="OLLAMA_FOO=bar" lines emitted by the policy.
             eval "$(echo "$_POLICY_OLLAMA" | sed -n 's/^Environment="\([^"]*\)"/\1/p' | sed 's/^/export /')"
             vader_info "Ollama tuning: derived from hardware_policy (NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-?})"
+            # Intel integrated graphics as the only GPU: the policy turns on
+            # Ollama's Vulkan backend for them. GUAARDVARK_OLLAMA_IGPU=0 keeps the CPU.
+            if [ "${OLLAMA_IGPU_ENABLE:-0}" = "1" ]; then
+                vader_info "Ollama: using the Intel integrated GPU through Vulkan (GUAARDVARK_OLLAMA_IGPU=0 to keep the CPU)"
+            fi
         fi
     fi
     # Safe fallbacks (policy may have already set these).
@@ -2265,6 +2484,11 @@ if [ "${GUAARDVARK_OLLAMA_TUNING:-1}" != "0" ]; then
 else
     vader_info "Ollama tuning disabled (GUAARDVARK_OLLAMA_TUNING=0)"
 fi
+
+# No Ollama cloud models or Ollama web search (remote inference on ollama.com):
+# chat runs on this machine. Outside the tuning switch on purpose. A value set
+# in .env or the environment wins. The systemd drop-in below carries the same.
+export OLLAMA_NO_CLOUD="${OLLAMA_NO_CLOUD:-1}"
 
 # ── Ollama systemd drop-in installer (P1-6 fix-b) ──
 # The preferred launch path below is `sudo systemctl start ollama`, which inherits
@@ -2294,6 +2518,7 @@ if [ "${GUAARDVARK_OLLAMA_TUNING:-1}" != "0" ] && command_exists systemctl; then
                 # "Assignment outside of section" and the tuning silently does nothing.
                 echo "[Service]"
                 cat "$OLLAMA_DROPIN_RENDERED"
+                echo "Environment=\"OLLAMA_NO_CLOUD=$OLLAMA_NO_CLOUD\""
             } > "$OLLAMA_DROPIN_RENDERED.tmp" && mv "$OLLAMA_DROPIN_RENDERED.tmp" "$OLLAMA_DROPIN_RENDERED"
             DROPIN_SRC="$OLLAMA_DROPIN_RENDERED"
         fi
@@ -2326,6 +2551,7 @@ if ollama_flag_on "${GUAARDVARK_OLLAMA_EXTERNAL:-}" && [ "$OLLAMA_ENABLED" != "F
         vader_success "Using external Ollama on 127.0.0.1:11434 (GUAARDVARK_OLLAMA_EXTERNAL=1; never started or stopped by these scripts)"
     elif [ "${GUAARDVARK_OLLAMA_OPTIONAL:-0}" = "1" ]; then
         vader_warn "External Ollama is not answering on 127.0.0.1:11434 — continuing because GUAARDVARK_OLLAMA_OPTIONAL=1."
+        progress_end skip "Your own Ollama is not answering; chat will not work until it runs."
     else
         vader_error "GUAARDVARK_OLLAMA_EXTERNAL=1 but nothing answers on 127.0.0.1:11434. Start your Ollama (ollama serve) and re-run ./start.sh,"
         vader_error "or remove GUAARDVARK_OLLAMA_EXTERNAL from .env to let start.sh manage it."
@@ -2340,8 +2566,13 @@ elif [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ "$OLLAMA_ENABLED" != "False" ]; then
         # Listeners only: a backend with an open client connection to Ollama
         # also shows up on this port — the other install's, when two share a
         # box — and that is not the process to kill.
+        # Nor is one another Guaardvark install started: that install stops its own.
         OLLAMA_ZOMBIE_PID=$(lsof -ti TCP:11434 -sTCP:LISTEN 2>/dev/null | head -1)
-        if [ -n "$OLLAMA_ZOMBIE_PID" ]; then
+        _zombie_root=""
+        [ -n "$OLLAMA_ZOMBIE_PID" ] && _zombie_root=$(proc_install_root "$OLLAMA_ZOMBIE_PID")
+        if [ -n "$_zombie_root" ] && ! _ours "$OLLAMA_ZOMBIE_PID"; then
+            vader_warn "Port 11434 is held by an unresponsive Ollama from the install at $_zombie_root (PID: $OLLAMA_ZOMBIE_PID); leaving it to that install."
+        elif [ -n "$OLLAMA_ZOMBIE_PID" ]; then
             vader_info "Killing unresponsive process on port 11434 (PID: $OLLAMA_ZOMBIE_PID)..."
             kill -9 "$OLLAMA_ZOMBIE_PID" 2>/dev/null
             sleep 2
@@ -2389,6 +2620,7 @@ elif [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ "$OLLAMA_ENABLED" != "False" ]; then
             if [ "${GUAARDVARK_OLLAMA_OPTIONAL:-0}" = "1" ]; then
                 vader_warn "Ollama failed to start — continuing because GUAARDVARK_OLLAMA_OPTIONAL=1. Chat/RAG features will be unavailable."
                 vader_info "Check $LOGS_DIR/ollama_serve.log or start manually: ollama serve"
+                progress_end skip "Ollama did not start; chat will not work."
             else
                 vader_error "Ollama failed to start: nothing is listening on 127.0.0.1:11434 after systemctl AND direct-serve attempts."
                 vader_error "Chat and RAG cannot work in this state, so startup is stopping here."
@@ -2406,8 +2638,10 @@ elif [ "$OLLAMA_ENABLED" = "False" ]; then
     # client box for a full day of debugging.
     vader_warn "Ollama plugin is DISABLED — skipping startup. Chat/RAG will not work."
     vader_info "Re-enable: Settings → Plugins → Ollama (or edit data/plugin_state.json), then re-run ./start.sh"
+    progress_end skip "The Ollama plugin is off; chat will not work."
 else
     vader_warn "Ollama CLI not available; skipping service check."
+    progress_end skip "Ollama is not installed; chat will not work."
 fi
 
 # `ollama pull` with retry/backoff. Single-shot pulls failed on the 24.04
@@ -2434,16 +2668,18 @@ ollama_pull_retry() {
 # A fresh box boots with ZERO models → first chat 404s and RAG's
 # get_active_embedding_model() throws. start.sh never pulled anything before.
 # This step: if Ollama is up and is missing a chat and/or embedding model, pull a
-# small hardware-appropriate default of each. Sizes are chosen by RAM + arch:
-#   ≤8GB RAM, or aarch64 without an NVIDIA GPU → chat llama3.2:1b + embed nomic-embed-text
-#   otherwise            → chat gemma4:e2b    + embed nomic-embed-text
-# gemma4:e2b (5.1B, vision) is the standard default because the agentic screen-
-# control system is validated against Gemma4; the small/ARM tier stays text-only
-# (a 7.2GB Gemma4 won't fit ≤8GB). hardware_policy.model_tier is the source of
-# truth; these inline values are the fallback when that module isn't importable.
+# hardware-appropriate default of each, chosen by RAM, arch and GPU memory:
+#   ≤8GB RAM, or aarch64 without an NVIDIA/Apple GPU → chat qwen3.5:4b (qwen3.5:2b at ≤5GB)
+#   a GPU with room for it (12 GB card, 16 GB Mac)   → chat gemma4:12b
+#   otherwise                                        → chat qwen3.5:4b
+# and embed nomic-embed-text. hardware_policy.model_tier is the source of truth
+# (with the measurements behind the choice); these inline values are the
+# fallback when that module isn't importable.
 # Models are per-machine (Ollama-local, under data/ for this box) — NOT synced via
 # the Interconnector, so every node bootstraps its own. Guarded by
 # GUAARDVARK_BOOTSTRAP_MODELS (default on; set =0 to skip pulls entirely).
+progress_step models "Checking AI models" 50
+_models_checked=0
 if [ "$OLLAMA_AVAILABLE" -eq 1 ] && [ "$OLLAMA_ENABLED" != "False" ] \
    && [ "${GUAARDVARK_BOOTSTRAP_MODELS:-1}" != "0" ] \
    && curl -sf --max-time 3 http://127.0.0.1:11434/ >/dev/null 2>&1; then
@@ -2483,12 +2719,20 @@ except Exception:
         if { [ "$BOOT_ARCH" = "aarch64" ] || [ "$BOOT_ARCH" = "arm64" ]; } && [ ! -e /proc/driver/nvidia/version ]; then
             _boot_small_arm=1
         fi
+        _boot_vram_mb=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')
         if [ "${BOOT_RAM_GB:-0}" -le 8 ] && [ "${BOOT_RAM_GB:-0}" -gt 0 ] || [ "$_boot_small_arm" -eq 1 ]; then
-            BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-llama3.2:1b}"
+            if [ "${BOOT_RAM_GB:-0}" -le 5 ] && [ "${BOOT_RAM_GB:-0}" -gt 0 ]; then
+                BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-qwen3.5:2b}"
+            else
+                BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-qwen3.5:4b}"
+            fi
             vader_info "Model bootstrap: small-hardware tier (RAM=${BOOT_RAM_GB}GB arch=${BOOT_ARCH})"
+        elif [ "${_boot_vram_mb:-0}" -ge 11500 ]; then
+            BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-gemma4:12b}"
+            vader_info "Model bootstrap: standard tier (RAM=${BOOT_RAM_GB}GB GPU=${_boot_vram_mb}MB)"
         else
-            BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-gemma4:e2b}"
-            vader_info "Model bootstrap: standard tier (RAM=${BOOT_RAM_GB}GB arch=${BOOT_ARCH})"
+            BOOT_CHAT_MODEL="${GUAARDVARK_DEFAULT_LLM:-qwen3.5:4b}"
+            vader_info "Model bootstrap: no GPU room for the standard model (RAM=${BOOT_RAM_GB}GB arch=${BOOT_ARCH})"
         fi
         BOOT_EMBED_MODEL="${GUAARDVARK_EMBEDDING_MODEL:-nomic-embed-text}"
     fi
@@ -2496,34 +2740,58 @@ except Exception:
     [ -n "${GUAARDVARK_DEFAULT_LLM:-}" ] && BOOT_CHAT_MODEL="$GUAARDVARK_DEFAULT_LLM"
     [ -n "${GUAARDVARK_EMBEDDING_MODEL:-}" ] && BOOT_EMBED_MODEL="$GUAARDVARK_EMBEDDING_MODEL"
 
+    _models_checked=1
     BOOT_LIST="$(timeout 10 ollama list 2>/dev/null || true)"
     # Each installed model is a chat or an embedding model by what Ollama
     # reports for it (ollama_model_kinds). Detect absence of either class.
     BOOT_KINDS="$(printf '%s\n' "$BOOT_LIST" | ollama_model_kinds)"
     if ! printf '%s\n' "$BOOT_KINDS" | grep -q "	chat	"; then
-        vader_info "No chat model found — pulling $BOOT_CHAT_MODEL (one-time, ~minutes)..."
-        ollama_pull_retry "$BOOT_CHAT_MODEL" \
-            && vader_success "Chat model ready: $BOOT_CHAT_MODEL" \
-            || vader_warn "Failed to pull $BOOT_CHAT_MODEL after retries (non-critical; see logs/ollama_bootstrap.log). Pull manually: ollama pull $BOOT_CHAT_MODEL"
+        if gv_may_download "the chat model $BOOT_CHAT_MODEL"; then
+            vader_info "No chat model found — pulling $BOOT_CHAT_MODEL (one-time, ~minutes)..."
+            progress_info "Downloading the chat model $BOOT_CHAT_MODEL"
+            ollama_pull_retry "$BOOT_CHAT_MODEL" \
+                && vader_success "Chat model ready: $BOOT_CHAT_MODEL" \
+                || vader_warn "Failed to pull $BOOT_CHAT_MODEL after retries (non-critical; see logs/ollama_bootstrap.log). Pull manually: ollama pull $BOOT_CHAT_MODEL"
+        else
+            vader_warn "Chat has no model to answer with until $BOOT_CHAT_MODEL is installed."
+        fi
     else
         vader_success "Chat model already present"
     fi
     if ! printf '%s\n' "$BOOT_KINDS" | grep -q "	embedding	"; then
-        vader_info "No embedding model found — pulling $BOOT_EMBED_MODEL (one-time)..."
-        ollama_pull_retry "$BOOT_EMBED_MODEL" \
-            && vader_success "Embedding model ready: $BOOT_EMBED_MODEL" \
-            || vader_warn "Failed to pull $BOOT_EMBED_MODEL after retries (non-critical; RAG stays disabled until present). Pull manually: ollama pull $BOOT_EMBED_MODEL"
+        if gv_may_download "the embedding model $BOOT_EMBED_MODEL"; then
+            vader_info "No embedding model found — pulling $BOOT_EMBED_MODEL (one-time)..."
+            progress_info "Downloading the embedding model $BOOT_EMBED_MODEL"
+            ollama_pull_retry "$BOOT_EMBED_MODEL" \
+                && vader_success "Embedding model ready: $BOOT_EMBED_MODEL" \
+                || vader_warn "Failed to pull $BOOT_EMBED_MODEL after retries (non-critical; RAG stays disabled until present). Pull manually: ollama pull $BOOT_EMBED_MODEL"
+        else
+            vader_warn "Document search stays off until $BOOT_EMBED_MODEL is installed."
+        fi
     else
         vader_success "Embedding model already present"
     fi
 elif [ "${GUAARDVARK_BOOTSTRAP_MODELS:-1}" = "0" ]; then
     vader_info "Model bootstrap disabled (GUAARDVARK_BOOTSTRAP_MODELS=0)"
+    _models_checked=1
+    progress_end skip "Model downloads are turned off (GUAARDVARK_BOOTSTRAP_MODELS=0)."
 fi
+[ "$_models_checked" = 1 ] || progress_end skip "Ollama is not running, so no models were checked."
+unset _models_checked
 vader_separator
 
 # ── ComfyUI detection (on-demand start for video generation) ──
 COMFYUI_DIR="${GUAARDVARK_COMFYUI_DIR:-$GUAARDVARK_ROOT/plugins/comfyui/ComfyUI}"
-if [ -d "$COMFYUI_DIR" ]; then
+if ollama_flag_on "${GUAARDVARK_COMFYUI_EXTERNAL:-}"; then
+    # External ComfyUI: the user runs it; start.sh only checks that it answers.
+    _comfy_url="${GUAARDVARK_COMFYUI_URL:-http://127.0.0.1:8188}"
+    _comfy_url="${_comfy_url%/}"
+    if curl -sf --max-time 3 -o /dev/null "$_comfy_url/" 2>/dev/null; then
+        vader_success "Using external ComfyUI at $_comfy_url (GUAARDVARK_COMFYUI_EXTERNAL=1; never started or stopped by these scripts)"
+    else
+        vader_warn "GUAARDVARK_COMFYUI_EXTERNAL=1 but nothing answers at $_comfy_url. Start your ComfyUI; Guaardvark will not start one."
+    fi
+elif [ -d "$COMFYUI_DIR" ]; then
     if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8188" 2>/dev/null | grep -q "200"; then
         vader_success "ComfyUI detected and running (port 8188)"
     else
@@ -2536,9 +2804,11 @@ vader_separator
 
 
 
+progress_step voice "Checking voice tools" 58
 vader_step 7 "Checking Whisper.cpp voice processing..."
 if [ "$VOICE_CHECK" -eq 0 ]; then
     vader_info "Voice check disabled (--no-voice, or the active profile). Skipping Whisper.cpp build."
+    progress_end skip "The voice check is turned off."
 else
     WHISPER_DIR="$BACKEND_DIR/tools/voice/whisper.cpp"
     WHISPER_BUILD_DIR="$WHISPER_DIR/build"
@@ -2557,13 +2827,14 @@ else
 
     if [ ! -d "$WHISPER_DIR" ]; then
         vader_warn "Whisper.cpp folder missing. Install via Settings > Voice to enable speech recognition."
+        progress_end skip "Speech recognition is not installed. Add it in Settings > Voice."
         VOICE_AVAILABLE=0
     else
         if [ ! -f "$WHISPER_CLI" ] || ! _whisper_lib_present; then
             if [ -f "$WHISPER_DIR/Makefile" ] || [ -f "$WHISPER_DIR/CMakeLists.txt" ]; then
                 vader_info "Whisper.cpp not built. Building from source..."
                 if ! command_exists cmake || ! command_exists make || ! command_exists gcc; then
-                    if command_exists apt-get; then
+                    if command_exists apt-get && gv_may_download "the build tools for Whisper.cpp (cmake, build-essential)"; then
                         sudo apt-get update && sudo apt-get install -y cmake build-essential 2>/dev/null || {
                             vader_warn "Cannot install build dependencies. Install via Settings > Voice later."
                             VOICE_AVAILABLE=0
@@ -2578,6 +2849,7 @@ else
                     cd "$WHISPER_DIR" || { vader_warn "Failed to cd to Whisper.cpp directory"; cd "$SCRIPT_DIR"; VOICE_AVAILABLE=0; }
                     if [ "$VOICE_AVAILABLE" -eq 1 ]; then
                         vader_info "Building Whisper.cpp from source..."
+                        progress_info "Building Whisper.cpp for speech recognition"
                         if make build >/dev/null 2>&1 || cmake --build . >/dev/null 2>&1; then
                             if [ -f "$WHISPER_CLI" ] && _whisper_lib_present; then
                                 vader_success "Whisper.cpp built successfully"
@@ -2594,6 +2866,7 @@ else
                 fi
             else
                 vader_warn "Whisper.cpp source not found (placeholder only). Install via Settings > Voice to enable speech recognition."
+                progress_end skip "Speech recognition is not installed. Add it in Settings > Voice."
                 VOICE_AVAILABLE=0
             fi
         else
@@ -2638,6 +2911,7 @@ if [ "${GUAARDVARK_USE_WHISPER_SERVER:-0}" = "1" ]; then
     fi
 fi
 
+progress_step workspace "Preparing the workspace" 59
 vader_step 8 "Setting up backend..."
 cd "$BACKEND_DIR" || { vader_error "Failed to cd to $BACKEND_DIR"; exit 1; }
 
@@ -2717,16 +2991,14 @@ if [ -f "$HOME/.guaardvark/hardware.json" ]; then
     export CLUSTER_NODE_ID
 fi
 
+progress_step node_env "Preparing the interface's packages" 60
 vader_info "Setting up frontend..."
 cd "$FRONTEND_DIR" || { vader_error "Failed to cd to $FRONTEND_DIR"; exit 1; }
 
 # We now ensure frontend deps are present before any build (using the same
 # npm ci strategy as the dep_reconciler). This fixes the "vite not found"
 # and "no node_modules" class of failures on first run / after clean.
-# The small ensure_npm_package calls below are for specific dev deps only.
 ensure_frontend_deps
-
-ensure_npm_package rollup-plugin-polyfill-node
 
 if [ ! -f ".eslintrc.json" ]; then
     cat > .eslintrc.json <<'EOF'
@@ -2745,6 +3017,7 @@ fi
 cd "$SCRIPT_DIR"
 vader_separator
 
+progress_step checks "Checking the installation" 66
 vader_step 9 "Starting backend Flask server..."
 check_gpu_optimizations
 if [ ! -f "$VENV_DIR/bin/activate" ]; then
@@ -2772,11 +3045,20 @@ _vader_spin_bg_stop
 if [ "$_POST_BOOTSTRAP_RC" -ne 0 ]; then
     vader_error "Post-bootstrap validation failed:"
     printf '%s\n' "$_POST_BOOTSTRAP_ERR"
+    progress_note_error "${_POST_BOOTSTRAP_ERR##*$'\n'}"
     vader_info "(Often a missing synced module — not necessarily numpy/flask.)"
     vader_info "See $SETUP_LOG. Run one of:"
     vader_info "  ./scripts/dep_reconciler.py --force"
     vader_info "  ./scripts/system-manager/system-manager repair ."
     vader_info "Then re-run ./start.sh"
+    # A change Guaardvark made to its own backend code, still waiting for its
+    # first start, is put back and the start tried once more.
+    if [ -z "${GUAARDVARK_SELF_EDIT_RETRY:-}" ] && python3 "$SCRIPT_DIR/scripts/self_edit_guard.py" restore-pending --reason "the backend's code failed to import"; then
+        vader_info "Starting again with that change undone..."
+        deactivate
+        cd "$SCRIPT_DIR"
+        GUAARDVARK_SELF_EDIT_RETRY=1 exec "$SCRIPT_DIR/start.sh" "$@"
+    fi
     deactivate
     cd "$SCRIPT_DIR"
     exit 1
@@ -2787,6 +3069,9 @@ vader_success "Post-bootstrap validation passed (core Python environment is usab
 if [ "$FAST_START" -eq 0 ]; then
     cd "$SCRIPT_DIR"
     _VADER_ACTIVITY="preflight check"
+    # One run per file: the failure summary below greps this log, and older
+    # runs would put their failures in this run's report.
+    : > "$GUAARDVARK_LOG_DIR/preflight.log"
     PYTHONPATH="$SCRIPT_DIR:$PYTHONPATH" _vader_run "$GUAARDVARK_LOG_DIR/preflight.log" -- python3 scripts/preflight_check.py --quick
     _pf_rc=$?
     if [ "$_pf_rc" -ne 0 ]; then
@@ -2901,6 +3186,7 @@ except Exception:
     pass
 EOF
 
+progress_step migrations "Updating the database" 72
 vader_info "Syncing database schema..."
 
 # Re-source .env to pick up the DATABASE_URL that start_postgres.sh may have written/updated.
@@ -2919,9 +3205,11 @@ SCHEMA_SYNC_SCRIPT="$GUAARDVARK_ROOT/scripts/schema_sync.py"
 
 if [ -n "$GUAARDVARK_SKIP_MIGRATIONS" ]; then
     vader_info "Database schema sync skipped (GUAARDVARK_SKIP_MIGRATIONS set)"
+    progress_end skip "The schema check is turned off."
 elif [ -f "$SCHEMA_SYNC_SCRIPT" ]; then
     if migration_fingerprint_matches; then
         vader_success "Database schema: up to date (fingerprint match)"
+        progress_end skip "Already up to date."
     else
         sync_output=$("$VENV_DIR/bin/python" "$SCHEMA_SYNC_SCRIPT" 2>&1)
         sync_exit=$?
@@ -2948,6 +3236,8 @@ export GUAARDVARK_MIGRATIONS_VERIFIED=1
 # somehow still serving this port (started outside start.sh, or a kill that failed), ADOPT
 # it instead of stacking a duplicate. A duplicate would die on EADDRINUSE and overwrite
 # pids/backend.pid with its own dead PID — the historical "500-on-relaunch" bug.
+progress_step backend "Starting the backend" 76
+progress_log "$BACKEND_STARTUP_LOG_FILE"
 BACKEND_ADOPTED=0
 if check_backend_health "$FLASK_PORT" 1; then
     existing_pid=$(repo_listener_pids "$FLASK_PORT" | awk '{print $1}')
@@ -2995,8 +3285,16 @@ if [ "$BACKEND_ADOPTED" -eq 0 ]; then
         fi
         # Only kill the process WE spawned, and only if it's still alive — never a healthy
         # adopted/older backend.
-        if [ -n "$BACKEND_PID" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
+        if [ -n "$BACKEND_PID" ] && proc_alive "$BACKEND_PID"; then
             kill -9 "$BACKEND_PID" > /dev/null 2>&1
+        fi
+        # A change Guaardvark made to its own backend code, still waiting for its
+        # first start, is put back and the start tried once more.
+        if [ -z "${GUAARDVARK_SELF_EDIT_RETRY:-}" ] && python3 "$SCRIPT_DIR/scripts/self_edit_guard.py" restore-pending --reason "the backend did not start listening within 90 seconds"; then
+            vader_info "Starting again with that change undone..."
+            deactivate
+            cd "$SCRIPT_DIR"
+            GUAARDVARK_SELF_EDIT_RETRY=1 exec "$SCRIPT_DIR/start.sh" "$@"
         fi
         deactivate
         cd "$SCRIPT_DIR"
@@ -3020,6 +3318,8 @@ deactivate
 cd "$SCRIPT_DIR"
 vader_separator
 
+progress_step celery "Starting the background workers" 84
+progress_log "$LOGS_DIR/celery.log"
 vader_step 10 "Starting enhanced Celery workers..."
 if [ -f "$SCRIPT_DIR/start_celery.sh" ]; then
     _vader_run "$LOGS_DIR/celery.log" -- bash "$SCRIPT_DIR/start_celery.sh" || true
@@ -3029,8 +3329,7 @@ if [ -f "$SCRIPT_DIR/start_celery.sh" ]; then
     CELERY_PID=""
     for _pid in $(pgrep -f "celery -A backend.celery_app.celery worker" 2>/dev/null); do
         ps -p "$_pid" -o args= 2>/dev/null | grep -q -- "--queues=research" && continue
-        _cwd=$(_proc_cwd "$_pid")
-        case "$_cwd" in "$SCRIPT_DIR"|"$SCRIPT_DIR"/*) CELERY_PID="$_pid"; break ;; esac
+        _ours "$_pid" cwd && { CELERY_PID="$_pid"; break; }
     done
     if [ -n "$CELERY_PID" ]; then
         echo "$CELERY_PID" > "$SCRIPT_DIR/pids/celery.pid"
@@ -3051,7 +3350,7 @@ else
     # --concurrency=1 --pool=solo: prefork forks workers AFTER the parent may have initialized
     # CUDA, which is the documented leaked-semaphore death class (PIDs 3047360/3065470). solo +
     # single concurrency also upholds the single-GPU invariant (never two GPU tasks at once).
-    nohup celery -A backend.celery_app.celery worker --loglevel=info --concurrency=1 --pool=solo >> "$LOGS_DIR/celery.log" 2>&1 &
+    nohup celery -A backend.celery_app.celery worker --loglevel=info --concurrency=1 --pool=solo --without-gossip >> "$LOGS_DIR/celery.log" 2>&1 &
     CELERY_PID=$!
     echo "$CELERY_PID" > "$SCRIPT_DIR/pids/celery.pid"
     vader_success "Single Celery worker started (PID: $CELERY_PID)"
@@ -3061,6 +3360,8 @@ fi
 cd "$SCRIPT_DIR"
 vader_separator
 
+progress_step frontend_build "Building the interface" 88
+progress_log "$FRONTEND_LOG_FILE"
 vader_step 11 "Launching Frontend..."
 cd "$FRONTEND_DIR" || { vader_error "Failed to cd to $FRONTEND_DIR"; exit 1; }
 
@@ -3099,23 +3400,39 @@ export VITE_PORT
 # watch/HMR — if we skip the build, it happily serves whatever stale bundle is on disk.
 # The earlier mtime-gated check is a best-effort optimization; this is the guarantee.
 # On build failure the behavior is HONEST, not silent:
-#   - if a previous dist exists, we serve it but scream loudly (better than a dead
-#     frontend on a local workstation) so the operator knows the code is stale;
-#   - if there is NO dist at all, there is nothing to serve — we abort the launch.
+#   - if a previous dist exists, it is kept and the failure is reported loudly; this
+#     start serves the current src/ with the dev server instead, so what is stale
+#     is only dist/;
+#   - if there is NO dist at all, we abort the launch, except when the build was
+#     killed for lack of memory (exit 137): that says nothing about the code, and
+#     the dev server serves src/ without a dist, so it launches with a warning.
 FRONTEND_CAN_SERVE=1
+
+# Which server answers on $VITE_PORT:
+#   build  `vite preview` over frontend/dist: React's production build in a few
+#          minified files. The default.
+#   dev    the Vite dev server over frontend/src, where an edit to the interface's
+#          code shows in open pages at once. Chosen with --dev-server or
+#          GUAARDVARK_FRONTEND_SERVE=dev in .env, and used for one start whenever
+#          the build below does not finish.
+# Both proxy /api and /socket.io to Flask (frontend/vite.config.js).
+FRONTEND_SERVE=build
+if [ "$DEV_SERVER_FLAG" -eq 1 ] || [ "${GUAARDVARK_FRONTEND_SERVE:-}" = dev ]; then
+    FRONTEND_SERVE=dev
+fi
 # Belt-and-suspenders: make sure node_modules are present before the guaranteed build
 ensure_frontend_deps
 
-# LAN awareness for the preview (static) frontend bundle.
-# `vite preview` now carries its own proxy + host allowlist (see the `preview:`
-# block in frontend/vite.config.js, reconciled from PR #40): relative /api and
-# /socket.io requests from a page loaded at a LAN IP are proxied server-side to
-# Flask, and WebSockets upgrade through it. So we do NOT bake an absolute
+# LAN awareness for the frontend server.
+# `vite preview` and the dev server share one proxy + host allowlist (the `preview:`
+# and `server:` blocks in frontend/vite.config.js, reconciled from PR #40): relative
+# /api and /socket.io requests from a page loaded at a LAN IP are proxied server-side
+# to Flask, and WebSockets upgrade through it. So we do NOT bake an absolute
 # http://<lan-ip>:<FLASK> into the bundle anymore — that hardcoded a single
 # build-time IP and broke on multi-NIC / DHCP-change boxes. Relative URLs through
-# the preview proxy are robust to whichever host the client actually reaches.
+# the proxy are robust to whichever host the client actually reaches.
 #
-# The one thing the preview server needs is permission to serve a non-localhost
+# The one thing the server needs is permission to serve a non-localhost
 # Host header (otherwise Vite answers "Blocked request"). Opt the detected LAN IP
 # into VITE_ALLOWED_HOSTS so the normal start.sh path just works on the LAN, while
 # a bare `vite preview`/`vite` run stays localhost-only by default (PR #40 policy).
@@ -3130,47 +3447,79 @@ if [ -n "$PRIMARY_LAN_IP" ]; then
     _default_hosts="$PRIMARY_LAN_IP"
     [ -n "$SELF_HOSTNAME" ] && _default_hosts="${_default_hosts},${SELF_HOSTNAME},${SELF_HOSTNAME}.local"
     export VITE_ALLOWED_HOSTS="${VITE_ALLOWED_HOSTS:-$_default_hosts}"
-    vader_info "LAN IP detected (${PRIMARY_LAN_IP}); allowing it in vite preview (VITE_ALLOWED_HOSTS=${VITE_ALLOWED_HOSTS}). Frontend uses relative URLs proxied to Flask."
+    vader_info "LAN IP detected (${PRIMARY_LAN_IP}); allowing it in the frontend server (VITE_ALLOWED_HOSTS=${VITE_ALLOWED_HOSTS}). Frontend uses relative URLs proxied to Flask."
 else
     # No LAN IP found — still allow this box's own hostname so the operator isn't
     # locked out with an opaque browser "403 Forbidden / Blocked request" (#41).
     if [ -n "$SELF_HOSTNAME" ]; then
         export VITE_ALLOWED_HOSTS="${VITE_ALLOWED_HOSTS:-${SELF_HOSTNAME},${SELF_HOSTNAME}.local}"
-        vader_info "No private LAN IP detected; allowing localhost + this host (${SELF_HOSTNAME}/.local) in vite preview. A browser '403 Forbidden / Blocked request' means the host you typed isn't allowed — set VITE_ALLOWED_HOSTS=<your-ip-or-name> in .env to add it."
+        vader_info "No private LAN IP detected; allowing localhost + this host (${SELF_HOSTNAME}/.local) in the frontend server. A browser '403 Forbidden / Blocked request' means the host you typed isn't allowed — set VITE_ALLOWED_HOSTS=<your-ip-or-name> in .env to add it."
     else
-        vader_info "No private LAN IP detected; preview stays localhost-only. A browser '403 Forbidden / Blocked request' means the host you typed isn't allowed — set VITE_ALLOWED_HOSTS=<your-ip-or-name> in .env to enable LAN access."
+        vader_info "No private LAN IP detected; the frontend server stays localhost-only. A browser '403 Forbidden / Blocked request' means the host you typed isn't allowed — set VITE_ALLOWED_HOSTS=<your-ip-or-name> in .env to enable LAN access."
     fi
 fi
 
-# The dev server below serves src/ directly; this build proves the code still
-# compiles and keeps a last-good dist. Skip it when neither the code, the
-# lockfile nor the build-time VITE_* env changed since the last good build.
+# Skip the build when neither the code, the lockfile nor the build-time VITE_*
+# env changed since the last good build. With the dev server chosen the build
+# still runs: it proves the code compiles and keeps dist current for the next
+# start without it.
 FRONTEND_BUILD_STAMP="$FRONTEND_DIR/dist/.build_fp"
-FRONTEND_FP="$(code_fingerprint "$(sha256sum "$FRONTEND_DIR/package-lock.json" 2>/dev/null)" "$(env | grep '^VITE_' | sort)")"
+FRONTEND_FP="$(frontend_build_fp)"
 if [ "$FORCE_CLEAN" -eq 0 ] && [ -n "$FRONTEND_FP" ] && [ -f "$FRONTEND_DIR/dist/index.html" ] \
    && [ "$(cat "$FRONTEND_BUILD_STAMP" 2>/dev/null)" = "$FRONTEND_FP" ]; then
+    frontend_build_record skipped
     vader_info "Frontend unchanged since the last good build — skipping the build"
+    progress_end skip "Unchanged since the last build."
 elif vader_info "Building frontend (production) before serving..." \
-   && _vader_run "$FRONTEND_LOG_FILE" -- bash -c 'cd "$1" && exec "$2" run build' _ "$FRONTEND_DIR" "$NPM_CMD"; then
+   && { frontend_build_record running
+        _vader_run "$FRONTEND_LOG_FILE" -- bash -c 'cd "$1" && exec "$2" run build' _ "$FRONTEND_DIR" "$NPM_CMD"
+        FRONTEND_BUILD_RC=$?
+        frontend_build_record "$FRONTEND_BUILD_RC"
+        [ "$FRONTEND_BUILD_RC" -eq 0 ]; }; then
     vader_success "Frontend build complete"
-    [ -n "$FRONTEND_FP" ] && printf '%s\n' "$FRONTEND_FP" > "$FRONTEND_BUILD_STAMP"
+elif [ "${FRONTEND_BUILD_RC:-}" = 137 ] && [ ! -f "$FRONTEND_BUILD_STAMP" ]; then
+    # No finished dist: none existed, or the killed build had already emptied it.
+    frontend_build_failure_note "$FRONTEND_BUILD_RC"
+    FRONTEND_SERVE=dev
+    vader_warn "The production build could not finish for lack of memory, so frontend/dist is missing or incomplete. This start serves the interface from source with the dev server instead; the build runs again on the next start."
+    progress_end skip "Not enough memory to finish the build; the interface runs from source and the build runs again next start."
 elif [ -f "$FRONTEND_DIR/dist/index.html" ]; then
-    vader_error "Frontend build FAILED — serving the LAST-GOOD (stale) dist. Code is NOT current. Fix the build; see $FRONTEND_LOG_FILE"
+    FRONTEND_SERVE=dev
+    frontend_build_failure_note "$FRONTEND_BUILD_RC"
+    vader_error "Frontend build FAILED — frontend/dist still holds the last good build, which is older than the code. This start serves the interface from the current source with the dev server instead, where an error in the code shows too. Fix the build; see $FRONTEND_LOG_FILE"
+    progress_end fail "The interface's build failed; it is served from the current source. See the log."
 else
+    frontend_build_failure_note "$FRONTEND_BUILD_RC"
     vader_error "Frontend build FAILED and no prior dist exists — cannot serve frontend. See $FRONTEND_LOG_FILE"
     FRONTEND_CAN_SERVE=0
+    progress_end fail "The build failed and there is no earlier build."
 fi
+progress_step frontend "Starting the interface" 93
 
 if [ "$FRONTEND_CAN_SERVE" -eq 1 ]; then
-    # Serve via the Vite DEV server (not `vite preview`). The dev server's
-    # `/socket.io` ws:true proxy reliably handles the WebSocket upgrade, which
-    # `vite preview` does not — that broke realtime chat (Socket.IO connect_error
-    # transport: websocket → no live thinking steps / stuck stop icon). This
-    # matches the long-standing serving model (see good_phase backup, whose
-    # vite.config had only the dev `server:` block). The build above is kept as a
-    # belt-and-suspenders correctness check, but the dev server serves src/ directly.
-    vader_info "Launching frontend (Vite dev server, reliable WS proxy) in background..."
-    nohup $NPM_CMD run dev -- --host --port=$VITE_PORT >> "$FRONTEND_LOG_FILE" 2>&1 &
+    if [ "$FRONTEND_SERVE" = build ]; then
+        FRONTEND_NPM_SCRIPT=preview
+        vader_info "Launching frontend (production build) in background..."
+    else
+        FRONTEND_NPM_SCRIPT=dev
+        vader_info "Launching frontend (Vite dev server, from source) in background..."
+    fi
+    # The backend reads this to know whether a change to frontend files needs
+    # dist rebuilt before a page reload shows it (backend/utils/frontend_serve.py).
+    mkdir -p "$SCRIPT_DIR/.start_cache"
+    printf '%s\n' "$FRONTEND_SERVE" > "$SCRIPT_DIR/.start_cache/frontend_serve"
+    # A Vite server exits when its terminal hangs up or its stdin closes, and
+    # npm does not pass nohup's ignore on to it. On WSL that takes the studio down
+    # with the window, so there it runs in its own session with stdin detached;
+    # CI=true is Vite's own switch for "do not watch stdin". Elsewhere a session of
+    # its own is enough. macOS has no setsid.
+    if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ] && command -v setsid >/dev/null 2>&1; then
+        setsid nohup env CI=true $NPM_CMD run "$FRONTEND_NPM_SCRIPT" -- --host --port=$VITE_PORT >> "$FRONTEND_LOG_FILE" 2>&1 < /dev/null &
+    elif command -v setsid >/dev/null 2>&1; then
+        nohup setsid $NPM_CMD run "$FRONTEND_NPM_SCRIPT" -- --host --port=$VITE_PORT >> "$FRONTEND_LOG_FILE" 2>&1 &
+    else
+        nohup $NPM_CMD run "$FRONTEND_NPM_SCRIPT" -- --host --port=$VITE_PORT >> "$FRONTEND_LOG_FILE" 2>&1 &
+    fi
     FRONTEND_PID=$!
     echo "$FRONTEND_PID" > "$SCRIPT_DIR/pids/frontend.pid"
     _vader_sleep 3 "starting the frontend"
@@ -3178,12 +3527,15 @@ fi
 
 if [ "$FRONTEND_CAN_SERVE" -ne 1 ]; then
     vader_warn "Frontend not launched (no servable dist). Backend continues; fix the build then re-run."
-elif ! kill -0 $FRONTEND_PID > /dev/null 2>&1; then
+    progress_end skip "Not started: there is no build to serve."
+elif ! proc_alive "$FRONTEND_PID"; then
     vader_error "Frontend process exited unexpectedly. Check $FRONTEND_LOG_FILE."
+    progress_end fail "The interface server exited as soon as it started."
     cd "$SCRIPT_DIR"
 else
     if ! is_port_listening "$VITE_PORT" 20 "Frontend"; then
         vader_warn "Frontend failed to start listening on port $VITE_PORT after 20 seconds. Check $FRONTEND_LOG_FILE."
+        progress_end fail "Not listening on port $VITE_PORT after 20 seconds."
     else
         vader_success "Frontend is running"
     fi
@@ -3226,9 +3578,10 @@ if [ "${GUAARDVARK_START_MCP:-0}" = "1" ] || [ "${GUAARDVARK_START_MCP:-0}" = "t
     vader_separator
 fi
 
+progress_step health "Checking that everything answers" 96
 vader_info "Running health checks..."
 if [ "$TEST_MODE" -eq 1 ]; then
-    run_health_checks
+    run_health_checks || progress_end fail "A critical health check failed."
 else
     vader_info "Running basic health checks..."
     # If the backend isn't answering by now, try a single bounded self-heal before reporting
@@ -3247,6 +3600,7 @@ else
         fi
     else
         vader_warn "Some health checks failed. Run with --test for detailed diagnostics."
+        progress_end fail "The backend, the interface or the workers did not answer."
     fi
 fi
 vader_separator
@@ -3263,6 +3617,7 @@ fi
 
 vader_separator
 
+progress_step plugins "Starting plugins" 98
 # ── Start plugins ──
 # Plugins with auto_start:true + enabled:true always start.
 # --discord forces Discord bot. --plugins forces ALL enabled plugins.
@@ -3271,6 +3626,10 @@ vader_separator
 DISPLAY_PLUGINS="vision_pipeline"
 # Plugins managed elsewhere in start.sh (skip in the loop)
 SKIP_PLUGINS="ollama gpu_embedding"
+# A ComfyUI the user runs themselves is never started here (the ComfyUI card's switch).
+if ollama_flag_on "${GUAARDVARK_COMFYUI_EXTERNAL:-}"; then
+    SKIP_PLUGINS="$SKIP_PLUGINS comfyui"
+fi
 
 AGENT_DISPLAY_STARTED=0
 
@@ -3394,7 +3753,8 @@ AUTOSTART
 }
 
 # The API wraps the manager's result: {"success": true, "data": {"success": ..,
-# "message"/"error": ..}}; a gate refusal is a 200 with data.success false.
+# "message"/"error": ..}}; a refusal, the operation gate's included, is
+# {"success": false, "message": ..} with a 4xx status.
 comfyui_start_outcome() {
     "$_comfy_py" -c '
 import json, sys
@@ -3515,11 +3875,56 @@ else
     fi
 fi
 
+# Under WSL's default NAT networking that address is internal to Windows.
+WSL_NAT_LAN=0
+if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ] && [ -n "$LAN_IPS_PRINTED" ] \
+    && declare -F wsl_lan_reachable >/dev/null && ! wsl_lan_reachable; then
+    WSL_NAT_LAN=1
+    LAN_IPS_PRINTED=""
+fi
+
+# The one terminal line of the progress file: "ready" only when both addresses
+# answer, so a reader that opens them on "ready" finds the studio there.
+if progress_on; then
+    progress_log "$BACKEND_STARTUP_LOG_FILE"
+    if ! curl -sf --max-time 5 --retry 5 --retry-delay 1 --retry-connrefused -o /dev/null "http://localhost:$FLASK_PORT/api/health" 2>/dev/null; then
+        progress_failed "Guaardvark started, but its backend is not answering" \
+            "http://localhost:$FLASK_PORT/api/health did not answer. Run ./stop.sh before trying again."
+    elif ! curl -sf --max-time 5 --retry 5 --retry-delay 1 --retry-connrefused -o /dev/null "http://localhost:$VITE_PORT/" 2>/dev/null; then
+        progress_failed "Guaardvark started, but its interface is not answering" \
+            "http://localhost:$VITE_PORT did not answer. Run ./stop.sh before trying again." "$FRONTEND_LOG_FILE"
+    else
+        progress_ready "http://localhost:$VITE_PORT" "http://localhost:$FLASK_PORT"
+    fi
+fi
+
 vader_ready_card "$DURATION" \
     "http://localhost:$VITE_PORT" \
     "http://localhost:$FLASK_PORT" \
     "$LAN_IPS_PRINTED" \
     "$BACKEND_STARTUP_LOG_FILE"
+
+if [ "$WSL_NAT_LAN" = 1 ]; then
+    wsl_network_note "$VITE_PORT"
+fi
+if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ] && declare -F wsl_memory_note >/dev/null; then
+    wsl_memory_note
+fi
+if [ "${GUAARDVARK_IS_WSL:-0}" = 1 ] && declare -F wsl_keep_alive_note >/dev/null; then
+    wsl_keep_alive_note
+fi
+
+# The ready card alone reads as "everything works". When the Ollama these
+# scripts manage has no chat model, chat cannot answer, so say that under it.
+if [ "$OLLAMA_ENABLED" != "False" ] && ! ollama_flag_on "${GUAARDVARK_OLLAMA_EXTERNAL:-}"; then
+    if [ "$OLLAMA_AVAILABLE" -ne 1 ]; then
+        vader_warn "Chat cannot answer yet: Ollama is not installed. Install it from https://ollama.com/download, then run ./start.sh again."
+    elif ! _ready_models="$(timeout 10 ollama list 2>/dev/null)"; then
+        vader_warn "Chat cannot answer yet: Ollama is not answering. Check: systemctl status ollama"
+    elif ! printf '%s\n' "$_ready_models" | ollama_model_kinds | grep -q $'\tchat\t'; then
+        vader_warn "Chat cannot answer yet: no chat model is installed. Run ./start.sh again to download ${BOOT_CHAT_MODEL:-one picked for this machine}${BOOT_CHAT_MODEL:+ (or: ollama pull $BOOT_CHAT_MODEL)}."
+    fi
+fi
 
 if [ "$TEST_MODE" -eq 1 ]; then
     vader_success "Test mode completed - all systems checked."
@@ -3537,6 +3942,11 @@ if [ "$TEST_MODE" -eq 0 ] && [ ! -e "$FIRST_START_MARKER" ]; then
     echo ""
     mkdir -p "${HOME}/.guaardvark" && : > "$FIRST_START_MARKER" 2>/dev/null || true
 fi
+
+# Startup is complete: from here a new ./start.sh restarts Guaardvark rather
+# than waiting on this one.
+start_lock_drop_pidfile
+start_lock_release
 
 # Advisory GPU-stack verification — never blocks boot.
 # Checks that each venv (backend + isolated audio/video) can run a real CUDA

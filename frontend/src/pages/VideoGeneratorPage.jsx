@@ -5,65 +5,48 @@ import React, { useEffect, useMemo, useState, useRef, useCallback } from "react"
 import {
   Box,
   Typography,
-  TextField,
   Button,
   Grid,
   Stack,
-  Divider,
   Chip,
   IconButton,
-  Tooltip,
   Card,
   CardContent,
-  CardActions,
-  LinearProgress,
-  FormControl,
-  InputLabel,
-  Select,
-  MenuItem,
-  Paper,
-  List,
-  ListItem,
-  ListItemText,
-  Slider,
+
   Dialog,
   DialogTitle,
   DialogContent,
   DialogActions,
   CircularProgress,
-  Collapse,
+  Tooltip,
 } from "@mui/material";
-import PageLayout from "../components/layout/PageLayout";
 import CollapsibleAlert from "../components/common/CollapsibleAlert";
-import GpuGateBanner from "../components/common/GpuGateBanner";
+import PageLayout from "../components/layout/PageLayout";
+import { CardWorkspace } from "../components/board";
 import {
-  SettingChip,
-  ChoiceChips,
-  ActionButton,
-  SettingsPanel,
-  Cluster,
-  Line,
-  Hint,
   ConfirmActionDialog,
-  DashboardStrip,
-  DashboardTile,
 } from "../components/settings/ui";
-import { useUnifiedProgress } from "../contexts/UnifiedProgressContext";
 import useJobsGate from "../hooks/useJobsGate";
 import useBatchVideo from "../hooks/useBatchVideo";
+import useStableCallbacks from "../hooks/useStableCallbacks";
+import VideoPromptCard from "../components/videogen/cards/VideoPromptCard";
+import VideoSettingsCard from "../components/videogen/cards/VideoSettingsCard";
+import ScheduleButton from "../components/jobs/ScheduleButton";
+import { createScheduledBatch, WHEN } from "../api/nightShiftService";
+import VideoLibraryCard from "../components/videogen/cards/VideoLibraryCard";
+import { API_BASE, stripGlyph, batchStatusLabel, PathFromUrl, encodePathSegments } from "../components/videogen/videoGenPage";
 import {
   QUALITY_PRESETS,
   durationPresetsFor,
+  resolveDurationPreset,
   aspectRatiosFor,
   resolveAspectRatio,
-  WAN5B_SAMPLER_PROFILES,
   MOTION_PRESETS,
   OUTPUT_QUALITY_TIERS,
   KEYFRAME_MODEL_OPTIONS,
   DEFAULT_KEYFRAME_MODEL,
   MODEL_DEFAULT_GUIDANCE,
   ASPECT_RATIO_PRESETS,
-  PROMPT_STYLES,
   VIDEO_SIZE_PRESETS,
   MODEL_OPTIONS,
   GENERATION_TYPES,
@@ -72,6 +55,7 @@ import {
   familyType,
   isCogVideoXModel,
   canvasDimensions,
+  defaultSizeFor,
   parseSeed,
   MAX_SEED,
   isWanModel,
@@ -80,37 +64,21 @@ import {
   snapDimensions,
   fitAreaToRatio,
 } from "../constants/videoGeneratorPresets";
-import QualityFlagsPill from "../components/videogen/QualityFlagsPill";
-import VlmReviewPill from "../components/videogen/VlmReviewPill";
-import ColourMatchPill from "../components/videogen/ColourMatchPill";
-import KeyframeMatchPill from "../components/videogen/KeyframeMatchPill";
-import ClipReviewHold, { ReviewStatePill } from "../components/videogen/ClipReviewHold";
-import RenderFailureNote from "../components/videogen/RenderFailureNote";
 import { refusalText } from "../utils/renderFailure";
+import { CommercialAckAction, licenseAckFrom, useCommercialAckRefresh } from "../components/models/CommercialBlock";
 import { applicableAdapters as applicableAdapterModels } from "../utils/videoAdapters";
 import { stepsFromProfile, stepsTileNote } from "../utils/videoSteps";
 import { promptControlsState } from "../utils/videoPromptControls";
-import { joinPreviews, previewLabel, promptsToPreview } from "../utils/videoPreviewPrompts";
-import { comfyUiLink } from "../utils/comfyUiLink";
-import { formatVideoStamp } from "../utils/videoBatchStamp";
+import { joinPreviews,  promptsToPreview } from "../utils/videoPreviewPrompts";
 import { applyClipRename, applyClipRenameToPlayer, clipFileName } from "../utils/videoRename";
-import VideoGenEffectiveSettings from "../components/videogen/VideoGenEffectiveSettings";
-import LiveLatentPreview from "../components/videogen/LiveLatentPreview";
-import ReferenceBoard from "../components/videogen/ReferenceBoard";
-import FrameSlot from "../components/videogen/FrameSlot";
 import {
   boardProblems,
   emptyBoard,
   previewBoard,
   serializeBoard,
 } from "../components/videogen/referenceBoardModel";
-import { videoGenStageLabel } from "../components/videogen/stageLabels";
 import {
-  PlayArrow as PlayIcon,
-  Refresh as RefreshIcon,
   Download as DownloadIcon,
-  VideoLibrary as VideoIcon,
-  DriveFileRenameOutline as RenameIcon,
   ExpandLess as ExpandLessIcon,
   Settings as SettingsIcon,
   Close as CloseIcon,
@@ -123,23 +91,148 @@ import {
 } from "@mui/icons-material";
 
 import axios from "axios";
+import { useSearchParams } from "react-router-dom";
 import { uploadDroppedMedia } from "../components/videoeditor/useExternalDrop";
 import { formatUiError } from "../utils/uiError";
 import { handleResponse } from "../api/apiClient";
-import EntityContextMenu from "../components/common/EntityContextMenu";
 import TextInputDialog from "../components/common/TextInputDialog";
-import useContextMenu from "../hooks/useContextMenu";
+import PlayArrowIcon from "@mui/icons-material/PlayArrow";
+import VerticalIcon from "@mui/icons-material/StayCurrentPortrait";
 import lazyWithReload from "../utils/lazyWithReload";
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
-
-const stripGlyph = (label) => String(label || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+import PageStatus, { PagePrimaryAction, StatusChip } from "../components/layout/PageStatus";
+import { usePageHasHeader } from "../components/layout/pageHeaderSlot";
+import { useSnackbar } from "../components/common/SnackbarProvider";
+import { useModelsChanged } from "../stores/useModelDownloadsStore";
+import { useUiTranslation, uiLocale, Trans } from "../i18n";
+import ResetSettingsButton from "../components/layout/ResetSettingsButton";
+import { clearSavedSettings, readSavedSettings, savedValue, writeSavedSettings } from "../utils/savedSettings";
+import { restoredImage } from "../components/videogen/restoredImage";
+import usePageFileDrop from "../hooks/usePageFileDrop";
+import RecipeDropOverlay from "../components/share/RecipeDropOverlay";
+import ShareExportDialog from "../components/share/ShareExportDialog";
+import { firstRecipeAmong, takeStashedRecipe } from "../api/embeddedRecipeService";
+import { nearestAspect, nearestDuration, nearestSize, splitLoras } from "../utils/embeddedRecipe";
 
 // Lazy import for VideoModelsModal
 const VideoModelsModal = lazyWithReload(() => import("../components/modals/VideoModelsModal"));
 
+// Frame caps for a model whose capability record has not loaded or predates
+// `frame_caps_by_area`; mirrors DEFAULT_FRAME_CAPS_BY_AREA in the video model registry.
+const FRAME_CAPS_WHEN_UNDECLARED = [
+  { min_pixel_area: 900_000, max_frames: 49 },
+  { min_pixel_area: 2_000_000, max_frames: 33 },
+];
+
+// Ready-made arrangements of the page's cards (175 columns). The first is the
+// default; each ends on row 100, which the board stretches to the bottom of the screen.
+const VIDEO_GEN_LAYOUTS = [
+  {
+    id: "columns",
+    labelKey: "layout.board.layouts.columns",
+    layout: {
+      prompt: { x: 0, y: 0, w: 54, h: 100 },
+      settings: { x: 54, y: 0, w: 62, h: 100 },
+      results: { x: 116, y: 0, w: 59, h: 100 },
+    },
+  },
+  {
+    // The library across the full width, for browsing what has been made.
+    id: "library",
+    labelKey: "layout.board.layouts.library",
+    layout: {
+      prompt: { x: 0, y: 0, w: 80, h: 50 },
+      settings: { x: 80, y: 0, w: 95, h: 50 },
+      results: { x: 0, y: 50, w: 175, h: 50 },
+    },
+  },
+];
+// Arrangement shape; 3 dropped the Queue card (now part of Results) and fills the screen.
+const VIDEO_GEN_BOARD_VERSION = 3;
+
+// The settings the page remembers between visits (utils/savedSettings), with
+// the value each has on a first visit and after Reset settings.
+const SAVED_SETTINGS_PAGE = "videoGenerator";
+const SETTING_DEFAULTS = {
+  inputMode: "text",
+  model: DEFAULT_T2V_MODEL,
+  qualityPreset: "standard",
+  durationPreset: "short",
+  motionPreset: "normal",
+  aspectRatio: "16:9",
+  videoSize: null,
+  qualityTier: "standard",
+  promptStyle: "cinematic",
+  fidelityMode: false,
+  cinematicKeyframe: false,
+  directorGuidance: "",
+  storyboardMode: false,
+  storyboardShots: 6,
+  keyframeModel: DEFAULT_KEYFRAME_MODEL,
+  highConsistencyMode: false,
+  postUpscale: false,
+  lookAndFeel: "",
+  negativePrompt: "",
+  fetaEnabled: false,
+  fetaWeight: 1.0,
+};
+const ADVANCED_DEFAULTS = {
+  num_inference_steps: null, // null means "use quality preset", explicit number means "override"
+  guidance_scale: 6.0, // CogVideoX default
+  generate_frames_only: false,
+  frames_per_batch: 1,
+  combine_frames: false,
+  face_restore: false,
+  lora_name: "",
+  // null: the LoRA's own strength (its catalog entry's). A number overrides it.
+  lora_strength: null,
+  wan_sampler_profile: "official",
+  // Capability-contract knobs; only sent when the model declares them.
+  speed_profile: "standard",
+  style_embedding: "",
+  adapters: [],
+  // null: each picked LoRA at its own catalog strength. A number overrides them all.
+  adapter_strength: null,
+  // User text encoder id ("" = the one the model ships with).
+  text_encoder: "",
+  // Typed seed; blank gives every clip a new random seed.
+  seed: "",
+};
+
+// No control on the page sets these, so they are not kept between visits: a
+// saved value is a stand-in from before null meant "the LoRA's own strength"
+// (1.0 and 0.7) or a retried batch's, and would override every LoRA after it.
+const UNKEPT_ADVANCED = ["lora_strength", "adapter_strength"];
+const keptAdvanced = (advanced) => {
+  const kept = { ...advanced, seed: "" };
+  UNKEPT_ADVANCED.forEach((key) => { kept[key] = ADVANCED_DEFAULTS[key]; });
+  return kept;
+};
+
+/** The settings to open with: what was saved, each falling back to its default. */
+const openingSettings = () => {
+  const saved = readSavedSettings(SAVED_SETTINGS_PAGE);
+  const settings = { restored: Boolean(saved) };
+  Object.entries(SETTING_DEFAULTS).forEach(([key, fallback]) => {
+    settings[key] = savedValue(saved, key, fallback);
+  });
+  if (!["text", "image", "references"].includes(settings.inputMode)) settings.inputMode = SETTING_DEFAULTS.inputMode;
+  // "from-lora" belongs to a cast pick, and the cast is not kept.
+  if (settings.keyframeModel === "from-lora") settings.keyframeModel = DEFAULT_KEYFRAME_MODEL;
+  const advanced = saved?.advancedParams;
+  settings.advancedParams = keptAdvanced({
+    ...ADVANCED_DEFAULTS,
+    ...(advanced && typeof advanced === "object" && !Array.isArray(advanced) ? advanced : {}),
+  });
+  return settings;
+};
+
 const VideoGeneratorPage = ({ embedded = false }) => {
-  const [inputMode, setInputMode] = useState("text");
+  const { t, language } = useUiTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [opening] = useState(openingSettings);
+  // Adjust & Retry loads its own settings over whatever was saved.
+  const [openedForRetry] = useState(() => Boolean(searchParams.get("retry")));
+  const [inputMode, setInputMode] = useState(opening.inputMode);
   const [promptsText, setPromptsText] = useState("");
   const [videoModelsModalOpen, setVideoModelsModalOpen] = useState(false);
 
@@ -148,24 +241,6 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const [dragActive, setDragActive] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const fileInputRef = useRef(null);
-
-  // FFmpeg still-clip mode (no GPU / no AI). Camera-motion patterns:
-  //   static / ken_burns_zoom / ken_burns_pan
-  const [ffConfig, setFfConfig] = useState({
-    pattern: "ken_burns_zoom",
-    duration_s: 5,
-    fps: 25,
-    width: 1280,
-    height: 720,
-    framing: "fit",
-    min_size: "",
-    focus_x: 0.5,
-    focus_y: 0.5,
-    pan_direction: "left-to-right",
-  });
-  const [ffGenerating, setFfGenerating] = useState(false);
-  const [ffResults, setFfResults] = useState(null); // { pattern, results: [] }
-  const [ffError, setFfError] = useState("");
 
   // Gallery modal state
   const [galleryOpen, setGalleryOpen] = useState(false);
@@ -177,25 +252,24 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const [gallerySelectedImages, setGallerySelectedImages] = useState(new Set());
 
   // Preset selections
-  const [qualityPreset, setQualityPreset] = useState("standard");
-  const [durationPreset, setDurationPreset] = useState("short");
-  const [motionPreset, setMotionPreset] = useState("normal");
-  const [model, setModel] = useState(DEFAULT_T2V_MODEL);
-  const [aspectRatio, setAspectRatio] = useState("16:9");
-  const [videoSize, setVideoSize] = useState("large");
-  const [qualityTier, setQualityTier] = useState("standard");
-  const [promptStyle, setPromptStyle] = useState("cinematic");
-  const [enhancePrompt, setEnhancePrompt] = useState(true);
-  const [fidelityMode, setFidelityMode] = useState(false); // "Exact text mode" / preserve fidelity — light enhancement only
+  const [qualityPreset, setQualityPreset] = useState(opening.qualityPreset);
+  const [durationPreset, setDurationPreset] = useState(opening.durationPreset);
+  const [motionPreset, setMotionPreset] = useState(opening.motionPreset);
+  const [model, setModel] = useState(opening.model);
+  const [aspectRatio, setAspectRatio] = useState(opening.aspectRatio);
+  // null until the person picks a size: the model's default for the mode applies.
+  const [pickedVideoSize, setVideoSize] = useState(opening.videoSize);
+  const [qualityTier, setQualityTier] = useState(opening.qualityTier);
+  const [promptStyle, setPromptStyle] = useState(opening.promptStyle);
+  const [fidelityMode, setFidelityMode] = useState(opening.fidelityMode); // "Exact text mode" / preserve fidelity — light enhancement only
   // Quality pipeline (v2.6.2 — ported from the music-video generator). Opt-in.
-  const [directorMode, setDirectorMode] = useState(false);          // rewrite each prompt via the cinematic Director
-  const [cinematicKeyframe, setCinematicKeyframe] = useState(false); // FLUX still -> Wan2.2 I2V per clip (slower, sharper)
-  const [directorGuidance, setDirectorGuidance] = useState("");      // optional free-text steer for the Director
-  const [storyboardMode, setStoryboardMode] = useState(false);       // one concept -> N director-written shots
-  const [storyboardShots, setStoryboardShots] = useState(6);
-  const [keyframeModel, setKeyframeModel] = useState(DEFAULT_KEYFRAME_MODEL);
-  const [highConsistencyMode, setHighConsistencyMode] = useState(false);
-  const [postUpscale, setPostUpscale] = useState(false); // independent 2x upscale (quality post-processing)
+  const [cinematicKeyframe, setCinematicKeyframe] = useState(opening.cinematicKeyframe); // FLUX still -> Wan2.2 I2V per clip (slower, sharper)
+  const [directorGuidance, setDirectorGuidance] = useState(opening.directorGuidance);      // optional free-text steer for the Director
+  const [storyboardMode, setStoryboardMode] = useState(opening.storyboardMode);       // one concept -> N director-written shots
+  const [storyboardShots, setStoryboardShots] = useState(opening.storyboardShots);
+  const [keyframeModel, setKeyframeModel] = useState(opening.keyframeModel);
+  const [highConsistencyMode, setHighConsistencyMode] = useState(opening.highConsistencyMode);
+  const [postUpscale, setPostUpscale] = useState(opening.postUpscale); // independent 2x upscale (quality post-processing)
   const [faceRestoreNodeAvailable, setFaceRestoreNodeAvailable] = useState(null);
   const [faceRestoreModelReady, setFaceRestoreModelReady] = useState(null);
   const faceRestoreAvailable =
@@ -207,7 +281,6 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   // Prompt preview state (calls /enhance-preview)
   const [previewEnhanced, setPreviewEnhanced] = useState("");
   const [previewVerbatim, setPreviewVerbatim] = useState(false);
-  const [previewEnhanceOff, setPreviewEnhanceOff] = useState(false);
   // How many clips the previewed batch sends, and how many were previewed.
   const [previewCounts, setPreviewCounts] = useState({ shown: 0, total: 0, storyboard: false });
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -225,8 +298,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   }, []);
 
   // Batch-wide prompt modifiers (mirror BatchImageGen's "Look & Feel" pattern)
-  const [lookAndFeel, setLookAndFeel] = useState("");
-  const [negativePrompt, setNegativePrompt] = useState("");
+  const [lookAndFeel, setLookAndFeel] = useState(opening.lookAndFeel);
+  const [negativePrompt, setNegativePrompt] = useState(opening.negativePrompt);
   const [lowVramMode, setLowVramMode] = useState(() => {
     const saved = localStorage.getItem('lowVramMode');
     // Off unless the person turns it on. On a 16 GB card Wan 2.2 14B renders
@@ -236,26 +309,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   });
 
   // Advanced settings
-  const [advancedParams, setAdvancedParams] = useState({
-    num_inference_steps: null, // null means "use quality preset", explicit number means "override"
-    guidance_scale: 6.0, // CogVideoX default
-    generate_frames_only: false,
-    frames_per_batch: 1,
-    combine_frames: false,
-    face_restore: false,
-    lora_name: "",
-    lora_strength: 1.0,
-    wan_sampler_profile: "official",
-    // Capability-contract knobs; only sent when the model declares them.
-    speed_profile: "standard",
-    style_embedding: "",
-    adapters: [],
-    adapter_strength: 0.7,
-    // User text encoder id ("" = the one the model ships with).
-    text_encoder: "",
-    // Typed seed; blank gives every clip a new random seed.
-    seed: "",
-  });
+  const [advancedParams, setAdvancedParams] = useState(opening.advancedParams);
   // End frame for models that declare l2v / flf2v (image mode): {ref, name,
   // thumbnailUrl}, ref being an uploaded file's path or a library document id.
   const [endFrame, setEndFrame] = useState(null);
@@ -263,7 +317,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const [refBoard, setRefBoard] = useState(emptyBoard);
   const promptInputRef = useRef(null);
   // Audio guide for models that declare audio_in: a voice clip or track the
-  // model performs from the start of the clip. {path, name}
+  // model performs from the start of the clip. {path, name}; a line spoken in
+  // a saved voice (SpeakLineDialog) has its library document id as path and
+  // `spoken: true`.
   const [audioGuide, setAudioGuide] = useState(null);
   const [voiceClips, setVoiceClips] = useState([]);
   const [isUploadingAudioGuide, setIsUploadingAudioGuide] = useState(false);
@@ -274,7 +330,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const [selectedPromptPreset, setSelectedPromptPreset] = useState("");
   const [isUploadingEndFrame, setIsUploadingEndFrame] = useState(false);
   // Which model the registry's per-VRAM-class defaults were last applied to.
-  const seededTierFor = useRef(null);
+  // Restored settings count as applied: they are the person's own choices.
+  const seededTierFor = useRef(opening.restored ? opening.model : null);
+  // Which model the guidance scale was last set for, restored settings included.
+  const guidanceSetFor = useRef(opening.restored ? opening.model : null);
 
   // Cast picker: trained character Subjects whose LoRA locks identity into a
   // cinematic keyframe via character_still_pipeline (Z-Image/SDXL/FLUX by train base).
@@ -298,14 +357,14 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         setCastSubjects(trained);
       })
       .catch((e) => {
-        if (alive) setCastError(formatUiError(e) || "the request failed");
+        if (alive) setCastError(formatUiError(e) || t("videoGenerator.errors.requestFailed"));
       });
     return () => { alive = false; };
   }, [castReload]);
 
   // CogVideoX temporal-coherence feature (quality, not speed)
-  const [fetaEnabled, setFetaEnabled] = useState(false);
-  const [fetaWeight, setFetaWeight] = useState(1.0);
+  const [fetaEnabled, setFetaEnabled] = useState(opening.fetaEnabled);
+  const [fetaWeight, setFetaWeight] = useState(opening.fetaWeight);
 
   // Cast selection implies cinematic keyframe; still model is auto from LoRA family.
   useEffect(() => {
@@ -318,8 +377,6 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   // Apply one-click quality & consistency preset when the master switch is enabled.
   useEffect(() => {
     if (!highConsistencyMode) return;
-    setDirectorMode(true);
-    setEnhancePrompt(true);
     setFidelityMode(false);
     setQualityTier("cinema");
     setPostUpscale(true);
@@ -370,6 +427,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
 
   // Sync guidance scale to model-family defaults when the model changes.
   useEffect(() => {
+    if (guidanceSetFor.current === model) return;
+    guidanceSetFor.current = model;
     const family = familyType(model, modelMeta[model]);
     // Per-model wins: some models' backend workflows default differently from
     // their family, and the UI should send what the backend would have chosen.
@@ -381,9 +440,19 @@ const VideoGeneratorPage = ({ embedded = false }) => {
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState("");
+  // Set with an error that Commercial-safe models can lift once a licence is confirmed.
+  const [licenceAsk, setLicenceAsk] = useState(null);
   const [success, setSuccess] = useState("");
+  // Confirmations go to the app's toast, so they do not push the cards down.
+  const toast = useSnackbar();
+  useEffect(() => {
+    if (!success) return;
+    toast?.showMessage(formatUiError(success) || String(success), "success");
+    setSuccess("");
+  }, [success, toast]);
   const [videoPlayer, setVideoPlayer] = useState(null); // { url, title, batchId, results, currentIndex }
   const [renameDialog, setRenameDialog] = useState(null); // { batchId, videoPath, current }
+  const [shareSource, setShareSource] = useState(null); // { batchId, video } for the vertical export dialog
   const videoPlayerBoxRef = useRef(null);
   const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
 
@@ -394,7 +463,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       if (idx < 0 || idx >= prev.results.length) return prev;
       const r = prev.results[idx];
       const url = `${API_BASE}/batch-video/video/${prev.batchId}/${encodePathSegments(PathFromUrl(r.video_path))}`;
-      return { ...prev, url, currentIndex: idx, title: r.video_path?.split("/").pop() || `Video ${idx + 1}` };
+      return { ...prev, url, currentIndex: idx, title: r.video_path?.split("/").pop() || t("videoGenerator.player.fallbackTitle", { number: idx + 1 }) };
     });
   }, []);
 
@@ -445,9 +514,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   // null = not yet known; true/false once the model list loads. Drives the
   // first-run "no model installed" nudge below (issue #36 discoverability).
   const [anyModelReady, setAnyModelReady] = useState(null);
-  // Active accelerator label (e.g. "Apple Silicon · MPS · 64GB unified") for an
-  // honest "where will this run" chip — issue #43 Tier 1. null until known.
-  const [accelLabel, setAccelLabel] = useState(null);
+  // Active accelerator ({vendor, memoryGb}) for an honest "where will this
+  // run" chip — issue #43 Tier 1. null until known; worded when shown.
+  const [accel, setAccel] = useState(null);
   // Per-model readiness from the backend registry, keyed by model id:
   // { is_ready, missing_files, name }. Drives the pre-flight that blocks a
   // silent fall-back to a lesser model when the *selected* model isn't fully
@@ -462,8 +531,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const [highlightModelId, setHighlightModelId] = useState(null);
   const [confirmAction, setConfirmAction] = useState(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const resultMenu = useContextMenu();
-  const batchMenu = useContextMenu();
+  // The model list has been asked for and answered (or failed). Settings are
+  // saved only after that, once the registry has had its say on restored ones.
+  const [modelsChecked, setModelsChecked] = useState(false);
+  const [settingsLive, setSettingsLive] = useState(false);
 
   // Pull the authoritative model list + readiness. Extracted so we can re-run it
   // after the user closes the install modal (a freshly-installed model should
@@ -495,6 +566,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
             capabilities: m.capabilities || null,
             tier_defaults: m.tier_defaults || null,
             license: m.license || null,
+            // Set while Commercial-safe models (Settings) refuses the licence.
+            commercial_blocked: Boolean(m.commercial_blocked),
+            commercial_block_reason: m.commercial_block_reason || null,
+            commercial_ack: m.commercial_ack || null,
           };
         });
         setModelMeta(meta);
@@ -504,9 +579,17 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     } catch (e) {
       // Offline / API down — fall back to the (already-culled) MODEL_OPTIONS,
       // and say so: without the API nobody knows which of them are installed.
-      setError(`Video models could not be checked: ${formatUiError(e) || "the request failed"}. The list shows the defaults; a model may not be installed.`);
+      setError(t("videoGenerator.errors.modelsCheckFailed", { reason: formatUiError(e) || t("videoGenerator.errors.requestFailed") }));
+    } finally {
+      setModelsChecked(true);
     }
   }, []);
+  useCommercialAckRefresh(refreshModels);
+  // A model download can finish after its dialog closed.
+  useModelsChanged("video", () => {
+    refreshModels();
+    refreshFaceRestoreStatus();
+  });
 
   useEffect(() => {
     refreshModels();
@@ -522,21 +605,29 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         const hw = await res.json();
         const gpu = hw?.gpu || {};
         if (gpu.vendor === "apple") {
-          const mem = gpu.unified_memory_gb ? ` · ${gpu.unified_memory_gb}GB unified` : "";
-          setAccelLabel(`Apple Silicon · MPS${mem}`);
+          setAccel({ vendor: "apple", memoryGb: gpu.unified_memory_gb || null });
         } else if (gpu.vendor === "nvidia") {
-          const vram = gpu.vram_mb ? ` · ${(gpu.vram_mb / 1024).toFixed(0)}GB VRAM` : "";
-          setAccelLabel(`NVIDIA · CUDA${vram}`);
+          setAccel({ vendor: "nvidia", memoryGb: gpu.vram_mb ? (gpu.vram_mb / 1024).toFixed(0) : null });
         } else if (gpu.vendor === "amd") {
-          setAccelLabel("AMD GPU");
+          setAccel({ vendor: "amd" });
         } else {
-          setAccelLabel("CPU only");
+          setAccel({ vendor: "cpu" });
         }
       } catch (e) {
         // hardware.json not written yet / API down — just don't show the chip.
       }
     })();
   }, []);
+
+  const accelLabel = !accel
+    ? null
+    : accel.vendor === "apple"
+      ? (accel.memoryGb ? t("videoGenerator.tiles.accelApple", { memory: accel.memoryGb }) : "Apple Silicon · MPS")
+      : accel.vendor === "nvidia"
+        ? (accel.memoryGb ? t("videoGenerator.tiles.accelNvidia", { memory: accel.memoryGb }) : "NVIDIA · CUDA")
+        : accel.vendor === "amd"
+          ? "AMD GPU"
+          : t("videoGenerator.tiles.accelCpu");
 
   // Models that take a reference board; the References input is offered
   // whenever the registry lists one, installed or not (Generate routes an
@@ -577,9 +668,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           ...(MODEL_OPTIONS[id] || {}),
           label: modelMeta[id]?.name || MODEL_OPTIONS[id]?.label || id,
           type: modelMeta[id]?.type || MODEL_OPTIONS[id]?.type,
+          blocked: Boolean(modelMeta[id]?.commercial_blocked),
         },
       ]);
-  }, [inputMode, apiModelIds, modelMeta]);
+  }, [inputMode, apiModelIds, modelMeta, language]);
 
   // Auto-select a compatible model when input mode changes or the current id
   // is a user model that does not support this mode.
@@ -591,20 +683,39 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       : inputMode === "image"
         ? (meta?.capabilities?.supports_i2v ?? opt?.supportsI2V)
         : (meta?.capabilities?.supports_t2v ?? opt?.supportsT2V);
+    // A restored registry-only model is unknown until the model list arrives.
+    if (!meta && !opt && !modelsChecked) return;
     if (!isCompatible) {
       const fallback = availableModels[0]?.[0]
         || (inputMode === "image" ? DEFAULT_I2V_MODEL : DEFAULT_T2V_MODEL);
       if (fallback && fallback !== model) setModel(fallback);
     }
-  }, [inputMode, model, modelMeta, availableModels]);
+  }, [inputMode, model, modelMeta, availableModels, modelsChecked]);
+
+  // Restored choices the checks below may have replaced before the registry
+  // described the model are put back once it has; the same checks then keep
+  // or replace them knowing what the model offers. Stays above those checks.
+  useEffect(() => {
+    if (!modelsChecked || settingsLive) return;
+    if (opening.restored && !openedForRetry && model === opening.model) {
+      setAspectRatio(opening.aspectRatio);
+      setDurationPreset(opening.durationPreset);
+      setPromptStyle(opening.promptStyle);
+      setQualityPreset(opening.qualityPreset);
+    }
+    setSettingsLive(true);
+  }, [modelsChecked]);
 
   // Duration presets follow the selected model's native fps.
-  const durationPresets = useMemo(() => durationPresetsFor(model, modelMeta[model]), [model, modelMeta]);
+  const durationPresets = useMemo(() => durationPresetsFor(model, modelMeta[model]), [model, modelMeta, language]);
+  useEffect(() => {
+    setDurationPreset((current) => resolveDurationPreset(durationPresets, current));
+  }, [durationPresets, durationPreset]);
 
   // A model that declares aspectRatios offers only those. Switching to one that
   // cannot render the current selection snaps it rather than leaving a ratio on
   // screen that the model will warp — 1:1 on Wan 5B being the case that bit.
-  const allowedAspectRatios = useMemo(() => aspectRatiosFor(model, modelMeta[model]), [model, modelMeta]);
+  const allowedAspectRatios = useMemo(() => aspectRatiosFor(model, modelMeta[model]), [model, modelMeta, language]);
   useEffect(() => {
     setAspectRatio((current) => resolveAspectRatio(model, current, modelMeta[model]));
   }, [model, modelMeta]);
@@ -640,7 +751,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   // change the render and say so instead of labelling the tile.
   const profileSteps = useMemo(
     () => stepsFromProfile({ profileSpec: activeProfileSpec, stepsTyped }),
-    [activeProfileSpec, stepsTyped],
+    [activeProfileSpec, stepsTyped, language],
   );
 
   // Seed the controls from the registry's per-VRAM-class starting settings
@@ -678,11 +789,11 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       formData.append("name", file.name);
       const res = await fetch(`${API_BASE}/audio-foundry/voice-clips/upload`, { method: "POST", body: formData });
       const data = await res.json();
-      if (!res.ok || !data?.path) throw new Error(data?.error || `Upload failed: HTTP ${res.status}`);
+      if (!res.ok || !data?.path) throw new Error(data?.error || t("videoGenerator.errors.uploadHttp", { status: res.status }));
       setAudioGuide({ path: data.path, name: file.name });
       setVoiceClips((prev) => [{ id: data.id || file.name, filename: file.name, path: data.path }, ...prev]);
     } catch (err) {
-      setError(`Audio upload failed: ${err.message}`);
+      setError(t("videoGenerator.errors.audioUploadFailed", { reason: err.message }));
     } finally {
       setIsUploadingAudioGuide(false);
     }
@@ -734,6 +845,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     if (key) setDurationPreset(key);
     if (preset.style) setPromptStyle(preset.style);
   };
+
+  // A text prompt rendered through a keyframe still is an image-to-video clip.
+  const videoSize = pickedVideoSize
+    ?? defaultSizeFor(model, inputMode === "text" && (cinematicKeyframe || selectedSubjectIds.length > 0) ? "image" : inputMode);
 
   const videoDimensions = useMemo(() => {
     // Resolve through the model: the snap effect settles a render later, and
@@ -820,7 +935,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const computedParams = useMemo(() => {
     const quality = QUALITY_PRESETS[qualityPreset] || QUALITY_PRESETS.standard;
     const currentDurationPresets = durationPresetsFor(model, modelMeta[model]);
-    const baseDuration = currentDurationPresets[durationPreset] || currentDurationPresets.short;
+    const baseDuration = currentDurationPresets[resolveDurationPreset(currentDurationPresets, durationPreset)];
     const motion = MOTION_PRESETS[motionPreset] || MOTION_PRESETS.normal;
     const modelConfig = MODEL_OPTIONS[model] || {};
 
@@ -902,24 +1017,25 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       }
     }
 
-    // Low VRAM safe preset for Wan 2.2 on 16GB GPUs
-    // GGUF Q5 is already memory-efficient; moderate clamping
+    // Low VRAM for Wan 2.2: the clip gets shorter, the frame never gets smaller
+    // than the model's native size. Below it Wan stops resolving its subject:
+    // 480x256 (a 480 px long side at 16:9) came out unusable on an RX 7900 XTX
+    // (#378, 2026-11-17), and the 5B smeared at 736x416 against its 1280x704
+    // (see the wan22-5b entry). Anything larger is brought down to the native
+    // pixel area, aspect kept.
     if (lowVramMode && isWanModel(model, modelMeta[model])) {
-      // Clamp frames to short duration to reduce memory
-      if (effectiveDurationFrames > 33) {
-        effectiveDurationFrames = 33;
+      const shortFrames = durationPresetsFor(model, modelMeta[model])?.short?.duration_frames || 33;
+      if (effectiveDurationFrames > shortFrames) {
+        effectiveDurationFrames = shortFrames;
       }
 
-      // Reduce resolution — max 480px on longest side
-      const maxSafeSide = 480;
-      const longestSide = Math.max(width, height);
-      if (longestSide > maxSafeSide) {
-        const scale = maxSafeSide / longestSide;
+      const [nativeW, nativeH] = modelConfig.resolution || [832, 480];
+      const nativeArea = nativeW * nativeH;
+      if (width * height > nativeArea) {
+        const scale = Math.sqrt(nativeArea / (width * height));
         width = width * scale;
         height = height * scale;
       }
-      if (width < 256) width = 256;
-      if (height < 256) height = 256;
       ({ width, height } = snapDimensions(width, height, effectiveModel, modelMeta[effectiveModel]));
 
       // Moderate step reduction
@@ -940,11 +1056,13 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       if (!userOverrodeSteps && effectiveSteps > 30) {
         effectiveSteps = 30;
       }
-      // Cap frames to keep VRAM in check on 16GB cards
-      if (pixelArea >= 2_000_000 && effectiveDurationFrames > 33) {
-        effectiveDurationFrames = 33; // still looks great at 1080p
-      } else if (effectiveDurationFrames > 49) {
-        effectiveDurationFrames = 49; // 720p HD budget on 16GB
+      // Cap frames to keep VRAM in check on 16GB cards. The caps are declared
+      // per model in the registry; a model whose full clip fits declares none.
+      const frameCaps = modelCaps?.frame_caps_by_area ?? FRAME_CAPS_WHEN_UNDECLARED;
+      for (const cap of frameCaps) {
+        if (pixelArea >= cap.min_pixel_area && effectiveDurationFrames > cap.max_frames) {
+          effectiveDurationFrames = cap.max_frames;
+        }
       }
     }
 
@@ -973,10 +1091,12 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       combine_frames: advancedParams.combine_frames,
       face_restore: advancedParams.face_restore,
       lora_name: advancedParams.lora_name,
-      lora_strength: advancedParams.lora_strength,
+      lora_strength: advancedParams.lora_strength ?? undefined,
       adapters: (advancedParams.adapters || [])
         .filter((id) => applicableAdapters.some((a) => a.id === id))
-        .map((id) => ({ id, strength: advancedParams.adapter_strength ?? 0.7 })),
+        .map((id) => (advancedParams.adapter_strength != null
+          ? { id, strength: advancedParams.adapter_strength }
+          : { id })),
       text_encoder: applicableEncoders.some((e) => e.id === advancedParams.text_encoder)
         ? advancedParams.text_encoder
         : undefined,
@@ -993,9 +1113,11 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       subject_ids: selectedSubjectIds,
       interpolation_multiplier: tier.interpolation,
       upscale: tier.upscale || postUpscale,
+      // No enhance named: the render adds the Prompt style's and the Motion
+      // chip's words only (prompt_enhancer, level "picks").
       prompt_style: promptStyle,
-      enhance_prompt: enhancePrompt,
-      director_mode: directorMode,
+      // No director_mode: a chat model rewrites a prompt only in the box,
+      // through the wand, where the person reads what is sent.
       cinematic_keyframe: cinematicKeyframe || selectedSubjectIds.length > 0,
       director_guidance: directorGuidance.trim() || null,
       feta_weight: effectiveFeta ? fetaWeight : null,
@@ -1008,7 +1130,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           : {}),
       },
     };
-  }, [qualityPreset, durationPreset, motionPreset, model, advancedParams, videoDimensions, lowVramMode, qualityTier, promptStyle, enhancePrompt, directorMode, cinematicKeyframe, directorGuidance, fetaEnabled, fetaWeight, selectedSubjectIds, keyframeModel, postUpscale, highConsistencyMode, modelMeta, modelCaps, activeSpeedProfile, activeProfileSpec, stepsTyped, applicableAdapters, applicableEncoders]);
+  }, [qualityPreset, durationPreset, motionPreset, model, advancedParams, videoDimensions, lowVramMode, qualityTier, promptStyle, cinematicKeyframe, directorGuidance, fetaEnabled, fetaWeight, selectedSubjectIds, keyframeModel, postUpscale, highConsistencyMode, modelMeta, modelCaps, activeSpeedProfile, activeProfileSpec, stepsTyped, applicableAdapters, applicableEncoders]);
 
   // Low VRAM clamps frames, resolution and steps on CogVideoX and Wan only
   // (computedParams above); on other models the switch leaves the steps alone.
@@ -1024,10 +1146,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       const steps = Math.max(preset.num_inference_steps, min);
       if (seen.has(steps)) return;
       seen.add(steps);
-      out.push({ value: key, label: stripGlyph(preset.label), tooltip: `${steps} steps` });
+      out.push({ value: key, label: stripGlyph(preset.label), tooltip: t("videoGenerator.clip.stepsTooltip", { count: steps }) });
     });
     return out;
-  }, [model, lowVramMode, modelMeta, modelCaps]);
+  }, [model, lowVramMode, modelMeta, modelCaps, t, language]);
 
   useEffect(() => {
     if (qualityChipOptions.length === 0) return;
@@ -1035,6 +1157,71 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       setQualityPreset(qualityChipOptions[0].value);
     }
   }, [qualityChipOptions, qualityPreset]);
+
+  // Remember the settings for the next visit. A cast pick switches the
+  // keyframe on by itself, so those two keep their last value from without one.
+  const keptKeyframe = useRef({ cinematicKeyframe: opening.cinematicKeyframe, keyframeModel: opening.keyframeModel });
+  useEffect(() => {
+    if (!settingsLive) return;
+    if (selectedSubjectIds.length === 0) keptKeyframe.current = { cinematicKeyframe, keyframeModel };
+    writeSavedSettings(SAVED_SETTINGS_PAGE, {
+      inputMode, model, qualityPreset, durationPreset, motionPreset, aspectRatio,
+      videoSize: pickedVideoSize, qualityTier, promptStyle, fidelityMode,
+      directorGuidance, storyboardMode, storyboardShots, highConsistencyMode,
+      postUpscale, lookAndFeel, negativePrompt, fetaEnabled, fetaWeight,
+      ...keptKeyframe.current,
+      advancedParams: keptAdvanced(advancedParams),
+    });
+  }, [settingsLive, inputMode, model, qualityPreset, durationPreset, motionPreset, aspectRatio,
+    pickedVideoSize, qualityTier, promptStyle, fidelityMode,
+    cinematicKeyframe, directorGuidance, storyboardMode, storyboardShots, keyframeModel,
+    highConsistencyMode, postUpscale, lookAndFeel, negativePrompt, fetaEnabled, fetaWeight,
+    advancedParams, selectedSubjectIds.length]);
+
+  // Reset settings: back to a first visit's values. The prompt, picked files
+  // and cast stay; the model's own starting values are applied again.
+  const resetSettings = useCallback(() => {
+    clearSavedSettings(SAVED_SETTINGS_PAGE);
+    // The default model's own starting values, as its first selection sets them.
+    const target = SETTING_DEFAULTS.model;
+    const meta = modelMeta[target];
+    const guidance = MODEL_OPTIONS[target]?.defaultGuidance ?? MODEL_DEFAULT_GUIDANCE[familyType(target, meta)];
+    const tier = meta?.tier_defaults;
+    const tierDuration = tier?.frames
+      ? Object.entries(durationPresetsFor(target, meta)).find(([, preset]) => preset.duration_frames === tier.frames)?.[0]
+      : null;
+    guidanceSetFor.current = target;
+    seededTierFor.current = tier ? target : null;
+    setInputMode(SETTING_DEFAULTS.inputMode);
+    setModel(SETTING_DEFAULTS.model);
+    setQualityPreset(SETTING_DEFAULTS.qualityPreset);
+    setDurationPreset(tierDuration || SETTING_DEFAULTS.durationPreset);
+    setMotionPreset(SETTING_DEFAULTS.motionPreset);
+    setAspectRatio(resolveAspectRatio(target, SETTING_DEFAULTS.aspectRatio, meta));
+    setVideoSize(SETTING_DEFAULTS.videoSize);
+    setQualityTier(SETTING_DEFAULTS.qualityTier);
+    setPromptStyle(SETTING_DEFAULTS.promptStyle);
+    setFidelityMode(SETTING_DEFAULTS.fidelityMode);
+    setDirectorGuidance(SETTING_DEFAULTS.directorGuidance);
+    setStoryboardMode(SETTING_DEFAULTS.storyboardMode);
+    setStoryboardShots(SETTING_DEFAULTS.storyboardShots);
+    setHighConsistencyMode(SETTING_DEFAULTS.highConsistencyMode);
+    setPostUpscale(SETTING_DEFAULTS.postUpscale);
+    setLookAndFeel(SETTING_DEFAULTS.lookAndFeel);
+    setNegativePrompt(SETTING_DEFAULTS.negativePrompt);
+    setFetaEnabled(SETTING_DEFAULTS.fetaEnabled);
+    setFetaWeight(SETTING_DEFAULTS.fetaWeight);
+    setAdvancedParams({
+      ...ADVANCED_DEFAULTS,
+      ...(guidance != null ? { guidance_scale: guidance } : {}),
+      ...(tier?.speed_profile ? { speed_profile: tier.speed_profile } : {}),
+    });
+    if (selectedSubjectIds.length === 0) {
+      setCinematicKeyframe(SETTING_DEFAULTS.cinematicKeyframe);
+      setKeyframeModel(SETTING_DEFAULTS.keyframeModel);
+    }
+    toast?.showMessage(t("layout.savedSettings.resetDone"), "success");
+  }, [selectedSubjectIds.length, modelMeta, toast, t]);
 
   const {
     activeBatchId,
@@ -1050,6 +1237,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     handleCombineFrames,
     handleDeleteBatch,
     handleCancelBatch,
+    handlePauseBatch,
+    handleResumeBatch,
     handleRetryBatch,
     handleApproveClip,
     handleRerenderClip,
@@ -1074,7 +1263,6 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           body: JSON.stringify({
             prompt,
             prompt_style: promptStyle,
-            enhance_prompt: enhancePrompt,
             fidelity_mode: fidelityMode,
             model,
             width: (computedParams && computedParams.width) || videoDimensions.width,
@@ -1098,7 +1286,6 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       const verbatim = results.some((r) => Boolean(r.verbatim));
       setPreviewVerbatim(verbatim);
       setVerbatimPrompts(verbatim);
-      setPreviewEnhanceOff(results.some((r) => r.enhance_prompt === false));
       setPreviewCounts({ shown: results.length, total, storyboard: storyboardMode && inputMode === "text" });
       setShowPreview(true);
     } catch (e) {
@@ -1118,8 +1305,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
 
   // Which prompt controls the render reads right now (Motion chips, Prompt style).
   const promptControls = useMemo(
-    () => promptControlsState({ enhancePrompt, verbatimPrompts, inputMode, fidelityMode, directorMode, storyboardMode }),
-    [enhancePrompt, verbatimPrompts, inputMode, fidelityMode, directorMode, storyboardMode],
+    () => promptControlsState({ verbatimPrompts, inputMode, fidelityMode, storyboardMode }),
+    [verbatimPrompts, inputMode, fidelityMode, storyboardMode, language],
   );
 
   // End-frame modes the selected model declares (image mode): flf2v with a
@@ -1144,7 +1331,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     height: computedParams?.height,
     fps: computedParams?.fps || 24,
   }), [modelMeta, model, computedParams]);
-  const refProblems = useMemo(() => boardProblems(refBoard, refLimits, refFit), [refBoard, refLimits, refFit]);
+  const refProblems = useMemo(() => boardProblems(refBoard, refLimits, refFit), [refBoard, refLimits, refFit, language]);
 
   // Put a reference tag at the prompt's cursor (or its end).
   const insertPromptTag = useCallback((tag) => {
@@ -1168,7 +1355,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     // Frames are render inputs, not documents to search: no vision index pass.
     const docs = await uploadDroppedMedia(files, { http: axios, autoIndex: false });
     const images = docs.filter((d) => d.kind === "image");
-    if (images.length === 0) throw new Error("Only image files can be used as frames.");
+    if (images.length === 0) throw new Error(t("videoGenerator.errors.imagesOnly"));
     return images;
   }, []);
 
@@ -1183,7 +1370,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         thumbnailUrl: doc.thumbnail_url || `${API_BASE}/files/thumbnail?document_id=${doc.id}`,
       });
     } catch (err) {
-      setError(`End frame upload failed: ${err.response?.data?.error?.message || err.message}`);
+      setError(t("videoGenerator.errors.endFrameUploadFailed", { reason: err.response?.data?.error?.message || err.message }));
     } finally {
       setIsUploadingEndFrame(false);
     }
@@ -1203,13 +1390,98 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         documentId: doc.id,
       }));
       setSelectedImages((prev) => [...prev, ...newImages]);
-      setSuccess(`Uploaded ${newImages.length} image(s) to Files > Images`);
+      setSuccess(t("videoGenerator.messages.uploaded", { count: newImages.length }));
     } catch (err) {
-      setError(`Failed to upload files: ${err.response?.data?.error?.message || err.message}`);
+      setError(t("videoGenerator.errors.uploadFailed", { reason: err.response?.data?.error?.message || err.message }));
     } finally {
       setIsUploading(false);
     }
   }, [uploadImageDocuments]);
+
+  // Load the settings a clip made here carries inside it
+  // (backend/utils/embedded_recipe.py), the way Adjust & Retry loads a batch's.
+  // The latest state is read through a ref so the drop handlers stay stable.
+  const recipeContextRef = useRef({});
+  recipeContextRef.current = { model, modelMeta, adapterModels };
+  const applyEmbeddedRecipe = useCallback((recipe) => {
+    if (!recipe || recipe.kind !== "video") return false;
+    const ctx = recipeContextRef.current;
+    const known = Boolean(recipe.model && (MODEL_OPTIONS[recipe.model] || ctx.modelMeta[recipe.model]));
+    const target = known ? recipe.model : ctx.model;
+    const meta = ctx.modelMeta[target];
+    const notes = [];
+
+    if (known) setModel(recipe.model);
+    else if (recipe.model) notes.push(t("share.recipe.modelUnknown", { model: recipe.model }));
+    if (recipe.mode === "t2v") setInputMode("text");
+    if (recipe.mode === "i2v" || recipe.mode === "flf2v") {
+      setInputMode("image");
+      notes.push(recipe.start_image
+        ? t("share.recipe.needsStartImageNamed", { name: recipe.start_image })
+        : t("share.recipe.needsStartImage"));
+    }
+    setStoryboardMode(false);
+    if (recipe.prompt) setPromptsText(recipe.prompt);
+    // The prompt in the file already carries the Look & Feel it rendered with.
+    setLookAndFeel("");
+    setNegativePrompt(recipe.negative_prompt || "");
+    if (recipe.prompt_style) setPromptStyle(recipe.prompt_style);
+
+    const aspect = nearestAspect(recipe.width, recipe.height, aspectRatiosFor(target, meta));
+    if (aspect) setAspectRatio(aspect);
+    const size = nearestSize(recipe.width, recipe.height, VIDEO_SIZE_PRESETS);
+    if (size) setVideoSize(size);
+    const length = nearestDuration(recipe.frames, durationPresetsFor(target, meta));
+    if (length) setDurationPreset(length);
+
+    const { found, missing } = splitLoras(recipe, ctx.adapterModels);
+    if (missing.length) notes.push(t("share.recipe.lorasMissing", { names: missing.map((l) => l.name).join(", ") }));
+    const strengths = [...new Set(found.map((l) => l.strength).filter((v) => v != null))];
+    setAdvancedParams((prev) => ({
+      ...prev,
+      seed: recipe.seed != null && recipe.seed <= MAX_SEED ? String(recipe.seed) : "",
+      guidance_scale: recipe.guidance ?? prev.guidance_scale,
+      // Steps a preset or speed profile chose are left to it; typed ones load.
+      num_inference_steps: recipe.steps_typed && recipe.steps ? recipe.steps : null,
+      speed_profile: recipe.speed_profile || "standard",
+      lora_name: "",
+      lora_strength: null,
+      adapters: found.map((l) => l.name),
+      adapter_strength: strengths.length === 1 ? strengths[0] : null,
+    }));
+
+    // Not installed: the same notice Generate gives, with its Install button.
+    if (known && meta && meta.is_ready === false) {
+      setModelNotReady({
+        id: target,
+        name: meta.name || MODEL_OPTIONS[target]?.label || target,
+        missing: meta.missing_files || [],
+      });
+      setHighlightModelId(target);
+    } else {
+      setModelNotReady(null);
+    }
+    setError("");
+    setSuccess([t("share.recipe.loaded"), ...notes].join(" "));
+    return true;
+  }, [t]);
+
+  // A dropped clip that carries its settings loads them; anything else is
+  // taken as start frames, as before.
+  const handleDroppedFiles = useCallback(async (files) => {
+    if (!files || files.length === 0) return;
+    const hit = await firstRecipeAmong(files);
+    if (hit && applyEmbeddedRecipe(hit.recipe)) return;
+    const images = files.filter((f) => (f.type || "").startsWith("image/"));
+    if (images.length === 0) {
+      setError(t("share.recipe.noneInFile"));
+      return;
+    }
+    setInputMode("image");
+    handleFileUpload(images);
+  }, [applyEmbeddedRecipe, handleFileUpload, t]);
+
+  const pageDrop = usePageFileDrop({ onFiles: handleDroppedFiles });
 
   const handleDragOver = useCallback((e) => {
     e.preventDefault();
@@ -1229,9 +1501,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     setDragActive(false);
 
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleFileUpload(Array.from(e.dataTransfer.files));
+      handleDroppedFiles(Array.from(e.dataTransfer.files));
     }
-  }, [handleFileUpload]);
+  }, [handleDroppedFiles]);
 
   const removeSelectedImage = useCallback((imageId) => {
     setSelectedImages(prev => prev.filter(img => img.id !== imageId));
@@ -1330,29 +1602,30 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     setGalleryOpen(false);
   }, [batchImages, gallerySelectedImages]);
 
-  const handleGenerate = async () => {
+  // `schedule` ({ when, at }) saves the batch for the night shift or a time
+  // instead of queueing it now; the body is the one that would be sent now.
+  const handleGenerate = () => submitBatch(null);
+  const handleSchedule = (schedule) => submitBatch(schedule);
+
+  const submitBatch = async (schedule) => {
     setError("");
     setSuccess("");
     setBatchStatus(null);
 
-    if (inputMode === "ffmpeg") {
-      return handleFfmpegGenerate();
-    }
-
     if (inputMode === "text" && parsedPrompts.length === 0) {
-      setError("Please enter at least one prompt.");
+      setError(t("videoGenerator.errors.needPrompt"));
       return;
     }
     if (inputMode === "image" && selectedImages.length === 0 && !lastFrameOnly) {
       setError(endFrameModes.includes("l2v")
-        ? "Add a start image, or an end frame and a description."
-        : "Please select or upload at least one image.");
+        ? t("videoGenerator.errors.needStartOrEnd")
+        : t("videoGenerator.errors.needImage"));
       return;
     }
     if ((lastFrameOnly || inputMode === "references") && !promptsText.trim()) {
       setError(inputMode === "references"
-        ? "Describe the video, naming the references."
-        : "Describe the video that ends on the end frame.");
+        ? t("videoGenerator.errors.describeReferences")
+        : t("videoGenerator.errors.describeEndFrame"));
       return;
     }
     if (inputMode === "references" && refProblems.length > 0) {
@@ -1471,6 +1744,27 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           ? `${API_BASE}/batch-video/generate/text`
           : `${API_BASE}/batch-video/generate/image`;
 
+      if (schedule) {
+        const variant = inputMode === "references" ? "references" : inputMode === "text" || lastFrameOnly ? "text" : "image";
+        const firstLine = (motionPrompt || finalPrompts[0] || "").split("\n")[0].slice(0, 80);
+        try {
+          await createScheduledBatch(
+            { type: "video_batch", variant, name: t("videoGenerator.scheduledName", { prompt: firstLine }), request: body },
+            schedule,
+          );
+        } catch (e) {
+          setError(t("jobs.nightShift.addFailed", { error: e.message }));
+          return;
+        }
+        setSuccess(
+          schedule.when === WHEN.AT
+            ? t("jobs.nightShift.addedAt", { time: new Date(schedule.at).toLocaleString(uiLocale()) })
+            : t("jobs.nightShift.added"),
+        );
+        if (inputMode === "text") setPromptsText("");
+        return;
+      }
+
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1479,13 +1773,17 @@ const VideoGeneratorPage = ({ embedded = false }) => {
 
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
-        setError(refusalText(errorData) || `Failed to queue batch: HTTP ${res.status}`);
+        const refusal = refusalText(errorData) || t("videoGenerator.errors.queueFailedHttp", { status: res.status });
+        setError(refusal);
+        // A licence the person can confirm: the alert offers it and sends this request again.
+        const ack = licenseAckFrom(errorData);
+        setLicenceAsk(ack ? { ack, forError: refusal, retry: () => submitBatch(schedule) } : null);
         return;
       }
 
       const data = await res.json();
       if (!data.success) {
-        setError(formatUiError(data.error || data.message) || "Failed to queue batch");
+        setError(formatUiError(data.error || data.message) || t("videoGenerator.errors.queueFailedPlain"));
         return;
       }
 
@@ -1494,8 +1792,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       const gpuMsg = data.data?.gpu?.message;
       setSuccess(
         gpuMsg
-          ? `Batch queued. ${gpuMsg}`
-          : "Batch queued. Batches render one at a time; you can add more while this one runs."
+          ? t("videoGenerator.messages.queuedGpu", { message: gpuMsg })
+          : t("videoGenerator.messages.queued")
       );
       startPollingStatus(batchId);
       await fetchBatches();
@@ -1507,57 +1805,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         setPromptsText("");
       }
     } catch (e) {
-      setError(`Failed to queue batch: ${e.message}`);
+      setError(t("videoGenerator.errors.queueFailed", { reason: e.message }));
     } finally {
       setIsGenerating(false);
-    }
-  };
-
-  // FFmpeg still-clip generation: converts stills to clips with camera-only
-  // motion (no GPU / no AI / no distortion). Results return synchronously.
-  const handleFfmpegGenerate = async () => {
-    setFfError("");
-    setFfResults(null);
-    const imagePaths = selectedImages.map((img) => img.path);
-    if (imagePaths.length === 0) {
-      setFfError("Please upload or select at least one image.");
-      return;
-    }
-    setFfGenerating(true);
-    try {
-      const body = {
-        image_paths: imagePaths,
-        pattern: ffConfig.pattern,
-        duration_s: Number(ffConfig.duration_s),
-        fps: Number(ffConfig.fps),
-        width: Number(ffConfig.width),
-        height: Number(ffConfig.height),
-        framing: ffConfig.framing,
-        min_size: ffConfig.min_size || null,
-        focus_x: Number(ffConfig.focus_x),
-        focus_y: Number(ffConfig.focus_y),
-        pan_direction: ffConfig.pan_direction,
-      };
-      const res = await fetch(`${API_BASE}/batch-video/ffmpeg/stills`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const ed = await res.json().catch(() => ({}));
-        setFfError(formatUiError(ed.error || ed.message) || `HTTP ${res.status}`);
-        return;
-      }
-      const data = await res.json();
-      if (!data.success) {
-        setFfError(formatUiError(data.error || data.message) || "Generation failed");
-        return;
-      }
-      setFfResults(data.data);
-    } catch (e) {
-      setFfError(`Failed to generate clips: ${e.message}`);
-    } finally {
-      setFfGenerating(false);
     }
   };
 
@@ -1565,30 +1815,20 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   // the user can tweak one thing and re-generate (instead of remembering all the
   // settings). New batches store an exact `ui_config` snapshot → restored verbatim;
   // older batches fall back to the core fields from the persisted params.
-  const handleAdjustRetry = async (batchId) => {
+  // With `clipId` (the Media page's Adjust & Retry on one clip), that clip's
+  // prompt or start image and its seed replace the batch's.
+  const handleAdjustRetry = async (batchId, clipId = null) => {
     try {
       const res = await fetch(`${API_BASE}/batch-video/status/${batchId}`);
-      if (!res.ok) { setError(`Couldn't load settings: HTTP ${res.status}`); return; }
+      if (!res.ok) { setError(t("videoGenerator.errors.settingsHttp", { status: res.status })); return; }
       const data = await res.json();
       const rd = data?.data?.retry_data || data?.retry_data;
       const name = data?.data?.metadata?.display_name || batchId.slice(0, 8);
-      if (!rd) { setError("This batch didn't store its settings."); return; }
+      if (!rd) { setError(t("videoGenerator.errors.noSettings")); return; }
 
       const restoreImagesFromPaths = (paths) => {
         if (!Array.isArray(paths) || paths.length === 0) return;
-        const restored = paths.map((p, idx) => {
-          const parts = (p || "").replace(/\\/g, '/').split('/');
-          const filename = parts[parts.length - 1] || `image_${idx}.png`;
-          const match = (p || "").replace(/\\/g, '/').match(/\/image_batches\/([^/]+)\//);
-          const imgBatchId = match ? match[1] : batchId;
-          return {
-            id: `${imgBatchId}_${filename}`,
-            path: p,
-            thumbnailUrl: `${API_BASE}/batch-image/image/${imgBatchId}/${encodeURIComponent(filename)}?thumbnail=true`,
-            name: filename,
-            batchId: imgBatchId,
-          };
-        });
+        const restored = paths.map((p, idx) => restoredImage(p, idx, API_BASE));
         setSelectedImages(restored);
       };
 
@@ -1625,7 +1865,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           restoreImagesFromPaths(rd.image_paths || rd.params?.image_paths);
         }
 
-        setSuccess(`Loaded "${name}" settings into the panel — adjust anything, then Generate.`);
+        setSuccess(t("videoGenerator.messages.loadedSettings", { name }));
       } else {
         // Older batch (no snapshot): restore the core from the stored params.
         const p = rd.params || {};
@@ -1652,19 +1892,72 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           wan_sampler_profile: p.wan_sampler_profile ?? prev.wan_sampler_profile,
           face_restore: !!p.face_restore,
           lora_name: p.lora_name || "",
-          lora_strength: p.lora_strength ?? prev.lora_strength,
+          // A batch saved with no strength rendered at the LoRA's own.
+          lora_strength: p.lora_strength ?? null,
           frames_per_batch: p.frames_per_batch ?? prev.frames_per_batch,
           combine_frames: !!p.combine_frames,
           seed: p.seed != null ? String(p.seed) : "",
         }));
-        setSuccess(`Loaded "${name}" core settings (older batch — double-check resolution/duration).`);
+        setSuccess(t("videoGenerator.messages.loadedCoreSettings", { name }));
+      }
+      const clipIndex = clipId ? (rd.item_ids || []).indexOf(clipId) : -1;
+      if (clipIndex >= 0) {
+        if (rd.mode === "image") {
+          const path = (rd.image_paths || rd.params?.image_paths || [])[clipIndex];
+          if (path) {
+            setInputMode("image");
+            restoreImagesFromPaths([path]);
+          }
+        } else if (Array.isArray(rd.prompts) && rd.prompts[clipIndex] != null) {
+          // The filed prompt carries Look & Feel, which the form keeps in its own field.
+          const look = (rd.params?.ui_config?.lookAndFeel || "").trim();
+          const prompt = rd.prompts[clipIndex];
+          setInputMode("text");
+          setStoryboardMode(false);
+          setPromptsText(look && prompt.endsWith(`, ${look}`) ? prompt.slice(0, -(look.length + 2)) : prompt);
+        }
+        const clip = (data?.data?.results || data?.results || []).find((r) => r.item_id === clipId);
+        if (clip?.metadata?.seed != null) {
+          setAdvancedParams((prev) => ({ ...prev, seed: String(clip.metadata.seed) }));
+        }
+        setSuccess(t("videoGenerator.messages.loadedClip", { name }));
       }
       setError("");
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
-      setError(`Couldn't load settings: ${e.message}`);
+      setError(t("videoGenerator.errors.settingsFailed", { reason: e.message }));
     }
   };
+
+  // Adjust & Retry from the Media page: ?retry=<batch>[&clip=<clip>], loaded
+  // once, then dropped from the address so a reload does not load it again.
+  useEffect(() => {
+    const retry = searchParams.get("retry");
+    if (!retry) return;
+    handleAdjustRetry(retry, searchParams.get("clip"));
+    const next = new URLSearchParams(searchParams);
+    next.delete("retry");
+    next.delete("clip");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  // A recipe handed over from another page (the chat's "Open in Video Gen"),
+  // loaded once the model list is known so its model can be matched.
+  useEffect(() => {
+    if (!modelsChecked) return;
+    const recipe = takeStashedRecipe("video");
+    if (recipe) applyEmbeddedRecipe(recipe);
+  }, [modelsChecked, applyEmbeddedRecipe]);
+
+  // ?models=1 (a refused Regenerate's install button) opens Manage Video Models,
+  // then is dropped from the address so a reload does not open it again.
+  useEffect(() => {
+    if (!searchParams.get("models")) return;
+    setVideoModelsModalOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("models");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const handleDeleteVideo = async (batchId, videoName) => {
     try {
@@ -1678,10 +1971,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         await fetchBatches();
       } else {
         const body = await res.json().catch(() => ({}));
-        setError(`Couldn't delete the video: ${refusalText(body) || res.statusText}`);
+        setError(t("videoGenerator.errors.deleteVideoFailed", { reason: refusalText(body) || res.statusText }));
       }
     } catch (e) {
-      setError(`Couldn't delete the video: ${e.message}`);
+      setError(t("videoGenerator.errors.deleteVideoFailed", { reason: e.message }));
     }
   };
 
@@ -1706,7 +1999,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || !body.success) {
-        setError(`Couldn't rename the video: ${refusalText(body) || res.statusText}`);
+        setError(t("videoGenerator.errors.renameFailed", { reason: refusalText(body) || res.statusText }));
         return;
       }
       const renamed = body.data;
@@ -1714,10 +2007,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
       setVideoPlayer((prev) => applyClipRenameToPlayer(prev, batchId, renamed, (path) =>
         `${API_BASE}/batch-video/video/${batchId}/${encodePathSegments(PathFromUrl(path))}`,
       ));
-      setSuccess(`Renamed to ${clipFileName(renamed.video_path)}.`);
+      setSuccess(t("videoGenerator.messages.renamed", { name: clipFileName(renamed.video_path) }));
       fetchBatches();
     } catch (e) {
-      setError(`Couldn't rename the video: ${e.message}`);
+      setError(t("videoGenerator.errors.renameFailed", { reason: e.message }));
     }
   };
 
@@ -1726,31 +2019,24 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     return batchStatus.results;
   }, [batchStatus]);
 
-  // Live per-step progress for the currently-rendering video. The batch bar only
-  // moves when a whole clip finishes; THIS shows "denoising 12/50" inside the
-  // active clip, fed by the ComfyUI ws progress bridge (process_type=video_render,
-  // process_id=item_id). Single GPU = at most one active render, so we just take
-  // the freshest non-terminal video_render process (preferring this batch's).
-  const { getProcessesByType, activeProcesses, getPreviewUrl } = useUnifiedProgress();
-  const activeStep = useMemo(() => {
-    if (!batchStatus || batchStatus.status !== "running") return null;
-    const live = (getProcessesByType("video_render") || []).filter((p) =>
-      !["complete", "end", "error", "cancelled"].includes(p.status)
-    );
-    if (!live.length) return null;
-    const mine = live.filter((p) => p.additional_data?.batch_id === batchStatus.batch_id);
-    const pool = mine.length ? mine : live;
-    return pool.reduce((a, b) => (b.timestamp > a.timestamp ? b : a));
-  }, [batchStatus, getProcessesByType, activeProcesses]);
-
-  const controlsDisabled = isGenerating || ffGenerating;
+  const controlsDisabled = isGenerating;
   const canQueue =
-    !isGenerating && !ffGenerating && (
+    !isGenerating && (
       inputMode === "text" ? parsedPrompts.length > 0
         : inputMode === "references"
           ? promptsText.trim().length > 0 && refBoard.images.length + refBoard.videos.length > 0
           : selectedImages.length > 0 || (lastFrameOnly && promptsText.trim().length > 0)
     );
+  // What Add to queue is waiting for, in the terms of the input mode.
+  const queueBlockedWhy = canQueue || isGenerating
+    ? ""
+    : inputMode === "text"
+      ? t("videoGenerator.mode.needPrompt")
+      : inputMode === "references"
+        ? t("videoGenerator.mode.needPromptAndReference")
+        : lastFrameOnly
+          ? t("videoGenerator.mode.needImageOrPrompt")
+          : t("videoGenerator.mode.needImage");
   const { gpuBusy, blockReason, blockDetail } = useJobsGate({ submitMode: "queue" });
   const castIdentityLocked = selectedSubjectIds.length > 0;
   const keyframeModelOptions = useMemo(() => {
@@ -1767,7 +2053,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     const playIdx = playable.findIndex(r => r.item_id === res.item_id);
     setVideoPlayer({
       url: videoUrl,
-      title: res.video_path?.split("/").pop() || `Video ${idx + 1}`,
+      title: res.video_path?.split("/").pop() || t("videoGenerator.player.fallbackTitle", { number: idx + 1 }),
       batchId: batchStatus.batch_id,
       results: playable,
       currentIndex: playIdx >= 0 ? playIdx : 0,
@@ -1775,85 +2061,99 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   };
 
   const confirmDeleteVideo = (batchId, res) => setConfirmAction({
-    title: "Delete this video?",
-    description: "Removes the file. Other clips in the batch stay.",
-    facts: [{ label: "File", value: PathFromUrl(res.video_path) }],
-    keeps: "the rest of this batch, other batches, the form",
-    confirmLabel: "Delete video",
+    title: t("videoGenerator.confirm.deleteVideoTitle"),
+    description: t("videoGenerator.confirm.deleteVideoText"),
+    facts: [{ label: t("videoGenerator.confirm.file"), value: PathFromUrl(res.video_path) }],
+    keeps: t("videoGenerator.confirm.deleteVideoKeeps"),
+    confirmLabel: t("videoGenerator.confirm.deleteVideo"),
     run: () => handleDeleteVideo(batchId, PathFromUrl(res.video_path)),
   });
 
   const confirmCancelBatch = (b) => setConfirmAction({
-    title: "Cancel this batch?",
-    description: "Stops the GPU job. Clips already written stay on disk.",
-    facts: [{ label: "Batch", value: b.display_name || b.batch_id.slice(0, 8) }],
-    keeps: "finished videos in this batch, the form, other batches",
-    confirmLabel: "Cancel batch",
+    title: t("videoGenerator.confirm.cancelBatchTitle"),
+    description: t("videoGenerator.confirm.cancelBatchText"),
+    facts: [{ label: t("videoGenerator.confirm.batch"), value: b.display_name || b.batch_id.slice(0, 8) }],
+    keeps: t("videoGenerator.confirm.cancelBatchKeeps"),
+    confirmLabel: t("videoGenerator.confirm.cancelBatch"),
     run: () => handleCancelBatch(b.batch_id),
   });
 
   const confirmDeleteBatch = (b) => setConfirmAction({
-    title: `Delete "${b.display_name || `Batch ${b.batch_id.slice(0, 8)}`}"?`,
-    description: "Removes this batch and every video in it.",
-    facts: [{ label: "Videos", value: String(b.completed_videos ?? 0) }],
-    keeps: "other batches, installed models, and the prompt in the form",
-    confirmLabel: "Delete batch",
+    title: t("videoGenerator.confirm.deleteBatchTitle", {
+      name: b.display_name || t("videoGenerator.library.batchName", { id: b.batch_id.slice(0, 8) }),
+    }),
+    description: t("videoGenerator.confirm.deleteBatchText"),
+    facts: [{ label: t("videoGenerator.confirm.videos"), value: String(b.completed_videos ?? 0) }],
+    keeps: t("videoGenerator.confirm.deleteBatchKeeps"),
+    confirmLabel: t("videoGenerator.confirm.deleteBatch"),
     run: () => handleDeleteBatch(b.batch_id),
   });
 
-  const resultMenuActions = () => {
-    if (!resultMenu.payload || !batchStatus) return [];
-    const { res, idx, videoUrl } = resultMenu.payload;
+  // Stable handlers for BatchLibraryGrid, which skips rendering unless they change.
+  const openBatch = useCallback((b) => {
+    setActiveBatchId(b.batch_id);
+    startPollingStatus(b.batch_id);
+  }, [setActiveBatchId, startPollingStatus]);
+  const confirmDeleteBatchRef = useRef(confirmDeleteBatch);
+  confirmDeleteBatchRef.current = confirmDeleteBatch;
+  const requestDeleteBatch = useCallback((b) => confirmDeleteBatchRef.current(b), []);
+
+  const resultMenuActions = (payload) => {
+    if (!payload || !batchStatus) return [];
+    const { res, idx, videoUrl } = payload;
     const batchId = batchStatus.batch_id;
     const held = res.success && res.review?.state === "needs_review";
     return [
-      videoUrl && { label: "Play", onClick: () => openResultPlayer(res, idx, videoUrl) },
-      videoUrl && { label: "Open in new tab", onClick: () => window.open(videoUrl, "_blank") },
+      videoUrl && { label: t("videoGenerator.menu.play"), onClick: () => openResultPlayer(res, idx, videoUrl) },
+      videoUrl && { label: t("videoGenerator.menu.openInNewTab"), onClick: () => window.open(videoUrl, "_blank") },
+      res.video_path && {
+        label: t("share.export.open"),
+        onClick: () => setShareSource({ batchId, video: PathFromUrl(res.video_path) }),
+      },
       res.metadata?.seed != null && {
-        label: "Use this clip's seed",
+        label: t("videoGenerator.menu.useSeed"),
         onClick: () => {
           setAdvancedParams((prev) => ({ ...prev, seed: String(res.metadata.seed) }));
-          setSuccess(`Seed ${res.metadata.seed} is set in Advanced. Clear it to get random seeds again.`);
+          setSuccess(t("videoGenerator.messages.seedSet", { seed: res.metadata.seed }));
         },
       },
-      held && { label: "Approve clip", onClick: () => handleApproveClip(batchId, res.item_id), dividerBefore: true },
-      held && { label: "Re-render clip", onClick: () => handleRerenderClip(batchId, res.item_id) },
+      held && { label: t("videoGenerator.menu.approveClip"), onClick: () => handleApproveClip(batchId, res.item_id), dividerBefore: true },
+      held && { label: t("videoGenerator.menu.rerenderClip"), onClick: () => handleRerenderClip(batchId, res.item_id) },
       !res.video_path && res.frame_paths?.length > 0 && {
-        label: "Combine Frames",
+        label: t("videoGenerator.menu.combineFrames"),
         onClick: () => handleCombineFrames(batchId, res.item_id),
       },
       res.video_path && {
-        label: "Rename…",
+        label: t("videoGenerator.menu.rename"),
         onClick: () => handleRenameVideo(batchId, PathFromUrl(res.video_path)),
         dividerBefore: true,
       },
       res.video_path && {
-        label: "Delete video…",
+        label: t("videoGenerator.menu.deleteVideo"),
         onClick: () => confirmDeleteVideo(batchId, res),
         color: "error.main",
       },
     ];
   };
 
-  const batchMenuActions = () => {
-    const b = batchMenu.payload;
+  const batchMenuActions = (b) => {
     if (!b) return [];
     const running = b.status === "running" || b.status === "pending" || b.status === "processing";
     const finished = b.status === "completed" || b.status === "error" || b.status === "cancelled";
     return [
       {
-        label: "Open",
+        label: t("videoGenerator.menu.open"),
         onClick: () => {
           setActiveBatchId(b.batch_id);
           startPollingStatus(b.batch_id);
         },
       },
-      b.status === "completed" && { label: "Download All Videos", onClick: () => handleDownloadBatch(b.batch_id) },
-      finished && { label: "Adjust & Retry", onClick: () => handleAdjustRetry(b.batch_id) },
-      b.status === "error" && b.can_retry && { label: "Retry", onClick: () => handleRetryBatch(b.batch_id) },
-      running && { label: "Cancel batch…", onClick: () => confirmCancelBatch(b), dividerBefore: true },
+      b.status === "completed" && { label: t("videoGenerator.menu.downloadAll"), onClick: () => handleDownloadBatch(b.batch_id) },
+      finished && { label: t("videoGenerator.menu.adjustRetry"), onClick: () => handleAdjustRetry(b.batch_id) },
+      b.status === "error" && b.can_retry && { label: t("videoGenerator.menu.retry"), onClick: () => handleRetryBatch(b.batch_id) },
+      running && { label: t("videoGenerator.menu.cancelBatch"), onClick: () => confirmCancelBatch(b), dividerBefore: true },
       {
-        label: "Delete batch…",
+        label: t("videoGenerator.menu.deleteBatch"),
         onClick: () => confirmDeleteBatch(b),
         color: "error.main",
         dividerBefore: !running,
@@ -1861,19 +2161,69 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     ];
   };
 
+  // The cards are memoized, so they are handed functions that keep their
+  // identity; each call still runs this render's version.
+  // The header carries Add to queue when this page renders inside the app
+  // frame; the Settings card keeps its own button only when it does not.
+  const headerHasStart = usePageHasHeader();
+  const actions = useStableCallbacks({
+    applyPromptPreset,
+    batchMenuActions,
+    confirmCancelBatch,
+    confirmDeleteVideo,
+    fetchBatches,
+    fetchPromptPreview,
+    handleAdjustRetry,
+    handleApproveClip,
+    handleAudioGuideUpload,
+    handleCancelBatch,
+    handlePauseBatch,
+    handleResumeBatch,
+    handleClearCompletedQueue,
+    handleCombineFrames,
+    handleDeleteBatch,
+    handleDownloadBatch,
+    handleDragLeave,
+    handleDragOver,
+    handleDrop,
+    handleEndFrameUpload,
+    handleFileUpload,
+    handleGenerate,
+    handleSchedule,
+    handleRenameVideo,
+    handleRerenderClip,
+    handleRetryBatch,
+    insertPromptTag,
+    openBatch,
+    openGallery,
+    openResultPlayer,
+    removeSelectedImage,
+    requestDeleteBatch,
+    resultMenuActions,
+  });
+
   return (
-    <PageLayout title={embedded ? undefined : "Video Generation"} variant={embedded ? "fullscreen" : "standard"} noPadding={embedded}>
+    <PageLayout title={embedded ? undefined : t("videoGenerator.page.title")} variant={embedded ? "fullscreen" : "standard"} noPadding={embedded}>
+      <RecipeDropOverlay
+        active={pageDrop.isDragActive}
+        label={t("share.recipe.dropVideoLabel")}
+        hint={t("share.recipe.dropVideoHint")}
+      />
 
       {/* Error/Success Messages */}
       {error && (
-        <CollapsibleAlert severity="error" sx={{ mb: 3 }} onClose={() => setError('')}>
+        <CollapsibleAlert
+          severity="error"
+          sx={{ mb: 3 }}
+          onClose={() => { setError(''); setLicenceAsk(null); }}
+          action={licenceAsk && licenceAsk.forError === error ? (
+            <CommercialAckAction
+              ack={licenceAsk.ack}
+              retry={() => { setError(''); setLicenceAsk(null); licenceAsk.retry(); }}
+            />
+          ) : undefined}
+        >
           {formatUiError(error)}
-        </CollapsibleAlert>
-      )}
-
-      {success && (
-        <CollapsibleAlert severity="success" sx={{ mb: 3 }} onClose={() => setSuccess('')}>
-          {formatUiError(success) || String(success)}
         </CollapsibleAlert>
       )}
 
@@ -1892,33 +2242,42 @@ const VideoGeneratorPage = ({ embedded = false }) => {
               startIcon={<SettingsIcon />}
               onClick={() => { setHighlightModelId(modelNotReady.id); setVideoModelsModalOpen(true); }}
             >
-              Download {modelNotReady.name}
+              {t("videoGenerator.notReady.download", { name: modelNotReady.name })}
             </Button>
           }
         >
-          <strong>{modelNotReady.name} isn’t fully installed.</strong> Generating now would
-          silently fall back to a lower-quality model — so it’s blocked. Install it first
-          {modelNotReady.missing?.length
-            ? ` (${modelNotReady.missing.length} file${modelNotReady.missing.length > 1 ? "s" : ""} missing)`
-            : ""}, then generate again.
+          <Trans
+            i18nKey="videoGenerator.notReady.alert"
+            values={{
+              name: modelNotReady.name,
+              missing: modelNotReady.missing?.length
+                ? ` ${t("videoGenerator.notReady.missingFiles", { count: modelNotReady.missing.length })}`
+                : "",
+            }}
+            components={{ bold: <strong /> }}
+          />
         </CollapsibleAlert>
       )}
 
-      <DashboardStrip>
-        <DashboardTile
-          label="Model"
+      {/* The page is five cards on the shared board: the current setup at a
+          glance, what to make, how to make it, what is rendering, and what has
+          been made. */}
+      <Box sx={{ mt: 0.5 }}>
+        <PageStatus>
+        <StatusChip
+          label={t("videoGenerator.tiles.model")}
           value={MODEL_OPTIONS[model]?.label || model}
-          sub={modelMeta[model]?.is_ready === false ? "not installed" : accelLabel || "readiness unknown"}
+          sub={modelMeta[model]?.is_ready === false ? t("videoGenerator.tiles.notInstalled") : accelLabel || t("videoGenerator.tiles.readinessUnknown")}
           tone={modelMeta[model]?.is_ready === false ? "error" : modelMeta[model]?.is_ready ? "ok" : "off"}
           onClick={() => setVideoModelsModalOpen(true)}
         />
-        <DashboardTile
-          label="Frame"
+        <StatusChip
+          label={t("videoGenerator.tiles.frame")}
           value={`${computedParams.width}×${computedParams.height}`}
-          sub={`${computedParams.duration_frames} frames · ${computedParams.fps} fps`}
+          sub={t("videoGenerator.tiles.frameSub", { frames: computedParams.duration_frames, fps: computedParams.fps })}
         />
-        <DashboardTile
-          label="Steps"
+        <StatusChip
+          label={t("videoGenerator.tiles.steps")}
           value={String(computedParams.num_inference_steps)}
           sub={stepsTileNote({
             lowVramClamp: lowVramClampApplies,
@@ -1926,1686 +2285,233 @@ const VideoGeneratorPage = ({ embedded = false }) => {
             presetLabel: qualityChipOptions.find((o) => o.value === qualityPreset)?.label,
           })}
         />
-        <DashboardTile
-          label="Queue"
+        <StatusChip
+          label={t("videoGenerator.tiles.queue")}
           value={
             queue.filter((q) => ["queued", "running", "pending"].includes(q.status)).length
-              ? `${queue.filter((q) => ["queued", "running", "pending"].includes(q.status)).length} active`
-              : "Idle"
+              ? t("videoGenerator.queue.active", { count: queue.filter((q) => ["queued", "running", "pending"].includes(q.status)).length })
+              : t("videoGenerator.tiles.idle")
           }
           tone={gpuBusy ? "warn" : "ok"}
-          sub={gpuBusy ? blockReason || "GPU busy" : "ready to queue"}
+          sub={gpuBusy ? blockReason || t("videoGenerator.tiles.gpuBusy") : t("videoGenerator.tiles.readyToQueue")}
         />
-      </DashboardStrip>
-
-      <Grid container spacing={3} sx={{ mt: 0.5 }}>
-        {/* Compose */}
-        <Grid item xs={12} lg={6}>
-          <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5, opacity: controlsDisabled ? 0.5 : 1, pointerEvents: controlsDisabled ? "none" : "auto" }}>
-            <SettingsPanel
-              id="videogen-mode"
-              title="Mode"
-              description="How this job spends the GPU."
-              actions={
-                <ActionButton
-                  kind={canQueue ? "primary" : "neutral"}
-                  onClick={handleGenerate}
-                  loading={isGenerating || ffGenerating}
-                  disabled={!canQueue || controlsDisabled}
-                >
-                  {inputMode === "ffmpeg" ? "Generate FFmpeg clips" : "Add to queue"}
-                </ActionButton>
-              }
-            >
-              <Line>
-                <SettingChip
-                  label="Low VRAM"
-                  on={lowVramMode}
-                  note={lowVramMode ? (lowVramClampApplies ? "next job" : "not for this model") : undefined}
-                  tooltip={lowVramClampApplies || !lowVramMode
-                    ? "Reduces frames, resolution, and steps for CogVideoX and Wan, for a card that runs out of memory. Off by default."
-                    : "Clamps frames, resolution and steps for CogVideoX and Wan only; this model renders at the settings shown."}
-                  onToggle={(next) => {
-                    setLowVramMode(next);
-                    localStorage.setItem("lowVramMode", next.toString());
-                    if (next && highConsistencyMode) setHighConsistencyMode(false);
-                  }}
-                />
-                <SettingChip
-                  label="High consistency"
-                  on={highConsistencyMode}
-                  tooltip="Director, keyframe→I2V, cinema post, face restore when available. Turns Low VRAM off."
-                  onToggle={(next) => {
-                    setHighConsistencyMode(next);
-                    if (next && lowVramMode) {
-                      setLowVramMode(false);
-                      localStorage.setItem("lowVramMode", "false");
-                    }
-                  }}
-                />
-              </Line>
-            </SettingsPanel>
-
-            <SettingsPanel id="videogen-prompt" title="Prompt">
-              <Cluster label="Input">
-                <ChoiceChips
-                  ariaLabel="Input mode"
-                  value={inputMode}
-                  onChange={setInputMode}
-                  options={[
-                    { value: "text", label: "Text" },
-                    { value: "image", label: "Image" },
-                    { value: "ffmpeg", label: "FFmpeg" },
-                    ...(refModelIds.length > 0
-                      ? [{ value: "references", label: "References", tooltip: "Pictures, clips and audio the clip keeps: who is in it, how it moves, how it sounds." }]
-                      : []),
-                  ]}
-                />
-              </Cluster>
-              {inputMode === "text" && promptPresets.length > 0 && (
-                <Cluster label="Preset">
-                  <Line nowrap>
-                    <FormControl size="small" className="grow">
-                      <InputLabel>Prompt preset</InputLabel>
-                      <Select
-                        value={selectedPromptPreset}
-                        onChange={(e) => applyPromptPreset(e.target.value)}
-                        label="Prompt preset"
-                      >
-                        <MenuItem value="">None</MenuItem>
-                        {promptPresets.map((p) => (
-                          <MenuItem key={p.slug} value={p.slug}>
-                            {p.title}
-                          </MenuItem>
-                        ))}
-                      </Select>
-                    </FormControl>
-                  </Line>
-                  {promptGallery?.source?.url && (
-                    <Hint>
-                      Written in the model&apos;s structured prompt format. More in the{" "}
-                      <a href={promptGallery.source.url} target="_blank" rel="noreferrer noopener">
-                        community gallery
-                      </a>
-                      .
-                    </Hint>
-                  )}
-                </Cluster>
-              )}
-              {inputMode === "references" ? (
-                <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
-                  <ReferenceBoard
-                    value={refBoard}
-                    onChange={setRefBoard}
-                    limits={refLimits}
-                    fit={refFit}
-                    onInsertTag={insertPromptTag}
-                    onError={setError}
-                  />
-                  <TextField
-                    label="Describe the video"
-                    multiline
-                    minRows={3}
-                    maxRows={8}
-                    value={promptsText}
-                    onChange={(e) => setPromptsText(e.target.value)}
-                    inputRef={promptInputRef}
-                    placeholder='Maya walks into the cafe, looks at the camera and says "Morning!"'
-                    helperText={enhancePrompt
-                      ? 'Use the names you gave above, or click a tag to insert it. Write a spoken line as: the chef says: "…"'
-                      : "Enhance is off: this is sent as typed, so name references by their tags."}
-                    fullWidth
-                    size="small"
-                  />
-                  {refProblems.length > 0 && (refBoard.images.length + refBoard.videos.length + refBoard.audios.length) > 0 && (
-                    <Hint sx={{ color: "warning.main" }}>{refProblems.join(" ")}</Hint>
-                  )}
-                </Box>
-              ) : inputMode === "text" ? (
-                <TextField
-                  label={storyboardMode ? "Storyboard concept" : "What do you want to see? (one prompt per line)"}
-                  multiline
-                  minRows={storyboardMode ? 2 : 3}
-                  maxRows={storyboardMode ? 4 : 6}
-                  value={promptsText}
-                  onChange={(e) => setPromptsText(e.target.value)}
-                  placeholder={
-                    storyboardMode
-                      ? "A lone astronaut discovers a bioluminescent forest on an alien moon"
-                      : "A majestic eagle soaring over mountains at sunset"
-                  }
-                  helperText={
-                    storyboardMode
-                      ? `One concept only — becomes ${storyboardShots} connected shots.`
-                      : parsedPrompts.length > 1
-                        ? `${parsedPrompts.length} clips — Look & Feel applies to all.`
-                        : undefined
-                  }
-                  fullWidth
-                  size="small"
-                />
-              ) : (
-                <Box>
-                  {inputMode !== "ffmpeg" && (
-                  <TextField
-                    label={selectedImages.length === 0 && endFrame && endFrameModes.includes("l2v")
-                      ? "Describe the video that ends on the end frame"
-                      : "Describe the motion or action (optional)"}
-                    multiline
-                    minRows={2}
-                    maxRows={4}
-                    value={promptsText}
-                    onChange={(e) => setPromptsText(e.target.value)}
-                    placeholder="Slow camera zoom in with a gentle head turn"
-                    fullWidth
-                    size="small"
-                    sx={{ mb: 1.5 }}
-                  />
-                  )}
-                  <Box
-                    onDragOver={handleDragOver}
-                    onDragLeave={handleDragLeave}
-                    onDrop={handleDrop}
-                    onClick={() => fileInputRef.current?.click()}
-                    sx={{
-                      border: "2px dashed",
-                      borderColor: dragActive ? "primary.main" : "divider",
-                      borderRadius: "8px",
-                      p: 2,
-                      textAlign: "center",
-                      bgcolor: dragActive ? "action.hover" : "transparent",
-                      cursor: "pointer",
-                    }}
-                  >
-                    {isUploading ? (
-                      <CircularProgress size={28} />
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">
-                        Drop images here, or click to upload
-                      </Typography>
-                    )}
-                  </Box>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    accept="image/*"
-                    style={{ display: "none" }}
-                    onChange={(e) => {
-                      if (e.target.files && e.target.files.length > 0) {
-                        handleFileUpload(Array.from(e.target.files));
-                        e.target.value = "";
-                      }
-                    }}
-                  />
-                  <Line sx={{ mt: 1 }}>
-                    <ActionButton onClick={openGallery}>Select from gallery</ActionButton>
-                  </Line>
-                  {endFrameModes.length > 0 && (
-                    <Box sx={{ mt: 1.5 }}>
-                      <FrameSlot
-                        label="End frame"
-                        value={endFrame}
-                        onChange={setEndFrame}
-                        onUploadFile={handleEndFrameUpload}
-                        uploading={isUploadingEndFrame}
-                        hint={endFrameModes.includes("l2v")
-                          ? "The clip ends on this picture. Without a start image, it is made from your description."
-                          : "The clip ends on this picture."}
-                      />
-                    </Box>
-                  )}
-                  {selectedImages.length > 0 && (
-                    <Box sx={{ mt: 1, display: "flex", gap: 1, flexWrap: "wrap" }}>
-                      {selectedImages.map((img) => (
-                        <Box key={img.id} sx={{ position: "relative", width: 72, height: 72, borderRadius: "6px", overflow: "hidden" }}>
-                          <Box component="img" src={img.thumbnailUrl} alt={img.name} sx={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                          <IconButton
-                            size="small"
-                            onClick={() => removeSelectedImage(img.id)}
-                            sx={{ position: "absolute", top: 2, right: 2, bgcolor: "rgba(0,0,0,0.6)", color: "white", p: 0.25 }}
-                          >
-                            <CloseIcon sx={{ fontSize: 14 }} />
-                          </IconButton>
-                        </Box>
-                      ))}
-                    </Box>
-                  )}
-
-                  {inputMode === "ffmpeg" && (
-                    <Stack spacing={2} sx={{ mt: 2 }}>
-                      <Paper variant="outlined" sx={{ p: 1.5, bgcolor: "action.hover" }}>
-                        <Typography variant="caption" color="text.secondary">
-                          FFmpeg converts each still to a clip with <b>camera-only</b> motion —
-                          the artwork is never re-rendered, so there is <b>zero distortion and zero
-                          color change</b>. No GPU needed.
-                        </Typography>
-                      </Paper>
-
-                      <Box>
-                        <Typography variant="caption" fontWeight="bold" color="text.secondary">
-                          Motion pattern
-                        </Typography>
-                        <Box sx={{ mt: 0.5 }}>
-                          <ChoiceChips
-                            ariaLabel="FFmpeg motion pattern"
-                            value={ffConfig.pattern}
-                            onChange={(v) => setFfConfig((c) => ({ ...c, pattern: v }))}
-                            options={[
-                              { value: "static", label: "A · Static" },
-                              { value: "ken_burns_zoom", label: "B · Zoom" },
-                              { value: "ken_burns_pan", label: "C · Pan" },
-                            ]}
-                          />
-                        </Box>
-                        <Typography variant="caption" color="text.secondary">
-                          {ffConfig.pattern === "static" && "Holds the image still — pixel-perfect, no movement."}
-                          {ffConfig.pattern === "ken_burns_zoom" && "Slow camera push-in (zoom)."}
-                          {ffConfig.pattern === "ken_burns_pan" && "Slow camera pan."}
-                        </Typography>
-                      </Box>
-
-                      {/* Pan direction — only for the Pan pattern */}
-                      {ffConfig.pattern === "ken_burns_pan" && (
-                        <Box>
-                          <Typography variant="caption" fontWeight="bold" color="text.secondary">
-                            Pan direction
-                          </Typography>
-                          <Box sx={{ mt: 0.5 }}>
-                            <ChoiceChips
-                              ariaLabel="FFmpeg pan direction"
-                              value={ffConfig.pan_direction}
-                              onChange={(v) => setFfConfig((c) => ({ ...c, pan_direction: v }))}
-                              options={[
-                                { value: "left-to-right", label: "Left → Right" },
-                                { value: "right-to-left", label: "Right → Left" },
-                                { value: "top-to-bottom", label: "Top → Bottom" },
-                                { value: "bottom-to-top", label: "Bottom → Top" },
-                                { value: "random", label: "Random" },
-                              ]}
-                            />
-                          </Box>
-                        </Box>
-                      )}
-
-                      {/* Framing — how the image is placed on the output frame */}
-                      <Box>
-                        <Typography variant="caption" fontWeight="bold" color="text.secondary">
-                          Framing
-                        </Typography>
-                        <Box sx={{ mt: 0.5 }}>
-                          <ChoiceChips
-                            ariaLabel="FFmpeg framing"
-                            value={ffConfig.framing}
-                            onChange={(v) => setFfConfig((c) => ({ ...c, framing: v }))}
-                            options={[
-                              { value: "fit", label: "Letterbox" },
-                              { value: "cover", label: "Zoom to fill" },
-                              { value: "native", label: "Match image" },
-                            ]}
-                          />
-                        </Box>
-                        <Typography variant="caption" color="text.secondary">
-                          {ffConfig.framing === "fit" && "Keep the image size (never upscaled), centered on black — letterbox."}
-                          {ffConfig.framing === "cover" && "Zoom the image to fill the whole frame, cropping the overflow."}
-                          {ffConfig.framing === "native" && "Output video size = the image's own size, clamped to a min/max."}
-                        </Typography>
-                        {ffConfig.framing === "native" && (
-                          <Stack direction="row" spacing={1} sx={{ mt: 0.5 }} alignItems="center">
-                            <TextField
-                              size="small"
-                              label="Min size (WxH)"
-                              placeholder="e.g. 480x270 or 480"
-                              value={ffConfig.min_size}
-                              onChange={(e) => setFfConfig((c) => ({ ...c, min_size: e.target.value }))}
-                              sx={{ width: 180 }}
-                            />
-                            <Typography variant="caption" color="text.secondary">
-                              Max = the Resolution above (e.g. 1280x720).
-                            </Typography>
-                          </Stack>
-                        )}
-                      </Box>
-
-                      <Box>
-                        <Typography variant="caption" fontWeight="bold" color="text.secondary">
-                          Duration: {ffConfig.duration_s}s
-                        </Typography>
-                        <Slider
-                          value={ffConfig.duration_s}
-                          min={2}
-                          max={10}
-                          step={1}
-                          onChange={(e, v) => setFfConfig((c) => ({ ...c, duration_s: v }))}
-                          valueLabelDisplay="auto"
-                        />
-                      </Box>
-
-                      <Stack direction="row" spacing={2}>
-                        <TextField
-                          select
-                          size="small"
-                          label="FPS"
-                          value={ffConfig.fps}
-                          onChange={(e) => setFfConfig((c) => ({ ...c, fps: Number(e.target.value) }))}
-                          fullWidth
-                        >
-                          <MenuItem value={24}>24</MenuItem>
-                          <MenuItem value={25}>25</MenuItem>
-                          <MenuItem value={30}>30</MenuItem>
-                        </TextField>
-                        <TextField
-                          select
-                          size="small"
-                          label="Resolution"
-                          value={`${ffConfig.width}x${ffConfig.height}`}
-                          onChange={(e) => {
-                            const [w, h] = e.target.value.split("x").map(Number);
-                            setFfConfig((c) => ({ ...c, width: w, height: h }));
-                          }}
-                          fullWidth
-                        >
-                          <MenuItem value="854x480">480p</MenuItem>
-                          <MenuItem value="1280x720">720p</MenuItem>
-                          <MenuItem value="1920x1080">1080p</MenuItem>
-                        </TextField>
-                      </Stack>
-
-                      {/* Focus point (used by Zoom / Pan) */}
-                      {ffConfig.pattern !== "static" && (
-                        <Box>
-                          <Stack direction="row" justifyContent="space-between" alignItems="center">
-                            <Typography variant="caption" fontWeight="bold" color="text.secondary">
-                              Focus point
-                            </Typography>
-                            <Typography variant="caption" color="text.secondary">
-                              X {Math.round(ffConfig.focus_x * 100)}% · Y {Math.round(ffConfig.focus_y * 100)}%
-                            </Typography>
-                          </Stack>
-                          <Stack direction="row" alignItems="center" spacing={1} sx={{ mt: 0.5 }}>
-                            <Typography variant="caption" color="text.secondary">X</Typography>
-                            <Slider
-                              value={ffConfig.focus_x}
-                              min={0}
-                              max={1}
-                              step={0.05}
-                              onChange={(e, v) => setFfConfig((c) => ({ ...c, focus_x: Number(v) }))}
-                              size="small"
-                            />
-                          </Stack>
-                          <Stack direction="row" alignItems="center" spacing={1}>
-                            <Typography variant="caption" color="text.secondary">Y</Typography>
-                            <Slider
-                              value={ffConfig.focus_y}
-                              min={0}
-                              max={1}
-                              step={0.05}
-                              onChange={(e, v) => setFfConfig((c) => ({ ...c, focus_y: Number(v) }))}
-                              size="small"
-                            />
-                          </Stack>
-                          <Typography variant="caption" color="text.secondary">
-                            The camera stays centered on this point while zooming (50% = center).
-                          </Typography>
-                        </Box>
-                      )}
-
-                      {/* Generate + errors + results. The single Generate button is at the
-                          bottom of the page (shared across text/image/ffmpeg modes). */}
-                      {ffError && <CollapsibleAlert severity="error" variant="outlined">{ffError}</CollapsibleAlert>}
-                      {ffResults && (
-                        <Box>
-                          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
-                            <Typography variant="subtitle2">
-                              Generated {ffResults.created} clip{ffResults.created === 1 ? "" : "s"}
-                              {ffResults.failed > 0 ? ` (${ffResults.failed} failed)` : ""}
-                            </Typography>
-                            <Button size="small" color="inherit" onClick={() => setFfResults(null)}>
-                              Clear
-                            </Button>
-                          </Stack>
-                          <List dense disablePadding>
-                            {ffResults.results.map((r, i) => (
-                              <ListItem key={i} divider sx={{ px: 0 }}>
-                                <ListItemText
-                                  primary={r.filename || r.source.split("/").pop()}
-                                  secondary={r.success ? "Ready — saved to Media Library" : r.error}
-                                />
-                                {r.success && r.document_id && (
-                                  <Button
-                                    size="small"
-                                    component="a"
-                                    href={`${API_BASE}/files/document/${r.document_id}/download`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    startIcon={<DownloadIcon />}
-                                  >
-                                    Download
-                                  </Button>
-                                )}
-                              </ListItem>
-                            ))}
-                          </List>
-                        </Box>
-                      )}
-                    </Stack>
-                  )}
-                </Box>
-              )}
-              {inputMode !== "ffmpeg" && (
-                <>
-              <TextField
-                label="Look & Feel"
-                multiline
-                minRows={2}
-                maxRows={4}
-                value={lookAndFeel}
-                onChange={(e) => setLookAndFeel(e.target.value)}
-                placeholder="moody cinematic, golden hour, shallow depth of field"
-                helperText={lookAndFeel.trim() ? `Appended to ${parsedPrompts.length || 0} prompt(s).` : "Optional style applied to every prompt."}
-                fullWidth
-                size="small"
-              />
-              <TextField
-                label="Negative prompt"
-                multiline
-                minRows={2}
-                maxRows={4}
-                value={negativePrompt}
-                disabled={modelCaps?.cfg === false || isMinimaxModel(model, modelMeta[model])}
-                onChange={(e) => setNegativePrompt(e.target.value)}
-                placeholder="blurry, distorted hands, flicker"
-                helperText={
-                  modelCaps?.cfg === false || isMinimaxModel(model, modelMeta[model])
-                    ? "This model samples without CFG — negative prompt is not used."
-                    : undefined
-                }
-                fullWidth
-                size="small"
-              />
-              <Line>
-                <SettingChip
-                  label="Exact text"
-                  on={fidelityMode}
-                  tooltip="Light enhancement only — keeps on-screen text and logos."
-                  onToggle={(next) => {
-                    setFidelityMode(next);
-                    setPreviewEnhanced("");
-                    setShowPreview(false);
-                  }}
-                />
-                <SettingChip
-                  label="Enhance prompt"
-                  on={enhancePrompt}
-                  note={enhancePrompt && verbatimPrompts && inputMode !== "references" ? "skipped: Verbatim prompts" : undefined}
-                  tooltip={verbatimPrompts && inputMode !== "references"
-                    ? "Verbatim prompts is on in Settings: the prompt is sent as typed and this does nothing."
-                    : "Adds quality and motion descriptors. Motion chips and Prompt style do nothing when this is off."}
-                  onToggle={setEnhancePrompt}
-                />
-                <ActionButton
-                  onClick={fetchPromptPreview}
-                  loading={previewLoading}
-                  disabled={!((inputMode === "text" ? parsedPrompts.length : promptsText.trim().length) > 0)}
-                >
-                  Preview enhanced
-                </ActionButton>
-              </Line>
-              {showPreview && previewEnhanced && (
-                <TextField
-                  label={previewLabel({
-                    shown: previewCounts.shown,
-                    total: previewCounts.total,
-                    verbatim: previewVerbatim,
-                    enhanceOff: previewEnhanceOff,
-                    storyboard: previewCounts.storyboard,
-                  })}
-                  value={previewEnhanced}
-                  multiline
-                  minRows={2}
-                  maxRows={previewCounts.total > 1 ? 16 : undefined}
-                  fullWidth
-                  size="small"
-                  InputProps={{ readOnly: true }}
-                />
-              )}
-                </>
-              )}
-            </SettingsPanel>
-
-            {inputMode !== "ffmpeg" && inputMode !== "references" && (
-            <SettingsPanel
-              id="videogen-pipeline"
-              title="Pipeline"
-              description="Shot writing and identity. High consistency turns these on."
-            >
-              <Line>
-                <SettingChip
-                  label="Director"
-                  on={directorMode}
-                  tooltip="Rewrites each prompt into a cinematic shot before generation."
-                  onToggle={setDirectorMode}
-                />
-                <SettingChip
-                  label="Keyframe → I2V"
-                  on={cinematicKeyframe || selectedSubjectIds.length > 0}
-                  disabled={selectedSubjectIds.length > 0}
-                  tooltip={
-                    selectedSubjectIds.length > 0
-                      ? "On because a cast member is selected."
-                      : "Still first, then image-to-video. Sharper than pure text-to-video."
-                  }
-                  onToggle={setCinematicKeyframe}
-                />
-                <SettingChip
-                  label="Storyboard"
-                  on={storyboardMode}
-                  tooltip="One concept becomes N connected shots."
-                  onToggle={setStoryboardMode}
-                />
-                {storyboardMode && (
-                  <TextField
-                    type="number"
-                    label="Shots"
-                    value={storyboardShots}
-                    onChange={(e) => setStoryboardShots(Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 1)))}
-                    size="small"
-                    sx={{ width: 96 }}
-                    inputProps={{ min: 1, max: 50 }}
-                  />
-                )}
-              </Line>
-              {(directorMode || storyboardMode) && (
-                <TextField
-                  value={directorGuidance}
-                  onChange={(e) => setDirectorGuidance(e.target.value)}
-                  placeholder="Director guidance (handheld 35mm, slow push-ins…)"
-                  size="small"
-                  fullWidth
-                />
-              )}
-              <Collapse in={cinematicKeyframe || selectedSubjectIds.length > 0}>
-                {castIdentityLocked ? (
-                  <Hint>Keyframe model is the character&apos;s training base. Training images are never start frames.</Hint>
-                ) : (
-                  <FormControl size="small" fullWidth sx={{ mt: 0.5 }}>
-                    <InputLabel>Keyframe image model</InputLabel>
-                    <Select
-                      value={keyframeModel === "from-lora" ? DEFAULT_KEYFRAME_MODEL : keyframeModel}
-                      onChange={(e) => setKeyframeModel(e.target.value)}
-                      label="Keyframe image model"
-                    >
-                      {keyframeModelOptions.map(([key, cfg]) => (
-                        <MenuItem key={key} value={key}>
-                          {cfg.label}
-                        </MenuItem>
-                      ))}
-                    </Select>
-                  </FormControl>
-                )}
-              </Collapse>
-              <FormControl size="small" fullWidth>
-                <InputLabel>Cast</InputLabel>
-                <Select
-                  multiple
-                  value={selectedSubjectIds}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setSelectedSubjectIds(typeof v === "string" ? v.split(",").map(Number) : v);
-                  }}
-                  label="Cast"
-                  renderValue={(sel) =>
-                    castSubjects.filter((s) => sel.includes(s.id)).map((s) => s.name).join(", ") || "None"
-                  }
-                >
-                  {castSubjects.map((s) => (
-                    <MenuItem key={s.id} value={s.id}>
-                      {s.name}{s.trigger_word ? ` (${s.trigger_word})` : ""}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              <Hint>
-                {castError ? (
-                  <Box component="span" sx={{ color: "error.main" }}>
-                    Cast Library could not be loaded: {castError}.{" "}
-                    <Box
-                      component="button"
-                      type="button"
-                      onClick={() => setCastReload((n) => n + 1)}
-                      sx={{ background: "none", border: 0, p: 0, color: "inherit", textDecoration: "underline", cursor: "pointer", font: "inherit" }}
-                    >
-                      Retry
-                    </Box>
-                  </Box>
-                ) : castSubjects.length === 0
-                  ? "Train a character in Cast Library to lock identity into every keyframe."
-                  : "LoRA + prompt invent each keyframe still, then animate."}
-              </Hint>
-            </SettingsPanel>
-            )}
-
-            {inputMode !== "ffmpeg" && (
-            <SettingsPanel id="videogen-clip" title="Clip">
-              <Cluster label="Model">
-                <Line nowrap>
-                  <FormControl size="small" className="grow">
-                    <InputLabel>Model</InputLabel>
-                    <Select value={model} onChange={(e) => setModel(e.target.value)} label="Model">
-                      {availableModels.map(([key, opt]) => (
-                        <MenuItem key={key} value={key}>
-                          {opt.label}
-                        </MenuItem>
-                      ))}
-                    </Select>
-                  </FormControl>
-                  <ActionButton onClick={() => setVideoModelsModalOpen(true)}>Manage models</ActionButton>
-                  <ActionButton
-                    kind="link"
-                    tooltip={`Opens ${comfyUiLink(window.location.hostname, comfyUiUrl)} in a new tab`}
-                    onClick={() => window.open(comfyUiLink(window.location.hostname, comfyUiUrl), "_blank", "noopener")}
-                  >
-                    ComfyUI
-                  </ActionButton>
-                </Line>
-                {applicableAdapters.length > 0 && (
-                  <>
-                    <Line wrap>
-                      {applicableAdapters.map((a) => {
-                        const on = (advancedParams.adapters || []).includes(a.id);
-                        return (
-                          <SettingChip
-                            key={a.id}
-                            label={a.name}
-                            on={on}
-                            onToggle={() => {
-                              setAdvancedParams((prev) => {
-                                const cur = prev.adapters || [];
-                                return {
-                                  ...prev,
-                                  adapters: on ? cur.filter((id) => id !== a.id) : [...cur, a.id],
-                                };
-                              });
-                            }}
-                          />
-                        );
-                      })}
-                    </Line>
-                    <Hint>LoRAs you added in Manage models. Off until you turn one on. Strength 0.7.</Hint>
-                  </>
-                )}
-                {applicableEncoders.length > 0 && (
-                  <>
-                    <Line>
-                      <FormControl size="small" sx={{ minWidth: 260 }}>
-                        <InputLabel>Text encoder</InputLabel>
-                        <Select
-                          value={applicableEncoders.some((e) => e.id === advancedParams.text_encoder) ? advancedParams.text_encoder : ""}
-                          label="Text encoder"
-                          onChange={(e) => setAdvancedParams((prev) => ({ ...prev, text_encoder: e.target.value }))}
-                        >
-                          <MenuItem value="">Shipped with the model</MenuItem>
-                          {applicableEncoders.map((e) => (
-                            <MenuItem key={e.id} value={e.id}>
-                              {e.name}
-                            </MenuItem>
-                          ))}
-                        </Select>
-                      </FormControl>
-                    </Line>
-                    <Hint>Text encoders you added in Manage models. The shipped one runs unless you pick another.</Hint>
-                  </>
-                )}
-                {modelMeta[model]?.license?.name && (
-                  <Hint>
-                    {modelMeta[model].license.attribution} · {modelMeta[model].license.name}. {modelMeta[model].license.note}
-                  </Hint>
-                )}
-                {anyModelReady === false && (
-                  <Hint>No video model is installed yet — open Manage models first.</Hint>
-                )}
-              </Cluster>
-              {qualityChipOptions.length > 0 && (
-                <Cluster
-                  label="Steps"
-                  note={profileSteps.fixed
-                    ? `set by the speed profile, ${profileSteps.label}; these chips do not change it`
-                    : "raised to the model floor"}
-                >
-                  <ChoiceChips
-                    ariaLabel="Quality steps"
-                    value={qualityPreset}
-                    onChange={setQualityPreset}
-                    disabled={profileSteps.fixed}
-                    options={qualityChipOptions}
-                  />
-                </Cluster>
-              )}
-              <Cluster label="Duration">
-                <ChoiceChips
-                  ariaLabel="Duration"
-                  value={durationPreset}
-                  onChange={setDurationPreset}
-                  options={Object.entries(durationPresets).map(([key, preset]) => ({
-                    value: key,
-                    label: stripGlyph(preset.label),
-                    tooltip: preset.description,
-                  }))}
-                />
-              </Cluster>
-              <Cluster label="Motion" note={promptControls.motion.note}>
-                <ChoiceChips
-                  ariaLabel="Motion"
-                  value={motionPreset}
-                  onChange={setMotionPreset}
-                  disabled={!promptControls.motion.active}
-                  options={Object.entries(MOTION_PRESETS).map(([key, preset]) => ({
-                    value: key,
-                    label: stripGlyph(preset.label),
-                    tooltip: preset.description,
-                  }))}
-                />
-              </Cluster>
-              {isCogVideoXModel(model, modelMeta[model]) && !MODEL_OPTIONS[model]?.canvas ? (
-                <Hint>CogVideoX is trained at {computedParams.width}×{computedParams.height}. Other aspects distort.</Hint>
-              ) : (
-                <>
-                  <Cluster label="Aspect">
-                    <ChoiceChips
-                      ariaLabel="Aspect ratio"
-                      value={aspectRatio}
-                      onChange={setAspectRatio}
-                      options={Object.entries(allowedAspectRatios).map(([key, preset]) => ({
-                        value: key,
-                        label: preset.label,
-                        tooltip: preset.description,
-                      }))}
-                    />
-                  </Cluster>
-                  <Cluster label="Size" note={`renders ${computedParams.width}×${computedParams.height}`}>
-                    <ChoiceChips
-                      ariaLabel="Video size"
-                      value={videoSize}
-                      onChange={setVideoSize}
-                      disabled={isLtxModel(model, modelMeta[model]) || isMinimaxModel(model, modelMeta[model]) || !!MODEL_OPTIONS[model]?.canvas}
-                      options={Object.entries(VIDEO_SIZE_PRESETS).map(([key, preset]) => ({
-                        value: key,
-                        label: stripGlyph(preset.label),
-                        tooltip: preset.description,
-                      }))}
-                    />
-                  </Cluster>
-                </>
-              )}
-              <Cluster label="Output">
-                <ChoiceChips
-                  ariaLabel="Output quality"
-                  value={qualityTier}
-                  onChange={setQualityTier}
-                  options={Object.entries(OUTPUT_QUALITY_TIERS).map(([key, tier]) => ({
-                    value: key,
-                    label: tier.label,
-                    tooltip: tier.description,
-                  }))}
-                />
-              </Cluster>
-            </SettingsPanel>
-            )}
-
-            <SettingsPanel id="videogen-finish" title="Finish">
-              <Line>
-                <SettingChip
-                  label="Fix anatomy"
-                  on={advancedParams.face_restore}
-                  disabled={!faceRestoreAvailable}
-                  tooltip={
-                    faceRestoreAvailable
-                      ? "CodeFormer face restore"
-                      : !faceRestoreNodeAvailable
-                        ? "ComfyUI node missing"
-                        : "CodeFormer weights not installed"
-                  }
-                  onToggle={(next) => setAdvancedParams({ ...advancedParams, face_restore: next })}
-                  onSettings={
-                    faceRestoreNodeAvailable && faceRestoreModelReady === false
-                      ? () => {
-                          setHighlightModelId("codeformer");
-                          setVideoModelsModalOpen(true);
-                        }
-                      : undefined
-                  }
-                />
-                <SettingChip
-                  label="2× upscale"
-                  on={postUpscale || qualityTier === "cinema"}
-                  disabled={qualityTier === "cinema"}
-                  tooltip={qualityTier === "cinema" ? "On because Output is Cinema." : "Real-ESRGAN after generation."}
-                  onToggle={setPostUpscale}
-                />
-                <SettingChip
-                  label="PNG frames"
-                  on={advancedParams.generate_frames_only}
-                  tooltip="Also save a lossless PNG sequence beside the MP4."
-                  onToggle={(next) => setAdvancedParams({ ...advancedParams, generate_frames_only: next })}
-                />
-                {isCogVideoXModel(model, modelMeta[model]) && (
-                  <SettingChip
-                    label="FETA"
-                    on={fetaEnabled || qualityTier === "cinema" || highConsistencyMode}
-                    disabled={qualityTier === "cinema" || highConsistencyMode}
-                    tooltip="Temporal coherence between frames."
-                    onToggle={setFetaEnabled}
-                  />
-                )}
-              </Line>
-              {isCogVideoXModel(model, modelMeta[model]) && (fetaEnabled || qualityTier === "cinema" || highConsistencyMode) && (
-                <TextField
-                  size="small"
-                  label="FETA weight"
-                  type="number"
-                  inputProps={{ step: 0.1, min: 0.1, max: 3.0 }}
-                  value={fetaWeight}
-                  onChange={(e) => setFetaWeight(Number(e.target.value))}
-                  sx={{ width: 140 }}
-                />
-              )}
-              {MODEL_OPTIONS[model]?.samplerProfiles && (
-                <FormControl size="small" fullWidth>
-                  <InputLabel>Sampler profile</InputLabel>
-                  <Select
-                    value={advancedParams.wan_sampler_profile}
-                    onChange={(e) => setAdvancedParams({ ...advancedParams, wan_sampler_profile: e.target.value })}
-                    label="Sampler profile"
-                  >
-                    {MODEL_OPTIONS[model].samplerProfiles.map((key) => (
-                      <MenuItem key={key} value={key}>
-                        {WAN5B_SAMPLER_PROFILES[key]?.label || key}
-                      </MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
-              )}
-              {activeSpeedProfile && (
-                <FormControl size="small" fullWidth>
-                  <InputLabel>Speed profile</InputLabel>
-                  <Select
-                    value={activeSpeedProfile}
-                    onChange={(e) => setAdvancedParams({ ...advancedParams, speed_profile: e.target.value })}
-                    label="Speed profile"
-                  >
-                    {Object.entries(modelCaps.speed_profiles).map(([key, spec]) => (
-                      <MenuItem key={key} value={key}>
-                        {spec.label || key}
-                      </MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
-              )}
-              {modelCaps?.style_embeddings?.length > 0 && (
-                <FormControl size="small" fullWidth>
-                  <InputLabel>Style embedding</InputLabel>
-                  <Select
-                    value={advancedParams.style_embedding || ""}
-                    onChange={(e) => setAdvancedParams({ ...advancedParams, style_embedding: e.target.value })}
-                    label="Style embedding"
-                  >
-                    <MenuItem value="">None</MenuItem>
-                    {modelCaps.style_embeddings.map((emb) => (
-                      <MenuItem key={emb.id} value={emb.id}>{emb.label}</MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
-              )}
-              {modelCaps?.audio_in && inputMode !== "references" && (
-                <Cluster label="Audio guide">
-                  <Line nowrap>
-                    <FormControl size="small" className="grow">
-                      <InputLabel>Audio to perform</InputLabel>
-                      <Select
-                        value={audioGuide?.path || ""}
-                        onChange={(e) => {
-                          const clip = voiceClips.find((c) => c.path === e.target.value);
-                          setAudioGuide(clip ? { path: clip.path, name: clip.filename } : null);
-                        }}
-                        label="Audio to perform"
-                      >
-                        <MenuItem value="">None</MenuItem>
-                        {voiceClips.map((c) => (
-                          <MenuItem key={c.id || c.path} value={c.path}>{c.filename}</MenuItem>
-                        ))}
-                      </Select>
-                    </FormControl>
-                    <ActionButton component="label" loading={isUploadingAudioGuide}>
-                      Upload
-                      <input
-                        type="file"
-                        accept="audio/*"
-                        hidden
-                        onChange={(e) => {
-                          handleAudioGuideUpload(e.target.files?.[0]);
-                          e.target.value = "";
-                        }}
-                      />
-                    </ActionButton>
-                  </Line>
-                </Cluster>
-              )}
-              <Cluster label="Prompt tuning">
-                <Line>
-                  <TextField
-                    size="small"
-                    label="Guidance"
-                    type="number"
-                    inputProps={{ step: 0.5, min: 1, max: 20 }}
-                    value={advancedParams.guidance_scale}
-                    disabled={modelCaps?.cfg === false || isMinimaxModel(model, modelMeta[model])}
-                    onChange={(e) => setAdvancedParams({ ...advancedParams, guidance_scale: Number(e.target.value) })}
-                    sx={{ width: 120 }}
-                  />
-                  <FormControl size="small" sx={{ minWidth: 180 }} disabled={!promptControls.style.active}>
-                    <InputLabel>Prompt style</InputLabel>
-                    <Select value={promptStyle} onChange={(e) => setPromptStyle(e.target.value)} label="Prompt style">
-                      {Object.entries(PROMPT_STYLES)
-                        .filter(([key]) => !offeredStyles || offeredStyles.includes(key))
-                        .map(([key, preset]) => (
-                          <MenuItem key={key} value={key}>{preset.label}</MenuItem>
-                        ))}
-                    </Select>
-                  </FormControl>
-                  <TextField
-                    size="small"
-                    label="Seed"
-                    placeholder="random"
-                    value={advancedParams.seed ?? ""}
-                    inputProps={{ inputMode: "numeric" }}
-                    onChange={(e) => {
-                      const digits = e.target.value.replace(/\D/g, "").slice(0, String(MAX_SEED).length);
-                      setAdvancedParams((prev) => ({ ...prev, seed: digits }));
-                    }}
-                    sx={{ width: 150 }}
-                  />
-                  <TextField
-                    label="Frames / batch"
-                    type="number"
-                    size="small"
-                    inputProps={{ min: 1, max: 8 }}
-                    value={advancedParams.frames_per_batch}
-                    onChange={(e) => {
-                      const v = Math.max(1, parseInt(e.target.value || "1", 10));
-                      setAdvancedParams((prev) => ({ ...prev, frames_per_batch: v }));
-                    }}
-                    sx={{ width: 140 }}
-                  />
-                </Line>
-                {!promptControls.style.active && <Hint>{promptControls.style.note}.</Hint>}
-                {computedParams.seed != null && (
-                  <Hint>Every clip in this batch uses seed {computedParams.seed}. Clear it for a new random seed per clip.</Hint>
-                )}
-                {computedParams.seed == null && String(advancedParams.seed ?? "").trim() !== "" && (
-                  <Hint>Seeds go up to {MAX_SEED}; this one is ignored.</Hint>
-                )}
-              </Cluster>
-              {inputMode !== "ffmpeg" && (
-                <>
-              <VideoGenEffectiveSettings
-                model={model}
-                computedParams={computedParams}
-                capabilities={modelCaps}
-                cinematicKeyframe={cinematicKeyframe}
-                selectedSubjectIds={selectedSubjectIds}
-                keyframeModel={keyframeModel}
-                directorMode={directorMode}
-                faceRestore={advancedParams.face_restore}
-              />
-              <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode />
-                </>
-              )}
-              <ActionButton
-                kind={canQueue ? "primary" : "neutral"}
-                onClick={handleGenerate}
-                loading={isGenerating || ffGenerating}
-                disabled={!canQueue || controlsDisabled}
-                sx={{ height: 36, alignSelf: "flex-start" }}
-              >
-                {inputMode === "ffmpeg" ? "Generate FFmpeg clips" : "Add to queue"}
-              </ActionButton>
-            </SettingsPanel>
+        </PageStatus>
+        <ResetSettingsButton onReset={resetSettings} disabled={controlsDisabled} />
+        <PagePrimaryAction>
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+          {/* The span takes the tooltip while the button is disabled. */}
+          <Tooltip arrow title={queueBlockedWhy}>
+          <span>
+          <Button
+            variant="contained"
+            size="small"
+            onClick={actions.handleGenerate}
+            disabled={!canQueue || controlsDisabled}
+            startIcon={<PlayArrowIcon />}
+            sx={{ textTransform: "none", borderRadius: 1, fontWeight: 600, whiteSpace: "nowrap" }}
+          >
+            {t("videoGenerator.mode.addToQueue")}
+          </Button>
+          </span>
+          </Tooltip>
+          <ScheduleButton onSchedule={actions.handleSchedule} disabled={!canQueue || controlsDisabled} />
           </Box>
-        </Grid>
-
-        {/* Status Section - Right Side */}
-        <Grid item xs={12} lg={6}>
-          {/* Batch Queue panel — live view of what's running and what's stacked behind it */}
-          {queue.length > 0 && (
-            <Card sx={{ mb: 3, boxShadow: 2, borderRadius: 2 }}>
-              <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
-                <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
-                  <Typography variant="h6" sx={{ fontWeight: 600 }}>
-                    Batch Queue
-                  </Typography>
-                  <Stack direction="row" spacing={1} alignItems="center">
-                    {queue.some((q) => ["completed", "error", "cancelled"].includes(q.status)) && (
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        color="inherit"
-                        onClick={handleClearCompletedQueue}
-                        sx={{ textTransform: "none", borderRadius: 1 }}
-                      >
-                        Clear Completed
-                      </Button>
-                    )}
-                    <Chip
-                      label={`${queue.filter(q => q.status === 'queued' || q.status === 'running' || q.status === 'pending').length} active`}
-                      size="small"
-                      color="primary"
-                      variant="outlined"
-                    />
-                  </Stack>
-                </Stack>
-                <Stack spacing={1}>
-                  {queue.map((q, idx) => {
-                    const slotTag = `#${idx + 1}`;
-                    const pct = q.total_videos > 0
-                      ? Math.round(((q.completed_videos + q.failed_videos) / q.total_videos) * 100)
-                      : 0;
-                    const chipColor =
-                      q.status === 'running' ? 'primary' :
-                      q.status === 'queued' ? 'default' :
-                      q.status === 'completed' ? 'success' :
-                      q.status === 'cancelled' ? 'warning' :
-                      q.status === 'error' ? 'error' : 'default';
-                    const cancellable = q.status === 'queued' || q.status === 'running';
-                    return (
-                      <Box
-                        key={q.batch_id}
-                        sx={{
-                          p: 1.5,
-                          border: '1px solid',
-                          borderColor: q.is_running ? 'primary.main' : 'divider',
-                          borderRadius: 1,
-                          bgcolor: q.is_running ? 'action.hover' : 'transparent',
-                        }}
-                      >
-                        <Stack direction="row" alignItems="center" spacing={1.5}>
-                          <Chip
-                            label={slotTag}
-                            size="small"
-                            variant="outlined"
-                            sx={{ minWidth: 44, fontFamily: 'monospace' }}
-                          />
-                          <Box sx={{ flex: 1, minWidth: 0 }}>
-                            <Typography variant="body2" noWrap title={q.batch_id}>
-                              {q.display_name || q.batch_id}
-                            </Typography>
-                            <Typography variant="caption" color="text.secondary">
-                              {q.completed_videos + q.failed_videos}/{q.total_videos} videos
-                              {q.failed_videos > 0 ? ` (${q.failed_videos} failed)` : ''}
-                            </Typography>
-                          </Box>
-                          <Chip
-                            label={q.status.toUpperCase()}
-                            size="small"
-                            color={chipColor}
-                          />
-                          {cancellable && (
-                            <Tooltip
-                              title={q.status === 'running' ? 'Cancel — interrupts ComfyUI mid-frame' : 'Remove from queue'}
-                              arrow
-                            >
-                              <IconButton
-                                size="small"
-                                onClick={() => confirmCancelBatch(q)}
-                                aria-label="cancel batch"
-                              >
-                                <CloseIcon fontSize="small" />
-                              </IconButton>
-                            </Tooltip>
-                          )}
-                        </Stack>
-                        {q.status === 'running' && (
-                          <LinearProgress
-                            variant="determinate"
-                            value={pct}
-                            sx={{ mt: 1, height: 4, borderRadius: 2 }}
-                          />
-                        )}
-                        {q.error && (
-                          <Typography variant="caption" color="error" sx={{ mt: 0.5, display: 'block' }}>
-                            {formatUiError(q.error)}
-                          </Typography>
-                        )}
-                      </Box>
-                    );
-                  })}
-                </Stack>
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Active batch status */}
-          {batchStatus ? (
-            <Card sx={{ 
-              mb: 3,
-              boxShadow: 2,
-              borderRadius: 2
-            }}>
-              <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
-                <Typography 
-                  variant="h6" 
-                  sx={{ 
-                    fontWeight: 600,
-                    mb: 2,
-                    color: 'text.primary'
-                  }}
-                >
-                  Current Progress
-                </Typography>
-
-                <Box sx={{ mb: 2 }}>
-                  <Typography variant="body2" color="text.secondary">
-                    Batch ID: {batchStatus.batch_id}
-                  </Typography>
-                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1, flexWrap: "wrap" }}>
-                    <Chip
-                      label={batchStatus.status.toUpperCase()}
-                      color={batchStatus.status === 'running' ? 'primary' :
-                             batchStatus.status === 'completed' ? 'success' :
-                             batchStatus.status === 'error' ? 'error' :
-                             batchStatus.status === 'cancelled' ? 'warning' : 'default'}
-                      size="small"
-                    />
-                    {batchStatus.stage && (
-                      <Chip
-                        label={videoGenStageLabel(batchStatus.stage)}
-                        size="small"
-                        variant="outlined"
-                        color={batchStatus.stage === "gpu_wait" ? "warning" : "default"}
-                      />
-                    )}
-                    {(batchStatus.status === 'running' || batchStatus.status === 'pending' || batchStatus.status === 'queued') && (
-                      <Button
-                        size="small"
-                        color="warning"
-                        variant="outlined"
-                        onClick={() => setConfirmAction({
-                          title: "Cancel this batch?",
-                          description: "Stops the GPU job. Clips already written stay on disk.",
-                          facts: [{ label: "Batch", value: batchStatus.display_name || batchStatus.batch_id.slice(0, 8) }],
-                          keeps: "finished videos in this batch, the form, other batches",
-                          confirmLabel: "Cancel batch",
-                          run: () => handleCancelBatch(batchStatus.batch_id),
-                        })}
-                      >
-                        Cancel
-                      </Button>
-                    )}
-                  </Stack>
-                </Box>
-
-                <Box sx={{ mb: 2 }}>
-                  <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
-                    <Typography variant="body2">
-                      Progress: {batchStatus.completed_videos || 0}/{batchStatus.total_videos || 0}
-                      {batchStatus.stage === "gpu_wait" ? " — waiting for GPU" : ""}
-                    </Typography>
-                    <Typography variant="body2">
-                      {typeof batchStatus.progress_pct === "number"
-                        ? Math.round(batchStatus.progress_pct)
-                        : Math.round(((batchStatus.completed_videos || 0) / (batchStatus.total_videos || 1)) * 100)}%
-                    </Typography>
-                  </Box>
-                  <LinearProgress
-                    variant="determinate"
-                    value={
-                      typeof batchStatus.progress_pct === "number"
-                        ? batchStatus.progress_pct
-                        : ((batchStatus.completed_videos || 0) / (batchStatus.total_videos || 1)) * 100
-                    }
-                  />
-                </Box>
-
-                {/* Live current-step (per-clip) progress from the ComfyUI ws bridge */}
-                {activeStep && (
-                  <Box sx={{ mb: 2 }}>
-                    <LiveLatentPreview src={getPreviewUrl(activeStep.job_id)} />
-                    <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ textTransform: 'capitalize' }}>
-                        {activeStep.message || 'Rendering…'}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {activeStep.progress || 0}%
-                      </Typography>
-                    </Box>
-                    <LinearProgress
-                      variant="determinate"
-                      value={activeStep.progress || 0}
-                      color="secondary"
-                      sx={{ height: 4, borderRadius: 2 }}
-                    />
-                  </Box>
-                )}
-
-                {(batchStatus.status === 'completed' || batchStatus.status === 'error' || batchStatus.status === 'cancelled') && (
-                  <Box sx={{ display: 'flex', gap: 1, mb: 2 }}>
-                    {batchStatus.status === 'completed' && (
-                      <Button
-                        startIcon={<DownloadIcon />}
-                        variant="contained"
-                        sx={{ flex: 2 }}
-                        onClick={() => handleDownloadBatch(batchStatus.batch_id)}
-                      >
-                        Download All Videos
-                      </Button>
-                    )}
-                    <Button
-                      startIcon={<SettingsIcon />}
-                      variant="outlined"
-                      sx={{ flex: 1, whiteSpace: 'nowrap' }}
-                      onClick={() => handleAdjustRetry(batchStatus.batch_id)}
-                    >
-                      Adjust &amp; Retry
-                    </Button>
-                    <Button
-                      startIcon={<CloseIcon />}
-                      variant="outlined"
-                      color="error"
-                      sx={{ flex: 1, whiteSpace: 'nowrap' }}
-                      onClick={() => setConfirmAction({
-                        title: `Delete "${batchStatus.display_name || batchStatus.batch_id.slice(0, 8)}"?`,
-                        description: "Removes this batch and every video in it.",
-                        facts: [{ label: "Videos", value: String(batchStatus.completed_videos ?? batchStatus.total_videos ?? "all") }],
-                        keeps: "other batches, installed models, and the prompt in the form",
-                        confirmLabel: "Delete batch",
-                        run: () => handleDeleteBatch(batchStatus.batch_id),
-                      })}
-                    >
-                      Delete
-                    </Button>
-                  </Box>
-                )}
-
-                <Divider sx={{ my: 2 }} />
-
-                <Grid container spacing={2}>
-                  {currentResults.map((res, idx) => {
-                    const videoUrl = res.video_path
-                      ? `${API_BASE}/batch-video/video/${batchStatus.batch_id}/${encodePathSegments(PathFromUrl(res.video_path))}`
-                      : null;
-                    const thumbUrl = res.thumbnail_path
-                      ? `${API_BASE}/batch-video/video/${batchStatus.batch_id}/${encodePathSegments(PathFromUrl(res.thumbnail_path))}`
-                      : null;
-                    const liveThumb = (!thumbUrl && activeStep && res.item_id === activeStep.job_id)
-                      ? getPreviewUrl(activeStep.job_id)
-                      : null;
-                    return (
-                    <Grid item xs={12} sm={6} key={res.item_id}>
-                      <Card
-                        variant="outlined"
-                        onContextMenu={(e) => resultMenu.open(e, { res, idx, videoUrl })}
-                      >
-                        <CardContent sx={{ pb: 1 }}>
-                          <Box
-                            sx={{
-                              position: "relative",
-                              width: "100%",
-                              aspectRatio: "16/9",
-                              borderRadius: 1,
-                              overflow: "hidden",
-                              mb: 1,
-                              bgcolor: "grey.900",
-                              cursor: videoUrl ? "pointer" : "default",
-                            }}
-                            onClick={() => {
-                              if (!videoUrl) return;
-                              openResultPlayer(res, idx, videoUrl);
-                            }}
-                          >
-                            {thumbUrl || liveThumb ? (
-                              <Box
-                                component="img"
-                                src={thumbUrl || liveThumb}
-                                alt="thumb"
-                                sx={{ width: "100%", height: "100%", objectFit: "cover" }}
-                              />
-                            ) : (
-                              <Box sx={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                                <VideoIcon color="action" sx={{ fontSize: 40 }} />
-                              </Box>
-                            )}
-                            {videoUrl && (
-                              <Box sx={{
-                                position: "absolute", top: 0, left: 0, right: 0, bottom: 0,
-                                display: "flex", alignItems: "center", justifyContent: "center",
-                                bgcolor: "rgba(0,0,0,0.3)", opacity: 0, transition: "opacity 0.2s",
-                                "&:hover": { opacity: 1 },
-                              }}>
-                                <PlayIcon sx={{ fontSize: 48, color: "white" }} />
-                              </Box>
-                            )}
-                          </Box>
-                          <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap">
-                            {/* A held clip is not "Ready": its pill says it waits for a person. */}
-                            {res.review?.state !== "needs_review" && (
-                              <Chip
-                                label={res.success ? "Ready" : "Error"}
-                                color={res.success ? "success" : "error"}
-                                size="small"
-                              />
-                            )}
-                            {res.success && <ReviewStatePill review={res.review} />}
-                            {res.frame_paths?.length > 0 && (
-                              <Chip label={`${res.frame_paths.length}f`} size="small" variant="outlined" />
-                            )}
-                            <VlmReviewPill review={res.metadata?.quality?.vlm_review} />
-                            <KeyframeMatchPill quality={res.metadata?.quality} />
-                            <ColourMatchPill quality={res.metadata?.quality} />
-                            <QualityFlagsPill quality={res.metadata?.quality} />
-                          </Stack>
-                          {!res.success && <RenderFailureNote failure={res.failure} error={res.error} />}
-                          {res.success && (
-                            <ClipReviewHold
-                              review={res.review}
-                              onApprove={() => handleApproveClip(batchStatus.batch_id, res.item_id)}
-                              onRerender={() => handleRerenderClip(batchStatus.batch_id, res.item_id)}
-                            />
-                          )}
-                        </CardContent>
-                        <CardActions sx={{ pt: 0 }}>
-                          {videoUrl && (
-                            <Button
-                              size="small"
-                              variant="contained"
-                              startIcon={<PlayIcon />}
-                              onClick={() => openResultPlayer(res, idx, videoUrl)}
-                            >
-                              Play
-                            </Button>
-                          )}
-                          {videoUrl && (
-                            <Tooltip title="Open in new tab">
-                              <IconButton size="small" onClick={() => window.open(videoUrl, "_blank")}>
-                                <OpenInNewIcon fontSize="small" />
-                              </IconButton>
-                            </Tooltip>
-                          )}
-                          {res.video_path && (
-                            <>
-                              <IconButton
-                                size="small"
-                                onClick={() => handleRenameVideo(batchStatus.batch_id, PathFromUrl(res.video_path))}
-                              >
-                                <RenameIcon fontSize="small" />
-                              </IconButton>
-                              <IconButton
-                                size="small"
-                                onClick={() => confirmDeleteVideo(batchStatus.batch_id, res)}
-                              >
-                                <CloseIcon fontSize="small" />
-                              </IconButton>
-                            </>
-                          )}
-                          {!res.video_path && res.frame_paths?.length > 0 && (
-                            <Button
-                              size="small"
-                              onClick={() => handleCombineFrames(batchStatus.batch_id, res.item_id)}
-                            >
-                              Combine Frames
-                            </Button>
-                          )}
-                        </CardActions>
-                      </Card>
-                    </Grid>
-                    );
-                  })}
-                </Grid>
-                <EntityContextMenu
-                  anchorPosition={resultMenu.anchorPosition}
-                  onClose={resultMenu.close}
-                  actions={resultMenu.isOpen ? resultMenuActions() : []}
+        </PagePrimaryAction>
+        <CardWorkspace
+          boardKey="video-gen"
+          version={VIDEO_GEN_BOARD_VERSION}
+          presets={VIDEO_GEN_LAYOUTS.map((preset) => ({ ...preset, label: t(preset.labelKey) }))}
+          cards={[
+            {
+              id: "prompt",
+              title: t("layout.board.cards.prompt"),
+              layout: VIDEO_GEN_LAYOUTS[0].layout.prompt,
+              body: (
+                <VideoPromptCard
+                  applyPromptPreset={actions.applyPromptPreset}
+                  controlsDisabled={controlsDisabled}
+                  dragActive={dragActive}
+                  endFrame={endFrame}
+                  endFrameModes={endFrameModes}
+                  fetchPromptPreview={actions.fetchPromptPreview}
+                  fidelityMode={fidelityMode}
+                  fileInputRef={fileInputRef}
+                  handleDragLeave={actions.handleDragLeave}
+                  handleDragOver={actions.handleDragOver}
+                  handleDrop={actions.handleDrop}
+                  handleEndFrameUpload={actions.handleEndFrameUpload}
+                  handleFileUpload={actions.handleFileUpload}
+                  inputMode={inputMode}
+                  insertPromptTag={actions.insertPromptTag}
+                  isUploading={isUploading}
+                  isUploadingEndFrame={isUploadingEndFrame}
+                  lookAndFeel={lookAndFeel}
+                  model={model}
+                  modelCaps={modelCaps}
+                  modelMeta={modelMeta}
+                  negativePrompt={negativePrompt}
+                  openGallery={actions.openGallery}
+                  parsedPrompts={parsedPrompts}
+                  previewCounts={previewCounts}
+                  previewEnhanced={previewEnhanced}
+                  previewLoading={previewLoading}
+                  previewVerbatim={previewVerbatim}
+                  promptGallery={promptGallery}
+                  promptInputRef={promptInputRef}
+                  promptPresets={promptPresets}
+                  promptStyle={promptStyle}
+                  promptsText={promptsText}
+                  refBoard={refBoard}
+                  refFit={refFit}
+                  refLimits={refLimits}
+                  refModelIds={refModelIds}
+                  refProblems={refProblems}
+                  removeSelectedImage={actions.removeSelectedImage}
+                  selectedImages={selectedImages}
+                  selectedPromptPreset={selectedPromptPreset}
+                  setEndFrame={setEndFrame}
+                  setError={setError}
+                  setFidelityMode={setFidelityMode}
+                  setInputMode={setInputMode}
+                  setLookAndFeel={setLookAndFeel}
+                  setNegativePrompt={setNegativePrompt}
+                  setPreviewEnhanced={setPreviewEnhanced}
+                  setPromptsText={setPromptsText}
+                  setRefBoard={setRefBoard}
+                  setShowPreview={setShowPreview}
+                  showPreview={showPreview}
+                  storyboardMode={storyboardMode}
+                  storyboardShots={storyboardShots}
+                  verbatimPrompts={verbatimPrompts}
                 />
-
-                {(batchStatus.status === 'error' || batchStatus.status === 'cancelled') && (
-                  <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
-                    {batchStatus.retry_data ? (
-                      <Button
-                        startIcon={<RefreshIcon />}
-                        variant="contained"
-                        color="primary"
-                        onClick={() => handleRetryBatch(batchStatus.batch_id)}
-                      >
-                        Retry Batch
-                      </Button>
-                    ) : (
-                      // No saved config (legacy batch) — honest disabled state, not placebo.
-                      // Disabled buttons swallow hover events, so wrap in a span for the Tooltip.
-                      <Tooltip title="Original prompts & settings weren't saved for this batch (created before retry support), so it can't be auto-retried. Recreate it from the settings above.">
-                        <span>
-                          <Button startIcon={<RefreshIcon />} variant="outlined" color="primary" disabled>
-                            Retry Batch
-                          </Button>
-                        </span>
-                      </Tooltip>
-                    )}
-                  </Box>
-                )}
-              </CardContent>
-            </Card>
-          ) : (
-            <Card sx={{
-              mb: 3,
-              boxShadow: 2,
-              borderRadius: 2
-            }}>
-              <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
-                <Typography 
-                  variant="h6" 
-                  sx={{ 
-                    fontWeight: 600,
-                    mb: 2,
-                    color: 'text.primary'
-                  }}
-                >
-                  Generation Status
-                </Typography>
-                <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center', py: 3 }}>
-                  No active generation. Start a video generation above to see progress here.
-                </Typography>
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Batch History — Stacked Thumbnail Gallery */}
-          <Card sx={{
-            boxShadow: 2,
-            borderRadius: 2
-          }}>
-            <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
-                <Typography variant="h6" sx={{ fontWeight: 600 }}>
-                  Video Library
-                </Typography>
-                <IconButton size="small" onClick={fetchBatches}>
-                  <RefreshIcon />
-                </IconButton>
-              </Stack>
-              <Box sx={{ maxHeight: 520, overflowY: 'auto', pr: 0.5 }}>
-              <Grid container spacing={2}>
-                {batches.map((b) => {
-                  // Date and time, as Image Gen's cards show it: cards are named
-                  // after the first prompt, so two runs of one prompt tell apart here.
-                  const dateStr = formatVideoStamp(b.start_time || b.end_time);
-                  const videoCount = b.completed_videos ?? 0;
-                  const rawName = b.display_name || `Batch ${b.batch_id.slice(0, 8)}`;
-                  // Backend trims new names to ~40 chars; legacy batches may hold a
-                  // full prompt. Cap defensively so a long name can't push the card down.
-                  const label = rawName.length > 42 ? rawName.slice(0, 41).trimEnd() + '…' : rawName;
-                  return (
-                  <Grid item xs={6} sm={4} md={3} key={b.batch_id}>
-                    <Box
-                      onClick={() => {
-                        setActiveBatchId(b.batch_id);
-                        startPollingStatus(b.batch_id);
-                      }}
-                      onContextMenu={(e) => batchMenu.open(e, b)}
-                      sx={{
-                        cursor: 'pointer',
-                        position: 'relative',
-                        borderRadius: 2,
-                        overflow: 'hidden',
-                        transition: 'transform 0.2s, box-shadow 0.2s',
-                        '&:hover': {
-                          transform: 'translateY(-4px)',
-                          boxShadow: 6,
-                          '& .batch-overlay': { opacity: 1 },
-                          '& .batch-delete': { opacity: 1 },
-                        },
-                      }}
-                    >
-                      {/* Stacked thumbnail effect */}
-                      <Box sx={{ position: 'relative', aspectRatio: '16/9' }}>
-                        {/* Background layers for stack effect */}
-                        {videoCount > 2 && (
-                          <Box sx={{
-                            position: 'absolute', top: -6, left: 6, right: -6, bottom: 6,
-                            bgcolor: 'grey.800', borderRadius: 1.5, border: 1, borderColor: 'grey.700',
-                          }} />
-                        )}
-                        {videoCount > 1 && (
-                          <Box sx={{
-                            position: 'absolute', top: -3, left: 3, right: -3, bottom: 3,
-                            bgcolor: 'grey.850', borderRadius: 1.5, border: 1, borderColor: 'grey.700',
-                          }} />
-                        )}
-                        {/* Main thumbnail */}
-                        <Box sx={{
-                          position: 'relative', width: '100%', height: '100%',
-                          bgcolor: 'grey.900', borderRadius: 1.5, overflow: 'hidden',
-                          border: 1, borderColor: 'grey.700',
-                        }}>
-                          {videoCount > 0 ? (
-                            <Box
-                              component="img"
-                              src={`${API_BASE}/batch-video/preview/${b.batch_id}`}
-                              alt="Preview"
-                              sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                              onError={(e) => { e.target.style.display = 'none'; }}
-                            />
-                          ) : (
-                            <Box sx={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                              <VideoIcon sx={{ fontSize: 36, color: 'grey.600' }} />
-                            </Box>
-                          )}
-                          {/* Hover overlay */}
-                          <Box className="batch-overlay" sx={{
-                            position: 'absolute', inset: 0,
-                            bgcolor: 'rgba(0,0,0,0.5)',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            opacity: 0, transition: 'opacity 0.2s',
-                          }}>
-                            <PlayIcon sx={{ fontSize: 40, color: 'white' }} />
-                          </Box>
-                          {/* Video count badge */}
-                          <Chip
-                            label={`${videoCount} video${videoCount !== 1 ? 's' : ''}`}
-                            size="small"
-                            sx={{
-                              position: 'absolute', top: 6, right: 6,
-                              height: 20, fontSize: '0.65rem',
-                              bgcolor: 'rgba(0,0,0,0.7)', color: 'white',
-                              '& .MuiChip-label': { px: 0.75 },
-                            }}
-                          />
-                          {/* Status indicator */}
-                          {b.status !== 'completed' && (
-                            <Chip
-                              label={b.status}
-                              size="small"
-                              color={b.status === 'error' ? 'error' : b.status === 'cancelled' ? 'warning' : 'info'}
-                              sx={{
-                                position: 'absolute', bottom: 6, left: 6,
-                                height: 18, fontSize: '0.6rem',
-                              }}
-                            />
-                          )}
-                          {/* Delete batch — reveals on card hover (X per the no-trash-icon rule) */}
-                          <Tooltip title="Delete batch">
-                            <IconButton
-                              size="small"
-                              className="batch-delete"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                confirmDeleteBatch(b);
-                              }}
-                              sx={{
-                                position: 'absolute', top: 4, left: 4,
-                                width: 24, height: 24,
-                                bgcolor: 'rgba(0,0,0,0.6)', color: 'white',
-                                opacity: 0, transition: 'opacity 0.2s',
-                                '&:hover': { bgcolor: 'error.main' },
-                              }}
-                            >
-                              <CloseIcon sx={{ fontSize: 16 }} />
-                            </IconButton>
-                          </Tooltip>
-                        </Box>
-                      </Box>
-                      {/* Batch label */}
-                      <Box sx={{ pt: 0.75, px: 0.5 }}>
-                        <Typography variant="caption" noWrap title={dateStr ? `${rawName} · ${dateStr}` : rawName} sx={{ fontWeight: 500, display: 'block' }}>
-                          {label}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.65rem' }}>
-                          {dateStr}
-                        </Typography>
-                      </Box>
-                    </Box>
-                  </Grid>
-                  );
-                })}
-              </Grid>
-              </Box>
-              <EntityContextMenu
-                anchorPosition={batchMenu.anchorPosition}
-                onClose={batchMenu.close}
-                actions={batchMenu.isOpen ? batchMenuActions() : []}
-              />
-              {batches.length === 0 && (
-                <Box sx={{ textAlign: 'center', py: 4 }}>
-                  <VideoIcon sx={{ fontSize: 48, color: 'text.disabled', mb: 1 }} />
-                  <Typography variant="body2" color="text.secondary">
-                    No videos generated yet
-                  </Typography>
-                </Box>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Legacy batch controls — keep for running/pending batches */}
-          {batches.filter(b => b.status === "running" || b.status === "pending" || b.status === "processing").map((b) => (
-            <Box key={`ctrl-${b.batch_id}`} sx={{ mt: 1 }}>
-              <Button size="small" color="warning" variant="outlined" onClick={() => confirmCancelBatch(b)}>
-                Cancel {b.display_name || b.batch_id.slice(0, 8)}
-              </Button>
-            </Box>
-          ))}
-          {/* Retry for failed batches that have persisted original config */}
-          {batches.filter(b => b.status === "error" && b.can_retry).map((b) => (
-            <Box key={`retry-${b.batch_id}`} sx={{ mt: 1 }}>
-              <Button
-                size="small"
-                color="primary"
-                variant="contained"
-                startIcon={<RefreshIcon />}
-                onClick={() => handleRetryBatch(b.batch_id)}
-              >
-                Retry {b.display_name || b.batch_id.slice(0, 8)}
-              </Button>
-            </Box>
-          ))}
-        </Grid>
-      </Grid>
-
+              ),
+            },
+            {
+              id: "settings",
+              title: t("layout.board.cards.settings"),
+              layout: VIDEO_GEN_LAYOUTS[0].layout.settings,
+              body: (
+                <VideoSettingsCard
+                  activeSpeedProfile={activeSpeedProfile}
+                  advancedParams={advancedParams}
+                  allowedAspectRatios={allowedAspectRatios}
+                  anyModelReady={anyModelReady}
+                  applicableAdapters={applicableAdapters}
+                  applicableEncoders={applicableEncoders}
+                  aspectRatio={aspectRatio}
+                  audioGuide={audioGuide}
+                  availableModels={availableModels}
+                  blockDetail={blockDetail}
+                  blockReason={blockReason}
+                  canQueue={canQueue}
+                  castError={castError}
+                  castIdentityLocked={castIdentityLocked}
+                  castSubjects={castSubjects}
+                  cinematicKeyframe={cinematicKeyframe}
+                  comfyUiUrl={comfyUiUrl}
+                  computedParams={computedParams}
+                  controlsDisabled={controlsDisabled}
+                  directorGuidance={directorGuidance}
+                  durationPreset={durationPreset}
+                  durationPresets={durationPresets}
+                  faceRestoreAvailable={faceRestoreAvailable}
+                  faceRestoreModelReady={faceRestoreModelReady}
+                  faceRestoreNodeAvailable={faceRestoreNodeAvailable}
+                  fetaEnabled={fetaEnabled}
+                  fetaWeight={fetaWeight}
+                  gpuBusy={gpuBusy}
+                  handleAudioGuideUpload={actions.handleAudioGuideUpload}
+                  handleGenerate={actions.handleGenerate}
+                  highConsistencyMode={highConsistencyMode}
+                  inputMode={inputMode}
+                  isGenerating={isGenerating}
+                  isUploadingAudioGuide={isUploadingAudioGuide}
+                  keyframeModel={keyframeModel}
+                  keyframeModelOptions={keyframeModelOptions}
+                  lowVramClampApplies={lowVramClampApplies}
+                  lowVramMode={lowVramMode}
+                  model={model}
+                  modelCaps={modelCaps}
+                  modelMeta={modelMeta}
+                  motionPreset={motionPreset}
+                  offeredStyles={offeredStyles}
+                  postUpscale={postUpscale}
+                  profileSteps={profileSteps}
+                  promptControls={promptControls}
+                  promptStyle={promptStyle}
+                  qualityChipOptions={qualityChipOptions}
+                  qualityPreset={qualityPreset}
+                  qualityTier={qualityTier}
+                  selectedSubjectIds={selectedSubjectIds}
+                  setAdvancedParams={setAdvancedParams}
+                  setAspectRatio={setAspectRatio}
+                  setAudioGuide={setAudioGuide}
+                  setCastReload={setCastReload}
+                  setCinematicKeyframe={setCinematicKeyframe}
+                  setDirectorGuidance={setDirectorGuidance}
+                  setDurationPreset={setDurationPreset}
+                  setFetaEnabled={setFetaEnabled}
+                  setFetaWeight={setFetaWeight}
+                  setHighConsistencyMode={setHighConsistencyMode}
+                  setHighlightModelId={setHighlightModelId}
+                  setKeyframeModel={setKeyframeModel}
+                  setLowVramMode={setLowVramMode}
+                  setModel={setModel}
+                  setMotionPreset={setMotionPreset}
+                  setPostUpscale={setPostUpscale}
+                  setPromptStyle={setPromptStyle}
+                  setQualityPreset={setQualityPreset}
+                  setQualityTier={setQualityTier}
+                  setSelectedSubjectIds={setSelectedSubjectIds}
+                  setStoryboardMode={setStoryboardMode}
+                  setStoryboardShots={setStoryboardShots}
+                  setVideoModelsModalOpen={setVideoModelsModalOpen}
+                  setVideoSize={setVideoSize}
+                  showStart={!headerHasStart}
+                  storyboardMode={storyboardMode}
+                  storyboardShots={storyboardShots}
+                  videoSize={videoSize}
+                  voiceClips={voiceClips}
+                />
+              ),
+            },
+            {
+              id: "results",
+              title: t("layout.board.cards.results"),
+              layout: VIDEO_GEN_LAYOUTS[0].layout.results,
+              body: (
+                <VideoLibraryCard
+                  batchMenuActions={actions.batchMenuActions}
+                  batches={batches}
+                  batchStatus={batchStatus}
+                  confirmCancelBatch={actions.confirmCancelBatch}
+                  confirmDeleteVideo={actions.confirmDeleteVideo}
+                  currentResults={currentResults}
+                  fetchBatches={actions.fetchBatches}
+                  handleAdjustRetry={actions.handleAdjustRetry}
+                  handleApproveClip={actions.handleApproveClip}
+                  handleCancelBatch={actions.handleCancelBatch}
+                  handleClearCompletedQueue={actions.handleClearCompletedQueue}
+                  handleCombineFrames={actions.handleCombineFrames}
+                  handleDeleteBatch={actions.handleDeleteBatch}
+                  handleDownloadBatch={actions.handleDownloadBatch}
+                  handlePauseBatch={actions.handlePauseBatch}
+                  handleRenameVideo={actions.handleRenameVideo}
+                  handleRerenderClip={actions.handleRerenderClip}
+                  handleResumeBatch={actions.handleResumeBatch}
+                  handleRetryBatch={actions.handleRetryBatch}
+                  openBatch={actions.openBatch}
+                  openResultPlayer={actions.openResultPlayer}
+                  queue={queue}
+                  requestDeleteBatch={actions.requestDeleteBatch}
+                  resultMenuActions={actions.resultMenuActions}
+                  setConfirmAction={setConfirmAction}
+                />
+              ),
+            },
+          ]}
+        />
+      </Box>
 
       {/* Gallery Selection Dialog */}
       <Dialog
@@ -3615,7 +2521,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         fullWidth
       >
         <DialogTitle>
-          <Stack direction="row" justifyContent="space-between" alignItems="center">
+          <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center" }}>
             <Typography variant="h6">
               {selectedBatch ? (
                 <>
@@ -3625,7 +2531,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                   {selectedBatch.display_name || selectedBatch.batch_id}
                 </>
               ) : (
-                'Select Images from Gallery'
+                t("videoGenerator.gallery.title")
               )}
             </Typography>
             <IconButton onClick={() => setGalleryOpen(false)}>
@@ -3642,12 +2548,12 @@ const VideoGeneratorPage = ({ embedded = false }) => {
             // Show images from selected batch
             batchImages.length === 0 ? (
               <Box sx={{ textAlign: 'center', py: 4 }}>
-                <Typography color="text.secondary">No images in this batch</Typography>
+                <Typography sx={{ color: "text.secondary" }}>{t("videoGenerator.gallery.noImages")}</Typography>
               </Box>
             ) : (
               <Grid container spacing={1}>
                 {batchImages.map((img) => (
-                  <Grid item xs={6} sm={4} md={3} key={img.id}>
+                  <Grid key={img.id} size={{ xs: 6, sm: 4, md: 3 }}>
                     <Box
                       onClick={() => toggleGalleryImageSelection(img.id)}
                       sx={{
@@ -3700,15 +2606,15 @@ const VideoGeneratorPage = ({ embedded = false }) => {
             // Show batches
             galleryBatches.length === 0 ? (
               <Box sx={{ textAlign: 'center', py: 4 }}>
-                <Typography color="text.secondary">No image batches found</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  Generate or upload some images first
+                <Typography sx={{ color: "text.secondary" }}>{t("videoGenerator.gallery.noBatches")}</Typography>
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                  {t("videoGenerator.gallery.noBatchesHint")}
                 </Typography>
               </Box>
             ) : (
               <Grid container spacing={2}>
                 {galleryBatches.map((batch) => (
-                  <Grid item xs={12} sm={6} md={4} key={batch.batch_id}>
+                  <Grid key={batch.batch_id} size={{ xs: 12, sm: 6, md: 4 }}>
                     <Card
                       variant="outlined"
                       sx={{
@@ -3727,12 +2633,12 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                         </Typography>
                         <Stack direction="row" spacing={0.5} sx={{ mt: 1 }}>
                           <Chip
-                            label={batch.status}
+                            label={batchStatusLabel(batch.status)}
                             size="small"
                             color={batch.status === 'completed' ? 'success' : 'default'}
                           />
                           <Chip
-                            label={`${batch.completed_images ?? batch.total_images ?? 0} images`}
+                            label={t("videoGenerator.gallery.imageCount", { count: batch.completed_images ?? batch.total_images ?? 0 })}
                             size="small"
                             variant="outlined"
                           />
@@ -3746,14 +2652,14 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setGalleryOpen(false)}>Cancel</Button>
+          <Button onClick={() => setGalleryOpen(false)}>{t("videoGenerator.gallery.cancel")}</Button>
           {selectedBatch && gallerySelectedImages.size > 0 && (
             <Button
               variant="contained"
               onClick={confirmGallerySelection}
               startIcon={<CheckCircleIcon />}
             >
-              Select {gallerySelectedImages.size} Image{gallerySelectedImages.size > 1 ? 's' : ''}
+              {t("videoGenerator.gallery.select", { count: gallerySelectedImages.size })}
             </Button>
           )}
         </DialogActions>
@@ -3778,13 +2684,19 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         />
       </React.Suspense>
 
+      <ShareExportDialog
+        open={Boolean(shareSource)}
+        source={shareSource}
+        onClose={() => setShareSource(null)}
+      />
+
       <TextInputDialog
         open={Boolean(renameDialog)}
-        title="Rename Video"
-        description="The extension stays the same."
-        label="File name"
+        title={t("videoGenerator.rename.title")}
+        description={t("videoGenerator.rename.description")}
+        label={t("videoGenerator.rename.label")}
         initialValue={renameDialog?.current || ""}
-        submitLabel="Rename"
+        submitLabel={t("videoGenerator.rename.submit")}
         onSubmit={submitRenameVideo}
         onClose={() => setRenameDialog(null)}
       />
@@ -3795,7 +2707,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         onClose={() => setVideoPlayer(null)}
         maxWidth="md"
         fullWidth
-        PaperProps={{ sx: { bgcolor: "grey.900", borderRadius: 2 } }}
+        slotProps={{
+          paper: { sx: { bgcolor: "grey.900", borderRadius: 2 } }
+        }}
       >
         {videoPlayer && (() => {
           const { results, currentIndex } = videoPlayer;
@@ -3839,7 +2753,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                   />
                   <IconButton
                     onClick={togglePlayerFullscreen}
-                    title={isPlayerFullscreen ? "Exit full screen" : "Full screen"}
+                    title={isPlayerFullscreen ? t("videoGenerator.player.exitFullscreen") : t("videoGenerator.player.fullscreen")}
                     sx={{
                       position: "absolute", right: 8, top: 8,
                       bgcolor: "rgba(0,0,0,0.5)", color: "white", "&:hover": { bgcolor: "rgba(0,0,0,0.7)" },
@@ -3875,15 +2789,15 @@ const VideoGeneratorPage = ({ embedded = false }) => {
               <DialogActions sx={{ justifyContent: "space-between", px: 2, py: 1 }}>
                 <Stack direction="row" spacing={1}>
                   <Button size="small" disabled={!hasPrev} onClick={() => navigateVideoPlayer(-1)} startIcon={<PrevIcon />}>
-                    Prev
+                    {t("videoGenerator.player.prev")}
                   </Button>
                   <Button size="small" disabled={!hasNext} onClick={() => navigateVideoPlayer(1)} endIcon={<NextIcon />}>
-                    Next
+                    {t("videoGenerator.player.next")}
                   </Button>
                 </Stack>
                 <Stack direction="row" spacing={1}>
                   <Button size="small" onClick={() => window.open(videoPlayer.url, "_blank")} startIcon={<OpenInNewIcon />}>
-                    Open
+                    {t("videoGenerator.player.open")}
                   </Button>
                   <Button size="small" onClick={() => {
                     const a = document.createElement("a");
@@ -3891,8 +2805,20 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                     a.download = videoPlayer.title;
                     a.click();
                   }} startIcon={<DownloadIcon />}>
-                    Download
+                    {t("videoGenerator.player.download")}
                   </Button>
+                  {results[currentIndex]?.video_path && (
+                    <Button
+                      size="small"
+                      onClick={() => setShareSource({
+                        batchId: videoPlayer.batchId,
+                        video: PathFromUrl(results[currentIndex].video_path),
+                      })}
+                      startIcon={<VerticalIcon />}
+                    >
+                      {t("share.export.openShort")}
+                    </Button>
+                  )}
                 </Stack>
               </DialogActions>
             </>
@@ -3922,25 +2848,5 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     </PageLayout>
   );
 };
-
-// Helper to handle local/absolute paths encoded in responses
-function PathFromUrl(path) {
-  if (!path) return "";
-  try {
-    const url = new URL(path, window.location.origin);
-    return url.pathname.replace(/^\/+/, "");
-  } catch {
-    return String(path).replace(/^\/+/, "");
-  }
-}
-
-function encodePathSegments(path) {
-  if (!path) return "";
-  return path
-    .split("/")
-    .filter(Boolean)
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-}
 
 export default VideoGeneratorPage;

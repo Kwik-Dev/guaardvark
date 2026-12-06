@@ -12,11 +12,17 @@ logger = logging.getLogger(__name__)
 
 
 class ExecutePythonTool(BaseTool):
-    """Execute Python code (python3 subprocess with a timeout; NOT sandboxed)"""
+    """Execute Python code (python3 subprocess with a timeout; no network unless allowed)"""
     
     name = "execute_python"
-    description = ("Run Python code on this machine and return the output (30s timeout, not sandboxed; "
-                   "the user is asked to approve each run)")
+    reads_outside = "command output"
+    # What the program printed is the answer. The 500-character default leaves
+    # about 200 once the paging footer is taken out; 4000 is search_code's budget.
+    observation_chars = 4000
+    read_only = False
+    description = ("Run Python code on this machine and return the output (30s timeout; the user is asked "
+                   "to approve each run). It has no internet or network access unless the person allowed "
+                   "it in Settings, so do not fetch URLs or call APIs from it.")
     is_dangerous = True
     requires_approval = True
     parameters = {
@@ -42,6 +48,10 @@ class ExecutePythonTool(BaseTool):
         )
     }
     
+    def outcome_checks(self, params, result) -> list:
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        return [{"kind": "exit_code", "code": meta["exit_code"]}] if "exit_code" in meta else []
+
     def execute(self, code: str, timeout: int = 30, input_data: str = "") -> ToolResult:
         """
         Execute Python code using existing code_execution_api infrastructure
@@ -71,12 +81,15 @@ class ExecutePythonTool(BaseTool):
             temp_file = create_temp_file(code, '.py')
             
             try:
-                # Execute with or without stdin
+                # Without the network unless the person allowed it (code_sandbox).
+                from backend.services.code_sandbox import wrap
+                command, refused = wrap(['python3', temp_file])
+                if refused:
+                    cleanup_temp_file(temp_file)
+                    return ToolResult(success=False, error=refused, metadata={"blocked_by": "no_network_sandbox"})
                 if input_data:
-                    command = ['python3', temp_file]
                     result = execute_command_with_stdin(command, timeout, input_data)
                 else:
-                    command = ['python3', temp_file]
                     result = execute_command(command, timeout)
                 
                 # Cleanup temp file
@@ -118,7 +131,11 @@ class ExecuteJavaScriptTool(BaseTool):
     """Execute JavaScript code safely (wraps existing code_execution_api)"""
     
     name = "execute_javascript"
-    description = "Execute JavaScript/Node.js code safely and return the output"
+    reads_outside = "command output"
+    observation_chars = 4000
+    read_only = False
+    description = ("Execute JavaScript/Node.js code and return the output. It has no internet or network "
+                   "access unless the person allowed it in Settings.")
     is_dangerous = True
     requires_approval = True
     parameters = {
@@ -137,6 +154,10 @@ class ExecuteJavaScriptTool(BaseTool):
         )
     }
     
+    def outcome_checks(self, params, result) -> list:
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        return [{"kind": "exit_code", "code": meta["exit_code"]}] if "exit_code" in meta else []
+
     def execute(self, code: str, timeout: int = 30) -> ToolResult:
         """Execute JavaScript code"""
         try:
@@ -151,7 +172,12 @@ class ExecuteJavaScriptTool(BaseTool):
             temp_file = create_temp_file(code, '.js')
             
             try:
-                command = ['node', temp_file]
+                # Without the network unless the person allowed it (code_sandbox).
+                from backend.services.code_sandbox import wrap
+                command, refused = wrap(['node', temp_file])
+                if refused:
+                    cleanup_temp_file(temp_file)
+                    return ToolResult(success=False, error=refused, metadata={"blocked_by": "no_network_sandbox"})
                 result = execute_command(command, timeout)
                 cleanup_temp_file(temp_file)
                 

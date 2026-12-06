@@ -26,6 +26,7 @@ os.environ.setdefault("GUAARDVARK_MCP_PROCESS", "1")
 for _key, _value in (
     ("HF_HUB_DISABLE_TELEMETRY", "1"),
     ("DO_NOT_TRACK", "1"),
+    ("ORT_DISABLE_TELEMETRY", "1"),
     ("UNSLOTH_DISABLE_STATISTICS", "1"),
     ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
 ):
@@ -76,12 +77,13 @@ def _configure_logging(cmd: str | None, verbose: bool = False) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from backend.mcp.cli import CLIENT_CHOICES
     from backend.mcp.installer import CLIENTS
 
     parser = argparse.ArgumentParser(prog="python -m backend.mcp")
     sub = parser.add_subparsers(dest="cmd")
 
-    sub.add_parser("stdio", help="Run MCP server on stdin/stdout (default)")
+    stdio_cmd = sub.add_parser("stdio", help="Run MCP server on stdin/stdout (default)")
 
     http_cmd = sub.add_parser("http", help="Run MCP server over streamable HTTP")
     http_cmd.add_argument("--host", default="127.0.0.1",
@@ -92,7 +94,11 @@ def _build_parser() -> argparse.ArgumentParser:
     config_cmd.add_argument(
         "--client",
         required=True,
-        choices=("claude-desktop", "claude-code", "cursor", "zed"),
+        choices=CLIENT_CHOICES,
+    )
+    config_cmd.add_argument(
+        "--json", action="store_true",
+        help="Print one JSON document: the entry, where it goes and, for claude-code, the command",
     )
 
     install_cmd = sub.add_parser(
@@ -111,6 +117,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Show what would be written/run without touching anything",
     )
     install_cmd.add_argument(
+        "--json", action="store_true",
+        help="Print one JSON document saying what was written, run or skipped",
+    )
+    install_cmd.add_argument(
         "--skills", action="store_true",
         help="Also link the agent skills in .agents/skills into ~/.claude/skills "
              "(and into this checkout's .claude/skills) so Claude Code loads them",
@@ -124,10 +134,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--call", action="store_true",
         help="Also make real read-only tool calls, one per tool family",
     )
+    doctor_cmd.add_argument(
+        "--json", action="store_true",
+        help="Print one JSON document with every check instead of PASS/FAIL lines",
+    )
 
     list_tools_cmd = sub.add_parser(
         "list-tools",
         help="Print exposed tools and exit (no transport, useful for smoke tests)",
+    )
+    list_tools_cmd.add_argument(
+        "--json", action="store_true",
+        help="Print a JSON array: name, description, read_only and the toolsets that carry each tool",
     )
 
     parser.add_argument(
@@ -139,6 +157,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
             help="Show INFO-level logging to stderr",
         )
+
+    from backend.mcp.config import TOOLSET_ENV, toolset_names
+    toolset_help = (
+        f"Serve one named toolset: {', '.join(toolset_names())} (default: "
+        f"{TOOLSET_ENV}, then server.tools.toolset in data/config/mcp.json, then all)"
+    )
+    parser.add_argument("--toolset", metavar="NAME", help=toolset_help)
+    for command in (stdio_cmd, http_cmd, list_tools_cmd):
+        command.add_argument("--toolset", metavar="NAME", default=argparse.SUPPRESS, help=toolset_help)
     return parser
 
 
@@ -147,6 +174,17 @@ def _refuse_to_start(reason: Exception) -> int:
     JSON-RPC pipe, and a client shows the server's stderr in its MCP log."""
     print(f"guaardvark mcp: {reason}", file=sys.stderr)
     return 1
+
+
+def _print_report(build) -> int:
+    """Run ``build() -> (exit code, report)`` with stray prints sent to stderr,
+    then print the report alone on stdout."""
+    import json
+
+    with _stdout_to_stderr():
+        code, report = build()
+    print(json.dumps(report, indent=2, default=str))
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,23 +198,30 @@ def main(argv: list[str] | None = None) -> int:
         # Import + tool registry boot are loud — quarantine them from stdout
         # so the JSON-RPC pipe stays clean when Claude Desktop pipes us in.
         with _stdout_to_stderr():
+            from backend.mcp.config import UnknownToolset, load_config
             from backend.mcp.server import MCPServerDisabled, build_server, run_stdio
             try:
-                prebuilt = build_server()
-            except MCPServerDisabled as exc:
+                prebuilt = build_server(load_config(toolset=args.toolset))
+            except (MCPServerDisabled, UnknownToolset) as exc:
                 return _refuse_to_start(exc)
         try:
-            asyncio.run(run_stdio(prebuilt=prebuilt))
+            # Not asyncio.run: the LlamaIndex setup applies nest_asyncio, whose
+            # asyncio.run never closes the loop, so AnyIO's idle worker threads
+            # are never stopped and the process outlives a client that closes
+            # stdin. Runner closes the loop, which lets them stop.
+            with asyncio.Runner() as runner:
+                runner.run(run_stdio(prebuilt=prebuilt))
         except KeyboardInterrupt:
             return 0
         return 0
 
     if cmd == "http":
         with _stdout_to_stderr():
+            from backend.mcp.config import UnknownToolset, load_config
             from backend.mcp.server import MCPServerDisabled, build_server, run_http
             try:
-                prebuilt = build_server()
-            except MCPServerDisabled as exc:
+                prebuilt = build_server(load_config(toolset=args.toolset))
+            except (MCPServerDisabled, UnknownToolset) as exc:
                 return _refuse_to_start(exc)
         try:
             run_http(host=args.host, port=args.port, prebuilt=prebuilt)
@@ -185,27 +230,50 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "config":
+        if args.json:
+            from backend.mcp.cli import snippet_report
+            return _print_report(lambda: snippet_report(args.client))
         from backend.mcp.cli import print_snippet
         return print_snippet(args.client)
 
     if cmd == "install":
+        if args.json:
+            from backend.mcp.installer import install_report
+            return _print_report(lambda: install_report(args.clients, dry_run=args.dry_run, skills=args.skills))
         from backend.mcp.installer import run_install
         return run_install(args.clients, dry_run=args.dry_run, skills=args.skills)
 
     if cmd == "doctor":
+        if args.json:
+            from backend.mcp.doctor import doctor_report
+            return _print_report(lambda: doctor_report(call=args.call))
         from backend.mcp.doctor import run_doctor
         return run_doctor(call=args.call)
 
     if cmd == "list-tools":
         with _stdout_to_stderr():
-            from backend.mcp.config import load_config
+            from backend.mcp.config import UnknownToolset, load_config, toolset_members, toolsets_with
             from backend.mcp.server import _ensure_tools_initialized
-            from backend.mcp.tools_adapter import collect_exposed_tools
+            from backend.mcp.tools_adapter import collect_exposed_tools, narrow_to_toolset
+            cfg = load_config(toolset=args.toolset)
+            try:
+                toolset_members(cfg.tools)
+            except UnknownToolset as exc:
+                return _refuse_to_start(exc)
             _ensure_tools_initialized()
-            exposed = collect_exposed_tools(load_config())
-        for _base, mcp_tool in exposed:
-            print(f"{mcp_tool.name}\t{(mcp_tool.description or '').splitlines()[0][:80]}")
-        print(f"\n({len(exposed)} tools exposed)", file=sys.stderr)
+            exposed, _outside = narrow_to_toolset(collect_exposed_tools(cfg), cfg.tools)
+        if args.json:
+            import json
+            print(json.dumps([
+                {"name": mcp_tool.name, "description": mcp_tool.description or "",
+                 "read_only": getattr(base, "read_only", None) is True,
+                 "toolsets": toolsets_with(mcp_tool.name)}
+                for base, mcp_tool in exposed
+            ], indent=2))
+        else:
+            for _base, mcp_tool in exposed:
+                print(f"{mcp_tool.name}\t{(mcp_tool.description or '').splitlines()[0][:80]}")
+        print(f"\n({len(exposed)} tools exposed, toolset {cfg.tools.toolset})", file=sys.stderr)
         return 0
 
     parser.print_help(sys.stderr)

@@ -8,7 +8,7 @@ import typer
 from rich.live import Live
 from rich.spinner import Spinner
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 from llx import output
@@ -91,17 +91,19 @@ def _build_gen_params(
     width: Optional[int],
     height: Optional[int],
     steps: Optional[int],
-    guidance: float,
-    motion: float,
+    guidance: Optional[float],
+    motion: Optional[float],
     seed: Optional[int],
     frames_only: bool,
 ) -> dict:
-    """Build generation parameters. Omitted size/fps/steps let the API use the model native defaults."""
-    params = {
-        "guidance_scale": guidance,
-        "motion_strength": motion,
-        "generate_frames_only": frames_only,
-    }
+    """Build generation parameters. Anything not typed is left out, so the API
+    uses the model's own value for it: guidance ranges differ per model, and a
+    fixed number here would overrule every one of them."""
+    params = {"generate_frames_only": frames_only}
+    if guidance is not None:
+        params["guidance_scale"] = guidance
+    if motion is not None:
+        params["motion_strength"] = motion
     if duration is not None:
         params["duration_frames"] = duration
     if fps is not None:
@@ -121,8 +123,9 @@ def _build_gen_params(
 
 @videos_app.command("list")
 def videos_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    limit: int = typer.Option(None, "--limit", "-n", help="How many batches, newest first (default: 20 in a table, all in JSON; 0 = all)"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List generated video batches."""
     server = server or get_global_server()
@@ -137,9 +140,13 @@ def videos_list(
         if not isinstance(batches, list):
             batches = []
 
+        total = len(batches)
         if json_out or output.is_pipe():
-            output.print_json(batches)
+            output.print_json(batches[:limit] if limit else batches)
             return
+        shown = 20 if limit is None else limit
+        if shown:
+            batches = batches[:shown]
 
         rows = [{
             "id": b.get("batch_id", b.get("id", "")),
@@ -147,11 +154,10 @@ def videos_list(
             "videos": b.get("video_count", b.get("total_videos", 0)),
             "status": b.get("status", ""),
         } for b in batches]
-        output.print_table(rows, columns=["id", "name", "videos", "status"], title=f"Video Batches ({len(rows)})")
+        output.print_listing(rows, ["id", "name", "videos", "status"], f"Video Batches ({total})", total=total)
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("generate")
@@ -164,14 +170,14 @@ def videos_generate(
     width: int = typer.Option(None, "--width", "-W", help="Video width (default: model native)"),
     height: int = typer.Option(None, "--height", "-H", help="Video height (default: model native)"),
     steps: int = typer.Option(None, "--steps", help="Inference steps (default: model floor)"),
-    guidance: float = typer.Option(7.5, "--guidance", help="Guidance scale"),
-    motion: float = typer.Option(1.0, "--motion", help="Motion strength"),
+    guidance: float = typer.Option(None, "--guidance", help="Guidance scale (default: the model's own)"),
+    motion: float = typer.Option(None, "--motion", help="Motion strength (default: the model's own)"),
     seed: int = typer.Option(None, "--seed", help="Random seed for reproducibility"),
     frames_only: bool = typer.Option(False, "--frames-only", help="Generate frames without combining"),
     wait: bool = typer.Option(False, "--wait", "-w", help="Wait for completion with progress"),
     save: Path = typer.Option(None, "--save", help="With --wait: download the finished clip to this file"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Generate videos from a text prompt."""
     server = server or get_global_server()
@@ -190,6 +196,8 @@ def videos_generate(
             final = _poll_batch(api_client, batch_id, json_out)
             if save:
                 _save_first_clip(api_client, batch_id, final, save)
+            if (final or {}).get("status") != "completed":
+                raise typer.Exit(1)
             return
 
         if json_out or output.is_pipe():
@@ -197,12 +205,11 @@ def videos_generate(
         else:
             output.print_success(f"Video generation started ({count} video{'s' if count > 1 else ''})")
             if batch_id:
-                console.print(f"  Track with: [llx.accent]guaardvark videos status {batch_id}[/llx.accent]")
+                output.print_hint(f"Track with: [llx.accent]guaardvark videos status {batch_id}[/llx.accent]")
                 console.print(f"  Or wait:    [llx.accent]guaardvark videos generate \"{prompt[:40]}\" --wait[/llx.accent]")
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("from-image")
@@ -215,13 +222,13 @@ def videos_from_image(
     width: int = typer.Option(None, "--width", "-W", help="Video width (default: model native)"),
     height: int = typer.Option(None, "--height", "-H", help="Video height (default: model native)"),
     steps: int = typer.Option(None, "--steps", help="Inference steps (default: model floor)"),
-    guidance: float = typer.Option(7.5, "--guidance", help="Guidance scale"),
-    motion: float = typer.Option(1.0, "--motion", help="Motion strength"),
+    guidance: float = typer.Option(None, "--guidance", help="Guidance scale (default: the model's own)"),
+    motion: float = typer.Option(None, "--motion", help="Motion strength (default: the model's own)"),
     seed: int = typer.Option(None, "--seed", help="Random seed for reproducibility"),
     frames_only: bool = typer.Option(False, "--frames-only", help="Generate frames without combining"),
     wait: bool = typer.Option(False, "--wait", "-w", help="Wait for completion with progress"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Generate videos from a source image."""
     server = server or get_global_server()
@@ -244,7 +251,9 @@ def videos_from_image(
         batch_id = result.get("batch_id", "")
 
         if wait and batch_id:
-            _poll_batch(api_client, batch_id, json_out)
+            final = _poll_batch(api_client, batch_id, json_out)
+            if (final or {}).get("status") != "completed":
+                raise typer.Exit(1)
             return
 
         if json_out or output.is_pipe():
@@ -252,18 +261,17 @@ def videos_from_image(
         else:
             output.print_success(f"Image-to-video generation started ({count} video{'s' if count > 1 else ''})")
             if batch_id:
-                console.print(f"  Track with: [llx.accent]guaardvark videos status {batch_id}[/llx.accent]")
+                output.print_hint(f"Track with: [llx.accent]guaardvark videos status {batch_id}[/llx.accent]")
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("status")
 def videos_status(
     batch_id: str = typer.Argument(..., help="Batch ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Check generation status of a video batch."""
     server = server or get_global_server()
@@ -296,15 +304,14 @@ def videos_status(
             } for r in results]
             output.print_table(rows, columns=["item", "success", "path"], title="Results")
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("models")
 def videos_models(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List video models from the registry (installed status + active default)."""
     server = server or get_global_server()
@@ -326,31 +333,28 @@ def videos_models(
             "name": m.get("name", ""),
             "ready": "yes" if m.get("is_ready") else "no",
             "active": "yes" if m.get("active") else "",
-            "vram": m.get("vram_mb") or "",
+            "vram": f"{m['vram_mb'] / 1000:.0f} GB" if m.get("vram_mb") else "",
         } for m in generation]
         output.print_table(rows, columns=["id", "name", "ready", "active", "vram"], title="Video Models")
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("delete")
 def videos_delete(
     batch_id: str = typer.Argument(..., help="Batch ID to delete"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a video batch."""
     server = server or get_global_server()
-    if not force:
-        typer.confirm(f"Delete video batch {batch_id}?", abort=True)
+    output.confirm_destructive(f"Delete video batch {batch_id}?", force)
     try:
         api_client = get_client(server)
         api_client.delete(f"/api/batch-video/delete/{batch_id}")
         output.print_success(f"Deleted batch {batch_id}")
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("download")
@@ -358,7 +362,7 @@ def videos_download(
     batch_id: str = typer.Argument(..., help="Batch ID to download"),
     video_name: str = typer.Argument(None, help="Specific video filename (omit for full batch ZIP)"),
     output_dir: str = typer.Option(".", "--output", "-o", help="Output directory"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Download videos from a batch."""
     server = server or get_global_server()
@@ -368,16 +372,15 @@ def videos_download(
 
         if video_name:
             dest = out_path / video_name
-            api_client.download(f"/api/batch-video/video/{batch_id}/{video_name}", dest)
+            api_client.download(f"/api/batch-video/video/{batch_id}/{video_name}", dest, console=output.progress_console())
             output.print_success(f"Downloaded to {dest}")
         else:
             dest = out_path / f"{batch_id}.zip"
-            api_client.download(f"/api/batch-video/download/{batch_id}", dest)
+            api_client.download(f"/api/batch-video/download/{batch_id}", dest, console=output.progress_console())
             output.print_success(f"Downloaded batch to {dest}")
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
 
 
 @videos_app.command("combine")
@@ -385,8 +388,8 @@ def videos_combine(
     batch_id: str = typer.Argument(..., help="Batch ID with generated frames"),
     fps: int = typer.Option(7, "--fps", help="Output frame rate"),
     item_id: str = typer.Option(None, "--item", help="Specific item ID (omit for all)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Combine generated frames into a video."""
     server = server or get_global_server()
@@ -407,6 +410,5 @@ def videos_combine(
             video_path = result.get("video_path", "")
             output.print_success(f"Frames combined into video: {video_path}")
 
-    except (LlxConnectionError, LlxError) as e:
-        output.print_error(str(e))
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)

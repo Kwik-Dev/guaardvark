@@ -1,0 +1,91 @@
+{
+  "legend": {
+    "api": "API",
+    "services": "Servizi",
+    "utils": "Utils",
+    "tools": "Strumenti",
+    "tasks": "Task",
+    "frontend": "Frontend",
+    "plugins": "Plugin",
+    "clear": "cancella"
+  },
+  "errors": {
+    "snapshotFailed": "Snapshot fallito"
+  },
+  "dispatch": {
+    "queued": "Inviato all'agente di Auto-miglioramento — in esecuzione in background.",
+    "proposed": "Inviato all'agente di Auto-miglioramento — controlla la correzione proposta nelle Impostazioni.",
+    "notRun": "Invio non eseguito — {{reason}}",
+    "notRunNoReason": "Invio non eseguito — nessun motivo fornito",
+    "failed": "Invio fallito: {{error}}"
+  },
+  "title": "Mappa di Sistema",
+  "stats": "{{modules}} moduli · {{edges}} collegamenti",
+  "severity": {
+    "critical": "{{count}} critici",
+    "medium": "{{count}} medi",
+    "hygiene": "{{count}} igiene"
+  },
+  "searchPlaceholder": "Cerca ( / )",
+  "resetView": "Ripristina visualizzazione (R)",
+  "refresh": {
+    "cached": "Creato {{seconds}}s fa e aggiornato rispetto alla sorgente — clicca per ricostruire",
+    "computed": "Appena calcolato in {{seconds}}s",
+    "stale": "La sorgente è cambiata dalla creazione di questa mappa — clicca per ricostruire",
+    "building": "Ricostruzione di una nuova mappa dalla sorgente modificata…",
+    "button": "Ricostruisci la mappa"
+  },
+  "overlays": {
+    "ghostEndpoints": "Endpoint fantasma",
+    "ghostEndpointsCount": "Endpoint fantasma ({{count}})",
+    "toolGraph": "Grafico strumenti",
+    "toolGraphCount": "Grafico strumenti ({{count}})"
+  },
+  "controlsHint": "trascina · sposta  |  rotella · zoom  |  / · cerca  |  r · ripristina  |  clicca chip · evidenzia sezioni",
+  "detail": {
+    "hovered": "Passaggio sopra",
+    "selected": "Selezionato",
+    "importers_one": "{{count}} importatore",
+    "importers_other": "{{count}} importatori",
+    "findings": "Risultati ({{count}})",
+    "moreFindings": "… e altri {{count}}",
+    "escToClear": "Premi <code>Esc</code> per cancellare",
+    "ask": "Chiedi di questo",
+    "askTooltip": "Apri la chat con il modulo /sysmap {{path}}"
+  },
+  "loading": "Mappatura del Sistema…",
+  "panel": {
+    "findings": "Risultati",
+    "activity": "Attività"
+  },
+  "findings": {
+    "actionable": "Azione",
+    "critical": "Critico",
+    "all": "Tutti",
+    "intro": "Risultati in classifica · clicca per localizzare · invia per correggere",
+    "empty": "Nessun risultato a questo livello di gravità. 🎉",
+    "dispatch": "Invia all'agente di Auto-miglioramento per proporre una correzione",
+    "dismiss": "Ignora — conferma e smetti di mostrare questo risultato",
+    "planFix": "Pianifica una correzione: apre la chat in modalità piano con questo risultato; nulla cambia finché non approvi il piano",
+    "planFixPrompt": "Pianifica una correzione per questo risultato della Mappa di Sistema: {{summary}} ({{kind}}; file: {{files}}). Controlla prima nel Codice che il risultato sia reale; se non lo è, segnalalo invece di pianificare."
+  },
+  "activity": {
+    "title": "Attività in tempo reale",
+    "intro": "Le chiamate degli strumenti che passano attraverso la chat appaiono qui. I moduli corrispondenti pulsano nella costellazione.",
+    "empty": "Inattivo. Chiedi qualcosa all'agente per avviare il battito.",
+    "now": "ora",
+    "seconds": "{{count}}s",
+    "minutes": "{{count}}m",
+    "hours": "{{count}}h"
+  },
+  "computing": "Costruzione della mappa per la prima volta…",
+  "codeIndex": {
+    "build": "Costruisci indice di ricerca Codice",
+    "rebuild": "Aggiorna indice di ricerca Codice",
+    "building": "Costruzione dell'indice di ricerca Codice…",
+    "ready": "Indice di ricerca Codice costruito: search_codebase trova il Codice per significato. Clicca per aggiornarlo.",
+    "missing": "Nessun indice di ricerca Codice ancora, quindi search_codebase corrisponde solo a parole e nomi. Clicca per costruirne uno con il plugin zvec_grep; non viene scaricato nulla.",
+    "notInstalled": "Installa il plugin zvec_grep dalla pagina Plugin per costruire un indice di ricerca Codice.",
+    "failed": "La costruzione dell'indice di ricerca Codice è fallita: {{reason}}"
+  }
+}

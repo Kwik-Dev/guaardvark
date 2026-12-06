@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+
   Box,
   Button,
   Card,
@@ -7,17 +8,13 @@ import {
   CardContent,
   Chip,
   CircularProgress,
-  Container,
-  Divider,
-  Grid,
   Link,
   Menu,
   MenuItem,
   Snackbar,
   Stack,
   Switch,
-  Tab,
-  Tabs,
+  FormControlLabel,
   Tooltip,
   Typography,
 } from "@mui/material";
@@ -27,6 +24,8 @@ import LockIcon from "@mui/icons-material/Lock";
 import LockOpenIcon from "@mui/icons-material/LockOpen";
 
 import ConnectionModal from "../components/modals/ConnectionModal";
+import PageLayout from "../components/layout/PageLayout";
+import { CardWorkspace } from "../components/board";
 import {
   deleteConnection,
   fetchConnections,
@@ -38,12 +37,21 @@ import {
   updateConnection,
   updatePublishSettings,
 } from "../api/connectionsService";
+import { translate, useUiTranslation } from "../i18n";
 
-const FAMILIES = [
-  { key: "social", label: "Social" },
-  { key: "ai_provider", label: "AI Providers" },
-  { key: "mcp_server", label: "MCP" },
+const families = () => [
+  { key: "social", label: translate("connections.page.families.social") },
+  { key: "ai_provider", label: translate("connections.page.families.aiProviders") },
+  { key: "mcp_server", label: translate("connections.page.families.mcp") },
 ];
+
+// Where each family's card sits by default on the board.
+const FAMILY_CARD_LAYOUT = {
+  social: { x: 0, y: 0, w: 110, h: 62 },
+  ai_provider: { x: 110, y: 0, w: 65, h: 31 },
+  mcp_server: { x: 110, y: 31, w: 65, h: 31 },
+};
+const ENVIRONMENT_CARD_LAYOUT = { x: 0, y: 62, w: 175, h: 22 };
 
 const STATUS_COLOR = {
   connected: "success",
@@ -53,8 +61,16 @@ const STATUS_COLOR = {
   unconfigured: "default",
 };
 
+const statusLabels = () => ({
+  connected: translate("connections.page.status.connected"),
+  error: translate("connections.page.status.error"),
+  expired: translate("connections.page.status.expired"),
+  disabled: translate("connections.page.status.disabled"),
+  unconfigured: translate("connections.page.status.unconfigured"),
+});
+
 const ConnectionsPage = () => {
-  const [family, setFamily] = useState("social");
+  const { t } = useUiTranslation();
   const [connections, setConnections] = useState([]);
   const [providers, setProviders] = useState([]);
   const [environment, setEnvironment] = useState([]);
@@ -63,6 +79,7 @@ const ConnectionsPage = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [feedback, setFeedback] = useState({ open: false, message: "", severity: "info" });
+  // The Add connection menu that is open: { family, el }.
   const [addAnchor, setAddAnchor] = useState(null);
   const [modal, setModal] = useState({ open: false, connection: null, spec: null });
   const [testingId, setTestingId] = useState(null);
@@ -72,8 +89,8 @@ const ConnectionsPage = () => {
     setError(null);
     try {
       const [conns, specs, env, health, publishSettings] = await Promise.all([
-        fetchConnections(family),
-        fetchProviders(family),
+        fetchConnections(),
+        fetchProviders(),
         fetchEnvironment(),
         fetchStoreHealth(),
         fetchPublishSettings(),
@@ -88,7 +105,7 @@ const ConnectionsPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [family]);
+  }, []);
 
   useEffect(() => {
     load();
@@ -125,7 +142,7 @@ const ConnectionsPage = () => {
     try {
       await deleteConnection(connection.id);
       setConnections((prev) => prev.filter((c) => c.id !== connection.id));
-      setFeedback({ open: true, message: "Connection removed.", severity: "success" });
+      setFeedback({ open: true, message: t("connections.page.removed"), severity: "success" });
     } catch (e) {
       setFeedback({ open: true, message: e.message, severity: "error" });
     }
@@ -149,8 +166,8 @@ const ConnectionsPage = () => {
       setFeedback({
         open: true,
         message: value
-          ? `${optIn.label}: on for this account. Every upload still waits for your approval.`
-          : `${optIn.label}: off for this account.`,
+          ? t("connections.page.publicOn", { label: optIn.label })
+          : t("connections.page.publicOff", { label: optIn.label }),
         severity: "success",
       });
     } catch (e) {
@@ -167,8 +184,8 @@ const ConnectionsPage = () => {
       setFeedback({
         open: true,
         message: value
-          ? "Publishes you start here to this channel now go out without approval."
-          : "Publishes to this channel wait for approval again.",
+          ? t("connections.page.withoutApprovalOn")
+          : t("connections.page.withoutApprovalOff"),
         severity: "success",
       });
     } catch (e) {
@@ -176,128 +193,107 @@ const ConnectionsPage = () => {
     }
   }, []);
 
-  return (
-    <Container maxWidth="lg" sx={{ py: 3 }}>
-      <Typography variant="h4" gutterBottom>
-        Connections
-      </Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Accounts and services this install can publish to or call out to.
-        Credentials are stored outside the database.
-      </Typography>
-
-      <Tabs value={family} onChange={(_e, v) => setFamily(v)} sx={{ mb: 2 }}>
-        {FAMILIES.map((f) => (
-          <Tab key={f.key} value={f.key} label={f.label} />
-        ))}
-      </Tabs>
-
-      {error && (
-        <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
-          {error}
-        </CollapsibleAlert>
-      )}
-
-      {family === "social" && settings && (
-        <Card variant="outlined" sx={{ mb: 2 }}>
-          <CardContent>
-            {settings.posting_stopped && (
-              <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
-                {settings.posting_stop_reason ||
-                  "Public posting is stopped. Resume it on the Outreach page."}{" "}
-                Queued publishes are held on the Approvals page.
-              </CollapsibleAlert>
-            )}
-            <Stack direction="row" alignItems="center" spacing={2} flexWrap="wrap">
-              <Stack direction="row" alignItems="center" spacing={1}>
-                <Switch
-                  checked={settings.publish_enabled}
-                  onChange={(e) => handleSettingChange("publish_enabled", e.target.checked)}
-                />
-                <Typography variant="body2">Publishing enabled</Typography>
-              </Stack>
-              <Typography variant="body2" color="text.secondary">
-                Every publish waits for your approval on the Approvals page. A Discord
-                webhook, which posts into a channel you manage, can be set to post without
-                it on its own card. A YouTube account uploads as private until its card
-                allows public uploads.
-              </Typography>
-            </Stack>
-          </CardContent>
-        </Card>
-      )}
-
-      <Box sx={{ mb: 2 }}>
-        <Button
-          variant="contained"
-          startIcon={<AddIcon />}
-          onClick={(e) => setAddAnchor(e.currentTarget)}
-          disabled={!providers.length}
-        >
-          Add connection
-        </Button>
-        <Menu
-          anchorEl={addAnchor}
-          open={Boolean(addAnchor)}
-          onClose={() => setAddAnchor(null)}
-        >
-          {providers.map((spec) => (
-            <MenuItem
-              key={spec.provider}
-              onClick={() => {
-                setModal({ open: true, connection: null, spec });
-                setAddAnchor(null);
-              }}
-            >
-              {spec.label}
-              {spec.review_required && (
-                <Chip label="app review" size="small" sx={{ ml: 1 }} />
+  // One card per family: its connections, and Add connection for its providers.
+  const familyCard = (family) => {
+    const specs = providers.filter((spec) => spec.family === family);
+    const own = connections.filter((conn) => conn.family === family);
+    return (
+      <Box sx={{ p: 1.5 }}>
+        {family === "social" && settings && (
+          <Card variant="outlined" sx={{ mb: 2 }}>
+            <CardContent>
+              {settings.posting_stopped && (
+                <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
+                  {settings.posting_stop_reason ||
+                    t("connections.page.postingStopped")}{" "}
+                  {t("connections.page.queuedHeld")}
+                </CollapsibleAlert>
               )}
-            </MenuItem>
-          ))}
-        </Menu>
-      </Box>
+              <Stack direction="row" spacing={2} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+                <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+                  <Switch
+                    checked={settings.publish_enabled}
+                    onChange={(e) => handleSettingChange("publish_enabled", e.target.checked)}
+                  />
+                  <Typography variant="body2">{t("connections.page.publishingEnabled")}</Typography>
+                </Stack>
+                <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                  {t("connections.page.approvalNote")}
+                </Typography>
+              </Stack>
+            </CardContent>
+          </Card>
+        )}
 
-      {loading ? (
-        <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}>
-          <CircularProgress />
+        <Box sx={{ mb: 2 }}>
+          <Button
+            variant="contained"
+            startIcon={<AddIcon />}
+            onClick={(e) => setAddAnchor({ family, el: e.currentTarget })}
+            disabled={!specs.length}
+          >
+            {t("connections.page.addConnection")}
+          </Button>
+          <Menu
+            anchorEl={addAnchor?.family === family ? addAnchor.el : null}
+            open={addAnchor?.family === family}
+            onClose={() => setAddAnchor(null)}
+          >
+            {specs.map((spec) => (
+              <MenuItem
+                key={spec.provider}
+                onClick={() => {
+                  setModal({ open: true, connection: null, spec });
+                  setAddAnchor(null);
+                }}
+              >
+                {spec.label}
+                {spec.review_required && (
+                  <Chip label={t("connections.page.appReview")} size="small" sx={{ ml: 1 }} />
+                )}
+              </MenuItem>
+            ))}
+          </Menu>
         </Box>
-      ) : (
-        <Grid container spacing={2}>
-          {connections.map((conn) => {
-            const spec = specByProvider[conn.provider];
-            const optIn = spec?.capabilities?.public_opt_in;
-            return (
-              <Grid item xs={12} sm={6} md={4} key={conn.id}>
-                <Card variant="outlined" sx={{ height: "100%" }}>
+
+        {loading ? (
+          <Box sx={{ display: "flex", justifyContent: "center", py: 6 }}>
+            <CircularProgress />
+          </Box>
+        ) : own.length ? (
+          <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 2 }}>
+            {own.map((conn) => {
+              const spec = specByProvider[conn.provider];
+              const optIn = spec?.capabilities?.public_opt_in;
+              return (
+                <Card variant="outlined" key={conn.id}>
                   <CardContent>
                     <Stack
                       direction="row"
-                      justifyContent="space-between"
-                      alignItems="flex-start"
+                      sx={{ justifyContent: "space-between", alignItems: "flex-start" }}
                     >
                       <Typography variant="h6">
                         {spec?.label || conn.provider}
                       </Typography>
                       <Chip
                         size="small"
-                        label={conn.status}
+                        label={statusLabels()[conn.status] || conn.status}
                         color={STATUS_COLOR[conn.status] || "default"}
                       />
                     </Stack>
-                    <Typography variant="body2" color="text.secondary">
+                    <Typography variant="body2" sx={{ color: "text.secondary" }}>
                       {conn.handle || conn.display_name || conn.account_slug}
                     </Typography>
-                    <Stack direction="row" spacing={0.5} alignItems="center" sx={{ mt: 1 }}>
+                    <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", mt: 1 }}>
                       {conn.credential_encrypted ? (
                         <LockIcon fontSize="small" color="success" />
                       ) : (
                         <LockOpenIcon fontSize="small" color="disabled" />
                       )}
-                      <Typography variant="caption" color="text.secondary">
+                      <Typography variant="caption" sx={{ color: "text.secondary" }}>
                         {conn.has_credentials
                           ? `${conn.credential_hint} · ${conn.credential_source}`
-                          : "No credentials"}
+                          : t("connections.page.noCredentials")}
                       </Typography>
                     </Stack>
                     {conn.error_message && (
@@ -306,29 +302,30 @@ const ConnectionsPage = () => {
                       </CollapsibleAlert>
                     )}
                     {spec?.posts_to_owned_channel && (
-                      <Stack direction="row" alignItems="center" spacing={1} sx={{ mt: 1 }}>
+                      <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 1 }}>
                         <Switch
                           size="small"
                           checked={conn.config?.post_without_approval === true}
                           onChange={(e) => handlePostWithoutApproval(conn, e.target.checked)}
                         />
-                        <Tooltip title="For a channel you manage. Publishes you start here go out without waiting on the Approvals page; requests from chat, MCP or a schedule still wait.">
-                          <Typography variant="body2">Post without approval</Typography>
+                        <Tooltip title={t("connections.page.withoutApprovalTooltip")}>
+                          <Typography variant="body2">{t("connections.page.postWithoutApproval")}</Typography>
                         </Tooltip>
                       </Stack>
                     )}
                     {optIn && (
                       <Box sx={{ mt: 1 }}>
-                        <Stack direction="row" alignItems="center" spacing={1}>
-                          <Switch
-                            size="small"
-                            checked={conn.public_opt_in?.on === true}
-                            onChange={(e) => handleAllowPublic(conn, optIn, e.target.checked)}
-                            inputProps={{ "aria-label": optIn.label }}
-                          />
-                          <Typography variant="body2">{optIn.label}</Typography>
-                        </Stack>
-                        <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
+                        <FormControlLabel
+                          control={
+                            <Switch
+                              size="small"
+                              checked={conn.public_opt_in?.on === true}
+                              onChange={(e) => handleAllowPublic(conn, optIn, e.target.checked)}
+                            />
+                          }
+                          label={optIn.label}
+                        />
+                        <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
                           {optIn.explanation}{" "}
                           {(optIn.sources || []).map((source, index) => (
                             <React.Fragment key={source.url}>
@@ -340,9 +337,8 @@ const ConnectionsPage = () => {
                           ))}
                         </Typography>
                         {conn.public_opt_in?.source === "setting" && (
-                          <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
-                            On through the install-wide setting {optIn.legacy_setting}. Switching it
-                            here keeps a choice for this account instead.
+                          <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.5 }}>
+                            {t("connections.page.onThroughSetting", { setting: optIn.legacy_setting })}
                           </Typography>
                         )}
                       </Box>
@@ -354,7 +350,7 @@ const ConnectionsPage = () => {
                       onClick={() => handleTest(conn)}
                       disabled={testingId === conn.id}
                     >
-                      {testingId === conn.id ? "Testing…" : "Test"}
+                      {testingId === conn.id ? t("connections.page.testing") : t("connections.page.test")}
                     </Button>
                     <Button
                       size="small"
@@ -362,55 +358,80 @@ const ConnectionsPage = () => {
                         setModal({ open: true, connection: conn, spec })
                       }
                     >
-                      Edit
+                      {t("connections.page.edit")}
                     </Button>
                     <Button size="small" color="error" onClick={() => handleDelete(conn)}>
-                      Remove
+                      {t("connections.page.remove")}
                     </Button>
                   </CardActions>
                 </Card>
-              </Grid>
-            );
-          })}
-          {!connections.length && (
-            <Grid item xs={12}>
-              <CollapsibleAlert severity="info">
-                No connections in this category yet.
-              </CollapsibleAlert>
-            </Grid>
+
+              );
+            })}
+          </Box>
+        ) : (
+          <CollapsibleAlert severity="info">{t("connections.page.empty")}</CollapsibleAlert>
+        )}
+      </Box>
+    );
+  };
+
+  const cards = families().map((f) => ({
+    id: f.key,
+    title: f.label,
+    layout: FAMILY_CARD_LAYOUT[f.key],
+    body: familyCard(f.key),
+  }));
+  if (environment.length > 0 || storeHealth) {
+    cards.push({
+      id: "environment",
+      title: t("connections.page.environment"),
+      layout: ENVIRONMENT_CARD_LAYOUT,
+      body: (
+        <Box sx={{ p: 1.5 }}>
+          {environment.length > 0 && (
+            <>
+              <Typography variant="body2" sx={{ color: "text.secondary", mb: 1 }}>
+                {t("connections.page.environmentNote")}
+              </Typography>
+              <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
+                {environment.map((entry) => (
+                  <Chip
+                    key={entry.env_key}
+                    label={`${entry.env_key} · ${entry.hint}`}
+                    variant="outlined"
+                  />
+                ))}
+              </Stack>
+
+            </>
           )}
-        </Grid>
-      )}
+          {storeHealth && (
+            <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: environment.length > 0 ? 2 : 0 }}>
+              {storeHealth.encrypted ? t("connections.page.encrypted") : t("connections.page.unencrypted")} ·{" "}
+              {t("connections.page.credentialCount", { count: storeHealth.record_count })} · {storeHealth.path}
+              {storeHealth.mode ? ` (${t("connections.page.fileMode", { mode: String(storeHealth.mode).replace(/^0o/, "") })})` : ""}
+            </Typography>
 
-      {environment.length > 0 && (
-        <Box sx={{ mt: 4 }}>
-          <Divider sx={{ mb: 2 }} />
-          <Typography variant="h6" gutterBottom>
-            Environment
-          </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-            Detected from the backend process environment. Managed outside the
-            app and shown here read-only.
-          </Typography>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-            {environment.map((entry) => (
-              <Chip
-                key={entry.env_key}
-                label={`${entry.env_key} · ${entry.hint}`}
-                variant="outlined"
-              />
-            ))}
-          </Stack>
+          )}
         </Box>
+      ),
+    });
+  }
+
+  return (
+    <PageLayout title={t("connections.page.title")} variant="standard">
+      <Typography variant="body2" sx={{ color: "text.secondary", mb: 1.5 }}>
+        {t("connections.page.intro")}
+      </Typography>
+
+      {error && (
+        <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
+          {error}
+        </CollapsibleAlert>
       )}
 
-      {storeHealth && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 3 }}>
-          {storeHealth.encrypted ? "Encrypted" : "Unencrypted"} ·{" "}
-          {storeHealth.record_count} credential(s) · {storeHealth.path}
-          {storeHealth.mode ? ` (${storeHealth.mode})` : ""}
-        </Typography>
-      )}
+      <CardWorkspace boardKey="connections" cards={cards} />
 
       <ConnectionModal
         open={modal.open}
@@ -433,7 +454,7 @@ const ConnectionsPage = () => {
           {feedback.message}
         </CollapsibleAlert>
       </Snackbar>
-    </Container>
+    </PageLayout>
   );
 };
 

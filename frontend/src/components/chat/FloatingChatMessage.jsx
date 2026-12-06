@@ -13,10 +13,15 @@ import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import CheckIcon from "@mui/icons-material/Check";
 import MicIcon from "@mui/icons-material/Mic";
 import ThinkingCard from "./ThinkingCard";
+import PlanCard from "./PlanCard";
+import OutreachDraftCards from "./OutreachDraftCards";
+import { usePlanActions } from "./planActions";
 import GeneratedMedia from "./GeneratedMedia";
+import { pendingMediaOf } from "./pendingMedia";
 import ImageLightbox from "../images/ImageLightbox";
 import { agentNoteCaption } from "./agentNoteCaptions";
 import copyText from "../../utils/copyText";
+import { useUiTranslation, uiLocale } from "../../i18n";
 
 /**
  * FloatingChatMessage - Renders an individual message item inside FloatingChatCard.
@@ -26,6 +31,8 @@ import copyText from "../../utils/copyText";
  * opens in the same lightbox.
  */
 const FloatingChatMessage = ({ message, msg, formatTime }) => {
+  const planActions = usePlanActions();
+  const { t } = useUiTranslation();
   const m = message || msg || {};
   const theme = useTheme();
   const [copied, setCopied] = useState(false);
@@ -42,6 +49,7 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
 
   const isUser = m.role === "user";
   const isAssistant = m.role === "assistant";
+  const isPlan = isAssistant && m.messageType === "plan" && Boolean(m.plan);
 
   const handleCopy = useCallback(
     async (e) => {
@@ -83,7 +91,7 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
   const formattedTime = formatTime
     ? formatTime(m.timestamp)
     : m.timestamp
-    ? new Date(m.timestamp).toLocaleTimeString([], {
+    ? new Date(m.timestamp).toLocaleTimeString(uiLocale(), {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -114,12 +122,12 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
           }}
         >
           {Boolean(m.content) && (
-            <Tooltip title={copied ? "Copied" : "Copy"}>
+            <Tooltip title={copied ? t("chat.message.copied") : t("chat.message.copy")}>
               <IconButton
                 className="msg-user-copy"
                 size="small"
                 onClick={handleCopy}
-                aria-label="Copy message"
+                aria-label={t("chat.message.copyMessage")}
                 sx={{
                   p: 0.25,
                   alignSelf: "center",
@@ -160,7 +168,7 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
             >
               {m.voice && (
                 <MicIcon
-                  titleAccess="Spoken"
+                  titleAccess={t("chat.message.spoken")}
                   data-testid="voice-message-badge"
                   sx={{ fontSize: 13, verticalAlign: "-2px", mr: 0.5, opacity: 0.85 }}
                 />
@@ -226,6 +234,7 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
         {isAssistant && (
           <GeneratedMedia
             items={m.generatedImages}
+            pending={pendingMediaOf(m)}
             onOpenPicture={(images, index) => setLightbox({ images, index })}
             maxWidth="100%"
             maxHeight={300}
@@ -249,8 +258,18 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
             lineHeight: 1.5,
           }}
         >
-          {m.content || ""}
+          {isPlan ? (m.findings || "") : (m.content || "")}
         </Typography>
+        {isPlan && (
+          <PlanCard
+            plan={m.plan}
+            onRunStarted={planActions?.onRunStarted}
+            onKeepPlanning={planActions?.onKeepPlanning}
+            onStop={planActions?.onStop}
+            onPlanChanged={planActions?.onPlanChanged}
+          />
+        )}
+        {m.outreach && <OutreachDraftCards run={m.outreach} />}
         {m.truncated === true && (
           <Typography
             variant="caption"
@@ -262,7 +281,7 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
               opacity: 0.8,
             }}
           >
-            Response reached the output limit.
+            {t("chat.message.outputLimit")}
           </Typography>
         )}
         {Boolean(m.content) && (
@@ -274,12 +293,12 @@ const FloatingChatMessage = ({ message, msg, formatTime }) => {
               alignItems: "center",
             }}
           >
-            <Tooltip title={copied ? "Copied" : "Copy"}>
+            <Tooltip title={copied ? t("chat.message.copied") : t("chat.message.copy")}>
               <IconButton
                 className="msg-response-copy"
                 size="small"
                 onClick={handleCopy}
-                aria-label="Copy message"
+                aria-label={t("chat.message.copyMessage")}
                 sx={{
                   p: 0.25,
                   color: "inherit",

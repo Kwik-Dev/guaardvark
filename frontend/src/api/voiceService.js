@@ -1,9 +1,10 @@
 // frontend/src/api/voiceService.js
 // Version 1.0: Voice chat API service
 
-import { BASE_URL, SOCKET_URL, handleResponse } from './apiClient';
-import { io } from 'socket.io-client';
+import { BASE_URL, handleResponse } from './apiClient';
+import { openSocket } from "./sharedSocket";
 import { debugLog } from "../utils/debugLog";
+import { translate } from "../i18n";
 
 /**
  * Voice API Service - Handles all voice-related API interactions
@@ -47,10 +48,7 @@ class VoiceService {
    */
   initSocket() {
     if (!this.socket) {
-      this.socket = io(SOCKET_URL, {
-        transports: ['polling', 'websocket'],
-        reconnection: true,
-      });
+      this.socket = openSocket();
       
       this.socket.on('connect', () => {
         debugLog('VoiceService: WebSocket connected');
@@ -67,7 +65,7 @@ class VoiceService {
         console.error('VoiceService: WebSocket error:', error);
         if (error?.session_id) this.transcriptCallbacks.delete(error.session_id);
         if (this.onErrorCallback) {
-          this.onErrorCallback(new Error(error.message || 'Streaming error'));
+          this.onErrorCallback(new Error(error.message || translate('messages.voice.streamingError')));
         }
       });
     }
@@ -176,19 +174,6 @@ class VoiceService {
       return await handleResponse(response);
     } catch (error) {
       console.error('Failed to generate narration:', error);
-      throw error;
-    }
-  }
-
-  /**
-   * Get available Bark TTS voices (expressive engine)
-   */
-  async getBarkVoices() {
-    try {
-      const response = await fetch(`${BASE_URL}/voice/bark-voices`);
-      return await handleResponse(response);
-    } catch (error) {
-      console.error('Failed to get Bark voices:', error);
       throw error;
     }
   }
@@ -438,7 +423,7 @@ class VoiceService {
   async stopRecording() {
     return new Promise((resolve, reject) => {
       if (!this.mediaRecorder || !this.isRecording) {
-        reject(new Error('No active recording'));
+        reject(new Error(translate('messages.voice.noActiveRecording')));
         return;
       }
 

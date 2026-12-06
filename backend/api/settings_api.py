@@ -171,10 +171,87 @@ def _set_logging_level(enabled: bool) -> None:
         _ADV_HANDLER_ID = None
 
 
+@settings_bp.route("/network_access", methods=["GET"])
+def get_network_access_route():
+    """Network Access: the mode, its sub-options as stored, and what is in
+    effect (backend/utils/network_access.py snapshot())."""
+    from backend.utils import network_access
+
+    return success_response(network_access.snapshot())
+
+
+_NETWORK_ACCESS_BOOLS = ("web_search", "model_code_network", "trust_local_network")
+
+
+@settings_bp.route("/network_access", methods=["POST"])
+def set_network_access_route():
+    """Change any of {"mode", "web_search", "model_code_network",
+    "trust_local_network"}; answers with the new snapshot. Protected: this
+    machine or the key (auth_guard.NETWORK_CONTROL_MUTATION_PREFIXES)."""
+    from backend.services.trust_local_network_service import TrustLocalNetworkRefused
+    from backend.utils import network_access as na
+
+    if not request.is_json:
+        return error_response("Request must be JSON")
+    data = request.get_json(silent=True) or {}
+    mode = data.get("mode")
+    if mode is not None and mode not in na.MODES:
+        return error_response(f"mode is one of {', '.join(na.MODES)}.", status_code=400)
+    for key in _NETWORK_ACCESS_BOOLS:
+        if key in data and not isinstance(data[key], bool):
+            return error_response(f"{key} is true or false.", status_code=400)
+    if mode is None and not any(key in data for key in _NETWORK_ACCESS_BOOLS):
+        return error_response("Send mode, web_search, model_code_network or trust_local_network.",
+                              status_code=400)
+
+    web_before = na.web_search_allowed()
+    web_stored = data["web_search"] if "web_search" in data else na.web_search_setting()
+    web_after = (mode or na.get_mode()) == na.INTERNET and web_stored
+    if web_after and not web_before and _screen_agent_running():
+        return error_response(
+            "Web search can't be turned on while the screen agent is running a task. "
+            "Stop the agent first.",
+            status_code=409,
+        )
+    if data.get("model_code_network") and not web_stored:
+        return error_response(
+            "Turn on Web search first: internet for code the assistant runs is part of it.",
+            status_code=409,
+        )
+    try:
+        if "web_search" in data:
+            na.set_web_search(data["web_search"])
+        if "model_code_network" in data:
+            na.set_model_code_network(data["model_code_network"])
+        if "trust_local_network" in data:
+            na.set_trust_local_network(data["trust_local_network"])
+        if mode is not None:
+            na.set_mode(mode)
+    except (TrustLocalNetworkRefused, na.NetworkAccessNotManageable) as e:
+        return error_response(e.message, status_code=409)
+    except Exception as e:
+        current_app.logger.error(f"Failed to update Network Access: {e}", exc_info=True)
+        return error_response("Could not save Network Access", status_code=500)
+    snapshot = na.snapshot()
+    if snapshot["effective"]["web_search"] != web_before:
+        from backend.utils.agent_web_gate import enforce
+
+        snapshot["agent_browser"] = enforce(snapshot["effective"]["web_search"], "Settings: Network Access")
+    return success_response(snapshot)
+
+
 @settings_bp.route("/web_access", methods=["GET"])
 def get_web_access_route():
+    """Web search, the older route: allow_web_search is whether it may run now
+    (stored on and Network Access set to Internet); stored is the switch."""
+    from backend.utils.network_access import get_mode, web_search_setting
+
     allow = get_web_access()
-    return success_response({"allow_web_search": allow})
+    return success_response({
+        "allow_web_search": allow,
+        "stored": web_search_setting(),
+        "network_access_mode": get_mode(),
+    })
 
 
 def _screen_agent_running() -> bool:
@@ -202,7 +279,13 @@ def set_web_access():
             status_code=409,
         )
     try:
-        _write_bool_setting("allow_web_search", allow)
+        _put_bool_setting("allow_web_search", allow)
+        # "Code it runs" is a sub-option of Web access. Turning Web access off
+        # clears it, so turning Web access back on later does not quietly
+        # give model-run code the internet again.
+        if not allow:
+            _put_bool_setting("model_code_network", False)
+        db.session.commit()
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Failed to update web access setting: {e}")
@@ -210,8 +293,24 @@ def set_web_access():
     # The screen agent's browser follows the setting too; without this it
     # kept reaching any site with web access off.
     from backend.utils.agent_web_gate import enforce
-    agent_browser = enforce(allow, "Settings: web access")
-    return success_response({"allow_web_search": allow, "agent_browser": agent_browser})
+    from backend.utils.network_access import get_mode
+
+    effective = get_web_access()
+    agent_browser = enforce(effective, "Settings: web access")
+    payload = {"allow_web_search": effective, "stored": allow,
+               "network_access_mode": get_mode(), "agent_browser": agent_browser}
+    if not allow:
+        payload["model_code_network"] = False
+    return success_response(payload)
+
+
+def _put_bool_setting(key: str, value: bool) -> None:
+    """Stage a "true"/"false" Setting row; the caller commits."""
+    setting = db.session.get(Setting, key)
+    if setting:
+        setting.value = "true" if value else "false"
+    else:
+        db.session.add(Setting(key=key, value="true" if value else "false"))
 
 
 @settings_bp.route("/address_provider", methods=["GET"])
@@ -552,6 +651,83 @@ def set_job_priority_route():
     return success_response({"job_priority_enabled": get_job_priority_enabled()})
 
 
+@settings_bp.route("/embed_recipe", methods=["GET"])
+def get_embed_recipe_route():
+    """Whether generated pictures and clips carry their settings inside the
+    file (backend/utils/embedded_recipe.py). On by default."""
+    from backend.utils.settings_utils import get_embed_recipe_enabled
+
+    return success_response({"embed_recipe_in_files": get_embed_recipe_enabled()})
+
+
+@settings_bp.route("/embed_recipe", methods=["POST"])
+def set_embed_recipe_route():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("embed_recipe_in_files")
+    if not isinstance(enabled, bool):
+        return error_response('Send {"embed_recipe_in_files": true} or false.', 400)
+    from backend.utils.settings_utils import set_embed_recipe_enabled
+
+    return success_response({"embed_recipe_in_files": set_embed_recipe_enabled(enabled)})
+
+
+def _commercial_safe_payload() -> dict:
+    """The switch and the licences acknowledged so far, newest first."""
+    from backend.services import model_license
+
+    acks = [{"key": key, **value} for key, value in model_license.acknowledged().items()]
+    acks.sort(key=lambda a: str(a.get("at") or ""), reverse=True)
+    return {"commercial_safe_models": model_license.commercial_safe_enabled(), "acknowledged": acks}
+
+
+@settings_bp.route("/commercial_safe_models", methods=["GET"])
+def get_commercial_safe_models_route():
+    """Commercial-safe models: whether only commercially licensed models install and run,
+    and which licences with conditions the person has acknowledged (services/model_license.py)."""
+    return success_response(_commercial_safe_payload())
+
+
+@settings_bp.route("/commercial_safe_models", methods=["POST"])
+def set_commercial_safe_models_route():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("commercial_safe_models")
+    if not isinstance(enabled, bool):
+        return error_response('Send {"commercial_safe_models": true} or false.', 400)
+    from backend.services.model_license import set_commercial_safe_enabled
+
+    set_commercial_safe_enabled(enabled)
+    return success_response(_commercial_safe_payload())
+
+
+@settings_bp.route("/commercial_safe_models/acknowledge", methods=["POST"])
+def acknowledge_commercial_license_route():
+    """Record "I meet these conditions" (or "I've checked this licence") for one
+    licence. Body: {key}, as a refusal or a model row names it. The key must be
+    one a model on this install carries with a licence that can be acknowledged;
+    what is stored about it is the server's own licence record."""
+    payload = request.get_json(silent=True) or {}
+    from backend.services import model_license
+
+    try:
+        model_license.acknowledge(payload.get("key"))
+    except model_license.NotAcknowledgeable as e:
+        return error_response(str(e), 400)
+    return success_response(_commercial_safe_payload())
+
+
+@settings_bp.route("/commercial_safe_models/revoke", methods=["POST"])
+def revoke_commercial_license_route():
+    """Withdraw one acknowledgement. Body: {key}."""
+    payload = request.get_json(silent=True) or {}
+    key = payload.get("key")
+    if not isinstance(key, str) or not key.strip():
+        return error_response("A licence key is required.", 400)
+    from backend.services import model_license
+
+    model_license.revoke(key)
+    return success_response(_commercial_safe_payload())
+
+
 @settings_bp.route("/llm_debug", methods=["GET"])
 def get_llm_debug():
     enabled = False
@@ -617,6 +793,67 @@ def set_rules_enabled():
     return success_response({"rules_enabled": enabled})
 
 
+@settings_bp.route("/plan_mode_default", methods=["GET"])
+def get_plan_mode_default():
+    """Whether new chats start in plan mode (research first, act on an
+    approved plan). Per-chat /plan overrides it. Default: off."""
+    from backend.services.plan_mode import default_plan_mode
+    return success_response({"plan_mode_default": default_plan_mode()})
+
+
+@settings_bp.route("/plan_mode_default", methods=["POST"])
+def set_plan_mode_default():
+    if not request.is_json:
+        return error_response("Request must be JSON")
+    enabled = bool(request.get_json().get("plan_mode_default"))
+    try:
+        setting = db.session.get(Setting, "plan_mode_default")
+        if setting:
+            setting.value = "true" if enabled else "false"
+        else:
+            db.session.add(Setting(key="plan_mode_default", value="true" if enabled else "false"))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Failed to update plan_mode_default setting: {e}", exc_info=True)
+        return error_response("Could not save the setting", 500)
+    return success_response({"plan_mode_default": enabled})
+
+
+@settings_bp.route("/model_code_network", methods=["GET"])
+def get_model_code_network():
+    """Whether code the chat model writes and runs (execute_python,
+    execute_javascript) may use the network: a sub-option of Web access that
+    counts only while Web access is on. Default: off."""
+    from backend.services.code_sandbox import network_allowed
+    return success_response({"model_code_network": network_allowed()})
+
+
+@settings_bp.route("/model_code_network", methods=["POST"])
+def set_model_code_network():
+    if not request.is_json:
+        return error_response("Request must be JSON")
+    enabled = bool(request.get_json().get("model_code_network"))
+    if enabled and not get_web_access():
+        from backend.utils.network_access import INTERNET, blocked_message, get_mode
+
+        mode = get_mode()
+        if mode != INTERNET:
+            return error_response(blocked_message("", mode, INTERNET), status_code=409)
+        return error_response(
+            "Turn on Web access first: internet for code the assistant runs is part of it.",
+            status_code=409,
+        )
+    try:
+        _put_bool_setting("model_code_network", enabled)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Failed to update model_code_network setting: {e}", exc_info=True)
+        return error_response("Could not save the setting", 500)
+    return success_response({"model_code_network": enabled})
+
+
 @settings_bp.route("/chat_thinking_default", methods=["GET"])
 def get_chat_thinking_default():
     """Global default for whether thinking-capable models (gemma4:12b, qwen3, ...)
@@ -649,6 +886,39 @@ def set_chat_thinking_default():
     return success_response({"chat_thinking_default": enabled})
 
 
+@settings_bp.route("/chat_model_while_rendering", methods=["GET"])
+def get_chat_model_while_rendering():
+    """The model chat answers with while a render or training job holds the
+    GPU: the saved choice, the installed models offered for it and what the
+    automatic choice resolves to."""
+    from backend.services import render_time_chat
+    return success_response(render_time_chat.settings_state())
+
+
+@settings_bp.route("/chat_model_while_rendering", methods=["POST"])
+def set_chat_model_while_rendering():
+    """Body: {"choice": "auto" | "same" | "<one of the offered model names>"}."""
+    from backend.services import render_time_chat
+    data = request.get_json(silent=True) or {}
+    choice = str(data.get("choice") or "").strip()
+    if choice not in (render_time_chat.AUTO, render_time_chat.SAME) and choice not in {
+            row["name"] for row in render_time_chat.offered()}:
+        return error_response(
+            'Send {"choice": "auto"}, {"choice": "same"} or one of the offered model names.', 400)
+    try:
+        setting = db.session.get(Setting, render_time_chat.SETTING_KEY)
+        if setting:
+            setting.value = choice
+        else:
+            db.session.add(Setting(key=render_time_chat.SETTING_KEY, value=choice))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Failed to update {render_time_chat.SETTING_KEY}: {e}", exc_info=True)
+        return error_response("Failed to update setting", status_code=500)
+    return success_response(render_time_chat.settings_state())
+
+
 @settings_bp.route("/chat_tools_always_approved", methods=["GET"])
 def get_chat_tools_always_approved():
     """Tools chat runs without an approval card or file card."""
@@ -674,6 +944,28 @@ def set_chat_tools_always_approved():
         current_app.logger.error(f"Failed to update always-approved tools: {e}", exc_info=True)
         return error_response("Failed to update setting", status_code=500)
     return success_response({"tools": stored})
+
+
+@settings_bp.route("/agent_taint_approval", methods=["GET"])
+def get_agent_taint_approval():
+    """Whether a run that read outside content asks before each change (run_taint)."""
+    from backend.services import run_taint
+    return success_response({"agent_taint_approval": run_taint.enabled()})
+
+
+@settings_bp.route("/agent_taint_approval", methods=["POST"])
+def set_agent_taint_approval():
+    """Body: {"agent_taint_approval": bool}."""
+    from backend.services import run_taint
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data.get("agent_taint_approval"), bool):
+        return error_response("agent_taint_approval must be true or false")
+    try:
+        run_taint.set_enabled(data["agent_taint_approval"])
+    except Exception as e:
+        current_app.logger.error(f"Failed to save agent_taint_approval: {e}", exc_info=True)
+        return error_response("Failed to update setting", status_code=500)
+    return success_response({"agent_taint_approval": run_taint.enabled()})
 
 
 @settings_bp.route("/behavior_learning", methods=["GET"])
@@ -720,9 +1012,8 @@ def get_branding():
             logo = logo_row.value
     except Exception as e:
         current_app.logger.error(f"Failed to read system settings: {e}")
-    # Default to profile-default.png if no logo set
-    if not logo:
-        logo = "system/profile-default.png"
+    # No logo set stays empty: the frontend then draws the built-in mark. The
+    # system/profile-default.png this used to name ships with no install.
     # The active profile rides on this response: it is the only config fetch
     # the frontend makes at startup. DB branding wins over the profile's brand.
     from backend import profiles as P
@@ -791,11 +1082,17 @@ def _env_flag(value) -> bool:
 
 @settings_bp.route("/ollama_lifecycle", methods=["GET"])
 def get_ollama_lifecycle():
-    """How stop.sh and start.sh treat Ollama, as recorded in .env."""
+    """How stop.sh and start.sh treat Ollama, as recorded in .env.
+
+    "external" comes from the plugin manager's own reader, so the card shows
+    the switch the manager enforces (in a container with no .env, the
+    exported variable).
+    """
     from backend import profiles as P
+    from backend.plugins.plugin_manager import ollama_is_external
     return success_response({
         "keep_running": _env_flag(P.read_env_value(OLLAMA_KEEP_ENV)),
-        "external": _env_flag(P.read_env_value(OLLAMA_EXTERNAL_ENV)),
+        "external": ollama_is_external(),
         "env_writable": P.env_file_writable(),
     })
 
@@ -815,10 +1112,47 @@ def set_ollama_lifecycle():
         return error_response(str(e), 400)
     except OSError as e:
         return error_response(f"could not write .env: {e}", 500)
+    from backend.plugins.plugin_manager import ollama_is_external
     return success_response({
         "keep_running": _env_flag(P.read_env_value(OLLAMA_KEEP_ENV)),
-        "external": _env_flag(P.read_env_value(OLLAMA_EXTERNAL_ENV)),
+        "external": ollama_is_external(),
     })
+
+
+@settings_bp.route("/comfyui_lifecycle", methods=["GET"])
+def get_comfyui_lifecycle():
+    """The ComfyUI card's "I run ComfyUI myself" switch, read the way the
+    plugin manager enforces it."""
+    from backend import profiles as P
+    from backend.plugins.plugin_manager import comfyui_is_external
+    return success_response({
+        "external": comfyui_is_external(),
+        "env_writable": P.env_file_writable(),
+    })
+
+
+@settings_bp.route("/comfyui_lifecycle", methods=["POST"])
+def set_comfyui_lifecycle():
+    """Persist the switch to .env. The backend reads it on every action and
+    stop.sh/start.sh on their next run, so no restart is needed."""
+    from backend import profiles as P
+    from backend.plugins.plugin_manager import COMFYUI_EXTERNAL_ENV, comfyui_is_external
+    payload = request.get_json(silent=True) or {}
+    try:
+        if "external" in payload:
+            P.set_env_value(COMFYUI_EXTERNAL_ENV, "1" if _env_flag(payload["external"]) else None)
+    except ValueError as e:
+        return error_response(str(e), 400)
+    except OSError as e:
+        return error_response(f"could not write .env: {e}", 500)
+    # The card's Running state depends on the switch (no instance check on
+    # the user's own server), so pages showing it get a fresh snapshot.
+    try:
+        from backend.services.plugin_status_emitter import emit_plugins_snapshot
+        emit_plugins_snapshot("comfyui:external")
+    except Exception:  # noqa: BLE001 - the switch is saved either way
+        pass
+    return success_response({"external": comfyui_is_external()})
 
 
 @settings_bp.route("/chat_keep_ready", methods=["GET"])
@@ -1221,6 +1555,82 @@ def rebuild_index_profile(name):
 # `rag_features` is the one key whose canonical name differs from its route path
 # (`/rag-features`); it is served by the generic `/api/settings/<key>` route below.
 SETTINGS_REGISTRY: "OrderedDict[str, dict]" = OrderedDict([
+    # --- settings upstream added after the registry was written (3.4-3.9) ----
+    # Same shape as the entries above: the getter reuses the typed route so the
+    # list cannot drift, and `set` is None where the route takes a composite body
+    # the CLI has no single-value form for (list/edit surfaces in the Studio).
+    ("network_access", {
+        "get": lambda: _scalar(_view_data(get_network_access_route)),
+        "set": None,
+        "type": "str",
+        "description": "Network Access mode (off/local/internet): set in the Studio.",
+    }),
+    ("image_keep_loaded", {
+        "get": lambda: (_view_data(get_image_keep_loaded) or {}).get("minutes"),
+        "set": None,
+        "type": "int",
+        "description": "Minutes an image model stays loaded after a batch.",
+    }),
+    ("job_priority", {
+        "get": lambda: _scalar(_view_data(get_job_priority_route)),
+        "set": None,
+        "type": "bool",
+        "description": "Rank waiting work by job class (job_arbiter).",
+    }),
+    ("embed_recipe", {
+        "get": lambda: _scalar(_view_data(get_embed_recipe_route)),
+        "set": None,
+        "type": "bool",
+        "description": "Write generation settings inside the produced file.",
+    }),
+    ("commercial_safe_models", {
+        "get": lambda: (_view_data(get_commercial_safe_models_route) or {}).get("commercial_safe_models"),
+        "set": None,
+        "type": "bool",
+        "description": "Only commercially licensed models install and run.",
+    }),
+    ("plan_mode_default", {
+        "get": lambda: _scalar(_view_data(get_plan_mode_default)),
+        "set": None,
+        "type": "bool",
+        "description": "New chats start in plan mode.",
+    }),
+    ("model_code_network", {
+        "get": lambda: _scalar(_view_data(get_model_code_network)),
+        "set": None,
+        "type": "bool",
+        "description": "Code the assistant runs may use the network (part of Web access).",
+    }),
+    ("chat_model_while_rendering", {
+        "get": lambda: (_view_data(get_chat_model_while_rendering) or {}).get("choice"),
+        "set": None,
+        "type": "str",
+        "description": "Model chat answers with while a render holds the GPU.",
+    }),
+    ("chat_tools_always_approved", {
+        "get": lambda: (_view_data(get_chat_tools_always_approved) or {}).get("tools"),
+        "set": None,
+        "type": "list",
+        "description": "Tools chat runs without an approval card.",
+    }),
+    ("agent_taint_approval", {
+        "get": lambda: _scalar(_view_data(get_agent_taint_approval)),
+        "set": None,
+        "type": "bool",
+        "description": "A run that read outside content asks before each change.",
+    }),
+    ("comfyui_lifecycle", {
+        "get": lambda: (_view_data(get_comfyui_lifecycle) or {}).get("external"),
+        "set": None,
+        "type": "bool",
+        "description": "This machine runs ComfyUI itself (external lifecycle).",
+    }),
+    ("chat_keep_ready", {
+        "get": lambda: (_view_data(get_chat_keep_ready) or {}).get("enabled"),
+        "set": None,
+        "type": "bool",
+        "description": "Keep the chat model ready between messages.",
+    }),
     ("web_access", {
         "get": lambda: _scalar(_view_data(get_web_access_route)),
         "set": lambda v: _write_bool_setting("allow_web_search", _as_bool(v)),

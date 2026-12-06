@@ -20,6 +20,7 @@ import ErrorIcon from "@mui/icons-material/Error";
 import AccessTimeIcon from "@mui/icons-material/AccessTime";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import CloseIcon from "@mui/icons-material/Close";
+import { useUiTranslation } from "../../i18n";
 
 const OutputCard = ({ 
   output, 
@@ -27,6 +28,7 @@ const OutputCard = ({
   onDelete,
   onRetry
 }) => {
+  const { t } = useUiTranslation();
   // Guard clause for null/undefined output
   if (!output) {
     return null;
@@ -39,21 +41,21 @@ const OutputCard = ({
     if (output.failed_rows > 0) {
       return { 
         color: "error", 
-        label: "Failed", 
+        label: t("layoutCards.output.status.failed"), 
         icon: <ErrorIcon fontSize="small" />,
         variant: "filled" 
       };
     } else if (output.replaced_rows > 0) {
       return { 
         color: "warning", 
-        label: "Replaced", 
+        label: t("layoutCards.output.status.replaced"), 
         icon: <WarningIcon fontSize="small" />,
         variant: "filled" 
       };
     } else {
       return { 
         color: "success", 
-        label: "Complete", 
+        label: t("layoutCards.output.status.complete"), 
         icon: <CheckCircleIcon fontSize="small" />,
         variant: "filled" 
       };
@@ -123,7 +125,7 @@ const OutputCard = ({
     >
       {/* Retry button positioned in top left */}
       {output.inactive_rows > 0 && (
-        <Tooltip title={`Retry ${output.inactive_rows} failed rows`}>
+        <Tooltip title={t("layoutCards.output.retryFailedRows", { count: output.inactive_rows })}>
           <IconButton
             size="small"
             onClick={handleRetryClick}
@@ -140,7 +142,7 @@ const OutputCard = ({
       )}
 
       {/* Delete button positioned in top right */}
-      <Tooltip title="Delete output">
+      <Tooltip title={t("layoutCards.output.deleteOutput")}>
         <IconButton
           size="small"
           onClick={handleDeleteClick}
@@ -184,7 +186,7 @@ const OutputCard = ({
           <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2 }}>
             <Box sx={{ display: "flex", alignItems: "center" }}>
               <AccessTimeIcon fontSize="small" sx={{ mr: 0.5, color: "text.secondary" }} />
-              <Typography variant="caption" color="text.secondary">
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
                 {formatTimestamp(output.export_timestamp)}
               </Typography>
             </Box>
@@ -200,23 +202,23 @@ const OutputCard = ({
 
           {/* Statistics Grid */}
           <Grid container spacing={1} sx={{ mb: 2 }}>
-            <Grid item xs={6}>
+            <Grid size={6}>
               <Box sx={{ textAlign: "center" }}>
                 <Typography variant="h6" sx={{ fontWeight: "bold", color: "success.main" }}>
                   {output.active_rows}
                 </Typography>
-                <Typography variant="caption" color="text.secondary">
-                  Generated
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                  {t("layoutCards.output.generated")}
                 </Typography>
               </Box>
             </Grid>
-            <Grid item xs={6}>
+            <Grid size={6}>
               <Box sx={{ textAlign: "center" }}>
                 <Typography variant="h6" sx={{ fontWeight: "bold", color: "warning.main" }}>
                   {output.replaced_rows}
                 </Typography>
-                <Typography variant="caption" color="text.secondary">
-                  Replaced
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                  {t("layoutCards.output.replaced")}
                 </Typography>
               </Box>
             </Grid>
@@ -224,8 +226,8 @@ const OutputCard = ({
 
           {/* Success Rate */}
           <Box sx={{ mb: 2 }}>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
-              Success Rate
+            <Typography variant="body2" sx={{ color: "text.secondary", mb: 0.5 }}>
+              {t("layoutCards.output.successRate")}
             </Typography>
             <Box sx={{ display: "flex", alignItems: "center" }}>
               <Box
@@ -255,11 +257,11 @@ const OutputCard = ({
 
           {/* File Info */}
           <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <Typography variant="caption" color="text.secondary">
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
               {formatFileSize(output.file_size)}
             </Typography>
-            <Typography variant="caption" color="text.secondary">
-              {output.total_rows} rows
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
+              {t("layoutCards.output.rows", { count: output.total_rows })}
             </Typography>
           </Box>
         </CardContent>

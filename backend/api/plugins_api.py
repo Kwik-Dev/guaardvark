@@ -3,12 +3,15 @@
 
 import collections
 import logging
+import math
 import re
 import subprocess
 from pathlib import Path
 
 import requests as http_requests
-from flask import Blueprint, request
+from flask import Blueprint, jsonify, request
+from backend.utils.network_access import NetworkAccessBlocked
+from backend.utils.display_paths import display_text
 from backend.utils.response_utils import success_response, error_response
 from backend.utils.plugin_secrets import (
     apply_secret_updates,
@@ -40,9 +43,22 @@ PLUGIN_LOG_CANDIDATES: dict[str, list[str]] = {
 }
 
 
+# A successful read in uvicorn's or http.server's access format:
+#   INFO:     127.0.0.1:52344 - "GET /health HTTP/1.1" 200 OK
+#   127.0.0.1 - - [03/Dec/2026 11:33:55] "GET /health HTTP/1.1" 200 -
+# Services are polled every few seconds, so in older logs and in plugins that
+# log every request these lines push out everything else. Writes and errors
+# are kept.
+_POLL_ACCESS_LINE = re.compile(
+    r'^(?:INFO:\s+\S+ - |\S+ - - \[[^\]]*\] )"(?:GET|HEAD) \S+ HTTP/[\d.]+" [23]\d\d\b'
+)
+
+
 def _tail_text_file(path: Path, lines: int) -> tuple[str, int]:
     with open(path, "r", errors="replace") as f:
-        tail = collections.deque(f, maxlen=lines)
+        tail = collections.deque(
+            (line for line in f if not _POLL_ACCESS_LINE.match(line)), maxlen=lines
+        )
     log_text = "".join(tail)
     return log_text, len(tail)
 
@@ -106,8 +122,12 @@ def list_plugins():
         
         plugins = manager.list_plugins()
         logger.debug(f"Retrieved {len(plugins)} plugins from manager")
+        from backend.services import plugin_install_service
         for plugin in plugins:
             enrich_with_secrets(plugin.get("id", ""), plugin)
+            install = plugin_install_service.status(plugin.get("id", ""))
+            if install is not None:
+                plugin["install"] = install
 
         return success_response(
             data={
@@ -151,6 +171,27 @@ def plugin_health(plugin_id):
         return error_response(str(e), 500, "HEALTH_CHECK_ERROR")
 
 
+def _gate_refusal(result: dict):
+    """A start, stop or restart the operation gate held back (cooling down,
+    another plugin operation in progress, the GPU in use): 409 with the gate's
+    reason.
+
+    The manager's result rides in error.context, so ``gated`` and
+    ``cooldown_remaining`` are there for a countdown; Retry-After carries the
+    wait too. Nothing was started or stopped, so this is never a 2xx.
+    """
+    cooldown = float(result.get('cooldown_remaining') or 0)
+    response, status = error_response(
+        result.get('error') or 'Plugin operation held back; try again shortly',
+        409,
+        "PLUGIN_GATED",
+        data=result,
+    )
+    if cooldown > 0:
+        response.headers['Retry-After'] = str(math.ceil(cooldown))
+    return response, status
+
+
 @plugins_bp.route("/<plugin_id>/start", methods=["POST"])
 def start_plugin(plugin_id):
     """Start a plugin."""
@@ -168,14 +209,10 @@ def start_plugin(plugin_id):
                 data=result,
                 message=result.get('message', 'Plugin started')
             )
-        # Gate rejections (cooldown / GPU exclusivity) are NOT errors — they're
-        # expected backpressure. Return 200 with success=false so the frontend
-        # can show a friendly snackbar instead of an error toast.
         if result.get('gated'):
-            return success_response(
-                data=result,
-                message=result.get('error', 'Plugin operation rate-limited')
-            )
+            return _gate_refusal(result)
+        if result.get('network_access'):
+            return jsonify(result['network_access']), 409
         return error_response(
             result.get('error', 'Failed to start plugin'),
             400,
@@ -209,10 +246,7 @@ def stop_plugin(plugin_id):
                 message=result.get('message', 'Plugin stopped')
             )
         if result.get('gated'):
-            return success_response(
-                data=result,
-                message=result.get('error', 'Plugin operation rate-limited')
-            )
+            return _gate_refusal(result)
         return error_response(
             result.get('error', 'Failed to stop plugin'),
             400,
@@ -240,6 +274,8 @@ def restart_plugin(plugin_id):
                 data=result,
                 message=result.get('message', 'Plugin restarted')
             )
+        elif result.get('gated'):
+            return _gate_refusal(result)
         else:
             return error_response(
                 result.get('error', 'Failed to restart plugin'),
@@ -471,6 +507,26 @@ def get_all_status():
         return error_response(str(e), 500, "STATUS_ERROR")
 
 
+@plugins_bp.route("/<plugin_id>/install", methods=["GET"])
+def plugin_install_status(plugin_id):
+    """Whether the plugin's declared Install step has run, and its progress."""
+    from backend.services import plugin_install_service
+    status = plugin_install_service.status(plugin_id)
+    if status is None:
+        return error_response("This plugin has no Install step", 404, "NO_INSTALL_STEP")
+    return success_response(data=status, message="Install status")
+
+
+@plugins_bp.route("/<plugin_id>/install", methods=["POST"])
+def plugin_install_start(plugin_id):
+    """Run the plugin's declared Install step (the only place its downloads happen)."""
+    from backend.services import plugin_install_service
+    status, refusal = plugin_install_service.start(plugin_id)
+    if refusal:
+        return error_response(refusal, 404 if "no Install" in refusal else 409, "INSTALL_REFUSED")
+    return success_response(data=status, message="Install started", status_code=202)
+
+
 @plugins_bp.route("/<plugin_id>/logs", methods=["GET"])
 def get_plugin_logs(plugin_id):
     """Get recent log output for a plugin."""
@@ -491,7 +547,9 @@ def get_plugin_logs(plugin_id):
             )
 
         return success_response(
-            data={"logs": log_text, "lines": line_count, "source": source},
+            # The panel is read on screen: tracebacks and the log's own path
+            # name the home folder.
+            data={"logs": display_text(log_text), "lines": line_count, "source": display_text(source)},
             message="Logs retrieved",
         )
     except Exception as e:
@@ -499,9 +557,9 @@ def get_plugin_logs(plugin_id):
         return error_response(str(e), 500, "PLUGIN_LOGS_ERROR")
 
 
-# ── ComfyUI update (plugins/comfyui/releases.json declares the target) ──────
-# The only routes here that reach the network, and only on the POST: a clone
-# from GitHub and a pip install from PyPI, both named in the check payload.
+# ── ComfyUI install and update (plugins/comfyui/releases.json declares the target) ──
+# The only routes here that reach the network, and only on the install and update
+# POSTs: a clone from GitHub and a pip install from PyPI, both named in the check payload.
 
 @plugins_bp.route("/comfyui/update/check", methods=["GET"])
 def comfyui_update_check():
@@ -528,9 +586,30 @@ def comfyui_update_start():
         return success_response(data=status, message="ComfyUI update started", status_code=202)
     except UpdateRefused as e:
         return error_response(str(e), 409, "COMFYUI_UPDATE_REFUSED")
+    except NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"ComfyUI update failed to start: {e}", exc_info=True)
         return error_response(str(e), 500, "COMFYUI_UPDATE_ERROR")
+
+
+@plugins_bp.route("/comfyui/install", methods=["POST"])
+def comfyui_install_start():
+    """Install ComfyUI where there is none yet; 202 with the job status, 409 with the refusal.
+    The job is reported through /comfyui/update/status like an update."""
+    from backend.services.comfyui_update_service import UpdateRefused, get_update_service
+
+    data = request.get_json(silent=True) or {}
+    try:
+        status = get_update_service().install(data.get("target"))
+        return success_response(data=status, message="ComfyUI install started", status_code=202)
+    except UpdateRefused as e:
+        return error_response(str(e), 409, "COMFYUI_INSTALL_REFUSED")
+    except NetworkAccessBlocked:
+        raise
+    except Exception as e:
+        logger.error(f"ComfyUI install failed to start: {e}", exc_info=True)
+        return error_response(str(e), 500, "COMFYUI_INSTALL_ERROR")
 
 
 @plugins_bp.route("/comfyui/update/status", methods=["GET"])

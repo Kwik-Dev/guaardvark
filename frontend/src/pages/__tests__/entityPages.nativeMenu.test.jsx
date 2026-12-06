@@ -4,6 +4,21 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
+// The page lays its cards out on the shared board, which reads the grid from the layout context.
+vi.mock("../../contexts/LayoutContext", () => {
+  const layout = {
+    gridSettings: {
+      CONTAINER_PADDING_PX: 4,
+      CARD_MARGIN_PX: 8,
+      COLS_COUNT: 175,
+      ROW_HEIGHT_PX: 10,
+      cardGridW: 35,
+      cardGridH: 49,
+      cardMinGridW: 30,
+    },
+  };
+  return { useDashboardWidth: () => 1750, useLayout: () => layout };
+});
 vi.mock("../../api", () => ({
   getClients: vi.fn(async () => [{ id: 3, name: "Acme", project_count: 0 }]),
   getProjects: vi.fn(async () => [{ id: 7, name: "Launch", description: "" }]),
@@ -37,6 +52,7 @@ vi.mock("../../api/jobsService", () => ({
   listJobs: vi.fn(async () => ({ jobs: [] })),
   cancelJob: vi.fn(),
   JOB_KINDS: { VIDEO_GEN: "video_gen" },
+  JOB_KINDS_FOR_MEDIA_PANEL: ["video_gen", "music_video", "video_render", "image_batch"],
 }));
 vi.mock("../../api/taskService", () => ({ processTaskQueue: vi.fn() }));
 vi.mock("../../contexts/StatusContext", () => ({
@@ -127,15 +143,16 @@ describe("entity pages keep the browser menu where it is needed", () => {
     expect(rightClick(field)).toBe(true);
     expect(menuOpen()).toBe(false);
 
-    const typeInput = document.querySelector("input.MuiSelect-nativeInput");
-    expect(rightClick(typeInput)).toBe(true);
+    const typeFilter = screen.getByTestId("task-type-filter");
+    expect(rightClick(typeFilter)).toBe(true);
     expect(menuOpen()).toBe(false);
   });
 
   it("Tasks: right-click on the page itself still opens the page menu", async () => {
     renderPage(<TaskPage />);
     await screen.findByText("Write copy");
-    expect(rightClick(screen.getByText("Video Batch Jobs"))).toBe(false);
-    expect(screen.getByRole("menuitem", { name: "New Custom Job" })).toBeInTheDocument();
+    // The card's title bar has the card menu; the page menu is inside the card.
+    expect(rightClick(screen.getByText(/^Video batches, music videos, image batches/))).toBe(false);
+    expect(screen.getByRole("menuitem", { name: "New text job" })).toBeInTheDocument();
   });
 });

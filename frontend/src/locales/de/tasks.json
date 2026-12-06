@@ -1,0 +1,144 @@
+{
+  "filter": {
+    "status": "Status",
+    "all": "Alle",
+    "active": "Aktiv",
+    "completed": "Abgeschlossen",
+    "failed": "Fehlgeschlagen",
+    "project": "Projekt: {{name}}",
+    "client": "Kunde: {{name}}",
+    "website": "Website: {{url}}"
+  },
+  "lookup": {
+    "projectsFailed": "Projekte konnten nicht geladen werden: {{error}}",
+    "modelsFailed": "Modelle konnten nicht geladen werden: {{error}}",
+    "requestFailed": "die Anfrage ist fehlgeschlagen"
+  },
+  "video": {
+    "loadFailed": "Fehler beim Laden der Video-Batch-Aufträge",
+    "cancelled": "Video-Batch-Auftrag abgebrochen",
+    "cancelRefused": "Videogenerierung-Auftrag konnte nicht abgebrochen werden",
+    "cancelFailed": "Abbruch fehlgeschlagen",
+    "title": "Video-Batch-Aufträge",
+    "intro": "Wartende, laufende und pausierte Stapel aus Video und Batch Video.",
+    "cancelTitle": "{{label}} abbrechen",
+    "cancelDescription": "Dieser Stapel wird gestoppt. Ein Clip, der gerade gerendert wird, wird unterbrochen.",
+    "cancelKeeps": "bereits geschriebene Clips",
+    "refresh": "Video-Batch-Aufträge aktualisieren",
+    "empty": "Keine ausstehenden Video-Batch-Aufträge.",
+    "label": "Label",
+    "status": "Status",
+    "progress": "Fortschritt",
+    "actions": "Aktionen",
+    "cancel": "Abbrechen",
+    "pause": "Pausieren",
+    "resume": "Fortsetzen",
+    "keepGoing": "Weitermachen",
+    "paused": "Videostapel pausiert",
+    "pausing": "Der Stapel pausiert nach dem laufenden Clip",
+    "resumed": "Videostapel fortgesetzt. Er steht am Ende der Warteschlange.",
+    "pauseRefused": "Dieser Stapel konnte nicht pausiert oder fortgesetzt werden",
+    "pauseHelp": "Gibt seinen Platz in der Warteschlange auf, bis du ihn fortsetzt. Nichts geht verloren.",
+    "pauseRunningHelp": "Stoppt nach dem laufenden Clip und gibt die GPU frei. Die fertigen Clips bleiben erhalten.",
+    "resumeHelp": "Stellt sich ans Ende der Warteschlange und rendert die Clips, die noch nicht fertig sind.",
+    "keepGoingHelp": "Hebt die Pause auf; der Stapel läuft weiter."
+  },
+  "notFound": "Aufgabe {{id}} wurde nicht gefunden",
+  "queue": {
+    "started": "Verarbeitung der Aufgabenwarteschlange gestartet",
+    "failed": "Verarbeitung der Warteschlange fehlgeschlagen: {{error}}"
+  },
+  "created": "Aufgabe erfolgreich erstellt",
+  "updated": "Aufgabe erfolgreich aktualisiert",
+  "saveFailed": "Fehler beim Speichern der Aufgabe: {{error}}",
+  "deleted": "Aufgabe erfolgreich gelöscht",
+  "duplicatedWithId": "Aufgabe erfolgreich dupliziert (ID: {{id}})",
+  "duplicated": "Aufgabe erfolgreich dupliziert",
+  "duplicateFailed": "Fehler beim Duplizieren der Aufgabe: {{error}}",
+  "delete": {
+    "title": "Diese Aufgabe löschen",
+    "description": "\"{{name}}\" wurde gelöscht.",
+    "thisTask": "diese Aufgabe",
+    "confirm": "Aufgabe löschen",
+    "keeps": "die bereits geschriebene Ausgabedatei"
+  },
+  "deleteFailed": "Fehler beim Löschen der Aufgabe: {{error}}",
+  "start": {
+    "invalid": "Ungültige Aufgabendaten",
+    "starting": "Aufgabe wird gestartet: {{name}}",
+    "unnamed": "Unbenannte Aufgabe",
+    "failed": "Fehler beim Starten der Aufgabe: {{error}}",
+    "started": "Aufgabe \"{{name}}\" erfolgreich gestartet"
+  },
+  "clear": {
+    "none": "Keine Aufgaben zum Löschen",
+    "title": "Alle Aufträge löschen",
+    "description": "Jeder Auftrag wird gelöscht, auch die, die ein Filter ausblendet.",
+    "keeps": "bereits geschriebene Ausgabedateien",
+    "tasksFact": "Aufgaben",
+    "onScreen": "Auf dem Bildschirm",
+    "confirm": "Alle löschen",
+    "clearing": "Alle Aufgaben werden gelöscht...",
+    "done": "Erfolgreich {{count}} Aufgaben gelöscht",
+    "failed": "Fehler beim Löschen der Aufgaben: {{error}}"
+  },
+  "title": "Aufträge",
+  "counts": {
+    "pending": "{{count}} Ausstehend",
+    "queued": "{{count}} In Warteschlange",
+    "running": "{{count}} Läuft"
+  },
+  "runQueue_one": "Führe {{count}} Aufgabe aus",
+  "runQueue_other": "{{count}} Aufgaben ausführen",
+  "clearAll": "Alles leeren",
+  "newJob": "Neuer Auftrag",
+  "newMenu": {
+    "code": "Code-Generierung",
+    "csv": "CSV-Datei",
+    "content": "Content-Generierung",
+    "analysis": "Datenanalyse",
+    "custom": "Benutzerdefinierter Auftrag"
+  },
+  "typeFilter": {
+    "label": "Typ",
+    "all": "Alle Typen",
+    "code": "Code-Gen",
+    "csv": "CSV-Datei",
+    "content": "Inhalt",
+    "analysis": "Analyse",
+    "bulk": "Masseninhalt",
+    "website": "Website",
+    "custom": "Eigener"
+  },
+  "types": {
+    "file_generation": "CSV-Datei",
+    "code_generation": "Code",
+    "content_generation": "Inhalt",
+    "bulk_content_generation": "Masseninhalt",
+    "data_analysis": "Analyse",
+    "website_analysis": "Website",
+    "custom": "Eigener"
+  },
+  "loading": "Aufgaben werden geladen...",
+  "emptyTitle": "Noch keine Aufträge",
+  "emptyDescription": "Nutze „Neuer Auftrag“, um einen hinzuzufügen.",
+  "emptyFilteredTitle": "Keine passenden Aufträge",
+  "emptyFilteredDescription": "Der Status- oder Typfilter blendet sie aus.",
+  "clearFilters": "Alle anzeigen",
+  "stop": {
+    "noJob": "Dieser Auftrag hat noch nicht begonnen, es gibt also nichts abzubrechen.",
+    "stopped": "„{{name}}“ gestoppt.",
+    "failed": "Der Auftrag konnte nicht gestoppt werden: {{error}}"
+  },
+  "menu": {
+    "start": "Start",
+    "cancel": "Abbrechen",
+    "edit": "Bearbeiten",
+    "duplicate": "Duplizieren",
+    "newCode": "Neue Code-Generierung",
+    "newCsv": "Neue CSV-Datei",
+    "newContent": "Neue Content-Generierung",
+    "newAnalysis": "Neue Datenanalyse",
+    "newCustom": "Neuer benutzerdefinierter Auftrag"
+  }
+}

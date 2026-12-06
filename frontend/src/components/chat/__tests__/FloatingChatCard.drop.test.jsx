@@ -21,6 +21,7 @@ vi.mock("../../../api/unifiedChatService", () => ({
 const socket = { on: () => {}, off: () => {} };
 vi.mock("../../../contexts/UnifiedProgressContext", () => ({
   useUnifiedProgress: () => ({ socketRef: { current: socket } }),
+  useUnifiedProgressActions: () => ({ socketRef: { current: socket } }),
 }));
 vi.mock("../../../contexts/VoiceContext", () => ({ useVoice: () => ({}) }));
 vi.mock("../../../contexts/VoiceSessionContext", () => ({
@@ -46,7 +47,12 @@ vi.mock("../../../hooks/useSlashCommands", () => ({
   }),
 }));
 vi.mock("../../../stores/useAppStore", () => ({
-  useAppStore: (select) => select({ sessionModes: {}, setSessionMode: () => {} }),
+  useAppStore: (select) => select({
+    sessionModes: {},
+    setSessionMode: () => {},
+    sessionPlanModes: {},
+    setSessionPlanMode: () => {},
+  }),
 }));
 vi.mock("../../../utils/chatAttachment", async (importOriginal) => ({
   ...(await importOriginal()),

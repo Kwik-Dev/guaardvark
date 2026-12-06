@@ -92,8 +92,14 @@ class BatchPrompt:
     # path; resolved to paths and one strength at API time.
     adapter_loras: List[str] = field(default_factory=list)
     adapter_scale: float = 0.8
+    # User text encoders (Manage Image Models) for a ComfyUI stills render,
+    # {slot: loader filename}; resolved at API time like the LoRAs.
+    text_encoders: Dict[str, str] = field(default_factory=dict)
     content_preset: Optional[str] = None
     auto_enhance: bool = True
+    # stills_policy enhance rung the caller named (none | picks | offline);
+    # None takes the default, picks. auto_enhance False still means none.
+    enhance: Optional[str] = None
     enhance_anatomy: bool = True
     enhance_faces: bool = True
     enhance_hands: bool = True
@@ -129,6 +135,18 @@ class BatchImageRequest:
     # Lets the run download a model that is not installed. No page sets it:
     # models install from Install in Manage models, never from Generate.
     allow_model_download: bool = False
+    # "image" or "infographic". Infographic prompts render through
+    # InfographicGenerator.render_still (see _generate_single_image).
+    kind: str = "image"
+    # Queue and history label; the first prompt when unset.
+    display_name: Optional[str] = None
+    # The model Auto resolved to when the request's user LoRAs were checked
+    # (batch_image_generation_api.queue_prompts_batch); intake renders every
+    # Auto prompt carrying those LoRAs with it.
+    lora_auto_model: Optional[str] = None
+    # The user LoRAs as rendered, [{"id", "strength"}] (queue_prompts_batch),
+    # kept in retry_data so a Regenerate renders them at the same strength.
+    adapters: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # Batch-level kwargs the create_batch_from_* factories forward into
@@ -175,6 +193,14 @@ class BatchGenerationStatus:
     gpu_wait_reason: Optional[str] = None
     # RenderErrorKind value (job_types) of the batch's own error, when it has one.
     error_kind: Optional[str] = None
+    kind: str = "image"
+
+
+def batch_kind_of(batch_id: str, recorded: Optional[str] = None) -> str:
+    """A batch's kind: the one its metadata records, else read from its id."""
+    if recorded:
+        return recorded
+    return "infographic" if (batch_id or "").startswith("InfographicBatch") else "image"
 
 # Seed space shared with the offline path (offline_image_generator uses
 # torch.randint(0, 2**32)), so seeds stay comparable across generators.
@@ -249,10 +275,12 @@ class BatchImageGenerator:
 
         logger.info(f"BatchImageGenerator initialized - Service available: {self.service_available}")
 
-    def _generate_batch_id(self) -> str:
+    def _generate_batch_id(self, kind: str = "image") -> str:
         from backend.services.output_registration import bates_name
-        # Bates-stamped batch folder: ImageBatch_04-02-2026_001
-        return bates_name("image_batch", "", self.base_output_dir)
+        # Bates-stamped batch folder: ImageBatch_04-02-2026_001, or
+        # InfographicBatch_... for an infographic batch.
+        content_type = "infographic_batch" if kind == "infographic" else "image_batch"
+        return bates_name(content_type, "", self.base_output_dir)
 
     def _create_output_directory(self, batch_id: str) -> Path:
         output_dir = self.base_output_dir / batch_id
@@ -510,20 +538,19 @@ class BatchImageGenerator:
             logger.debug("drop_booking(image_batch:%s) failed: %s", batch_id, e)
 
     def _apply_stills_default_to_auto(self, request: BatchImageRequest) -> Optional[str]:
-        """Give every Auto prompt in a batch the Stills model chosen in Settings >
-        Generation, when it can run here; returns that key, or None when nothing
-        changed (no choice made, or the choice is not installed, logged by
-        configured_default_for_auto).
+        """Give every Auto prompt in a batch the model it renders with: the Stills
+        model chosen in Settings > Generation when it can run here, and for
+        prompts carrying user LoRAs the model those LoRAs were checked against
+        (request.lora_auto_model, the auto_model the page listed them for).
+        Returns the key given, or None when nothing changed (no choice made, or
+        the choice is not installed, logged by configured_default_for_auto).
 
         Resolved once at intake so routing (a FLUX default goes to ComfyUI like
-        an explicit flux-dev pick), the resource estimate, and the job record's
-        model_used all name the same model. Cast prompts keep their own routing
-        by LoRA family.
+        an explicit flux-dev pick), LoRA validation, the resource estimate, and
+        the job record's model_used all name the same model; a LoRA batch is
+        never split across families by the per-prompt router. Cast prompts keep
+        their own routing by LoRA family.
         """
-        gen = self.image_generator
-        resolver = getattr(gen, "configured_default_for_auto", None)
-        if not callable(resolver):
-            return None
         auto_prompts = [
             p for p in (request.prompts or [])
             if (p.model or "").strip().lower() in ("", "auto")
@@ -532,35 +559,56 @@ class BatchImageGenerator:
         ]
         if not auto_prompts:
             return None
-        try:
-            preferred = resolver()
-        except Exception as e:  # noqa: BLE001
-            logger.debug("Stills default not consulted for batch Auto: %s", e)
-            return None
-        if not preferred:
-            return None
-        for p in auto_prompts:
-            p.model = preferred
-            note = self._resample_for_stills_default(p, preferred)
+        lora_key = (getattr(request, "lora_auto_model", None) or "").strip()
+        lora_rows = [p for p in auto_prompts if getattr(p, "adapter_loras", None)] if lora_key else []
+        plain_rows = [p for p in auto_prompts if not any(p is r for r in lora_rows)]
+
+        preferred = None
+        resolver = getattr(self.image_generator, "configured_default_for_auto", None)
+        if callable(resolver):
+            try:
+                preferred = resolver()
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Stills default not consulted for batch Auto: %s", e)
+
+        if lora_rows:
+            origin = "settings" if lora_key == preferred else "loras"
+            self._pin_auto_rows(request, lora_rows, lora_key, origin)
+            logger.info(
+                "Batch %s: %d Auto prompt(s) with LoRAs render with %r, the model they were checked against",
+                request.batch_id, len(lora_rows), lora_key,
+            )
+        if plain_rows and preferred:
+            self._pin_auto_rows(request, plain_rows, preferred, "settings")
+            logger.info(
+                "Batch %s: %d Auto prompt(s) render with the Stills default %r from Settings",
+                request.batch_id, len(plain_rows), preferred,
+            )
+            return preferred
+        return lora_key if lora_rows else None
+
+    def _pin_auto_rows(
+        self, request: BatchImageRequest, rows: List[BatchPrompt], key: str, origin: str,
+    ) -> None:
+        """Set ``key`` on these Auto rows, re-resolve the sampling sent for Auto's
+        family, and cap the batch's workers where the model renders one at a time."""
+        for p in rows:
+            p.model = key
+            note = self._resample_for_stills_default(p, key, origin)
             if note:
                 logger.info("Batch %s prompt %s: %s", request.batch_id, p.id, note)
         # The API serialises FLUX (force_max_workers) only for an explicit model
         # name; a substituted one needs the same.
         try:
             from backend.services.image_render_limits import limits_for
-            force_w = limits_for(preferred).get("force_max_workers")
+            force_w = limits_for(key).get("force_max_workers")
         except Exception:  # noqa: BLE001
             force_w = None
         if force_w and int(getattr(request, "max_workers", 0) or 0) > int(force_w):
             request.max_workers = int(force_w)
-        logger.info(
-            "Batch %s: %d Auto prompt(s) render with the Stills default %r from Settings",
-            request.batch_id, len(auto_prompts), preferred,
-        )
-        return preferred
 
     @staticmethod
-    def _resample_for_stills_default(p: BatchPrompt, key: str) -> Optional[str]:
+    def _resample_for_stills_default(p: BatchPrompt, key: str, origin: str = "settings") -> Optional[str]:
         """Sampling sent for an Auto row is the product default family's recipe
         (the page mirrors Z-Image's presets for Auto: 9 steps, guidance 0). Under
         a chosen model of another family that recipe is a bad knob (FLUX.1 Dev at
@@ -568,7 +616,8 @@ class BatchImageGenerator:
         takes the chosen family's default and a guidance outside the model's
         range takes its default. A typed step count and an in-range guidance
         stand. Returns the note recorded on the prompt, or None when nothing
-        changed (same family, or values the model can use).
+        changed (same family, or values the model can use). ``origin`` says why
+        Auto renders with ``key`` ("settings" or "loras"), for that note.
         """
         from backend.services.image_render_limits import envelope_cfg
         from backend.services.media_model_registry import DEFAULT_STILLS_MODEL, get_profile
@@ -588,7 +637,8 @@ class BatchImageGenerator:
         if not changes:
             return None
         label = (get_profile(key) or {}).get("name") or key
-        note = f"Auto renders with {label} (Settings > Stills): " + ", ".join(changes) + "."
+        why = "(Settings > Generation > Stills model)" if origin == "settings" else "(the model your LoRAs are for)"
+        note = f"Auto renders with {label} {why}: " + ", ".join(changes) + "."
         prior = p.metadata.get("steps_notice")
         p.metadata["steps_notice"] = f"{prior} {note}" if prior else note
         return note
@@ -639,7 +689,7 @@ class BatchImageGenerator:
                 return None
         elif self._should_use_comfy_stills(prompt):
             return None
-        elif self._zimage_via_comfyui_enabled() and self._is_zimage_model(prompt.model):
+        elif self._comfy_zimage_route(prompt):
             return None
         else:
             model_key = self._resolve_batch_model_key(prompt.model, prompt.prompt)
@@ -862,7 +912,10 @@ class BatchImageGenerator:
         before the GPU session so nothing was evicted for it."""
         batch_status.status = "error"
         batch_status.error = reason
-        batch_status.error_kind = "model_not_installed"
+        from backend.services.job_types import RenderErrorKind, failure_kind
+        licence = failure_kind(reason) == RenderErrorKind.LICENSE_NOT_COMMERCIAL
+        batch_status.error_kind = (
+            RenderErrorKind.LICENSE_NOT_COMMERCIAL.value if licence else "model_not_installed")
         batch_status.failed_images = batch_status.total_images
         batch_status.end_time = datetime.now()
         batch_status.gpu_wait_reason = None
@@ -881,25 +934,61 @@ class BatchImageGenerator:
             except Exception:
                 pass
 
+    def refusal_before_start(self, prompts: List[BatchPrompt]) -> Optional[str]:
+        """The install hint when every one of these prompts needs a model that is
+        not installed, else None. Asked before a batch is queued and again before
+        its GPU session."""
+        if not prompts:
+            return None
+        refusals = [self._missing_offline_model(p) for p in prompts]
+        return refusals[0] if all(refusals) else None
+
     def _missing_offline_model(self, prompt: BatchPrompt) -> Optional[str]:
         """The install hint when this prompt would render offline with a model that
         is not installed, else None. Cast characters and ComfyUI routes have their
-        own weights and are never refused here."""
+        own weights and are not refused here, except the SDXL LoRA graph, which
+        loads the SDXL Base the offline engine installs. A model named by the
+        prompt that Commercial-safe models refuses is refused on every route."""
+        named = (prompt.model or "").strip().lower()
+        licence_gate = getattr(self.image_generator, "license_refusal", None)
+        if named and named != "auto" and licence_gate is not None:
+            refusal = licence_gate(named)
+            if refusal:
+                return refusal
         if getattr(prompt, "subject_ids", None) or getattr(prompt, "loras", None):
             return None
         if self._should_use_comfy_stills(prompt):
-            return None
-        if self._zimage_via_comfyui_enabled() and self._is_zimage_model(prompt.model):
+            return self._missing_sdxl_lora_base(prompt)
+        if self._comfy_zimage_route(prompt):
             return None
         gen = self.image_generator
         if gen is None or not hasattr(gen, "missing_model_message"):
             return None
+        model = (prompt.model or "auto").strip().lower()
+        # An Auto infographic picks its own model (InfographicGenerator.render_still).
+        if model == "auto" and (prompt.metadata or {}).get("render") == "infographic":
+            return None
         return gen.missing_model_message(prompt.model or "auto")
+
+    def _missing_sdxl_lora_base(self, prompt: BatchPrompt) -> Optional[str]:
+        """Why a prompt bound for the SDXL LoRA graph cannot render, else None.
+        Other ComfyUI stills graphs load their own registry files."""
+        if self._comfy_t2i_family(prompt.model):
+            return None
+        try:
+            from backend.services.stills_defaults import model_family
+            if model_family(prompt.model) != "sdxl":
+                return None
+            from backend.services.comfyui_image_generator import sdxl_lora_graph_problem
+            return sdxl_lora_graph_problem(prompt.model)
+        except Exception as e:  # noqa: BLE001 — the render says what is missing
+            logger.debug("SDXL LoRA base check skipped: %s", e)
+            return None
 
     @staticmethod
     def _comfy_t2i_family(model_key: str | None) -> str | None:
         """The ComfyUI text-to-image family a model key renders on ("flux",
-        "qwen-image-21"), or None for offline models and Comfy families without
+        "qwen-image-21", "moss-image"), or None for offline models and Comfy families without
         a stills graph (user_model_families.comfy_t2i_family)."""
         from backend.services.user_model_families import comfy_t2i_family
         return comfy_t2i_family(model_key)
@@ -908,15 +997,20 @@ class BatchImageGenerator:
     def _comfy_t2i_price(family: str) -> Tuple[int, float]:
         """(vram_mb, ram_gb) a ComfyUI stills family is admitted at: its
         IMAGE_FAMILY_SPECS row, which for Qwen-Image 2.1 reads the registry."""
-        from backend.services.image_render_limits import limits_for
+        from backend.services.image_render_limits import limits_for, still_vram_mb
         lim = limits_for(family)
-        return int(lim.get("vram_mb") or 12000), float(lim.get("ram_gb") or 16.0)
+        return still_vram_mb(family, default=12000), float(lim.get("ram_gb") or 16.0)
 
     def _should_use_comfy_stills(self, prompt: BatchPrompt) -> bool:
         if self._comfy_t2i_family(prompt.model):
             return True
         adapters = getattr(prompt, "adapter_loras", None) or []
         if not adapters:
+            return False
+        # A prompt still on Auto has no family to route by: the offline router
+        # picks its model, and the Stills setting's family may not be the one it
+        # picks. Intake pins Auto LoRA rows to a named model (lora_auto_model).
+        if (prompt.model or "").strip().lower() in ("", "auto"):
             return False
         try:
             from backend.services.stills_defaults import model_family
@@ -1001,6 +1095,7 @@ class BatchImageGenerator:
             model_tag = target["tag"] if unet else "flux-dev"
         else:
             model_tag = target["tag"]
+        picked_encoders = dict(getattr(prompt, "text_encoders", None) or {})
         try:
             gen = ComfyUIImageGenerator(
                 model=model_tag,
@@ -1008,6 +1103,10 @@ class BatchImageGenerator:
                 flux_unet=unet if model_tag == "flux-schnell" else None,
                 flux_dev_unet=unet if model_tag == "flux-dev" else None,
                 qwen21_unet=unet if family == "qwen-image-21" else None,
+                moss_unet=unet if family == "moss-image" else None,
+                flux3_unet=unet if family == "flux3-klein" else None,
+                text_encoders=picked_encoders,
+                sdxl_model=prompt.model if not family else None,
             )
             path = gen.generate_image(
                 prompt=prompt.prompt,
@@ -1031,7 +1130,10 @@ class BatchImageGenerator:
                 # The seed actually rendered, not the (often None) requested one —
                 # otherwise the batch cannot report or reproduce its own output.
                 seed_used=seed,
-                metadata={"steps": getattr(gen, "last_steps", steps)},
+                metadata={
+                    "steps": getattr(gen, "last_steps", steps),
+                    **({"text_encoders": picked_encoders} if picked_encoders else {}),
+                },
             )
         except Exception as e:
             logger.error("ComfyUI %s batch generation failed: %s", model_tag, e)
@@ -1040,7 +1142,7 @@ class BatchImageGenerator:
             )
 
     # ── Z-Image via ComfyUI (optional; GUAARDVARK_ZIMAGE_USE_COMFYUI=1) ────────
-    # When enabled, plain Z-Image generation routes to the reachable ComfyUI
+    # When enabled, Z-Image generation (user LoRAs included) routes to the reachable ComfyUI
     # (reusing its installed z_image_turbo_bf16.safetensors) instead of Guaardvark's
     # offline diffusers pipeline, so no separate model download is needed.
     @staticmethod
@@ -1049,6 +1151,12 @@ class BatchImageGenerator:
 
         return zimage_via_comfyui_enabled()
 
+    def _comfy_zimage_route(self, prompt: BatchPrompt) -> bool:
+        """Whether a Z-Image prompt renders on the ComfyUI Z-Image graph. Its user
+        LoRAs go with it: the graph stacks them model-only at the row's strength,
+        and refuses a file ComfyUI would apply only in part (comfyui_zimage_lora)."""
+        return self._zimage_via_comfyui_enabled() and self._is_zimage_model(prompt.model)
+
     @staticmethod
     def _is_zimage_model(model_key: str | None) -> bool:
         _k = (model_key or "").strip().lower()
@@ -1056,8 +1164,9 @@ class BatchImageGenerator:
             or "zimage" in _k or "z-image" in _k
 
     def _generate_with_comfyui_zimage(self, prompt: BatchPrompt) -> Optional[ImageGenerationResult]:
-        """Generate a plain Z-Image via the reachable ComfyUI instead of the offline
-        diffusers pipeline. Reuses the Z-Image model already installed in ComfyUI."""
+        """Generate a Z-Image via the reachable ComfyUI instead of the offline
+        diffusers pipeline, with the row's user LoRAs at its strength. Reuses the
+        Z-Image model already installed in ComfyUI."""
         try:
             from backend.services.comfyui_image_generator import ComfyUIImageGenerator
         except Exception as e:
@@ -1089,11 +1198,15 @@ class BatchImageGenerator:
         out_path = os.path.join(
             tempfile.gettempdir(), f"zimage_{prompt.id}_{int(time.time() * 1000)}.png"
         )
+        loras = list(getattr(prompt, "adapter_loras", None) or [])
+        strength = float(getattr(prompt, "adapter_scale", 0.8) or 0.8)
         try:
-            gen = ComfyUIImageGenerator(model="zimage")
+            # The same strength the offline engine gives every LoRA in the stack
+            # (ImageGenerationRequest.lora_scale), so the route does not change the look.
+            gen = ComfyUIImageGenerator(model="zimage", lora_strength=strength)
             path = gen.generate_image(
                 prompt=prompt.prompt,
-                loras=[],
+                loras=loras,
                 output_path=out_path,
                 width=width,
                 height=height,
@@ -1110,6 +1223,7 @@ class BatchImageGenerator:
                 model_used="zimage",
                 image_size=(width, height),
                 seed_used=seed,
+                metadata={"steps": getattr(gen, "last_steps", steps)},
             )
         except Exception as e:
             logger.error("ComfyUI Z-Image batch generation failed: %s", e)
@@ -1191,6 +1305,32 @@ class BatchImageGenerator:
             logger.error(f"Character LoRA generation failed: {e}")
             return ImageGenerationResult(success=False, error=_error_with_kind(e), prompt_used=final_prompt)
 
+    def _generate_infographic(self, prompt: BatchPrompt, batch_id: str) -> ImageGenerationResult:
+        """One infographic, rendered as the Infographic page's single render
+        is (InfographicGenerator.render_still). The batch's GPU session is
+        already held, as on the plain stills path."""
+        from backend.services.infographic_generator import InfographicGenerator
+
+        seed = resolve_image_seed(prompt, batch_id)
+        try:
+            still = InfographicGenerator.render_still(
+                prompt.prompt, model_id=prompt.model, width=prompt.width, height=prompt.height,
+                seed=seed, hold_gpu=False, keep_pipeline=True,
+            )
+        except Exception as e:  # noqa: BLE001 — the image fails; the batch goes on
+            logger.error(f"Infographic render failed for prompt {prompt.id}: {e}")
+            return ImageGenerationResult(success=False, error=_error_with_kind(e), prompt_used=prompt.prompt)
+        return ImageGenerationResult(
+            success=True,
+            image_path=still.image_path,
+            prompt_used=still.prompt_used or prompt.prompt,
+            model_used=still.model_used or prompt.model,
+            generation_time=still.generation_time,
+            image_size=(still.width, still.height),
+            seed_used=still.seed_used if still.seed_used is not None else seed,
+            metadata={**(still.metadata or {}), "steps": still.steps, "guidance": still.guidance},
+        )
+
     def _generate_single_image(self, batch_id: str, prompt: BatchPrompt, output_dir: Path,
                              batch_status: BatchGenerationStatus) -> BatchImageResult:
         start_time = time.time()
@@ -1200,13 +1340,17 @@ class BatchImageGenerator:
             face_restoration_weight = getattr(batch_status, 'face_restoration_weight', 0.5)
             remove_background = getattr(batch_status, 'remove_background', False)
 
+            # Infographics first: their own measured render, whatever engine
+            # the model would otherwise route to.
+            if (prompt.metadata or {}).get("render") == "infographic":
+                result = self._generate_infographic(prompt, batch_id)
             # Character casting: subject_ids / LoRAs → character_still_pipeline
             # (Z-Image offline or Comfy SDXL/FLUX by train base).
-            if getattr(prompt, "subject_ids", None) or getattr(prompt, "loras", None):
+            elif getattr(prompt, "subject_ids", None) or getattr(prompt, "loras", None):
                 result = self._generate_with_character_lora(prompt)
             elif self._should_use_comfy_stills(prompt):
                 result = self._generate_with_comfy_flux(prompt, batch_id)
-            elif self._zimage_via_comfyui_enabled() and self._is_zimage_model(prompt.model):
+            elif self._comfy_zimage_route(prompt):
                 result = self._generate_with_comfyui_zimage(prompt)
             else:
                 result = None
@@ -1215,7 +1359,7 @@ class BatchImageGenerator:
                 # Shared stills façade (same sanitize/defaults/enhance policy as chat).
                 # hold_gpu=False: batch-level gpu_session + adopt_gpu_session already held.
                 from backend.services.stills_pipeline import run_stills_pipeline
-                enhance = "offline" if prompt.auto_enhance else "none"
+                enhance = (prompt.enhance or None) if prompt.auto_enhance else "none"
                 stills = run_stills_pipeline(
                     [prompt.prompt],
                     model=prompt.model or "auto",
@@ -1308,6 +1452,7 @@ class BatchImageGenerator:
 
             prompt_record = self._prompt_record(prompt)
             typed_prompt = prompt_record["original_prompt"]
+            self._embed_recipe(target_path, prompt, result, batch_status, typed_prompt, actual)
 
             if self.progress_system:
                 completed = batch_status.completed_images + 1
@@ -1342,9 +1487,17 @@ class BatchImageGenerator:
                     "steps_requested": prompt.metadata.get(
                         "steps_requested", (result.metadata or {}).get("steps_requested", prompt.steps)),
                     "steps_notice": (result.metadata or {}).get("steps_notice") or prompt.metadata.get("steps_notice"),
-                    "guidance": prompt.guidance,
+                    # A prompt left to the model's recipe names what it ran with.
+                    "guidance": prompt.guidance if prompt.guidance is not None
+                    else (result.metadata or {}).get("guidance"),
                     "seed_used": result.seed_used,
-                    "model_used": result.model_used
+                    "model_used": result.model_used,
+                    # The loader files of any text encoders picked in place of
+                    # the shipped ones, {slot: file}.
+                    **({"text_encoders": result.metadata["text_encoders"]}
+                       if (result.metadata or {}).get("text_encoders") else {}),
+                    **({"infographic": prompt.metadata["infographic"]}
+                       if (prompt.metadata or {}).get("infographic") else {}),
                 }
             )
 
@@ -1376,6 +1529,7 @@ class BatchImageGenerator:
         try:
             metadata = {
                 "batch_id": batch_status.batch_id,
+                "kind": batch_status.kind,
                 "display_name": getattr(batch_status, "display_name", None),
                 "status": batch_status.status,
                 "error": str(batch_status.error) if batch_status.error else None,
@@ -1428,6 +1582,35 @@ class BatchImageGenerator:
         if prompt.metadata is None:
             prompt.metadata = {}
         prompt.metadata.setdefault("typed_prompt", (prompt.prompt or "").strip())
+
+    @staticmethod
+    def _embed_recipe(image_path: Path, prompt: BatchPrompt, result, batch_status,
+                      typed_prompt: str, dimensions: str) -> None:
+        """Write what this picture was made with into the file, so dropping it
+        back onto the page loads the settings (backend/utils/embedded_recipe.py)."""
+        from backend.utils.settings_utils import embed_recipe
+
+        meta = result.metadata or {}
+        params = (getattr(batch_status, "retry_data", None) or {}).get("params") or {}
+        width, _, height = str(dimensions).partition("x")
+        loras = [{"name": a.get("id"), "strength": a.get("strength")}
+                 for a in params.get("adapters") or [] if isinstance(a, dict) and a.get("id")]
+        embed_recipe(
+            image_path, "image",
+            mode="t2i",
+            prompt=typed_prompt,
+            negative_prompt=prompt.negative_prompt,
+            model=prompt.model if prompt.model and prompt.model != "auto" else result.model_used,
+            seed=result.seed_used,
+            steps=meta.get("steps", prompt.steps),
+            guidance=prompt.guidance if prompt.guidance is not None else meta.get("guidance"),
+            width=int(width) if width.isdigit() else prompt.width,
+            height=int(height) if height.isdigit() else prompt.height,
+            style=prompt.style,
+            sampler=meta.get("sampler"),
+            scheduler=meta.get("scheduler"),
+            loras=loras,
+        )
 
     @staticmethod
     def _prompt_record(prompt: BatchPrompt) -> Dict[str, Any]:
@@ -1506,6 +1689,13 @@ class BatchImageGenerator:
                             request.batch_id,
                         )
                     return
+
+            # A LoRA's trigger word and wording are written for the LoRA; the
+            # rewrite drops the trigger and restyles the scene (a gouache LoRA
+            # came back as "a realistic photograph"), so LoRA prompts go as typed.
+            if any(getattr(bp, "adapter_loras", None) for bp in request.prompts):
+                logger.info("Batch %s carries LoRAs; prompts go to the model as typed", request.batch_id)
+                return
 
             # Model is chosen per prompt; the first explicit one stands for the
             # batch (the page sets one model for all rows).
@@ -1612,7 +1802,7 @@ class BatchImageGenerator:
         if not self.service_available:
             raise RuntimeError("Batch image generation service not available")
 
-        batch_id = request.batch_id or self._generate_batch_id()
+        batch_id = request.batch_id or self._generate_batch_id(request.kind)
         request.batch_id = batch_id
         output_dir = self._create_output_directory(batch_id)
         request.output_dir = str(output_dir)
@@ -1630,7 +1820,8 @@ class BatchImageGenerator:
             completed_images=0,
             failed_images=0,
             output_dir=str(output_dir),
-            display_name=first_prompt or batch_id,
+            display_name=request.display_name or first_prompt or batch_id,
+            kind=request.kind,
         )
         
         batch_status.restore_faces = request.restore_faces
@@ -1657,6 +1848,7 @@ class BatchImageGenerator:
                 "remove_background": getattr(request, "remove_background", False),
                 "director_mode": getattr(request, "director_mode", False),
                 "ui_config": getattr(request, "ui_config", None),
+                "adapters": list(getattr(request, "adapters", None) or []),
             }
         }
 
@@ -1741,6 +1933,25 @@ class BatchImageGenerator:
                     except Exception:
                         pass
 
+                    # The rewrite runs the chat model, which this batch's GPU session
+                    # had just cleared off the card. When the batch no longer fits
+                    # beside it, clear it again before the first image renders: left
+                    # resident it took 8 GB and MOSS-Image rendered from system RAM.
+                    if session_held:
+                        try:
+                            from backend.services.gpu_resource_policy import evict_ollama_models, fit_verdict
+                            if not fit_verdict(vram_mb, reserve_mb=reserve_mb).headroom:
+                                evict_ollama_models()
+                                deadline = time.time() + 15
+                                while time.time() < deadline and not fit_verdict(vram_mb, reserve_mb=reserve_mb).ok:
+                                    time.sleep(0.5)
+                        except Exception as e:  # noqa: BLE001 — the render reports its own memory failure
+                            logger.warning("Batch %s: chat model eviction after the rewrite failed: %s", batch_id, e)
+
+                    # One image at a time on a CUDA card: one pipeline per card, and a
+                    # second worker only waits on its generation lock. Measured 2026-10-24
+                    # on a 16 GB card (Z-Image Turbo, 1344x768, 9 steps, 6 images): one
+                    # worker 160 s, two workers 171 s, each image 23 s against 46 s.
                     max_workers = 1 if self._batch_uses_cuda_offline_gen() else request.max_workers
 
                     results = []
@@ -1857,7 +2068,7 @@ class BatchImageGenerator:
                     if batch_status.status == "completed" and batch_status.completed_images > 0:
                         try:
                             from flask import current_app
-                            from backend.services.output_registration import ensure_subfolder, register_file
+                            from backend.services.output_registration import ensure_folder_for_dir, register_file
                             try:
                                 app = current_app._get_current_object()
                             except RuntimeError:
@@ -1865,7 +2076,7 @@ class BatchImageGenerator:
                                 app = get_or_create_app()
                             with app.app_context():
                                 try:
-                                    ensure_subfolder("Images", batch_id)
+                                    ensure_folder_for_dir(output_dir)
                                     images_dir = output_dir / "images"
                                     for img_file in sorted(images_dir.glob("*")):
                                         if img_file.is_file():
@@ -1878,7 +2089,10 @@ class BatchImageGenerator:
                                                 physical_path=str(img_file),
                                                 folder_name="Images",
                                                 subfolder_name=batch_id,
-                                                file_metadata={"source": "batch_generation", "batch_id": batch_id, **img_meta},
+                                                file_metadata={
+                                                    "source": "infographic" if batch_status.kind == "infographic" else "batch_generation",
+                                                    "batch_id": batch_id, **img_meta,
+                                                },
                                             )
                                     logger.info(f"Registered batch {batch_id} images into Documents system")
                                 finally:
@@ -1954,12 +2168,12 @@ class BatchImageGenerator:
 
             # Every image would need a model that is not installed: end here,
             # before the GPU session evicts the chat model to make room for it.
-            if not request.allow_model_download and request.prompts:
-                refusals = [self._missing_offline_model(p) for p in request.prompts]
-                if all(refusals):
-                    logger.warning(f"Batch {batch_id} refused: {refusals[0]}")
+            if not request.allow_model_download:
+                refusal = self.refusal_before_start(request.prompts)
+                if refusal:
+                    logger.warning(f"Batch {batch_id} refused: {refusal}")
                     self._finish_refused_before_start(
-                        batch_id, batch_status, output_dir, request, refusals[0],
+                        batch_id, batch_status, output_dir, request, refusal,
                     )
                     return
 
@@ -1971,6 +2185,11 @@ class BatchImageGenerator:
                 from backend.services.job_operation_gate import (
                     GpuBusyError,
                     GpuCapacityError,
+                    GpuQueuedError,
+                    SystemLoadBusyError,
+                    SystemRamCapacityError,
+                    get_gate,
+                    gpu_holder_label,
                 )
                 from backend.services.job_types import JobKind
 
@@ -2055,21 +2274,38 @@ class BatchImageGenerator:
                         # The estimate cannot fit this card at all. Waiting is
                         # not a strategy; fail now with the honest reason.
                         batch_status.gpu_wait_reason = None
+                        batch_status.error_kind = _kind_of(e)
                         self._fail_batch_gpu_busy(
                             batch_id, batch_status, output_dir, request,
-                            f"Could not acquire GPU / system RAM headroom: {e}",
+                            str(e) if isinstance(e, SystemRamCapacityError)
+                            else f"Could not acquire GPU / system RAM headroom: {e}",
                         )
                         return
                     except GpuBusyError as e:
                         if cancel_event and cancel_event.is_set():
                             continue
+                        if isinstance(e, GpuQueuedError) or gpu_holder_label(e) is not None:
+                            # Queued behind a job that holds the card (a video
+                            # render can run for hours): wait for it, and keep
+                            # the deadline for VRAM that does not come free.
+                            deadline = max(deadline, time.time() + admit_deadline_s)
                         remaining = deadline - time.time()
                         if remaining <= 0:
                             batch_status.gpu_wait_reason = None
+                            # Name the resource that refused last: the system
+                            # load gate (RAM, swap, CPU) is not VRAM.
+                            if isinstance(e, SystemLoadBusyError):
+                                timeout_text = (
+                                    f"The system did not free up after waiting "
+                                    f"{int(admit_deadline_s)}s: {e.detail}"
+                                )
+                            else:
+                                timeout_text = (
+                                    f"Could not acquire enough free VRAM after waiting "
+                                    f"{int(admit_deadline_s)}s: {e}"
+                                )
                             self._fail_batch_gpu_busy(
-                                batch_id, batch_status, output_dir, request,
-                                f"Could not acquire enough free VRAM after waiting "
-                                f"{int(admit_deadline_s)}s: {e}",
+                                batch_id, batch_status, output_dir, request, timeout_text,
                             )
                             return
 
@@ -2081,10 +2317,12 @@ class BatchImageGenerator:
 
                         sleep_for = min(backoff_s, max(0.5, deadline - time.time()))
                         end_sleep = time.time() + sleep_for
-                        while time.time() < end_sleep:
-                            if cancel_event and cancel_event.is_set():
-                                break
-                            time.sleep(min(1.0, end_sleep - time.time()))
+                        # Still in line while asleep: see JobOperationGate.waiting_for_gpu.
+                        with get_gate().waiting_for_gpu(JobKind.VIDEO_RENDER, batch_id):
+                            while time.time() < end_sleep:
+                                if cancel_event and cancel_event.is_set():
+                                    break
+                                time.sleep(min(1.0, end_sleep - time.time()))
                         backoff_s = min(15.0, backoff_s * 1.5)
             else:
                 _run_batch_body()
@@ -2159,6 +2397,7 @@ class BatchImageGenerator:
                 "start_time": status.start_time.isoformat() if status.start_time else None,
                 "end_time": status.end_time.isoformat() if status.end_time else None,
                 "display_name": status.display_name or batch_id,
+                "kind": status.kind,
                 "error": status.error,
                 # Non-null while the batch is waiting on VRAM rather than stuck.
                 "gpu_wait_reason": getattr(status, "gpu_wait_reason", None),
@@ -2608,6 +2847,7 @@ class BatchImageGenerator:
                 retry_data=metadata.get("retry_data"),
                 error=metadata.get("error"),
                 error_kind=metadata.get("error_kind"),
+                kind=batch_kind_of(metadata.get("batch_id", batch_folder.name), metadata.get("kind")),
             )
         except (ValueError, KeyError, TypeError) as e:
             logger.warning(f"Failed to load metadata for batch {batch_folder.name}: {e}")
@@ -2635,21 +2875,20 @@ class BatchImageGenerator:
     ) -> Optional[BatchGenerationStatus]:
         """In-memory status first, then the batch's own folder, then a full scan.
 
-        Batch folders are named after the batch id, so the direct path covers
-        every batch from a previous process without the O(batches) scan that
-        list_all_batches() performs; the scan stays as the fallback for folders
-        that were moved.
+        Batch folders are named after the batch id and are found wherever they
+        were moved under Images/; the scan of every batch's metadata stays as
+        the fallback for a folder that was renamed.
         """
         status = self.get_batch_status(batch_id)
         if status:
             return status
 
         from werkzeug.utils import secure_filename
+        from backend.services.output_registration import find_batch_dir
         safe_id = secure_filename(batch_id or "")
-        if safe_id:
-            direct = self._status_from_metadata(
-                self.base_output_dir / safe_id, include_results=include_results
-            )
+        batch_folder = find_batch_dir(self.base_output_dir, safe_id) if safe_id else None
+        if batch_folder:
+            direct = self._status_from_metadata(batch_folder, include_results=include_results)
             if direct:
                 return direct
 
@@ -2673,10 +2912,9 @@ class BatchImageGenerator:
             logger.warning(f"Base output directory does not exist: {self.base_output_dir}")
             return active_batches
         
+        from backend.services.output_registration import iter_batch_dirs
         try:
-            for batch_folder in self.base_output_dir.iterdir():
-                if not batch_folder.is_dir():
-                    continue
+            for batch_folder in iter_batch_dirs(self.base_output_dir):
                 if batch_folder.name in active_batch_ids:
                     continue
                 batch_status = self._status_from_metadata(batch_folder)
@@ -2694,6 +2932,35 @@ class BatchImageGenerator:
         )
         
         return all_batches
+
+    def list_batches_for_jobs(self, *, limit: int = 100) -> list:
+        """Image and infographic batches for /api/jobs.
+
+        A batch that is still queued or running is listed before finished
+        ones, so a long history cannot push it past the limit.
+        """
+        active_status = {"queued", "running", "pending", "paused"}
+        ranked = self.list_all_batches()
+        active = [status for status in ranked if str(status.status or "").lower() in active_status]
+        active_ids = {id(status) for status in active}
+        finished = [status for status in ranked if id(status) not in active_ids]
+        rows = []
+        for status in active + finished:
+            rows.append({
+                "batch_id": status.batch_id,
+                "status": status.status,
+                "total_images": status.total_images,
+                "completed_images": status.completed_images,
+                "failed_images": status.failed_images,
+                "display_name": status.display_name,
+                "error": status.error,
+                "kind": getattr(status, "kind", None) or "image",
+                "start_time": status.start_time.isoformat() if status.start_time else None,
+                "end_time": status.end_time.isoformat() if status.end_time else None,
+            })
+            if len(rows) >= limit:
+                break
+        return rows
 
     def create_batch_from_csv(self, csv_content: str, **kwargs) -> BatchImageRequest:
         # Form-level knobs fill empty CSV cells (model/size/steps/guidance).
@@ -2727,9 +2994,9 @@ class BatchImageGenerator:
 
         prompt_params = ['model', 'style', 'width', 'height', 'steps', 'guidance',
                         'negative_prompt',
-                        'content_preset', 'auto_enhance', 'enhance_anatomy',
+                        'content_preset', 'auto_enhance', 'enhance', 'enhance_anatomy',
                         'enhance_faces', 'enhance_hands', 'loras', 'subject_ids',
-                        'trigger_word', 'adapter_loras', 'adapter_scale']
+                        'trigger_word', 'adapter_loras', 'adapter_scale', 'text_encoders']
 
         model = kwargs.get("model") or "auto"
         resolved = resolve_stills_defaults(

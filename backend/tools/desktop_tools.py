@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 class FileWatchTool(BaseTool):
     
     name = "file_watch"
+    read_only = False
     description = "Watch a file or directory for changes (created, modified, deleted, moved). Returns a watch_id to stop watching later."
     parameters = {
         "path": ToolParameter(
@@ -100,6 +102,7 @@ class FileWatchTool(BaseTool):
 class FileBulkOperationTool(BaseTool):
     
     name = "file_bulk_operation"
+    read_only = False
     description = "Perform bulk file operations using glob patterns. Supports copy, move, and delete."
     parameters = {
         "operation": ToolParameter(
@@ -122,6 +125,44 @@ class FileBulkOperationTool(BaseTool):
         )
     }
     
+    def file_effects(self, params) -> list:
+        """Every path the patterns match now, and where a move or copy would
+        put it (BaseTool.file_effects)."""
+        import glob
+        operation = params.get("operation")
+        destination = params.get("destination")
+        patterns = params.get("source_patterns") or []
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        effects = []
+        for pattern in patterns:
+            for source in glob.glob(os.path.expanduser(str(pattern))):
+                if operation == "delete":
+                    effects.append({"op": "delete", "path": source})
+                elif operation in ("copy", "move") and destination:
+                    dest = os.path.join(os.path.expanduser(str(destination)), os.path.basename(source))
+                    if operation == "move":
+                        effects.append({"op": "move", "path": source, "dest": dest})
+                    elif not os.path.isdir(source):
+                        effects.append({"op": "write", "path": dest})
+        return effects
+
+    def outcome_checks(self, params, result) -> list:
+        """One check per path the service says it processed."""
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        operation = meta.get("operation")
+        checks = []
+        for item in meta.get("processed") or []:
+            source, dest = item.get("source"), item.get("dest")
+            if operation == "delete" and source:
+                checks.append({"kind": "file_absent", "path": source})
+            elif operation == "move" and source and dest:
+                checks.append({"kind": "moved", "path": source, "dest": dest})
+            elif operation == "copy" and dest:
+                kind = "dir_exists" if os.path.isdir(source or "") else "file_exists"
+                checks.append({"kind": kind, "path": dest, "min_bytes": 0})
+        return checks
+
     def execute(self, **kwargs) -> ToolResult:
         if not DESKTOP_AUTOMATION_ENABLED:
             return ToolResult(
@@ -161,6 +202,8 @@ class FileBulkOperationTool(BaseTool):
 class AppLaunchTool(BaseTool):
     
     name = "app_launch"
+    reads_outside = "command output"
+    read_only = False
     description = "Launch an application by name. Only whitelisted apps are allowed for security."
     parameters = {
         "app_name": ToolParameter(
@@ -184,6 +227,14 @@ class AppLaunchTool(BaseTool):
         )
     }
     
+    def outcome_checks(self, params, result) -> list:
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        if "exit_code" in meta:
+            return [{"kind": "exit_code", "code": meta.get("exit_code")}]
+        if result.success and meta.get("pid"):
+            return [{"kind": "process_running", "pid": meta["pid"]}]
+        return []
+
     def execute(self, **kwargs) -> ToolResult:
         if not DESKTOP_AUTOMATION_ENABLED:
             return ToolResult(
@@ -224,6 +275,7 @@ class AppLaunchTool(BaseTool):
 class AppListTool(BaseTool):
     
     name = "app_list"
+    read_only = True
     description = "List running applications/processes with optional filtering."
     parameters = {
         "filter": ToolParameter(
@@ -269,6 +321,7 @@ class AppListTool(BaseTool):
 class AppFocusTool(BaseTool):
     
     name = "app_focus"
+    read_only = False
     description = "Bring a window to the foreground by title or process name."
     parameters = {
         "window_title": ToolParameter(
@@ -320,6 +373,8 @@ class AppFocusTool(BaseTool):
 class GUIClickTool(BaseTool):
     
     name = "gui_click"
+    extra_arguments = ("coord", "coordinates", "position")
+    read_only = False
     description = "Click the mouse at specific screen coordinates. Requires GUI automation to be enabled."
     parameters = {
         "x": ToolParameter(
@@ -397,6 +452,7 @@ class GUIClickTool(BaseTool):
 class GUITypeTool(BaseTool):
     
     name = "gui_type"
+    read_only = False
     description = "Type text using the keyboard. Requires GUI automation to be enabled."
     parameters = {
         "text": ToolParameter(
@@ -462,6 +518,7 @@ def _normalize_hotkey(keys):
 class GUIHotkeyTool(BaseTool):
     
     name = "gui_hotkey"
+    read_only = False
     description = "Press a keyboard shortcut (e.g., Ctrl+C). Requires GUI automation to be enabled."
     parameters = {
         "keys": ToolParameter(
@@ -505,6 +562,8 @@ class GUIHotkeyTool(BaseTool):
 class GUIScreenshotTool(BaseTool):
     
     name = "gui_screenshot"
+    reads_outside = "the screen"
+    read_only = True
     description = "Capture a screenshot of the screen or a specific region. Returns base64-encoded image."
     parameters = {
         "region": ToolParameter(
@@ -558,6 +617,7 @@ class GUIScreenshotTool(BaseTool):
 class GUILocateImageTool(BaseTool):
     
     name = "gui_locate_image"
+    read_only = True
     description = "Find the location of an image on the screen. Useful for GUI automation."
     parameters = {
         "image_path": ToolParameter(
@@ -617,6 +677,8 @@ class GUILocateImageTool(BaseTool):
 class ClipboardGetTool(BaseTool):
     
     name = "clipboard_get"
+    reads_outside = "the clipboard"
+    read_only = True
     description = "Get the current text contents of the system clipboard."
     parameters = {}
     
@@ -650,6 +712,7 @@ class ClipboardGetTool(BaseTool):
 class ClipboardSetTool(BaseTool):
     
     name = "clipboard_set"
+    read_only = False
     description = "Copy text to the system clipboard."
     parameters = {
         "content": ToolParameter(
@@ -693,6 +756,7 @@ class ClipboardSetTool(BaseTool):
 class NotificationSendTool(BaseTool):
     
     name = "notification_send"
+    read_only = False
     description = "Display a desktop notification to the user."
     parameters = {
         "title": ToolParameter(

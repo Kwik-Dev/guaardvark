@@ -3,6 +3,7 @@ import {
   activeVideoJobs,
   buildFooterEntries,
   chipText,
+  downloadEntries,
   footerView,
   statusLine,
   typeLabel,
@@ -108,6 +109,35 @@ describe("buildFooterEntries", () => {
   });
 });
 
+describe("fallback entries", () => {
+  const fallback = {
+    job_id: "image_generation_ab12cd34ef",
+    processType: "video_render",
+    status: "processing",
+    progress: 0,
+    message: "Video Gen batch",
+    timestamp: 300,
+    additional_data: { fallback: true },
+  };
+
+  it("shows GPU work that reports nothing else", () => {
+    const entries = buildFooterEntries([fallback], []);
+    expect(entries.map((e) => e.key)).toEqual(["image_generation_ab12cd34ef"]);
+  });
+
+  it("hides it while the work's own entry shows, so nothing is listed twice", () => {
+    const entries = buildFooterEntries([fallback], [videoJob()]);
+    expect(entries.map((e) => e.key)).toEqual(["video_gen:VideoBatch_1"]);
+  });
+
+  it("keeps it beside unrelated work, where it is the only sign of its job", () => {
+    const indexing = { job_id: "indexing_1", processType: "indexing", status: "processing", progress: 10,
+      message: "Indexing notes", timestamp: 200 };
+    const entries = buildFooterEntries([fallback, indexing], []);
+    expect(entries.map((e) => e.key).sort()).toEqual(["image_generation_ab12cd34ef", "indexing_1"]);
+  });
+});
+
 describe("activeVideoJobs", () => {
   it("keeps only video batches still in flight", () => {
     const jobs = new Map([
@@ -139,6 +169,49 @@ describe("footerView and chips", () => {
     expect(view.progress).toBe(40);
     expect(view.chips.map((c) => c.text)).toEqual(["Image: waiting for GPU"]);
     expect(view.entries).toHaveLength(2);
+  });
+
+  it("keeps one indexing job as its own line", () => {
+    const view = footerView(buildFooterEntries(
+      [{ job_id: "idx", processType: "indexing", status: "processing", progress: 20,
+        message: "Indexing 2 of 10 files", timestamp: 1, additional_data: {} }],
+      [videoJob()],
+    ));
+    expect(view.statusText).toBe("Indexing 2 of 10 files");
+    expect(view.entries).toHaveLength(2);
+  });
+
+  it("folds indexing jobs that have not started into one line", () => {
+    const waiting = (id) => ({
+      job_id: id, processType: "indexing", status: "start", progress: 0,
+      message: `Starting indexing... (Indexing document ${id}: f.py)`, timestamp: 1,
+      additional_data: { document_id: id },
+    });
+    const view = footerView(buildFooterEntries([waiting("a"), waiting("b"), waiting("c")], []));
+    expect(view.entries).toHaveLength(1);
+    expect(view.statusText).toBe("Indexing: 3 documents waiting to start");
+    expect(view.itemCount).toBeNull();
+    expect(view.progress).toBe(0);
+  });
+
+  it("leads folded indexing jobs with the one that is moving and counts the rest", () => {
+    const parked = {
+      job_id: "parked", processType: "indexing", status: "start", progress: 0,
+      message: "Starting indexing... (Indexing document 1: a.py)", timestamp: 1,
+      additional_data: {},
+    };
+    const moving = {
+      job_id: "moving", processType: "indexing", status: "processing", progress: 55,
+      message: "Starting indexing for document 2", timestamp: 5, additional_data: {},
+    };
+    const view = footerView(buildFooterEntries(
+      [parked, moving, { ...parked, job_id: "parked-2" }, denoising()],
+      [videoJob()],
+    ));
+    expect(view.entries).toHaveLength(2);
+    expect(view.statusText).toBe("Starting indexing for document 2 (1 running, 2 waiting)");
+    expect(view.progress).toBe(55);
+    expect(view.itemCount).toBeNull();
   });
 
   it("writes running chips with their percentage", () => {
@@ -175,5 +248,48 @@ describe("footerView and chips", () => {
     expect(chipText(entry)).toBe("Image: waiting for the system");
     expect(statusLine(entry)).toBe("Image Gen: Waiting for the system: RAM low");
     expect(footerView([])).toBe(null);
+  });
+});
+
+describe("model downloads in the footer", () => {
+  const modelOf = (kind, st) => (kind === "audio" ? st.current_id : st.current_model);
+  const statuses = {
+    image: { is_downloading: true, current_model: "Tongyi-MAI/Z-Image-Turbo", status: "downloading", progress: 41.6, downloaded_gb: 12.34, total_gb: 30.6 },
+    video: null,
+    voice: { is_downloading: true, current_model: "tiny.en", status: "starting", progress: 0, downloaded_mb: 0, total_mb: 75 },
+    audio: { is_downloading: false, current_id: "fx", status: "completed" },
+  };
+
+  it("lists each running download with its name and size", () => {
+    const entries = downloadEntries(statuses, { image: "Z-Image Turbo" }, false, modelOf);
+    expect(entries.map((e) => e.key)).toEqual(["model-download-image", "model-download-voice"]);
+    expect(statusLine(entries[0])).toBe("Model download: Z-Image Turbo · 12.3 GB of 30.6 GB");
+    expect(entries[0].progress).toBe(41.6);
+    // No display name (a reload since it started): the model id stands in.
+    expect(entries[1].text).toBe("tiny.en · starting");
+  });
+
+  it("says when Audio Foundry is building its environment", () => {
+    const [entry] = downloadEntries(
+      { audio: { is_downloading: true, current_id: "ace-step", status: "installing", progress: 0 } },
+      {}, false, modelOf,
+    );
+    expect(entry.text).toBe("ace-step · setting up");
+  });
+
+  it("leaves out the video downloader's view of a run another kind reports", () => {
+    const both = {
+      image: { ...statuses.image, delegated_to: "video" },
+      video: { is_downloading: true, current_model: "qwen-edit-vae", status: "downloading", progress: 41.6 },
+    };
+    expect(downloadEntries(both, {}, true, modelOf).map((e) => e.key)).toEqual(["model-download-image"]);
+    expect(downloadEntries(both, {}, false, modelOf)).toHaveLength(2);
+  });
+
+  it("follows a running generation and shows the download as a chip", () => {
+    const downloads = downloadEntries(statuses, { image: "Z-Image Turbo" }, false, modelOf).slice(0, 1);
+    const view = footerView(buildFooterEntries([], [videoJob()], downloads));
+    expect(view.primary.type).toBe("video_gen");
+    expect(view.chips.map((c) => c.text)).toEqual(["Model download: Z-Image Turbo · 12.3 GB of 30.6… · 42%"]);
   });
 });

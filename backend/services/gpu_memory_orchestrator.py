@@ -66,6 +66,9 @@ class ModelSlot:
     preloaded_for: Optional[str] = None # Route hint that triggered preload
     in_use: int = 0                     # Active inference pins; >0 blocks idle/forced yank
     idle_timeout_s: Optional[int] = None  # Overrides the orchestrator's idle timeout for this slot
+    exclusive: bool = False             # Asked for the whole card (ACE-Step); the chat model keeps away
+    cleared_chat: bool = False          # Admitted by unloading Ollama; the chat model keeps away while it is loaded
+    covered_by: Optional[str] = None    # Booked inside this slot's gpu_session; its MB are counted there
 
     def to_dict(self) -> dict:
         return {
@@ -81,6 +84,9 @@ class ModelSlot:
             "preloaded_for": self.preloaded_for,
             "in_use": self.in_use,
             "idle_timeout_s": self.idle_timeout_s,
+            "exclusive": self.exclusive,
+            "cleared_chat": self.cleared_chat,
+            "covered_by": self.covered_by,
         }
 
 
@@ -196,9 +202,70 @@ def ollama_vram_mb(entry: dict) -> int:
     return size // (1024 * 1024) if size > 0 else OLLAMA_UNKNOWN_VRAM_MB
 
 
+def ollama_on_gpu(entry: dict) -> bool:
+    """True when an /api/ps entry has all of the model on the GPU.
+
+    A ratio, not a size: some Ollama builds report ``size`` and ``size_vram``
+    far below what the model holds (gemma4:12b on the llamacpp runner listed
+    1.3 GB while the card's use rose by ~9.5 GB), but both fields agree on how
+    much of it is on the card. Anything less than all of it is left to
+    ``ollama_resource_manager.reload_onto_gpu_if_room``.
+    """
+    try:
+        size = int(entry.get("size") or 0)
+        on_gpu = int(entry.get("size_vram") or 0)
+    except (TypeError, ValueError):
+        return False
+    return size > 0 and on_gpu >= size
+
+
+def _ollama_full_name(model_name: str) -> str:
+    """``name`` -> ``name:latest``, lower-cased, as Ollama lists it."""
+    name = (model_name or "").strip().lower()
+    return name if not name or ":" in name else f"{name}:latest"
+
+
 # ---------------------------------------------------------------------------
 # The Orchestrator
 # ---------------------------------------------------------------------------
+
+def admission_margin_mb(total_mb: Optional[int]) -> int:
+    """Headroom every GPU admission keeps beyond a job's estimate, in MB.
+
+    max(1 GB, 10% of the card), the percentage set by
+    GUAARDVARK_GPU_SAFETY_MARGIN_PCT. The one rule for gpu_session's fit check
+    (gpu_resource_policy.fit_verdict) and for request_model, so a job admitted
+    by its session is never refused by a booking inside it. An unknown card
+    gets 1 GB.
+
+    Why this and not a flat 1 GB: estimates are peaks measured on one card,
+    and a peak's run-to-run spread, the allocator's fragmentation and the
+    activations of a larger canvas grow with the model, which grows with the
+    card. 8 GB and smaller cards keep exactly 1 GB (10% is below it); 12 GB
+    keeps ~1.2 GB, 16 GB ~1.6 GB, 24 GB ~2.4 GB. Models close to the whole card
+    still get in through the mostly-idle rule (85% free) both checks share.
+    """
+    try:
+        pct = float(os.environ.get("GUAARDVARK_GPU_SAFETY_MARGIN_PCT", "10")) / 100.0
+    except ValueError:
+        pct = 0.10
+    total = int(total_mb or 0)
+    return max(1024, int(total * pct)) if total > 0 else 1024
+
+
+def _this_threads_booking() -> Optional[tuple]:
+    """(slot_id, MB) booked by the gpu_session this thread holds, or None."""
+    try:
+        from backend.services.gpu_resource_policy import session_booking
+        return session_booking()
+    except Exception:  # noqa: BLE001 — no session information means no cover
+        return None
+
+
+class GpuShortError(RuntimeError):
+    """request_model refused: free VRAM cannot fit the estimate after eviction.
+    No slot was registered."""
+
 
 class GPUMemoryOrchestrator:
     """
@@ -294,7 +361,7 @@ class GPUMemoryOrchestrator:
             The ModelSlot for the requested model.
 
         Raises:
-            RuntimeError: When hard_fit and free VRAM cannot fit the estimate.
+            GpuShortError: When hard_fit and free VRAM cannot fit the estimate.
         """
         if model_type is None:
             model_type = self._infer_model_type(slot_id)
@@ -303,6 +370,26 @@ class GPUMemoryOrchestrator:
                 "1", "true", "yes", "on",
             )
 
+        reclaimed = False
+        # A booking made inside a gpu_session that already booked at least this
+        # much for the same job (a music-video cut's keyframe inside the cut's
+        # session) is covered by it: the session ran the same fit check, so this
+        # one neither refuses nor counts the memory a second time. The job's own
+        # booking is never what a reclaim here unloads.
+        # Only the render pipelines are the job's own work; a chat or plugin model
+        # booked from the same thread is something else and is admitted as usual.
+        parent = _this_threads_booking()
+        own_booking = parent[0] if parent and parent[0] != slot_id else None
+        covered_by = (
+            own_booking
+            if own_booking
+            and model_type in (ModelType.SD_PIPELINE, ModelType.VIDEO_PIPELINE)
+            and int(vram_estimate_mb) <= int(parent[1])
+            else None
+        )
+        if covered_by:
+            hard_fit = False
+        keep_slots = [slot_id] + ([own_booking] if own_booking else [])
         with self._lock:
             # Already loaded?
             existing = self._registry.get(slot_id)
@@ -310,32 +397,61 @@ class GPUMemoryOrchestrator:
                 existing.last_used = time.time()
                 existing.use_count += 1
                 existing.priority = max(existing.priority, priority)
+                if exclusive:
+                    # A warm request that needs the whole card claims it again:
+                    # something may have loaded beside it since its first load.
+                    existing.exclusive = True
+                    self._evict_all(exclude=keep_slots)
                 logger.debug(f"Model {slot_id} already loaded, use_count={existing.use_count}")
                 return existing
 
+            # An Ollama model's own weights count as used in the free-memory
+            # measure below, so booking a model that is already on the card
+            # reads as a shortfall, and the reclaim then unloads that same model.
+            # A slot registered by an earlier booking stays LOADING until the
+            # background sync sees it, so Ollama is asked directly.
+            ollama_name = None
+            if slot_id.startswith("ollama:") and model_type in (
+                ModelType.OLLAMA_LLM, ModelType.OLLAMA_EMBEDDING,
+            ):
+                ollama_name = slot_id.split(":", 1)[1]
+            if ollama_name and not exclusive:
+                entry = self._ollama_ps_entry(ollama_name)
+                if entry is not None and ollama_on_gpu(entry):
+                    return self._adopt_resident_ollama(slot_id, model_type, entry, priority)
+
             # Exclusive mode: evict everything
             if exclusive:
-                self._evict_all(exclude=[slot_id])
+                self._evict_all(exclude=keep_slots)
             else:
                 # Evict enough to fit this model — with a safety margin. Admitting when
                 # free == estimate plans to 100% of VRAM; reserved != allocated and
-                # fragmentation then OOMs the actual load. Reserve max(1GB, 10% of total)
-                # of headroom so eviction fires before the card is truly full. Scales
-                # across the install base (8/12/16/24GB cards keep proportional headroom).
+                # fragmentation then OOMs the actual load. admission_margin_mb is the
+                # headroom, the same rule gpu_session's fit check applies.
                 vram = self._get_vram_info()
                 if vram.get("success"):
                     # Compositor reserve (opt-in): reserved MB are not free.
                     reserve_mb = max(0, int(vram_reserve_mb or 0))
                     available = vram["available_mb"] - reserve_mb
                     total_mb = vram.get("total_mb") or 0
-                    pct = float(os.environ.get("GUAARDVARK_GPU_SAFETY_MARGIN_PCT", "10")) / 100.0
-                    safety_margin_mb = max(1024, int(total_mb * pct)) if total_mb else 1024
+                    safety_margin_mb = admission_margin_mb(total_mb)
                     if available - safety_margin_mb < vram_estimate_mb:
                         needed = vram_estimate_mb - (available - safety_margin_mb)
-                        freed = self._evict_until_free(needed, exclude=[slot_id])
-                        # Registry empty but card full — force physical SD unload + ollama
-                        if freed < needed:
-                            self._physical_reclaim_untracked(needed)
+                        self._evict_until_free(needed, exclude=keep_slots)
+                        # The registry's count is not the card: a plugin slot leaves
+                        # the registry while the plugin still holds its memory, and an
+                        # Ollama model loaded over HTTP was never in it. Measure again,
+                        # and when the card is still short, unload the in-process image
+                        # weights and Ollama's models.
+                        after = self._get_vram_info()
+                        still = needed
+                        if after.get("success"):
+                            still = vram_estimate_mb - (after["available_mb"] - reserve_mb - safety_margin_mb)
+                        if still > 0:
+                            # Never unload the Ollama model this booking is for.
+                            keep = {"keep": [ollama_name]} if ollama_name else {}
+                            self._physical_reclaim_untracked(still, keep_slots=keep_slots, **keep)
+                            reclaimed = True
 
                     # Post-evict re-probe: require safety margin before registering.
                     vram2 = self._get_vram_info()
@@ -344,9 +460,10 @@ class GPUMemoryOrchestrator:
                         short = avail2 - safety_margin_mb < vram_estimate_mb
                         logger.info(
                             "request_model %s: free=%sMB estimate=%sMB margin=%sMB "
-                            "hard_fit=%s short=%s registry=%s",
+                            "hard_fit=%s short=%s registry=%s%s",
                             slot_id, avail2, vram_estimate_mb, safety_margin_mb,
                             hard_fit, short, list(self._registry.keys()),
+                            f" covered_by={covered_by}" if covered_by else "",
                         )
                         if short:
                             # Margin must not invent a refuse for near-full-card models
@@ -364,7 +481,12 @@ class GPUMemoryOrchestrator:
                                 f"(need ~{vram_estimate_mb}MB + {safety_margin_mb}MB margin). "
                                 f"Unload other models or wait for jobs to finish."
                             )
-                            if hard_fit and mostly_free:
+                            if covered_by:
+                                logger.warning(
+                                    "%s — admitting inside %s, which booked the card for this job",
+                                    msg, covered_by,
+                                )
+                            elif hard_fit and mostly_free:
                                 logger.info(
                                     "%s — admitting (est %s fits card total %s; "
                                     "free %s mostly idle — margin alone short)",
@@ -372,7 +494,7 @@ class GPUMemoryOrchestrator:
                                 )
                             elif hard_fit:
                                 logger.error("%s — refusing admit", msg)
-                                raise RuntimeError(msg)
+                                raise GpuShortError(msg)
                             else:
                                 logger.warning("%s — admitting anyway (hard_fit=0)", msg)
 
@@ -381,17 +503,84 @@ class GPUMemoryOrchestrator:
             slot = ModelSlot(
                 slot_id=slot_id,
                 model_type=model_type,
-                vram_mb=vram_estimate_mb,
+                vram_mb=0 if covered_by else vram_estimate_mb,
                 loaded_at=now,
                 last_used=now,
                 use_count=1,
                 priority=priority,
                 state=SlotState.LOADING,
+                exclusive=bool(exclusive),
+                cleared_chat=reclaimed,
+                covered_by=covered_by,
             )
             self._registry[slot_id] = slot
-            logger.info(f"Model {slot_id} registered (type={model_type.value}, ~{vram_estimate_mb}MB, priority={priority})")
+            if covered_by:
+                logger.info(
+                    f"Model {slot_id} registered (type={model_type.value}, ~{vram_estimate_mb}MB "
+                    f"within {covered_by}'s booking, priority={priority})"
+                )
+            else:
+                logger.info(f"Model {slot_id} registered (type={model_type.value}, ~{vram_estimate_mb}MB, priority={priority})")
 
             return slot
+
+    def _ollama_ps_entry(self, model_name: str) -> Optional[dict]:
+        """Ollama's /api/ps entry for ``model_name`` now, or None (not loaded,
+        or Ollama unreachable)."""
+        wanted = _ollama_full_name(model_name)
+        try:
+            from backend.utils.ollama_resource_manager import get_ollama_base_url
+            resp = requests.get(f"{get_ollama_base_url()}/api/ps", timeout=3)
+            if resp.status_code != 200:
+                return None
+            for entry in resp.json().get("models") or []:
+                names = {_ollama_full_name(str(entry.get(k) or "")) for k in ("name", "model")}
+                if wanted in names:
+                    return entry
+        except Exception as e:  # noqa: BLE001 - unknown residency books as before
+            logger.debug("Ollama residency probe for %s failed: %s", model_name, e)
+        return None
+
+    def _adopt_resident_ollama(self, slot_id: str, model_type: ModelType,
+                               entry: dict, priority: int) -> ModelSlot:
+        """Track an Ollama model found wholly on the GPU as LOADED, without
+        evicting anything. Caller holds ``self._lock``."""
+        now = time.time()
+        slot = self._registry.get(slot_id)
+        if slot is None:
+            slot = ModelSlot(slot_id=slot_id, model_type=model_type, vram_mb=0,
+                             loaded_at=now, priority=priority)
+            self._registry[slot_id] = slot
+        slot.state = SlotState.LOADED
+        slot.vram_mb = ollama_vram_mb(entry)
+        slot.last_used = now
+        slot.use_count += 1
+        slot.priority = max(slot.priority, priority)
+        logger.debug(f"Model {slot_id} already on the GPU in Ollama; nothing evicted")
+        return slot
+
+    def exclusive_holder(self) -> Optional[str]:
+        """The slot that asked for the whole card and is loading or loaded, if any.
+        Ollama slots never hold such a claim."""
+        with self._lock:
+            for slot in self._registry.values():
+                if (slot.exclusive and slot.state in (SlotState.LOADED, SlotState.LOADING)
+                        and not slot.slot_id.startswith("ollama:")):
+                    return slot.slot_id
+        return None
+
+    def chat_cleared_for(self) -> Optional[str]:
+        """A loading or loaded slot that was admitted by unloading Ollama, if any.
+
+        Reloading the chat model beside it would take back the room it was given:
+        a keep-ready load in the seconds after the reclaim put an 8 GB chat model
+        beside Stable Audio's load and its decode ran out of memory (2026-10-28)."""
+        with self._lock:
+            for slot in self._registry.values():
+                if (slot.cleared_chat and slot.state in (SlotState.LOADED, SlotState.LOADING)
+                        and not slot.slot_id.startswith("ollama:")):
+                    return slot.slot_id
+        return None
 
     def mark_model_loaded(self, slot_id: str):
         """Mark a model as fully loaded (call after the actual load completes)."""
@@ -800,8 +989,13 @@ class GPUMemoryOrchestrator:
                 if unload is None:
                     continue
                 result = unload()
-                # reranker reports {unloaded, freed_mb}; the others report a bool.
+                # reranker reports {unloaded, freed_mb, reason}; the others report a bool.
                 if isinstance(result, dict):
+                    if not result.get("unloaded"):
+                        logger.info("Reclaim: %s kept (%s)", label, result.get("reason"))
+                        continue
+                    if result.get("reason") == "not loaded":
+                        continue   # nothing of it in this process
                     mb = int(result.get("freed_mb") or 0)
                 elif result:
                     # No self-measurement available; count nothing rather than
@@ -819,7 +1013,7 @@ class GPUMemoryOrchestrator:
             self._registry.pop("rerank:cross_encoder", None)
         return freed
 
-    def _reclaim_in_process_locked(self, needed_mb: int) -> int:
+    def _reclaim_in_process_locked(self, needed_mb: int, keep_slots: Optional[List[str]] = None) -> int:
         """In-process unloads INCLUDING the render pipeline. Caller must hold the lock.
 
         Only for `_physical_reclaim_untracked`, where the orchestrator has already
@@ -827,8 +1021,13 @@ class GPUMemoryOrchestrator:
         `reclaim_auxiliary_models` instead, which leaves the pipeline alone.
         """
         freed = 0
-        # Drop all LOADED/LOADING SD/video slots after physical unload
+        keep_slots = set(keep_slots or ())
+        # Drop all LOADED/LOADING SD/video slots after physical unload, except the
+        # booking being made and the one the asking job holds: unloading that
+        # dropped the job's own budget from the ledger mid-job.
         for slot in list(self._registry.values()):
+            if slot.slot_id in keep_slots:
+                continue
             if slot.model_type in (ModelType.SD_PIPELINE, ModelType.VIDEO_PIPELINE):
                 mb = slot.vram_mb or 0
                 if self._unload_model(slot):
@@ -844,21 +1043,44 @@ class GPUMemoryOrchestrator:
         freed += self._reclaim_auxiliary_locked()
         return freed
 
-    def _physical_reclaim_untracked(self, needed_mb: int) -> int:
+    def _physical_reclaim_untracked(self, needed_mb: int, keep: Optional[List[str]] = None,
+                                    keep_slots: Optional[List[str]] = None) -> int:
         """When registry eviction frees nothing, unload in-process image weights + Ollama.
 
+        In a worker it also asks the backend to unload its auxiliary models
+        (gpu_resource_policy.release_backend_auxiliary_models).
+
+        ``keep``: Ollama models left loaded (the one being booked for).
+        ``keep_slots``: registry slots left alone (the booking being made and
+        the asking job's own session booking).
         Must be called while holding ``self._lock`` (request_model path).
         """
         logger.warning(
             "Physical reclaim: registry free insufficient (need %sMB); "
-            "forcing in-process SD unload + Ollama eviction",
-            needed_mb,
+            "forcing in-process SD unload + Ollama eviction%s",
+            needed_mb, f" (keeping {', '.join(keep)})" if keep else "",
         )
-        freed = self._reclaim_in_process_locked(needed_mb)
+        freed = self._reclaim_in_process_locked(needed_mb, keep_slots=keep_slots)
+        # The card's free memory counts this process's own allocator cache and
+        # the backend's auxiliary models, and neither is reached above: an unload
+        # empties the cache only when it had something to unload, and a worker's
+        # reranker is not the one chat loaded in the backend.
+        try:
+            from backend.services.gpu_resource_policy import (
+                empty_own_cuda_cache,
+                release_backend_auxiliary_models,
+            )
+            empty_own_cuda_cache()
+            freed += release_backend_auxiliary_models()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("physical reclaim of other residents: %s", e)
         try:
             from backend.services.gpu_resource_policy import evict_ollama_models
             # Unlock briefly? Ollama is HTTP — ok under lock for short timeout
-            evict_ollama_models()
+            if keep:
+                evict_ollama_models(keep=keep)
+            else:
+                evict_ollama_models()
         except Exception as e:
             logger.warning("physical reclaim ollama: %s", e)
         return freed

@@ -18,6 +18,8 @@ import CloseIcon from '@mui/icons-material/Close';
 import CircleIcon from '@mui/icons-material/Circle';
 import KeyboardIcon from '@mui/icons-material/Keyboard';
 import KeyboardOutlinedIcon from '@mui/icons-material/KeyboardOutlined';
+import MouseIcon from '@mui/icons-material/Mouse';
+import MouseOutlinedIcon from '@mui/icons-material/MouseOutlined';
 import axios from 'axios';
 import { useAppStore } from '../../stores/useAppStore';
 import {
@@ -25,6 +27,9 @@ import {
   armDisplayIdle,
   cancelDisplayIdle,
 } from '../../api/agentDisplayService';
+import { useUiTranslation } from '../../i18n';
+import { attachMouseForwarding } from './screenInput';
+import { openAgentScreenWindow } from '../../utils/agentScreenChannel';
 
 const API_BASE = '/api';
 const STORAGE_KEY = 'guaardvark_agent_screen_state';
@@ -35,6 +40,10 @@ const STORAGE_KEY = 'guaardvark_agent_screen_state';
 const DEFAULT_WIDTH = 380;
 const DEFAULT_HEIGHT = DEFAULT_WIDTH;
 const DOUBLE_CLICK_MS = 400;
+// After an input, fetch frames sooner than the FPS timer would, so a click at
+// 1-2 fps still shows its result right away.
+const REFRESH_AFTER_INPUT_MS = [150, 600];
+const NOTICE_MS = 8000;
 
 function loadState() {
   try {
@@ -53,11 +62,12 @@ function saveState(state) {
 
 // Chip for the sidebar or any page header — toggles the floating window
 export function AgentScreenChip({ onClick, streaming, inPopup }) {
+  const { t } = useUiTranslation();
   return (
-    <Tooltip title="Agent virtual screen">
+    <Tooltip title={t('agents.screen.chipTooltip')}>
       <Chip
         icon={<DesktopWindowsIcon sx={{ fontSize: '14px !important' }} />}
-        label={inPopup ? 'Popup' : streaming ? 'Live' : 'Screen'}
+        label={inPopup ? t('agents.screen.popup') : streaming ? t('agents.screen.live') : t('agents.screen.screen')}
         size="small"
         color={streaming || inPopup ? 'success' : 'default'}
         variant={streaming || inPopup ? 'filled' : 'outlined'}
@@ -75,6 +85,7 @@ export function AgentScreenChip({ onClick, streaming, inPopup }) {
 
 // Global floating window — render once in App or layout
 export default function AgentScreenViewer({ open, onClose }) {
+  const { t } = useUiTranslation();
   const saved = loadState();
   const [streaming, setStreaming] = useState(saved.streaming ?? true);
   const [fps, setFps] = useState(saved.fps ?? 2);
@@ -84,7 +95,9 @@ export default function AgentScreenViewer({ open, onClose }) {
   // capture imageSrc at mount time (null) and never revoke the live blob URL.
   // Mirror imageSrc into a ref so cleanup can read the latest value.
   const imageSrcRef = useRef(null);
-  const [popupWindow, setPopupWindow] = useState(null);
+  // While the screen is in its own window (/agent-screen) this viewer hides.
+  const popout = useAppStore((s) => s.agentScreenPopout);
+  const setAgentScreenPopout = useAppStore((s) => s.setAgentScreenPopout);
   const [position, setPosition] = useState(() => {
     const x = saved.x ?? window.innerWidth - DEFAULT_WIDTH - 20;
     const y = saved.y ?? 60;
@@ -99,10 +112,18 @@ export default function AgentScreenViewer({ open, onClose }) {
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [resizeStart, setResizeStart] = useState({ x: 0, y: 0, w: 0, h: 0 });
   const [isTraining, setIsTraining] = useState(false);
+  // Control mode: clicks, wheel and keys on the picture go to the display.
+  // Starts off every time the viewer mounts; it is never saved.
+  const [interactive, setInteractive] = useState(false);
   const intervalRef = useRef(null);
-  const popupIntervalRef = useRef(null);
   const lastClickRef = useRef(0);
   const imgRef = useRef(null);
+  const screenBoxRef = useRef(null);
+  // Listeners attached outside React (native mouse and wheel events) read
+  // these refs so they always see the current mode.
+  const interactRef = useRef(false);
+  const trainingRef = useRef(false);
+  const captureFrameRef = useRef(null);
 
   // Persist state
   useEffect(() => {
@@ -115,6 +136,17 @@ export default function AgentScreenViewer({ open, onClose }) {
   // closed, which briefly flipped agent_screen_active off mid-request.
   const kbdForwarding = useAppStore((s) => s.keyboardForwardingEnabled);
   const toggleKbdForwarding = useAppStore((s) => s.toggleKeyboardForwarding);
+  const setKbdForwarding = useAppStore((s) => s.setKeyboardForwardingEnabled);
+
+  useEffect(() => { interactRef.current = interactive; }, [interactive]);
+  useEffect(() => { trainingRef.current = isTraining; }, [isTraining]);
+
+  // Control turns keyboard forwarding on with it, and off again when it ends.
+  const setControl = useCallback((on) => {
+    interactRef.current = on;
+    setInteractive(on);
+    setKbdForwarding(on);
+  }, [setKbdForwarding]);
 
   const [captureError, setCaptureError] = useState(null);
   const [displayStarting, setDisplayStarting] = useState(false);
@@ -132,7 +164,7 @@ export default function AgentScreenViewer({ open, onClose }) {
         const blob = await response.blob();
         if (blob.size < 100) {
           consecutiveFailures.current++;
-          setCaptureError('Empty frame received');
+          setCaptureError(t('agents.screen.emptyFrame'));
           return;
         }
         consecutiveFailures.current = 0;
@@ -145,15 +177,22 @@ export default function AgentScreenViewer({ open, onClose }) {
         imageSrcRef.current = url;
       } else if (response.status === 503) {
         consecutiveFailures.current++;
-        setCaptureError('Agent display not running');
+        setCaptureError(t('agents.screen.displayNotRunning'));
       } else {
         consecutiveFailures.current++;
-        setCaptureError(`Capture failed (${response.status})`);
+        setCaptureError(t('agents.screen.captureFailed', { status: response.status }));
       }
     } catch (err) {
       consecutiveFailures.current++;
-      setCaptureError('Connection lost');
+      setCaptureError(t('agents.screen.connectionLost'));
     }
+  }, []);
+  captureFrameRef.current = captureFrame;
+
+  // Pointer moves come many a second; only real actions earn an early frame.
+  const refreshSoon = useCallback((payload) => {
+    if (payload?.action === 'move') return;
+    REFRESH_AFTER_INPUT_MS.forEach((ms) => setTimeout(() => captureFrameRef.current?.(), ms));
   }, []);
 
   // Start display on open; arm idle shutdown when an open viewer closes.
@@ -164,6 +203,7 @@ export default function AgentScreenViewer({ open, onClose }) {
     if (!open) {
       setDisplayReady(false);
       setDisplayStarting(false);
+      if (interactRef.current) setControl(false);
       if (wasOpen.current) armDisplayIdle().catch(() => {});
       wasOpen.current = false;
       return undefined;
@@ -183,11 +223,11 @@ export default function AgentScreenViewer({ open, onClose }) {
           setDisplayReady(true);
           setCaptureError(null);
         } else {
-          setCaptureError(result?.error || 'Failed to start agent display');
+          setCaptureError(result?.error || t('agents.screen.startFailed'));
         }
       })
       .catch(() => {
-        if (!cancelled) setCaptureError('Failed to start agent display');
+        if (!cancelled) setCaptureError(t('agents.screen.startFailed'));
       })
       .finally(() => {
         if (!cancelled) setDisplayStarting(false);
@@ -199,35 +239,47 @@ export default function AgentScreenViewer({ open, onClose }) {
   }, [open]);
 
   useEffect(() => {
-    if (open && displayReady && streaming && !collapsed && !popupWindow) {
+    if (open && displayReady && streaming && !collapsed && !popout) {
       captureFrame();
       intervalRef.current = setInterval(captureFrame, 1000 / fps);
       return () => clearInterval(intervalRef.current);
     }
     if (intervalRef.current) clearInterval(intervalRef.current);
     return undefined;
-  }, [open, displayReady, streaming, collapsed, fps, captureFrame, popupWindow]);
+  }, [open, displayReady, streaming, collapsed, fps, captureFrame, popout]);
 
   useEffect(() => {
     return () => {
       if (imageSrcRef.current) URL.revokeObjectURL(imageSrcRef.current);
       if (intervalRef.current) clearInterval(intervalRef.current);
-      if (popupIntervalRef.current) clearInterval(popupIntervalRef.current);
     };
   }, []);
 
-  // Monitor popup close
+  // Popping out hands control to the window, so this page stops forwarding.
+  // Coming back, the closing window may have armed the idle shutdown; the
+  // screen is in view again, so disarm it.
+  const wasPopout = useRef(false);
   useEffect(() => {
-    if (!popupWindow) return;
-    const check = setInterval(() => {
-      if (popupWindow.closed) {
-        setPopupWindow(null);
-        clearInterval(popupIntervalRef.current);
-        setStreaming(true);
-      }
-    }, 1000);
-    return () => clearInterval(check);
-  }, [popupWindow]);
+    if (popout) {
+      if (interactRef.current) setControl(false);
+    } else if (wasPopout.current && open) {
+      cancelDisplayIdle().catch(() => {});
+    }
+    wasPopout.current = popout;
+  }, [popout]);
+
+  // Mouse input on the floating viewer's picture. In Control mode it
+  // presses, moves and releases (hover and drag work); while a
+  // demonstration is recorded it sends whole clicks the recorder can keep.
+  useEffect(() => {
+    const el = screenBoxRef.current;
+    if (!open || collapsed || popout || !el) return undefined;
+    return attachMouseForwarding(el, () => imgRef.current, {
+      getMode: () => (trainingRef.current ? 'click' : interactRef.current ? 'full' : 'off'),
+      onSent: refreshSoon,
+      onError: (err) => console.error('Screen input failed:', err?.message || err),
+    });
+  }, [open, collapsed, popout, refreshSoon]);
 
   // Drag handlers
   const handleHeaderMouseDown = useCallback((e) => {
@@ -294,54 +346,24 @@ export default function AgentScreenViewer({ open, onClose }) {
     return () => clearInterval(id);
   }, [open]);
 
-  // --- Training mode: handle clicks on the screen image ---
-  const handleScreenClick = useCallback((e) => {
-    if (!isTraining || !imgRef.current) return;
-    const img = imgRef.current;
-    const rect = img.getBoundingClientRect();
-    // Translate browser coords to virtual display coords (1000 matches current
-    // agent display resolution + Gemma4 box_2d normalization grid).
-    const scaleX = 1000 / rect.width;
-    const scaleY = 1000 / rect.height;
-    const x = Math.round((e.clientX - rect.left) * scaleX);
-    const y = Math.round((e.clientY - rect.top) * scaleY);
-    const cx = Math.max(0, Math.min(1000, x));
-    const cy = Math.max(0, Math.min(1000, y));
-    axios.post(`${API_BASE}/agent-control/learn/input`, {
-      action: 'click', x: cx, y: cy,
-    }).catch((err) => console.error('Training click failed:', err));
-  }, [isTraining]);
+  // The window announces itself over the channel too; setting popout here
+  // hides this viewer at once instead of after the window has loaded.
+  const [notice, setNotice] = useState(null);
+  useEffect(() => {
+    if (!notice) return undefined;
+    const id = setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => clearTimeout(id);
+  }, [notice]);
 
-  const openPopup = useCallback(() => {
-    if (popupWindow && !popupWindow.closed) { popupWindow.focus(); return; }
-    const w = 1064, h = 1064;
-    const left = (window.screen.width - w) / 2, top = (window.screen.height - h) / 2;
-    const win = window.open('', 'agent_screen',
-      `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=no,toolbar=no,menubar=no,location=no,status=no`);
-    if (!win) return;
-    win.document.title = 'Guaardvark Agent Screen';
-    win.document.body.style.cssText = 'margin:0;padding:0;background:#000;display:flex;align-items:center;justify-content:center;height:100vh;overflow:hidden;';
-    win.document.body.innerHTML = '<img id="screen" style="max-width:100%;max-height:100%;object-fit:contain;" />';
-    const img = win.document.getElementById('screen');
-    const stream = async () => {
-      try {
-        const res = await fetch(`${API_BASE}/agent-control/capture/raw`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ quality: 70, auto_start: true }),
-        });
-        if (res.ok) { const blob = await res.blob(); const url = URL.createObjectURL(blob); if (img.src) URL.revokeObjectURL(img.src); img.src = url; }
-      } catch {
-        // dropped frame — next interval tick will try again
-      }
-    };
-    stream();
-    popupIntervalRef.current = setInterval(stream, 1000 / fps);
-    setPopupWindow(win);
-    setStreaming(false);
-  }, [popupWindow, fps]);
+  const openPopout = useCallback(() => {
+    if (!openAgentScreenWindow()) {
+      setNotice(t('agents.screen.popoutBlocked'));
+      return;
+    }
+    setAgentScreenPopout(true);
+  }, [setAgentScreenPopout]);
 
-  if (!open) return null;
-  const isInPopup = popupWindow && !popupWindow.closed;
+  if (!open || popout) return null;
 
   return (
     <Paper
@@ -355,7 +377,7 @@ export default function AgentScreenViewer({ open, onClose }) {
         borderRadius: 1.5,
         overflow: 'hidden',
         border: 1,
-        borderColor: isTraining ? 'error.dark' : streaming || isInPopup ? 'success.dark' : 'divider',
+        borderColor: isTraining ? 'error.dark' : interactive ? 'warning.main' : streaming ? 'success.dark' : 'divider',
         userSelect: isDragging || isResizing ? 'none' : 'auto',
       }}
     >
@@ -377,21 +399,29 @@ export default function AgentScreenViewer({ open, onClose }) {
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
           <DesktopWindowsIcon sx={{ fontSize: 13, color: 'text.secondary' }} />
           <Typography variant="caption" sx={{ fontWeight: 500, color: 'text.secondary', fontSize: '0.7rem' }}>
-            Agent Screen
+            {t('agents.screen.title')}
           </Typography>
           {isTraining && (
             <Chip
               icon={<CircleIcon sx={{ fontSize: '5px !important', animation: 'pulse 1.5s ease-in-out infinite', '@keyframes pulse': { '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.3 } } }} />}
-              label="Training"
+              label={t('agents.screen.training')}
               size="small"
               color="error"
               sx={{ height: 16, fontSize: '0.55rem', '& .MuiChip-icon': { ml: 0.25 }, '& .MuiChip-label': { px: 0.5 } }}
             />
           )}
-          {!isTraining && (streaming || isInPopup) && (
+          {!isTraining && interactive && (
+            <Chip
+              label={t('agents.screen.control')}
+              size="small"
+              color="warning"
+              sx={{ height: 16, fontSize: '0.55rem', '& .MuiChip-label': { px: 0.5 } }}
+            />
+          )}
+          {!isTraining && streaming && (
             <Chip
               icon={<CircleIcon sx={{ fontSize: '5px !important' }} />}
-              label={isInPopup ? 'Popup' : `${fps}fps`}
+              label={t('agents.screen.fpsValue', { fps })}
               size="small"
               color="success"
               sx={{ height: 16, fontSize: '0.55rem', '& .MuiChip-icon': { ml: 0.25 }, '& .MuiChip-label': { px: 0.5 } }}
@@ -399,7 +429,17 @@ export default function AgentScreenViewer({ open, onClose }) {
           )}
         </Box>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0 }}>
-          <Tooltip title={kbdForwarding ? 'Keyboard → Agent: ON (click to stop)' : 'Send keyboard to Agent Screen'}>
+          <Tooltip title={interactive ? t('agents.screen.controlOn') : t('agents.screen.controlOff')}>
+            <IconButton
+              className="header-btn"
+              size="small"
+              onClick={() => setControl(!interactive)}
+              sx={{ p: 0.2, color: interactive ? 'warning.main' : 'text.secondary' }}
+            >
+              {interactive ? <MouseIcon sx={{ fontSize: 13 }} /> : <MouseOutlinedIcon sx={{ fontSize: 13 }} />}
+            </IconButton>
+          </Tooltip>
+          <Tooltip title={kbdForwarding ? t('agents.keyboard.forwardingOn') : t('agents.keyboard.forwardingOff')}>
             <IconButton
               className="header-btn"
               size="small"
@@ -409,9 +449,11 @@ export default function AgentScreenViewer({ open, onClose }) {
               {kbdForwarding ? <KeyboardIcon sx={{ fontSize: 13 }} /> : <KeyboardOutlinedIcon sx={{ fontSize: 13 }} />}
             </IconButton>
           </Tooltip>
-          <IconButton className="header-btn" size="small" onClick={openPopup} sx={{ p: 0.2 }}>
-            <OpenInNewIcon sx={{ fontSize: 13 }} />
-          </IconButton>
+          <Tooltip title={t('agents.screen.popOut')}>
+            <IconButton className="header-btn" size="small" onClick={openPopout} sx={{ p: 0.2 }}>
+              <OpenInNewIcon sx={{ fontSize: 13 }} />
+            </IconButton>
+          </Tooltip>
           <IconButton className="header-btn" size="small" onClick={() => setStreaming((s) => !s)} sx={{ p: 0.2 }}>
             {streaming ? <PauseIcon sx={{ fontSize: 13 }} /> : <PlayArrowIcon sx={{ fontSize: 13 }} />}
           </IconButton>
@@ -423,42 +465,50 @@ export default function AgentScreenViewer({ open, onClose }) {
 
       {/* Screen */}
       {!collapsed && (
-        <Box sx={{ position: 'relative', bgcolor: '#000' }}>
+        <Box ref={screenBoxRef} sx={{ position: 'relative', bgcolor: '#000' }}>
           <Box sx={{ aspectRatio: '1 / 1', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            {isInPopup ? (
-              <Typography variant="caption" color="grey.600">In popup</Typography>
-            ) : imageSrc ? (
+            {imageSrc ? (
               <img
                 ref={imgRef}
                 src={imageSrc}
-                alt="Agent screen"
-                onClick={handleScreenClick}
+                alt={t('agents.screen.imageAlt')}
+                draggable={false}
                 style={{
                   maxWidth: '100%',
                   maxHeight: '100%',
                   objectFit: 'contain',
-                  cursor: isTraining ? 'crosshair' : 'default',
+                  cursor: isTraining || interactive ? 'crosshair' : 'default',
                 }}
               />
             ) : (
-              <Typography variant="caption" color={captureError ? 'error.main' : 'grey.600'}>
-                {captureError || (displayStarting ? 'Starting agent display…' : streaming ? 'Connecting...' : 'Paused')}
+              <Typography variant="caption" sx={{ color: captureError ? 'error.main' : 'grey.600' }}>
+                {captureError || (displayStarting ? t('agents.screen.starting') : streaming ? t('agents.screen.connecting') : t('agents.screen.paused'))}
               </Typography>
             )}
           </Box>
 
-          {/* FPS slider */}
-          {!isInPopup && (
-            <Box sx={{
-              position: 'absolute', bottom: 2, right: 4,
-              display: 'flex', alignItems: 'center', gap: 0.5,
-              bgcolor: 'rgba(0,0,0,0.5)', borderRadius: 1, px: 0.5, py: 0.1,
-            }}>
-              <Typography variant="caption" color="grey.500" sx={{ fontSize: '0.55rem' }}>FPS</Typography>
-              <Slider value={fps} onChange={(_, v) => setFps(v)} min={1} max={10} step={1} size="small"
-                sx={{ width: 40, color: 'grey.600', py: 0 }} />
-            </Box>
+          {notice && (
+            <Typography
+              variant="caption"
+              sx={{
+                position: 'absolute', top: 4, left: 4, right: 4,
+                bgcolor: 'rgba(0,0,0,0.75)', color: 'warning.light', borderRadius: 1, px: 0.75, py: 0.25,
+              }}
+            >
+              {notice}
+            </Typography>
           )}
+
+          {/* FPS slider */}
+          <Box sx={{
+            position: 'absolute', bottom: 2, right: 4,
+            display: 'flex', alignItems: 'center', gap: 0.5,
+            bgcolor: 'rgba(0,0,0,0.5)', borderRadius: 1, px: 0.5, py: 0.1,
+          }}>
+            <Typography variant="caption" sx={{ color: "grey.500", fontSize: '0.55rem' }}>{t('agents.screen.fps')}</Typography>
+            <Slider value={fps} onChange={(_, v) => setFps(v)} min={1} max={10} step={1} size="small"
+              sx={{ width: 40, color: 'grey.600', py: 0 }} />
+          </Box>
 
           {/* Resize handle */}
           <Box

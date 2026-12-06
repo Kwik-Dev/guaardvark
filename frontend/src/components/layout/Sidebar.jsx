@@ -1,3 +1,5 @@
+import { useUiTranslation } from "../../i18n";
+import { navigationLabel } from "../../i18n/navigation";
 
 import React, { useState, useEffect, useMemo } from "react";
 import { NavLink, useLocation } from "react-router-dom";
@@ -25,7 +27,7 @@ import { spacing } from "../../theme/tokens";
 import { BrandLogo } from "../branding";
 import brand from "../../config/brand";
 import { filterNavGroups, landingRouteFor } from "../../config/profile";
-import { longestActivePath } from "../../config/navCatalog";
+import { longestActivePath, mergeSidebarGroups } from "../../config/navCatalog";
 import { extensionNavGroups } from "../../extensions";
 import { usePendingApprovals } from "../../hooks/usePendingApprovals";
 import { useNavBadgeCounts } from "../../config/navBadges";
@@ -43,13 +45,14 @@ const COLLAPSED_WIDTH = spacing.sidebarCollapsed;
 const EXPANDED_WIDTH = spacing.sidebarExpanded;
 
 const Sidebar = () => {
+  const { t } = useUiTranslation();
   const location = useLocation();
   const theme = useTheme();
   // Navigation layout is catalog-owned (config/navCatalog.jsx); brand.navGroups
   // is the sidebar projection. The active profile decides which items are listed.
   const profile = useAppStore((state) => state.profile);
   const navGroups = useMemo(
-    () => filterNavGroups([...extensionNavGroups(), ...brand.navGroups], profile?.hidden_routes),
+    () => filterNavGroups(mergeSidebarGroups(brand.navGroups, extensionNavGroups()), profile?.hidden_routes),
     [profile],
   );
   const activePath = longestActivePath(
@@ -68,6 +71,7 @@ const Sidebar = () => {
   // the viewer state non-shareable and lost on every reload.
   const agentScreenOpen = useAppStore((s) => s.agentScreenOpen);
   const setAgentScreenOpen = useAppStore((s) => s.setAgentScreenOpen);
+  const toggleAgentScreen = useAppStore((s) => s.toggleAgentScreen);
   const isBelowMd = useMediaQuery(theme.breakpoints.down("md"));
   // Live counts for nav items that declare a `badge` key, as the Workspaces bar has them.
   const { count: pendingApprovals } = usePendingApprovals();
@@ -225,7 +229,7 @@ const Sidebar = () => {
                       letterSpacing: "0.08em",
                     }}
                   >
-                    {group.label}
+                    {navigationLabel(group.label)}
                   </Typography>
                 )}
                 <List disablePadding>
@@ -258,11 +262,12 @@ const Sidebar = () => {
                         </ListItemIcon>
                         {isExpanded && (
                           <ListItemText
-                            primary={item.text}
-                            primaryTypographyProps={{
-                              fontSize: "0.825rem",
-                              fontWeight: isActive ? 600 : 400,
-                              noWrap: true,
+                            primary={navigationLabel(item.text, item)}
+                            slotProps={{
+                              primary: {
+                                noWrap: true,
+                                sx: { fontSize: "0.825rem", fontWeight: isActive ? 600 : 400 },
+                              }
                             }}
                           />
                         )}
@@ -275,7 +280,7 @@ const Sidebar = () => {
                         {isExpanded ? (
                           button
                         ) : (
-                          <Tooltip title={item.text} placement="right" arrow>
+                          <Tooltip title={navigationLabel(item.text, item)} placement="right" arrow>
                             {button}
                           </Tooltip>
                         )}
@@ -290,7 +295,7 @@ const Sidebar = () => {
           {}
           <Box sx={{ borderTop: 1, borderColor: "divider", p: 0.75 }}>
             {}
-            <Tooltip title={isExpanded ? "" : "System Metrics"} placement="right" arrow>
+            <Tooltip title={isExpanded ? "" : t("navigation.systemMetrics")} placement="right" arrow>
               <IconButton
                 onClick={() => setMetricsModalOpen(!metricsModalOpen)}
                 sx={{
@@ -313,16 +318,16 @@ const Sidebar = () => {
                 <BarChartIcon sx={{ fontSize: 22 }} />
                 {isExpanded && (
                   <Typography variant="body2" sx={{ fontSize: "0.825rem" }}>
-                    System Metrics
+                    {t("navigation.systemMetrics")}
                   </Typography>
                 )}
               </IconButton>
             </Tooltip>
 
             {/* Agent Screen toggle */}
-            <Tooltip title={isExpanded ? "" : "Agent Screen"} placement="right" arrow>
+            <Tooltip title={isExpanded ? "" : t("navigation.agentScreen")} placement="right" arrow>
               <IconButton
-                onClick={() => setAgentScreenOpen(!agentScreenOpen)}
+                onClick={toggleAgentScreen}
                 sx={{
                   width: "100%",
                   height: 36,
@@ -343,13 +348,13 @@ const Sidebar = () => {
                 <DesktopWindowsIcon sx={{ fontSize: 22 }} />
                 {isExpanded && (
                   <Typography variant="body2" sx={{ fontSize: "0.825rem" }}>
-                    Agent Screen
+                    {t("navigation.agentScreen")}
                   </Typography>
                 )}
               </IconButton>
             </Tooltip>
 
-            <GlobalMicButton variant="rail" expanded={isExpanded} label="Voice" primary />
+            <GlobalMicButton variant="rail" expanded={isExpanded} label={t("common.voice")} primary />
 
             {}
             <IconButton
@@ -373,7 +378,7 @@ const Sidebar = () => {
                 <>
                   <ChevronLeftIcon sx={{ fontSize: 22 }} />
                   <Typography variant="body2" sx={{ fontSize: "0.825rem" }}>
-                    Collapse
+                    {t("common.collapse")}
                   </Typography>
                 </>
               ) : (

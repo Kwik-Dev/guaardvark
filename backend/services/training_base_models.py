@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from backend.services import model_license
+from backend.utils import network_access as na
+
 logger = logging.getLogger(__name__)
 
 # Qwen2.5's ChatML, written in Ollama's template language: the default system
@@ -226,7 +229,8 @@ def installed_revision(entry: dict[str, Any]) -> str | None:
 
 
 def _missing_files(folder: Path) -> list[str]:
-    """Files a training run reads that the snapshot lacks."""
+    """Files a training run reads that the snapshot lacks, or holds cut short."""
+    from backend.utils.model_file_integrity import file_complete
     missing = [name for name in ("config.json", "tokenizer_config.json") if not (folder / name).is_file()]
     index = folder / "model.safetensors.index.json"
     if index.is_file():
@@ -234,8 +238,8 @@ def _missing_files(folder: Path) -> list[str]:
             shards = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
         except (OSError, ValueError, KeyError, AttributeError):
             return missing + [index.name]
-        missing += sorted(s for s in shards if not (folder / s).is_file())
-    elif not (folder / "model.safetensors").is_file():
+        missing += sorted(s for s in shards if not file_complete(folder / s))
+    elif not file_complete(folder / "model.safetensors"):
         missing.append("model.safetensors")
     return missing
 
@@ -287,6 +291,7 @@ def model_status(entry: dict[str, Any], hardware: dict[str, Any]) -> dict[str, A
         "revision": installed_revision(entry) if snapshot else None,
         "fits": fits, "fit_reason": fit_reason,
         "ollama_tags": list(entry["ollama_tags"]),
+        **model_license.license_fields(entry, entry["name"]),
     }
 
 
@@ -305,6 +310,14 @@ def status(*, with_plan_token: bool = False) -> dict[str, Any]:
 
 # ---- jobs --------------------------------------------------------------------------
 
+def license_entries():
+    """``(entry, name)`` for every fine-tune base model, as the Commercial-safe models gates
+    hand them to model_license. model_license builds its index of licences
+    that can be acknowledged from this."""
+    for entry in BASE_MODELS:
+        yield entry, entry["name"]
+
+
 def refusal_for_job(model_id: Any, *, vision: bool = False) -> str | None:
     """Why a job cannot train on this base model here, or None."""
     names = ", ".join(e["id"] for e in BASE_MODELS)
@@ -319,6 +332,9 @@ def refusal_for_job(model_id: Any, *, vision: bool = False) -> str | None:
             return (f"{text} looks like an Ollama model; fine-tuning loads Hugging Face weights. "
                     f"Choose one of: {names}.")
         return f"{text or 'That'} is not a base model Guaardvark can fine-tune. Choose one of: {names}."
+    blocked = model_license.commercial_block_reason(entry, entry["name"])
+    if blocked:
+        return blocked
     if vision and not entry.get("vision"):
         return f"{entry['name']} is a text model; no vision base model is declared yet."
     if not trainable(entry):
@@ -339,6 +355,9 @@ def resolve_for_training(model_id: Any) -> tuple[dict[str, Any], str]:
     entry = get(model_id)
     if entry is None:
         raise BaseModelUnavailable(refusal_for_job(model_id))
+    blocked = model_license.commercial_block_reason(entry, entry["name"])
+    if blocked:
+        raise BaseModelUnavailable(blocked)
     path = local_snapshot(entry)
     if path is None:
         raise BaseModelUnavailable(
@@ -399,11 +418,16 @@ def start_install(token: Any, model_id: Any) -> dict[str, Any]:
     """Download one declared base model in a background thread."""
     from backend.services import training_libraries
 
+    # Before the token is spent, so the same click works once Network Access is on.
+    na.require(na.hugging_face_url(), "model-install")
     if not training_libraries.take_plan_token(token):
         raise Refused(NEEDS_CLICK, 403, "NEEDS_CLICK")
     entry = get(model_id)
     if entry is None:
         raise Refused(f"{model_id} is not a declared base model.", 404, "UNKNOWN_MODEL")
+    blocked = model_license.commercial_block_reason(entry, entry["name"])
+    if blocked:
+        raise Refused(blocked, 409, "LICENSE_NOT_COMMERCIAL")
     fits, why = fit(entry)
     if not fits:
         raise Refused(f"{entry['name']} does not fit this machine: {why}. Nothing was downloaded.",

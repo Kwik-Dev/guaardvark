@@ -5,6 +5,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Box,
   CircularProgress,
+
   Typography,
   Card,
   CardActionArea,
@@ -18,6 +19,7 @@ import {
   TableRow,
   TableSortLabel,
 } from '@mui/material';
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { Folder, Code } from 'lucide-react';
 import axios from 'axios';
 import { TableVirtuoso, VirtuosoGrid } from 'react-virtuoso';
@@ -25,7 +27,9 @@ import { useSnackbar } from '../common/SnackbarProvider';
 import { API_BASE, getFileIcon, getFileIconSmall, FolderIndexIndicator, formatBytes, formatDate, getItemKey } from './fileUtils.jsx';
 import MediaView from './MediaView';
 import { folderHasVisualMedia } from './folderViewPolicy';
-import CollapsibleAlert from "../common/CollapsibleAlert";
+import { useUiTranslation } from '../../i18n';
+import useDeferredClick from '../../hooks/useDeferredClick';
+import { ThumbFileBody, ThumbFolderBody, useFileMetaLine } from './DesktopCards';
 
 // Stable grid components (must be defined outside render to avoid Virtuoso remounts)
 const GridItemWrapper = React.forwardRef(({ children, ...props }, ref) => (
@@ -35,12 +39,23 @@ const GridItemWrapper = React.forwardRef(({ children, ...props }, ref) => (
 ));
 GridItemWrapper.displayName = 'GridItemWrapper';
 
+// The Thumbnails view's card size, as on the desktop.
+const LargeGridItemWrapper = React.forwardRef(({ children, ...props }, ref) => (
+  <Box ref={ref} {...props} sx={{ width: 240, p: 0.5 }}>
+    {children}
+  </Box>
+));
+LargeGridItemWrapper.displayName = 'LargeGridItemWrapper';
+
 const GridListWrapper = React.forwardRef(({ children, ...props }, ref) => (
   <Box ref={ref} {...props} sx={{ display: 'flex', flexWrap: 'wrap', gap: 2, p: 1 }}>
     {children}
   </Box>
 ));
 GridListWrapper.displayName = 'GridListWrapper';
+
+const GRID_COMPONENTS = { Item: GridItemWrapper, List: GridListWrapper };
+const LARGE_GRID_COMPONENTS = { Item: LargeGridItemWrapper, List: GridListWrapper };
 
 const FolderContents = ({
   folder,
@@ -54,12 +69,17 @@ const FolderContents = ({
   onDragStart,
   onFolderOpen,
   onFileOpen,
+  onFileClick,
   onDrop,
   onFocusContext,
   refreshKey = 0, // Refresh trigger - incrementing this will refresh contents
   folderColors = {}, // Folder ID → color map for nested color coding
   onMediaDetected, // Callback: fires true/false when folder contents are loaded
+  mediaOnly = false, // only pictures, video and sound, and the folders holding them
+  largeCards = false, // the grid draws the Thumbnails view's cards
 }) => {
+  const metaLine = useFileMetaLine();
+  const { t } = useUiTranslation();
   const theme = useTheme();
   const { showMessage } = useSnackbar();
   const [items, setItems] = useState({ folders: [], files: [] });
@@ -75,6 +95,7 @@ const FolderContents = ({
   const [isSelecting, setIsSelecting] = useState(false);
   const contentAreaRef = useRef(null);
   const itemRefs = useRef(new Map());
+  const { schedule: scheduleFileClick, cancel: cancelFileClick } = useDeferredClick();
   const [isFocused, setIsFocused] = useState(false);
   const rafRef = useRef(null);
 
@@ -120,12 +141,13 @@ const FolderContents = ({
       const currentOffset = append ? items.folders.length + items.files.length : 0;
       const params = new URLSearchParams({
         path: pathToFetch,
-        fields: 'light',
+        fields: mediaOnly ? 'media' : 'light',
         offset: currentOffset,
         limit: PAGE_SIZE,
         sort_by: sortByMap[orderBy] || 'name',
         sort_dir: order,
       });
+      if (mediaOnly) params.set('media_only', '1');
       const response = await axios.get(`${API_BASE}/browse?${params.toString()}`);
       const data = response.data.data;
 
@@ -144,13 +166,13 @@ const FolderContents = ({
       setHasMore(data.has_more ?? false);
       setTotalItems((data.total_folders ?? 0) + (data.total_documents ?? 0));
     } catch (err) {
-      setError('Failed to load folder contents');
-      showMessage?.('Failed to load folder contents', 'error');
+      setError('documents.folder.loadFailed');
+      showMessage?.(t('documents.folder.loadFailed'), 'error');
     } finally {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [currentPath, folder.path, showMessage, orderBy, order, items.folders.length, items.files.length]);
+  }, [currentPath, folder.path, showMessage, orderBy, order, items.folders.length, items.files.length, mediaOnly]);
 
   // Initial fetch and refresh on path/sort/refreshKey changes
   const fetchInitial = useCallback(async () => {
@@ -160,12 +182,13 @@ const FolderContents = ({
       const pathToFetch = currentPath || folder.path;
       const params = new URLSearchParams({
         path: pathToFetch,
-        fields: 'light',
+        fields: mediaOnly ? 'media' : 'light',
         offset: '0',
         limit: String(PAGE_SIZE),
         sort_by: sortByMap[orderBy] || 'name',
         sort_dir: order,
       });
+      if (mediaOnly) params.set('media_only', '1');
       const response = await axios.get(`${API_BASE}/browse?${params.toString()}`);
       const data = response.data.data;
 
@@ -182,16 +205,77 @@ const FolderContents = ({
         onMediaDetected(folderHasVisualMedia(newFiles));
       }
     } catch (err) {
-      setError('Failed to load folder contents');
-      showMessage?.('Failed to load folder contents', 'error');
+      setError('documents.folder.loadFailed');
+      showMessage?.(t('documents.folder.loadFailed'), 'error');
     } finally {
       setLoading(false);
     }
-  }, [currentPath, folder.path, showMessage, orderBy, order]);
+  }, [currentPath, folder.path, showMessage, orderBy, order, mediaOnly]);
 
   useEffect(() => {
     fetchInitial();
   }, [fetchInitial, refreshKey]);
+
+  // Browse lists folders, then files. Re-read that same slice while a listed
+  // file is still PENDING or INDEXING, and write index_status onto those rows only.
+  useEffect(() => {
+    const lastPendingIndex = items.files.reduce((last, file, index) => (
+      file.index_status === 'PENDING' || file.index_status === 'INDEXING' ? index : last
+    ), -1);
+    if (loading || lastPendingIndex < 0) return undefined;
+
+    let alive = true;
+    let inFlight = false;
+    const pathToFetch = currentPath || folder.path;
+    const limit = Math.max(PAGE_SIZE, items.folders.length + lastPendingIndex + 1);
+
+    const pollStatuses = async () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      try {
+        const params = new URLSearchParams({
+          path: pathToFetch,
+          fields: mediaOnly ? 'media' : 'light',
+          offset: '0',
+          limit: String(limit),
+          sort_by: sortByMap[orderBy] || 'name',
+          sort_dir: order,
+        });
+        if (mediaOnly) params.set('media_only', '1');
+        const response = await axios.get(`${API_BASE}/browse?${params.toString()}`);
+        if (!alive) return;
+        const documents = response.data?.data?.documents || [];
+        const statusById = new Map();
+        documents.forEach((doc) => {
+          if (doc && doc.id != null && doc.index_status != null) {
+            statusById.set(doc.id, doc.index_status);
+          }
+        });
+        setItems((prev) => {
+          let changed = false;
+          const files = prev.files.map((file) => {
+            if (!statusById.has(file.id)) return file;
+            const indexStatus = statusById.get(file.id);
+            if (indexStatus === file.index_status) return file;
+            changed = true;
+            return { ...file, index_status: indexStatus };
+          });
+          if (!changed) return prev;
+          return { folders: prev.folders, files };
+        });
+      } catch {
+        // A missed poll leaves the dots unchanged until the next tick.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = setInterval(pollStatuses, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [loading, items.files, items.folders.length, currentPath, folder.path, mediaOnly, orderBy, order]);
 
   // Optimistic removal listener: instantly drop deleted items from this window's local list
   // when deletes happen anywhere (desktop or other windows). Keys use getItemKey format.
@@ -406,6 +490,7 @@ const FolderContents = ({
 
   // Right-click on an item. A subfolder can be opened in this window from its menu.
   const handleItemContextMenu = (e, item, type) => {
+    cancelFileClick();
     if (!onContextMenu) return;
     const extras = type === 'folder' && onNavigateToPath
       ? { openInPlace: () => onNavigateToPath(item.path) }
@@ -439,6 +524,9 @@ const FolderContents = ({
     } else {
       if (onSelectionChange) {
         onSelectionChange(new Set([getItemKey(item, type)]));
+      }
+      if (type === 'file' && onFileClick) {
+        scheduleFileClick(() => onFileClick(item, items.files));
       }
     }
   };
@@ -477,6 +565,7 @@ const FolderContents = ({
   handlersRef.current = {
     handleItemClick, handleFolderDoubleClick, handleDragStart, handleDrop,
     handleItemContextMenu, handleBackgroundContextMenu, selectedItems, items,
+    cancelFileClick,
   };
 
   // Stable TableRow component for TableVirtuoso — never recreated, reads current data via ref
@@ -500,6 +589,7 @@ const FolderContents = ({
           }}
           onClick={(e) => h.handleItemClick(e, item, item.itemType)}
           onDoubleClick={(e) => {
+            h.cancelFileClick();
             if (isFolder) h.handleFolderDoubleClick(e, item);
             else if (onFileOpen) onFileOpen(e, item, { siblings: h.items.files });
           }}
@@ -564,7 +654,7 @@ const FolderContents = ({
   if (error) {
     return (
       <Box sx={{ p: 2 }}>
-        <CollapsibleAlert severity="error">{error}</CollapsibleAlert>
+        <CollapsibleAlert severity="error">{t(error)}</CollapsibleAlert>
       </Box>
     );
   }
@@ -583,8 +673,8 @@ const FolderContents = ({
           }
         }}
       >
-        <Typography variant="body2" color="text.secondary">
-          This folder is empty
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>
+          {t('documents.folder.empty')}
         </Typography>
       </Box>
     );
@@ -657,7 +747,7 @@ const FolderContents = ({
                   direction={orderBy === 'name' ? order : 'asc'}
                   onClick={() => handleSortRequest('name')}
                 >
-                  Name
+                  {t('documents.folder.columnName')}
                 </TableSortLabel>
               </TableCell>
               <TableCell align="right">
@@ -666,7 +756,7 @@ const FolderContents = ({
                   direction={orderBy === 'date' ? order : 'asc'}
                   onClick={() => handleSortRequest('date')}
                 >
-                  Date
+                  {t('documents.folder.columnDate')}
                 </TableSortLabel>
               </TableCell>
               <TableCell align="right">
@@ -675,7 +765,7 @@ const FolderContents = ({
                   direction={orderBy === 'size' ? order : 'asc'}
                   onClick={() => handleSortRequest('size')}
                 >
-                  Size
+                  {t('documents.folder.columnSize')}
                 </TableSortLabel>
               </TableCell>
             </TableRow>
@@ -705,23 +795,23 @@ const FolderContents = ({
                       {isFolder ? item.name : item.filename}
                     </Typography>
                     {isFolder && item.is_repository && (
-                      <Tooltip title="Code Repository">
+                      <Tooltip title={t('documents.folder.codeRepository')}>
                         <Code size={14} color={theme.palette.primary.main} style={{ marginLeft: 4 }} />
                       </Tooltip>
                     )}
                   </Box>
                 </TableCell>
                 <TableCell align="right">
-                  <Typography variant="body2" color="text.secondary">
+                  <Typography variant="body2" sx={{ color: "text.secondary" }}>
                     {isFolder
                       ? formatDate(item.updated_at)
                       : formatDate(item.uploaded_at)}
                   </Typography>
                 </TableCell>
                 <TableCell align="right">
-                  <Typography variant="body2" color="text.secondary">
+                  <Typography variant="body2" sx={{ color: "text.secondary" }}>
                     {isFolder
-                      ? `${(item.subfolder_count || 0) + (item.document_count || 0)} items`
+                      ? t('documents.folder.itemCount', { count: (item.subfolder_count || 0) + (item.document_count || 0) })
                       : formatBytes(item.size)}
                   </Typography>
                 </TableCell>
@@ -812,10 +902,7 @@ const FolderContents = ({
         style={{ height: '100%', width: '100%' }}
         totalCount={allGridItems.length}
         overscan={50}
-        components={{
-          Item: GridItemWrapper,
-          List: GridListWrapper,
-        }}
+        components={largeCards ? LARGE_GRID_COMPONENTS : GRID_COMPONENTS}
         endReached={() => {
           if (hasMore && !loadingMore) loadMore();
         }}
@@ -842,7 +929,7 @@ const FolderContents = ({
             >
               <CardActionArea
                 onClick={(e) => handleItemClick(e, item, type)}
-                onDoubleClick={(e) => { if (isFolder) handleFolderDoubleClick(e, item); else if (onFileOpen) onFileOpen(e, item, { siblings: items.files }); }}
+                onDoubleClick={(e) => { cancelFileClick(); if (isFolder) handleFolderDoubleClick(e, item); else if (onFileOpen) onFileOpen(e, item, { siblings: items.files }); }}
                 draggable
                 onDragStart={(e) => handleDragStart(e, item, type)}
                 onDragOver={(e) => e.preventDefault()}
@@ -850,7 +937,15 @@ const FolderContents = ({
                 onContextMenu={(e) => handleItemContextMenu(e, item, type)}
               >
                 <CardContent sx={{ textAlign: 'center', p: 1 }}>
-                  {isFolder ? (
+                  {largeCards ? (isFolder ? (
+                    <ThumbFolderBody
+                      folder={item}
+                      color={folderColors[item.id] || theme.palette.primary.main}
+                      itemCountLabel=""
+                    />
+                  ) : (
+                    <ThumbFileBody file={item} metaLine={metaLine} />
+                  )) : isFolder ? (
                     <>
                       <Box sx={{ position: 'relative', display: 'inline-flex' }}>
                         <Folder
@@ -862,7 +957,7 @@ const FolderContents = ({
                       </Box>
                       {item.is_repository && (
                         <Box sx={{ position: 'absolute', top: 8, right: 8 }}>
-                          <Tooltip title="Code Repository">
+                          <Tooltip title={t('documents.folder.codeRepository')}>
                             <Code size={16} color={theme.palette.primary.main} />
                           </Tooltip>
                         </Box>
@@ -907,7 +1002,7 @@ const FolderContents = ({
                           {item.filename}
                         </Typography>
                       </Tooltip>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.65rem' }}>
+                      <Typography variant="caption" sx={{ color: "text.secondary", fontSize: '0.65rem' }}>
                         {formatBytes(item.size)}
                       </Typography>
                     </>

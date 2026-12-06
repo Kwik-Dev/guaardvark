@@ -24,11 +24,20 @@ import {
   ListItemText,
   CircularProgress,
 } from "@mui/material";
-import ReactGridLayout, { WidthProvider } from "react-grid-layout/legacy";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 
-import "react-grid-layout/css/styles.css";
-import "react-resizable/css/styles.css";
+import {
+  CardBoard,
+  TILED,
+  fitRows,
+  layoutBottom,
+  loadBoardState,
+  saveBoardState,
+  useAvailableHeight,
+  useBoardGestures,
+  useCardStacking,
+} from "../components/board";
+import { boundToBoard, savedEditorLayout } from "../components/codeeditor/codeEditorLayout";
 
 import {
   FormatAlignJustify,
@@ -50,6 +59,7 @@ import PageLayout from "../components/layout/PageLayout";
 import { useStatus } from "../contexts/StatusContext";
 import { useUnifiedProgress } from "../contexts/UnifiedProgressContext";
 import { useLayout } from "../contexts/LayoutContext";
+import useProjectMissing from "../hooks/useProjectMissing";
 import * as apiService from "../api";
 import * as codeExecutionService from "../api/codeExecutionService";
 
@@ -68,10 +78,38 @@ import {
   isSaveSessionShortcut,
 } from "../components/codeeditor/codeEditorNav";
 import { ContextualLoader } from "../components/common/LoadingStates";
+import { useUiTranslation, translate, uiLocale } from "../i18n";
 
-const FixedGridLayout = WidthProvider(ReactGridLayout);
+// Fingerprint of a tab's whole text, for telling whether the session changed
+// since it was last saved. A prefix of the text misses every edit further down.
+const contentKey = (text) => {
+  if (!text) return "0";
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+  }
+  return `${text.length}:${hash}`;
+};
 
-const BUILD_UNAVAILABLE_REASON = "Build needs a project folder on disk; projects here have none yet";
+// What the session autosave compares, so an unchanged session is not written again.
+const sessionFingerprint = ({ openTabs, activeTabIndex, chatMessages, fileTree, searchResults }) =>
+  JSON.stringify({
+    openTabs: openTabs.map((tab) => ({
+      id: tab.id,
+      filePath: tab.filePath,
+      content: contentKey(tab.content),
+      language: tab.language,
+      isModified: tab.isModified,
+    })),
+    activeTabIndex,
+    chatMessagesCount: chatMessages.length,
+    chatMessagesLastId: chatMessages.length > 0 ? chatMessages[chatMessages.length - 1]?.id : null,
+    fileTreeCount: fileTree.length,
+    searchResultsCount: searchResults.length,
+  });
+
+
+const buildUnavailableReason = () => translate("code.page.buildUnavailable");
 
 const cardComponents = {
   filetree: FileTreeCard,
@@ -82,9 +120,15 @@ const cardComponents = {
   wordpress: WordPressPagesCard,
 };
 
+// Rows of the default arrangement, and the padding of the box the board sits in.
+const EDITOR_ROWS = 74;
+const BOARD_BOX_PAD_PX = 4;
+
 const CodeEditorPage = () => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
   const { projectId } = useParams();
+  const projectMissing = useProjectMissing(projectId);
   const codeNavHistory = useNavigate();
   const location = useLocation();
   const { gridSettings } = useLayout();
@@ -93,7 +137,6 @@ const CodeEditorPage = () => {
   const [layoutError, setLayoutError] = useState(null);
   const [cardColors, setCardColors] = useState({});
   const [minimizedCards, setMinimizedCards] = useState({});
-  const [originalDimensions, setOriginalDimensions] = useState({});
   const [containerSize, setContainerSize] = useState({ width: null, height: null });
 
   const [openTabs, setOpenTabs] = useState([]);
@@ -156,7 +199,7 @@ const CodeEditorPage = () => {
           content = typeof result === "string" ? result : result.content ?? result.data ?? "";
         }
       } catch (err) {
-        loadError = err?.message || "fetch failed";
+        loadError = err?.message || t("code.page.fetchFailed");
       }
     }
     const { getLanguageFromFilename } = await import("../utils/languageDetector");
@@ -176,7 +219,7 @@ const CodeEditorPage = () => {
       return updated;
     });
     if (line) setRevealRequest({ tabId: newTab.id, line });
-  }, []);
+  }, [t]);
 
   // Handle file opened from Documents page via router state
   useEffect(() => {
@@ -185,7 +228,7 @@ const CodeEditorPage = () => {
     // Clear the state so refreshing doesn't re-open
     window.history.replaceState({}, document.title);
     // Delay slightly to let state restoration finish
-    setTimeout(() => openDocumentTab(incoming), 500);
+    setTimeout(() => openDocumentTab(incoming, { line: incoming.line }), 500);
   }, [location.state, openDocumentTab]);
 
   useEffect(() => {
@@ -260,7 +303,7 @@ const CodeEditorPage = () => {
     if (!modelName || modelName === activeModel) return;
 
     if (!availableModels || !Array.isArray(availableModels) || !availableModels.some(m => m.name === modelName)) {
-      errorProcess("model-change", `Model "${modelName}" not found in available models`);
+      errorProcess("model-change", t("code.page.modelNotFound", { model: modelName }));
       return;
     }
 
@@ -270,7 +313,7 @@ const CodeEditorPage = () => {
       setSelectedModel(modelName);
     } catch (err) {
       console.error('Failed to set model:', err);
-      errorProcess("model-change", `Failed to change model: ${err.message}`);
+      errorProcess("model-change", t("code.page.modelChangeFailed", { error: err.message }));
       setSelectedModel(activeModel || "");
     } finally {
       setIsModelLoading(false);
@@ -279,12 +322,18 @@ const CodeEditorPage = () => {
 
   const {
     CONTAINER_PADDING_PX,
-    CARD_MARGIN_PX,
     COLS_COUNT,
     ROW_HEIGHT_PX,
     cardMinGridW,
     cardMinGridH,
   } = gridSettings;
+
+  const [boardBox, setBoardBox] = useState(null);
+  const attachBoardBox = useCallback((el) => {
+    gridContainerRef.current = el;
+    setBoardBox(el);
+  }, []);
+  const boardHeight = useAvailableHeight(boardBox);
 
   const measureContainer = useCallback(() => {
     const element = gridContainerRef.current?.parentElement || gridContainerRef.current;
@@ -418,7 +467,7 @@ const CodeEditorPage = () => {
   }, [currentTab?.content, currentTab?.id]);
 
   // A folder the build API may run in. Projects carry no folder yet, so this
-  // is null and Build stays disabled with BUILD_UNAVAILABLE_REASON.
+  // is null and Build stays disabled with buildUnavailableReason().
   const buildTarget = null;
 
   const handleQuickAction = useCallback(async (action) => {
@@ -433,7 +482,7 @@ const CodeEditorPage = () => {
       /* eslint-disable no-case-declarations -- each case body is self-contained; wrapping every case in braces is noisier than this scoped suppression */
       switch (action) {
         case 'run':
-          startProcess(processId, 'Running code...', 'code');
+          startProcess(processId, t("code.page.running"), 'code');
           
           const language = currentTab.language || 'javascript';
           let result;
@@ -443,24 +492,24 @@ const CodeEditorPage = () => {
           } else if (language === 'javascript' || language === 'typescript') {
             result = await codeExecutionService.executeJavaScriptCode(currentTab.content);
           } else {
-            throw new Error(`Execution not supported for language: ${language}`);
+            throw new Error(t("code.page.runUnsupported", { language }));
           }
           
           if (result.success) {
-            completeProcess(processId, 'Code executed successfully');
+            completeProcess(processId, t("code.page.runDone"));
             appendOutput({
               type: result.exitCode ? 'error' : 'output',
-              label: `Run (${language})`,
-              message: result.output || result.error || '(no output)',
+              label: t("code.page.runLabel", { language }),
+              message: result.output || result.error || t("code.page.noOutput"),
             });
           } else {
-            errorProcess(processId, result.error || 'Code execution failed');
-            appendOutput({ type: 'error', label: `Run (${language})`, message: result.error || result.stderr });
+            errorProcess(processId, result.error || t("code.page.runFailed"));
+            appendOutput({ type: 'error', label: t("code.page.runLabel", { language }), message: result.error || result.stderr });
           }
           break;
 
         case 'format':
-          startProcess(processId, 'Formatting code...', 'code');
+          startProcess(processId, t("code.page.formatting"), 'code');
           
           const formatResult = await codeExecutionService.formatCode(
             currentTab.content,
@@ -476,14 +525,14 @@ const CodeEditorPage = () => {
             };
             setOpenTabs(updatedTabs);
             
-            completeProcess(processId, 'Code formatted successfully');
+            completeProcess(processId, t("code.page.formatDone"));
           } else {
-            errorProcess(processId, formatResult.error || 'Code formatting failed');
+            errorProcess(processId, formatResult.error || t("code.page.formatFailed"));
           }
           break;
 
         case 'debug':
-          startProcess(processId, 'Analyzing code...', 'code');
+          startProcess(processId, t("code.page.analyzing"), 'code');
           
           const lintResult = await codeExecutionService.lintCode(
             currentTab.content,
@@ -491,8 +540,9 @@ const CodeEditorPage = () => {
           );
           
           if (lintResult.success) {
-            const tool = lintResult.tool ? ` (${lintResult.tool})` : '';
-            completeProcess(processId, `Code analysis complete${tool} - Score: ${lintResult.score}`);
+            completeProcess(processId, lintResult.tool
+              ? t("code.page.analysisDoneTool", { tool: lintResult.tool, score: lintResult.score })
+              : t("code.page.analysisDone", { score: lintResult.score }));
 
             const issues = [
               ...lintResult.errors.map((issue) => ({ ...issue, kind: 'error' })),
@@ -502,12 +552,12 @@ const CodeEditorPage = () => {
             if (lintResult.note) lines.push(lintResult.note);
             appendOutput({
               type: issues.some((issue) => issue.kind === 'error') ? 'error' : issues.length ? 'warning' : 'output',
-              label: `Debug${tool}`,
-              message: lines.length ? lines.join('\n') : 'No problems found.',
+              label: lintResult.tool ? t("code.page.debugLabelTool", { tool: lintResult.tool }) : t("code.page.debugLabel"),
+              message: lines.length ? lines.join('\n') : t("code.page.noProblems"),
             });
           } else {
-            errorProcess(processId, lintResult.error || 'Code analysis failed');
-            appendOutput({ type: 'error', label: 'Debug', message: lintResult.error || 'Code analysis failed' });
+            errorProcess(processId, lintResult.error || t("code.page.analysisFailed"));
+            appendOutput({ type: 'error', label: t("code.page.debugLabel"), message: lintResult.error || t("code.page.analysisFailed") });
           }
           break;
 
@@ -515,18 +565,18 @@ const CodeEditorPage = () => {
           // Projects have no folder on disk yet, so there is nothing to build;
           // the toolbar keeps the button disabled with that reason.
           if (!buildTarget) {
-            errorProcess(processId, BUILD_UNAVAILABLE_REASON);
+            errorProcess(processId, buildUnavailableReason());
             break;
           }
-          startProcess(processId, 'Building project...', 'code');
+          startProcess(processId, t("code.page.building"), 'code');
           const buildResult = await codeExecutionService.buildProject(buildTarget);
 
           if (buildResult.success) {
-            completeProcess(processId, `Build completed in ${buildResult.buildTime.toFixed(2)}s`);
-            appendOutput({ type: 'output', label: 'Build', message: buildResult.output || '(no output)' });
+            completeProcess(processId, t("code.page.buildDone", { seconds: buildResult.buildTime.toFixed(2) }));
+            appendOutput({ type: 'output', label: t("code.page.buildLabel"), message: buildResult.output || t("code.page.noOutput") });
           } else {
-            errorProcess(processId, buildResult.error || 'Build failed');
-            appendOutput({ type: 'error', label: 'Build', message: buildResult.error || 'Build failed' });
+            errorProcess(processId, buildResult.error || t("code.page.buildFailed"));
+            appendOutput({ type: 'error', label: t("code.page.buildLabel"), message: buildResult.error || t("code.page.buildFailed") });
           }
           break;
         }
@@ -537,9 +587,9 @@ const CodeEditorPage = () => {
       }
     } catch (error) {
       console.error(`Failed to execute ${action}:`, error);
-      errorProcess(processId, `Failed to execute ${action}: ${error.message}`);
+      errorProcess(processId, t("code.page.actionFailed", { action, error: error.message }));
     }
-  }, [currentTab, openTabs, activeTabIndex, setOpenTabs, appendOutput, startProcess, completeProcess, errorProcess, buildTarget]);
+  }, [currentTab, openTabs, activeTabIndex, setOpenTabs, appendOutput, startProcess, completeProcess, errorProcess, buildTarget, t]);
 
   // Keyboard shortcuts for the toolbar actions, listened for on the editor
   // card only, so Ctrl+R anywhere else on the page still reloads the browser.
@@ -555,14 +605,14 @@ const CodeEditorPage = () => {
     const leftCols = Math.round(COLS_COUNT * 0.2);
     const centerCols = Math.round(COLS_COUNT * 0.6);
     const rightCols = Math.max(COLS_COUNT - leftCols - centerCols, 1);
-    const totalRows = 74;
+    const totalRows = EDITOR_ROWS;
     const halfRows = Math.floor(totalRows / 2);
 
     return {
       default: {
         name: "Default",
         icon: Dashboard,
-        tooltip: "Balanced layout (20% / 60% / 20%)",
+        tooltip: () => t("code.page.layoutDefaultTooltip"),
         layout: [
           { i: "filetree", x: 0, y: 0, w: leftCols, h: halfRows },
           { i: "search", x: 0, y: halfRows, w: leftCols, h: halfRows },
@@ -572,7 +622,7 @@ const CodeEditorPage = () => {
         ]
       }
     };
-  }, [COLS_COUNT]);
+  }, [COLS_COUNT, t]);
 
   const defaultLayoutProfile = layoutProfiles.default;
   const DefaultLayoutIcon = defaultLayoutProfile?.icon || Dashboard;
@@ -589,6 +639,28 @@ const CodeEditorPage = () => {
   }, [layoutProfiles, cardMinGridW, cardMinGridH]);
 
   const [layout, setLayout] = useState(defaultCodeEditorLayout);
+  // The arrangement's rows fill the room under the toolbar: the default's, or
+  // a saved one's when it reaches lower.
+  const boardRows = Math.max(EDITOR_ROWS, layoutBottom(layout));
+  const boardFit = fitRows(
+    boardHeight - 2 * BOARD_BOX_PAD_PX,
+    boardRows,
+    CONTAINER_PADDING_PX * TILED.paddingScale,
+    gridSettings.CARD_MARGIN_PX * TILED.marginScale,
+  );
+  const fittedGrid = useMemo(
+    () => (boardFit ? { ...gridSettings, ROW_HEIGHT_PX: boardFit.rowHeight } : gridSettings),
+    [gridSettings, boardFit?.rowHeight],
+  );
+  const stacking = useCardStacking();
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const minimizedRef = useRef(minimizedCards);
+  minimizedRef.current = minimizedCards;
+  const gestures = useBoardGestures(
+    useCallback(() => layoutRef.current, []),
+    useCallback(() => minimizedRef.current, []),
+  );
 
   useEffect(() => {
     try {
@@ -611,135 +683,31 @@ const CodeEditorPage = () => {
     const fetchCodeEditorState = async () => {
       setLayoutError(null);
       try {
-        const res = await fetch("/api/state/code-editor");
-        if (!res.ok) {
-          if (res.status === 404) {
-            console.warn("CodeEditor: No saved state found. Using defaults.");
-            setLayout(defaultCodeEditorLayout);
-            setCardColors({});
-            setMinimizedCards({});
-            setOriginalDimensions({});
-          } else {
-            console.error(`Failed to fetch code editor state: ${res.statusText} (Status: ${res.status})`);
-            setLayout(defaultCodeEditorLayout);
-            setCardColors({});
-            setMinimizedCards({});
-            setOriginalDimensions({});
-          }
+        let savedState = null;
+        try {
+          savedState = await loadBoardState("code-editor");
+        } catch (stateError) {
+          // The saved arrangement could not be read; the session below still loads.
+          console.error("Failed to fetch code editor state:", stateError);
+        }
+        if (!savedState) {
+          setLayout(defaultCodeEditorLayout);
+          setCardColors({});
+          setMinimizedCards({});
         } else {
-          let savedState;
-          try {
-            savedState = await res.json();
-          } catch (jsonError) {
-            console.error("Failed to parse saved state JSON:", jsonError);
-            setLayout(defaultCodeEditorLayout);
-            setCardColors({});
-            setMinimizedCards({});
-            setOriginalDimensions({});
-            setInitialStateLoaded(true);
-            return;
-          }
-
-          let layoutToApply = null;
-          if (
-            Array.isArray(savedState.layout) &&
-            savedState.layout.length > 0
-          ) {
-            layoutToApply = savedState.layout;
-          }
-
-          let validatedLayout = null; // Declare outside the if block so it's accessible later
-          if (layoutToApply) {
-            if (process.env.NODE_ENV === 'development') {
-              console.log("CodeEditor: Found saved layout. Applying...");
-            }
-            
-            validatedLayout = defaultCodeEditorLayout.map((defaultItem) => {
-              const savedItem = layoutToApply.find(
-                (item) => item.i === defaultItem.i,
-              );
-              
-              if (savedItem) {
-                const savedH = typeof savedItem.h === 'number' ? savedItem.h : defaultItem.h;
-                const savedMinH = typeof savedItem.minH === 'number' ? savedItem.minH : defaultItem.minH;
-                const savedMaxH = savedItem.maxH !== undefined ? savedItem.maxH : undefined;
-                
-                let validMaxH = savedMaxH;
-                if (validMaxH !== undefined) {
-                  if (validMaxH < savedH || validMaxH < savedMinH) {
-                    validMaxH = undefined;
-                  }
-                }
-                
-                return {
-                  ...defaultItem,
-                  x: typeof savedItem.x === 'number' ? savedItem.x : defaultItem.x,
-                  y: typeof savedItem.y === 'number' ? savedItem.y : defaultItem.y,
-                  w: typeof savedItem.w === 'number' ? savedItem.w : defaultItem.w,
-                  h: savedH,
-                  minW: typeof savedItem.minW === 'number' ? savedItem.minW : defaultItem.minW,
-                  minH: savedMinH,
-                  maxW: savedItem.maxW !== undefined ? savedItem.maxW : defaultItem.maxW,
-                  maxH: validMaxH,
-                  isDraggable: savedItem.isDraggable !== undefined ? savedItem.isDraggable : defaultItem.isDraggable,
-                  isResizable: savedItem.isResizable !== undefined ? savedItem.isResizable : defaultItem.isResizable,
-                };
-              }
-              return defaultItem;
-            });
-            
-            const savedCardIds = new Set(validatedLayout.map(item => item.i));
-            const newCards = layoutToApply.filter(item => !savedCardIds.has(item.i));
-            
-            if (newCards.length > 0) {
-              const { cardMinGridW, cardMinGridH } = gridSettings;
-              newCards.forEach(savedItem => {
-                validatedLayout.push({
-                  i: savedItem.i,
-                  x: typeof savedItem.x === 'number' ? savedItem.x : 0,
-                  y: typeof savedItem.y === 'number' ? savedItem.y : 0,
-                  w: typeof savedItem.w === 'number' ? savedItem.w : cardMinGridW,
-                  h: typeof savedItem.h === 'number' ? savedItem.h : cardMinGridH,
-                  minW: typeof savedItem.minW === 'number' ? savedItem.minW : cardMinGridW,
-                  minH: typeof savedItem.minH === 'number' ? savedItem.minH : cardMinGridH,
-                  maxW: savedItem.maxW,
-                  maxH: savedItem.maxH,
-                  isDraggable: savedItem.isDraggable !== undefined ? savedItem.isDraggable : true,
-                  isResizable: savedItem.isResizable !== undefined ? savedItem.isResizable : true,
-                });
-              });
-            }
+          const minimized = savedState.minimizedCards || {};
+          if (Array.isArray(savedState.layout) && savedState.layout.length > 0) {
+            setLayout(
+              savedEditorLayout(defaultCodeEditorLayout, savedState.layout, minimized, savedState.originalDimensions, {
+                cardMinGridW,
+                cardMinGridH,
+              }),
+            );
           } else {
             setLayout(defaultCodeEditorLayout);
           }
-
-          if (savedState.cardColors) {
-            setCardColors(savedState.cardColors);
-          }
-
-          if (savedState.minimizedCards) {
-            setMinimizedCards(savedState.minimizedCards);
-          }
-
-          if (savedState.originalDimensions && typeof savedState.originalDimensions === 'object') {
-            setOriginalDimensions(savedState.originalDimensions);
-          }
-
-          if (layoutToApply && validatedLayout) {
-            const minimizedHeight = Math.max(1, Math.round(48 / ROW_HEIGHT_PX));
-            const adjustedLayout = validatedLayout.map((item) => {
-              if (savedState.minimizedCards && savedState.minimizedCards[item.i]) {
-                return {
-                  ...item,
-                  h: minimizedHeight,
-                  minH: minimizedHeight,
-                  maxH: minimizedHeight,
-                };
-              }
-              return item;
-            });
-            setLayout(adjustedLayout);
-          }
+          if (savedState.cardColors) setCardColors(savedState.cardColors);
+          setMinimizedCards(minimized);
         }
 
         try {
@@ -777,64 +745,34 @@ const CodeEditorPage = () => {
 
       } catch (err) {
         console.error("Failed to load code editor state:", err);
-        setLayoutError(
-          "Failed to load saved code editor state. Using default layout.",
-        );
+        setLayoutError("LOAD_FAILED");
         setLayout(defaultCodeEditorLayout);
         setCardColors({});
         setMinimizedCards({});
-        setOriginalDimensions({});
       }
       setInitialStateLoaded(true);
     };
     fetchCodeEditorState();
-  }, [defaultCodeEditorLayout, ROW_HEIGHT_PX]);
+  }, [defaultCodeEditorLayout, cardMinGridW, cardMinGridH]);
 
   const saveCodeEditorState = useCallback(
-    async (newLayout, newCardColors, newMinimizedCards, newOriginalDimensions) => {
-      if (!initialStateLoaded) {
-        if (process.env.NODE_ENV === 'development') {
-          console.log("CodeEditor: Skipping saveCodeEditorState during initial load");
-        }
-        return;
-      }
-
+    async (newLayout, newCardColors, newMinimizedCards) => {
+      // Nothing is written until the saved arrangement has been read.
+      if (!initialStateLoaded) return;
       try {
-        const stateToSave = {
+        await saveBoardState("code-editor", {
           layout: newLayout ?? layout,
           cardColors: newCardColors ?? cardColors,
           minimizedCards: newMinimizedCards ?? minimizedCards,
-          originalDimensions: newOriginalDimensions ?? originalDimensions,
           lastSaved: new Date().toISOString(),
-        };
-
-        if (process.env.NODE_ENV === 'development') {
-          console.log("CodeEditor: Saving state to backend", {
-            layoutItems: stateToSave.layout?.length || 0,
-            minimizedCards: Object.keys(stateToSave.minimizedCards || {}).length,
-            cardColors: Object.keys(stateToSave.cardColors || {}).length,
-          });
-        }
-
-        const res = await fetch("/api/state/code-editor", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(stateToSave),
         });
-
-        if (!res.ok) {
-          throw new Error(`Failed to save code editor state (${res.status})`);
-        }
         setLayoutError(null);
-        if (process.env.NODE_ENV === 'development') {
-          console.log("CodeEditor: State saved successfully");
-        }
       } catch (err) {
         console.error("Failed to save code editor state:", err);
-        setLayoutError("Failed to save code editor state changes.");
+        setLayoutError("SAVE_FAILED");
       }
     },
-    [layout, cardColors, minimizedCards, originalDimensions, initialStateLoaded],
+    [layout, cardColors, minimizedCards, initialStateLoaded],
   );
 
   const lastSavedSession = useRef(null);
@@ -852,20 +790,7 @@ const CodeEditorPage = () => {
         lastSaved: new Date().toISOString(),
       };
 
-      const sessionString = JSON.stringify({
-        openTabs: openTabs.map(tab => ({
-          id: tab.id,
-          filePath: tab.filePath,
-          content: tab.content?.substring(0, 100),
-          language: tab.language,
-          isModified: tab.isModified,
-        })),
-        activeTabIndex,
-        chatMessagesCount: chatMessages.length,
-        chatMessagesLastId: chatMessages.length > 0 ? chatMessages[chatMessages.length - 1]?.id : null,
-        fileTreeCount: fileTree.length,
-        searchResultsCount: searchResults.length,
-      });
+      const sessionString = sessionFingerprint({ openTabs, activeTabIndex, chatMessages, fileTree, searchResults });
 
       if (lastSavedSession.current === sessionString) {
         return;
@@ -897,158 +822,53 @@ const CodeEditorPage = () => {
     },
     [openTabs, activeTabIndex, chatMessages, fileTree, searchResults],
   );
-
-  const onLayoutChange = useCallback(
-    (newLayout) => {
-      if (!initialStateLoaded) {
-        if (process.env.NODE_ENV === 'development') {
-          console.log("CodeEditor: Skipping onLayoutChange during initial load");
-        }
-        return;
-      }
-
-      if (process.env.NODE_ENV === 'development') {
-        console.log("CodeEditor: onLayoutChange triggered", newLayout.length, "items");
-      }
-
-      const validLayout = newLayout.filter((item) => 
-        item !== undefined && 
-        item !== null &&
-        typeof item === 'object' &&
-        typeof item.i === 'string' &&
-        typeof item.x === 'number' &&
-        typeof item.y === 'number' &&
-        typeof item.w === 'number' &&
-        typeof item.h === 'number'
-      ).map(item => ({
-        i: item.i,
-        x: item.x,
-        y: item.y,
-        w: item.w,
-        h: item.h,
-        minW: item.minW,
-        minH: item.minH,
-        maxW: item.maxW,
-        maxH: item.maxH,
-        isDraggable: item.isDraggable,
-        isResizable: item.isResizable,
-      }));
-      
-      const minimizedHeight = Math.max(1, Math.round(48 / ROW_HEIGHT_PX));
-      
-      const adjustedLayout = validLayout.map((item) => {
-        if (minimizedCards[item.i]) {
-          return {
-            ...item,
-            w: item.w,
-            h: minimizedHeight,
-            minH: minimizedHeight,
-            maxH: minimizedHeight,
-          };
-        }
-        const cleanedItem = { ...item };
-        if (cleanedItem.maxH === minimizedHeight && cleanedItem.h > minimizedHeight) {
-          delete cleanedItem.maxH;
-        }
-        return cleanedItem;
-      });
-
-      const boundedLayout = adjustedLayout.map((item) => {
-        const boundedW = Math.min(item.w, COLS_COUNT);
-        const maxX = Math.max(0, COLS_COUNT - boundedW);
-        const boundedX = Math.min(Math.max(item.x, 0), maxX);
-        let boundedH = item.h;
-        let boundedY = Math.max(item.y, 0);
-
-        if (maxRows) {
-          boundedH = Math.min(boundedH, maxRows);
-          const maxY = Math.max(0, maxRows - boundedH);
-          boundedY = Math.min(boundedY, maxY);
-        }
-
-        return {
-          ...item,
-          x: boundedX,
-          y: boundedY,
-          w: boundedW,
-          h: boundedH,
-        };
-      });
-      
+  // A drag or resize ended: keep where the cards are now, inside the board.
+  const onUserLayoutChange = useCallback(
+    (reported, fromDrag) => {
+      if (!initialStateLoaded) return;
+      const settled = gestures.settle(reported, fromDrag);
+      if (!settled) return;
+      const boundedLayout = boundToBoard(settled, COLS_COUNT, maxRows);
       setLayout(boundedLayout);
-      if (process.env.NODE_ENV === 'development') {
-        console.log("CodeEditor: Saving layout state", boundedLayout.length, "items");
-      }
-      saveCodeEditorState(boundedLayout, cardColors, minimizedCards, originalDimensions);
+      saveCodeEditorState(boundedLayout, cardColors, minimizedCards);
     },
-    [cardColors, minimizedCards, originalDimensions, saveCodeEditorState, ROW_HEIGHT_PX, initialStateLoaded, COLS_COUNT, maxRows],
+    [cardColors, minimizedCards, saveCodeEditorState, initialStateLoaded, COLS_COUNT, maxRows, gestures],
   );
 
   const handleCardColorChange = useCallback(
     (cardId, color) => {
       const newCardColors = { ...cardColors, [cardId]: color };
       setCardColors(newCardColors);
-      saveCodeEditorState(layout, newCardColors, minimizedCards, originalDimensions);
+      saveCodeEditorState(layout, newCardColors, minimizedCards);
     },
-    [cardColors, layout, minimizedCards, originalDimensions, saveCodeEditorState],
+    [cardColors, layout, minimizedCards, saveCodeEditorState],
   );
 
+  // Minimizing leaves the card's place and size alone: the board shows its bar
+  // and the stored size is what it opens to again.
   const handleToggleMinimize = useCallback(
     (cardId) => {
-      const newMinimizedCards = {
-        ...minimizedCards,
-        [cardId]: !minimizedCards[cardId],
-      };
+      gestures.beginToggle(cardId);
+      const newMinimizedCards = { ...minimizedCards, [cardId]: !minimizedCards[cardId] };
       setMinimizedCards(newMinimizedCards);
-      
-      const minimizedHeight = Math.max(1, Math.round(48 / ROW_HEIGHT_PX));
-      
-      const newOriginalDimensions = { ...originalDimensions };
-      const adjustedLayout = layout.map((item) => {
-        if (item.i === cardId) {
-          if (newMinimizedCards[cardId]) {
-            newOriginalDimensions[cardId] = { w: item.w, h: item.h };
-            return {
-              ...item,
-              w: item.w,
-              h: minimizedHeight,
-              minH: minimizedHeight,
-              maxH: minimizedHeight,
-            };
-          } else {
-            const original = newOriginalDimensions[cardId];
-            if (original) {
-              delete newOriginalDimensions[cardId];
-              const restored = {
-                ...item,
-                w: original.w,
-                h: original.h,
-              };
-              if (restored.maxH === minimizedHeight) {
-                delete restored.maxH;
-              }
-              return restored;
-            }
-            return item;
-          }
-        }
-        return item;
-      });
-      
-      setOriginalDimensions(newOriginalDimensions);
-      setLayout(adjustedLayout);
-      saveCodeEditorState(adjustedLayout, cardColors, newMinimizedCards, newOriginalDimensions);
+      saveCodeEditorState(layout, cardColors, newMinimizedCards);
     },
-    [minimizedCards, layout, cardColors, saveCodeEditorState, ROW_HEIGHT_PX, originalDimensions],
+    [minimizedCards, layout, cardColors, saveCodeEditorState, gestures],
   );
 
   const handleResetLayout = useCallback(() => {
     setLayout(defaultCodeEditorLayout);
     setCardColors({});
     setMinimizedCards({});
-    setOriginalDimensions({});
-    saveCodeEditorState(defaultCodeEditorLayout, {}, {}, {});
-  }, [defaultCodeEditorLayout, saveCodeEditorState]);
+    stacking.reset();
+    saveCodeEditorState(defaultCodeEditorLayout, {}, {});
+  }, [defaultCodeEditorLayout, saveCodeEditorState, stacking]);
+
+  // The Chat and Output cards are memoized and skip most re-renders, so the
+  // handlers they hold can be old ones. They call through this, which is
+  // always the current pair.
+  const cardHandlers = useRef({});
+  cardHandlers.current = { toggleMinimize: handleToggleMinimize, changeColor: handleCardColorChange };
 
   const applyLayoutProfile = useCallback((profileKey) => {
     const profile = layoutProfiles[profileKey];
@@ -1063,36 +883,29 @@ const CodeEditorPage = () => {
     }));
 
     setLayout(newLayout);
-    saveCodeEditorState(newLayout, cardColors, minimizedCards, originalDimensions);
-  }, [layoutProfiles, cardMinGridW, cardMinGridH, cardColors, minimizedCards, originalDimensions, saveCodeEditorState]);
+    saveCodeEditorState(newLayout, cardColors, minimizedCards);
+  }, [layoutProfiles, cardMinGridW, cardMinGridH, cardColors, minimizedCards, saveCodeEditorState]);
 
+  // The session as loaded is the baseline: opening the page writes nothing,
+  // so a second tab does not overwrite the first one's session.
   useEffect(() => {
-    if (initialStateLoaded) {
-      const timeoutId = setTimeout(() => {
-        saveCodeEditorSession();
-      }, 3000);
-
-      return () => clearTimeout(timeoutId);
+    if (!initialStateLoaded) return undefined;
+    const fingerprint = sessionFingerprint({ openTabs, activeTabIndex, chatMessages, fileTree, searchResults });
+    if (lastSavedSession.current === null) {
+      lastSavedSession.current = fingerprint;
+      return undefined;
     }
+    if (fingerprint === lastSavedSession.current) return undefined;
+    const timeoutId = setTimeout(() => {
+      saveCodeEditorSession();
+    }, 3000);
+    return () => clearTimeout(timeoutId);
   }, [openTabs, activeTabIndex, chatMessages, fileTree, searchResults, initialStateLoaded, saveCodeEditorSession]);
 
   useEffect(() => {
     const handleBeforeUnload = () => {
-      if (initialStateLoaded) {
-        const sessionString = JSON.stringify({
-          openTabs: openTabs.map(tab => ({
-            id: tab.id,
-            filePath: tab.filePath,
-            content: tab.content?.substring(0, 100),
-            language: tab.language,
-            isModified: tab.isModified,
-          })),
-          activeTabIndex,
-          chatMessagesCount: chatMessages.length,
-          chatMessagesLastId: chatMessages.length > 0 ? chatMessages[chatMessages.length - 1]?.id : null,
-          fileTreeCount: fileTree.length,
-          searchResultsCount: searchResults.length,
-        });
+      if (initialStateLoaded && lastSavedSession.current !== null) {
+        const sessionString = sessionFingerprint({ openTabs, activeTabIndex, chatMessages, fileTree, searchResults });
 
         if (lastSavedSession.current !== sessionString && navigator.sendBeacon) {
           const blob = new Blob([JSON.stringify({
@@ -1151,11 +964,17 @@ const CodeEditorPage = () => {
             justifyContent: "center",
           }}
         >
-          <ContextualLoader loading message="Loading code editor..." showProgress={false} inline />
+          <ContextualLoader loading message={t("code.page.loading")} showProgress={false} inline />
         </Box>
       </PageLayout>
     );
   }
+
+  // The layout error holds LOAD_FAILED or SAVE_FAILED, worded here.
+  const layoutErrorText =
+    layoutError === "LOAD_FAILED" ? t("code.page.layoutLoadFailed")
+      : layoutError === "SAVE_FAILED" ? t("code.page.layoutSaveFailed")
+        : layoutError;
 
   return (
     <PageLayout variant="fullscreen" noPadding>
@@ -1196,14 +1015,14 @@ const CodeEditorPage = () => {
             </IconButton>
             <Typography variant="h6" sx={{ fontSize: '0.9rem', fontWeight: 'medium', display: 'flex', alignItems: 'center', gap: 0.75 }}>
               <CodeIcon sx={{ fontSize: '1.1rem' }} />
-              Code Editor {projectId && `- Project: ${projectId}`}
+              {t("code.page.title")} {projectId && `- ${t("code.page.project", { id: projectId })}`}
             </Typography>
           </Box>
 
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             {}
             <Box sx={{ display: "flex", alignItems: "center" }}>
-              <Tooltip title={rulesCutoffEnabled ? "Rules/Prompts are DISABLED for coding - AI models run freely" : "Rules/Prompts are ACTIVE - may constrain AI responses"}>
+              <Tooltip title={rulesCutoffEnabled ? t("code.page.rulesOffTooltip") : t("code.page.rulesOnTooltip")}>
                 <FormControlLabel
                   control={
                     <Switch
@@ -1220,7 +1039,7 @@ const CodeEditorPage = () => {
                         <CheckCircleOutlined sx={{ fontSize: '0.9rem', color: "success.main" }} />
                       )}
                       <Typography variant="caption" sx={{ fontSize: "0.7rem", fontWeight: 'medium' }}>
-                        {rulesCutoffEnabled ? "Rules OFF" : "Rules ON"}
+                        {rulesCutoffEnabled ? t("code.page.rulesOff") : t("code.page.rulesOn")}
                       </Typography>
                     </Box>
                   }
@@ -1235,11 +1054,11 @@ const CodeEditorPage = () => {
             {}
             <Box sx={{ minWidth: 130 }}>
               <FormControl size="small" fullWidth>
-                <InputLabel id="code-model-select-label" sx={{ fontSize: '0.7rem' }}>AI Model</InputLabel>
+                <InputLabel id="code-model-select-label" sx={{ fontSize: '0.7rem' }}>{t("code.page.aiModel")}</InputLabel>
                 <Select
                   labelId="code-model-select-label"
                   value={selectedModel || ""}
-                  label="AI Model"
+                  label={t("code.page.aiModel")}
                   onChange={(e) => handleModelChange(e.target.value)}
                   disabled={isModelLoading || isLoadingModel}
                   sx={{
@@ -1250,7 +1069,7 @@ const CodeEditorPage = () => {
                 >
                   {availableModels.length === 0 ? (
                     <MenuItem value="" disabled>
-                      <em style={{ fontSize: '0.7rem' }}>{isLoadingModel ? "Loading..." : "No models"}</em>
+                      <em style={{ fontSize: '0.7rem' }}>{isLoadingModel ? t("code.page.loadingShort") : t("code.page.noModels")}</em>
                     </MenuItem>
                   ) : (
                     availableModels.map((model) => (
@@ -1271,14 +1090,14 @@ const CodeEditorPage = () => {
               <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, px: 1.5, borderLeft: 1, borderRight: 1, borderColor: "divider" }}>
                 <Assessment sx={{ fontSize: '0.9rem', color: "text.secondary" }} />
                 <Typography variant="caption" sx={{ color: "text.secondary", fontSize: '0.7rem' }}>
-                  {metrics.lines}L • {metrics.characters}C • {metrics.functions}F
+                  {t("code.page.metrics", { lines: metrics.lines, characters: metrics.characters, functions: metrics.functions })}
                 </Typography>
               </Box>
             )}
 
             {}
             <Box sx={{ display: "flex", alignItems: "center", gap: 0.25 }}>
-              <Tooltip title="Run Code (Ctrl+R in the editor)">
+              <Tooltip title={t("code.page.runTooltip")}>
                 <span>
                   <IconButton
                     onClick={() => handleQuickAction('run')}
@@ -1292,7 +1111,7 @@ const CodeEditorPage = () => {
                 </span>
               </Tooltip>
 
-              <Tooltip title="Format Code (Ctrl+Shift+F in the editor)">
+              <Tooltip title={t("code.page.formatTooltip")}>
                 <span>
                   <IconButton
                     onClick={() => handleQuickAction('format')}
@@ -1305,7 +1124,7 @@ const CodeEditorPage = () => {
                 </span>
               </Tooltip>
 
-              <Tooltip title="Debug: lint or syntax-check the file (F5 in the editor)">
+              <Tooltip title={t("code.page.debugTooltip")}>
                 <span>
                   <IconButton
                     onClick={() => handleQuickAction('debug')}
@@ -1318,13 +1137,13 @@ const CodeEditorPage = () => {
                 </span>
               </Tooltip>
 
-              <Tooltip title={buildTarget ? "Build (Ctrl+B)" : BUILD_UNAVAILABLE_REASON}>
+              <Tooltip title={buildTarget ? t("code.page.buildTooltip") : buildUnavailableReason()}>
                 <span>
                   <IconButton
                     onClick={() => handleQuickAction('build')}
                     size="small"
                     disabled={!buildTarget}
-                    aria-label="Build"
+                    aria-label={t("code.page.buildLabel")}
                     sx={{ p: 0.5 }}
                   >
                     <Build sx={{ fontSize: '1rem' }} />
@@ -1336,11 +1155,11 @@ const CodeEditorPage = () => {
             {}
             <Box sx={{ display: 'flex', gap: 0.25, borderLeft: 1, borderColor: 'divider', pl: 1 }}>
               {defaultLayoutProfile ? (
-                <Tooltip title={defaultLayoutProfile.tooltip}>
+                <Tooltip title={defaultLayoutProfile.tooltip()}>
                   <IconButton
                     onClick={() => applyLayoutProfile("default")}
                     size="small"
-                    aria-label="Apply default layout"
+                    aria-label={t("code.page.applyDefaultLayout")}
                     sx={{
                       p: 0.5,
                       opacity: 0.7,
@@ -1354,7 +1173,7 @@ const CodeEditorPage = () => {
                   </IconButton>
                 </Tooltip>
               ) : null}
-              <Tooltip title="Reset Layout">
+              <Tooltip title={t("code.page.resetLayout")}>
                 <IconButton onClick={handleResetLayout} size="small" sx={{ p: 0.5 }}>
                   <FormatAlignJustify sx={{ fontSize: '1rem' }} />
                 </IconButton>
@@ -1365,7 +1184,7 @@ const CodeEditorPage = () => {
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, px: 1, borderLeft: 1, borderColor: 'divider' }}>
               {isSaving ? (
                 <Chip
-                  label="Saving..."
+                  label={t("code.page.saving")}
                   size="small"
                   color="primary"
                   sx={{
@@ -1375,9 +1194,9 @@ const CodeEditorPage = () => {
                   }}
                 />
               ) : lastSaveTime ? (
-                <Tooltip title={`Last saved: ${lastSaveTime.toLocaleTimeString()}`}>
+                <Tooltip title={t("code.page.lastSaved", { time: lastSaveTime.toLocaleTimeString(uiLocale()) })}>
                   <Chip
-                    label="Saved"
+                    label={t("code.page.saved")}
                     size="small"
                     color="success"
                     sx={{
@@ -1392,16 +1211,21 @@ const CodeEditorPage = () => {
 
             {}
             <Tooltip
-              title={`Active Model: ${isLoadingModel ? "Loading..." : modelError ? "Error fetching model" : activeModel || "N/A"}`}
+              title={t("code.page.activeModel", {
+                model: isLoadingModel
+                  ? t("code.page.loadingShort")
+                  : modelError ? t("code.page.modelFetchError") : activeModel || t("code.page.notAvailable"),
+              })}
             >
               <span>
                 <Typography variant="caption" sx={{ color: "text.secondary", fontSize: '0.7rem', ml: 1 }}>
-                  Model:{" "}
-                  {isLoadingModel
-                    ? "Loading..."
-                    : modelError
-                      ? "Error"
-                      : activeModel || "Default"}
+                  {t("code.page.model", {
+                    model: isLoadingModel
+                      ? t("code.page.loadingShort")
+                      : modelError
+                        ? t("code.page.modelError")
+                        : activeModel || t("code.page.defaultModel"),
+                  })}
                 </Typography>
               </span>
             </Tooltip>
@@ -1410,11 +1234,11 @@ const CodeEditorPage = () => {
       </Paper>
 
       <Box
-        ref={gridContainerRef}
+        ref={attachBoardBox}
         sx={{
           flex: 1,
           overflow: "auto",
-          p: 0.5,
+          p: `${BOARD_BOX_PAD_PX}px`,
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
@@ -1426,152 +1250,109 @@ const CodeEditorPage = () => {
             sx={{ mb: 1 }}
             onClose={() => setLayoutError(null)}
           >
-            {layoutError}
+            {layoutErrorText}
+          </MuiAlert>
+        )}
+        {projectMissing && (
+          <MuiAlert severity="warning" sx={{ mb: 1 }}>
+            {t("projects.missingFromAddress", { id: projectId })}
           </MuiAlert>
         )}
 
-        {/* The grid takes the width it is given: WidthProvider measures this
-            box (sidebar toggles included) and layouts are in columns, so
-            saved layouts scale. A pixel min-width here would hold the page
-            at that width and the measurement with it. */}
-        <Box
-          sx={{
-            width: "100%",
-            overflow: "none",
-            "& .react-grid-item": {
-              transition: "transform 0.2s ease-out !important",
-              "&.react-draggable-dragging": {
-                transition: "none !important",
-                zIndex: 1000,
-              },
-              "&[style*='z-index']": {
-                zIndex: "inherit !important",
-              }
-            },
-            "& .react-grid-item .MuiPaper-root": {
-              zIndex: "inherit !important",
-            }
-          }}
-        >
-          <FixedGridLayout
-            className="layout"
-            layout={layout}
-            style={{
-              transition: "all 0.2s ease-out",
-            }}
-            cols={COLS_COUNT}
-            rowHeight={ROW_HEIGHT_PX}
-            containerPadding={[CONTAINER_PADDING_PX / 10, CONTAINER_PADDING_PX / 10]}
-            margin={[CARD_MARGIN_PX / 20, CARD_MARGIN_PX / 20]}
-            isDraggable
-            isResizable
-            compactType={null}
-            preventCollision={false}
-            useCSSTransforms={false}
-            allowOverlap={true}
-            maxRows={maxRows || undefined}
-            draggableHandle=".card-header-buttons"
-            draggableCancel="button, input, textarea, select, option, .non-draggable"
-            onLayoutChange={onLayoutChange}
-            resizeHandles={["s", "w", "e", "n", "sw", "nw", "se", "ne"]}
-          >
-            {layout.map((layoutItem) => {
-              const cardId = layoutItem.i;
-              const CardComponent = cardComponents[cardId];
-              const isMinimized = minimizedCards[cardId] || false;
-
-              const minimizedHeight = Math.max(1, Math.round(48 / ROW_HEIGHT_PX));
-              
-              const adjustedLayoutItem = isMinimized ? {
-                ...layoutItem,
-                h: minimizedHeight,
-                minH: minimizedHeight,
-                maxH: minimizedHeight,
-                isResizable: false,
-              } : {
-                ...layoutItem,
-                isResizable: true,
-              };
-
-              return (
-                <div
-                  key={cardId}
-                  data-grid={adjustedLayoutItem}
-                  data-card-id={cardId}
-                  onKeyDown={cardId === 'editor' ? handleEditorShortcut : undefined}
+        {/* The board measures its own width (sidebar toggles included) and
+            layouts are in columns, so saved layouts scale. A pixel min-width
+            here would hold the page at that width and the measurement with it. */}
+        <CardBoard
+          fitWidth
+          width={containerSize.width || 1280}
+          grid={fittedGrid}
+          spacing={TILED}
+          maxRows={boardFit ? boardRows : maxRows || undefined}
+          layout={layout}
+          minimized={minimizedCards}
+          stacking={stacking}
+          dragHandle=".card-header-buttons"
+          onDragStart={gestures.onDragStart}
+          onDragStop={(reported) => onUserLayoutChange(reported, true)}
+          onResizeStop={(reported) => onUserLayoutChange(reported, false)}
+          cardProps={(cardId) => (cardId === "editor" ? { onKeyDown: handleEditorShortcut } : null)}
+          renderCard={(layoutItem, isMinimized) => {
+            const cardId = layoutItem.i;
+            const CardComponent = cardComponents[cardId];
+            return (
+              <>
+              {CardComponent ? (
+                <CardComponent
+                  id={cardId}
+                  ref={cardId === 'editor' ? editorRef : null}
+                  cardColor={cardColors[cardId]}
+                  onCardColorChange={(color) => cardHandlers.current.changeColor(cardId, color)}
+                  isMinimized={isMinimized}
+                  onToggleMinimize={() => cardHandlers.current.toggleMinimize(cardId)}
+                  projectId={projectId}
+                  openTabs={openTabs}
+                  setOpenTabs={setOpenTabs}
+                  activeTabIndex={activeTabIndex}
+                  setActiveTabIndex={setActiveTabIndex}
+                  fileTree={fileTree}
+                  setFileTree={setFileTree}
+                  chatMessages={chatMessages}
+                  setChatMessages={setChatMessages}
+                  searchResults={searchResults}
+                  setSearchResults={setSearchResults}
+                  {...(cardId === 'chat' && {
+                    rulesCutoffEnabled,
+                    currentTab: currentTab,
+                    editorContext: editorContext,
+                    editorRef: editorRef
+                  })}
+                  {...(cardId === 'editor' && {
+                    onEditorContextChange: handleEditorContextChange,
+                    onChatAction: handleEditorChatAction,
+                    onRun: () => handleQuickAction('run'),
+                    revealRequest,
+                    onRevealDone: () => setRevealRequest(null),
+                  })}
+                  {...(cardId === 'output' && {
+                    currentTab: currentTab,
+                    outputEntries: runOutput,
+                    onClearOutput: () => setRunOutput([]),
+                  })}
+                  {...(cardId === 'wordpress' && {
+                    openTabs: openTabs,
+                    setOpenTabs: setOpenTabs,
+                    setActiveTabIndex: setActiveTabIndex
+                  })}
+                />
+              ) : (
+                <Paper
+                  sx={{
+                    p: 1,
+                    height: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    bgcolor: "warning.dark",
+                    backgroundImage: 'none',
+                  }}
                 >
-                  {CardComponent ? (
-                    <CardComponent
-                      id={cardId}
-                      ref={cardId === 'editor' ? editorRef : null}
-                      cardColor={cardColors[cardId]}
-                      onCardColorChange={(color) =>
-                        handleCardColorChange(cardId, color)
-                      }
-                      isMinimized={minimizedCards[cardId] || false}
-                      onToggleMinimize={() => handleToggleMinimize(cardId)}
-                      projectId={projectId}
-                      openTabs={openTabs}
-                      setOpenTabs={setOpenTabs}
-                      activeTabIndex={activeTabIndex}
-                      setActiveTabIndex={setActiveTabIndex}
-                      fileTree={fileTree}
-                      setFileTree={setFileTree}
-                      chatMessages={chatMessages}
-                      setChatMessages={setChatMessages}
-                      searchResults={searchResults}
-                      setSearchResults={setSearchResults}
-                      {...(cardId === 'chat' && {
-                        rulesCutoffEnabled,
-                        currentTab: currentTab,
-                        editorContext: editorContext,
-                        editorRef: editorRef
-                      })}
-                      {...(cardId === 'editor' && {
-                        onEditorContextChange: handleEditorContextChange,
-                        onChatAction: handleEditorChatAction,
-                        onRun: () => handleQuickAction('run'),
-                        revealRequest,
-                        onRevealDone: () => setRevealRequest(null),
-                      })}
-                      {...(cardId === 'output' && {
-                        currentTab: currentTab,
-                        outputEntries: runOutput,
-                        onClearOutput: () => setRunOutput([]),
-                      })}
-                      {...(cardId === 'wordpress' && {
-                        openTabs: openTabs,
-                        setOpenTabs: setOpenTabs,
-                        setActiveTabIndex: setActiveTabIndex
-                      })}
-                    />
-                  ) : (
-                    <Paper
-                      sx={{
-                        p: 1,
-                        height: "100%",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        bgcolor: "warning.dark",
-                        backgroundImage: 'none',
-                      }}
-                    >
-                      <Typography color="warning.contrastText">
-                        Missing Card: {cardId}
-                      </Typography>
-                    </Paper>
-                  )}
-                </div>
-              );
-            })}
-          </FixedGridLayout>
-        </Box>
+                  <Typography sx={{ color: "warning.contrastText" }}>
+                    {t("code.page.missingCard", { card: cardId })}
+                  </Typography>
+                </Paper>
+              )}
+              </>
+            );
+          }}
+        />
       </Box>
       {relatedFiles.length > 0 && (
         <Box sx={{ p: 1, borderTop: '1px solid', borderColor: 'divider' }}>
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 'bold', display: 'block', mb: 0.5 }}>
-            Related Files
+          <Typography
+            variant="caption"
+            sx={{ color: "text.secondary", fontWeight: 'bold', display: 'block', mb: 0.5 }}
+          >
+            {t("code.page.relatedFiles")}
           </Typography>
           <List dense disablePadding sx={{ maxHeight: 200, overflow: 'auto' }}>
             {relatedFiles.map(f => (
@@ -1579,9 +1360,10 @@ const CodeEditorPage = () => {
                 <ListItemText
                   primary={f.filename}
                   secondary={f.path}
-                  primaryTypographyProps={{ variant: 'caption' }}
-                  secondaryTypographyProps={{ variant: 'caption', noWrap: true }}
-                />
+                  slotProps={{
+                    primary: { variant: 'caption' },
+                    secondary: { variant: 'caption', noWrap: true }
+                  }} />
               </ListItemButton>
             ))}
           </List>
@@ -1594,12 +1376,12 @@ const CodeEditorPage = () => {
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle>Find Symbol (Ctrl+Shift+O)</DialogTitle>
+        <DialogTitle>{t("code.page.findSymbol")}</DialogTitle>
         <DialogContent>
           <TextField
             autoFocus
             fullWidth
-            placeholder="Search functions, classes, methods..."
+            placeholder={t("code.page.symbolPlaceholder")}
             value={symbolQuery}
             onChange={(e) => {
               setSymbolQuery(e.target.value);
@@ -1635,7 +1417,7 @@ const CodeEditorPage = () => {
               </ListItemButton>
             ))}
             {symbolResults.length === 0 && symbolQuery.length >= 2 && !symbolLoading && (
-              <ListItemText secondary="No symbols found" sx={{ textAlign: 'center', py: 2 }} />
+              <ListItemText secondary={t("code.page.noSymbols")} sx={{ textAlign: 'center', py: 2 }} />
             )}
           </List>
         </DialogContent>

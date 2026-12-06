@@ -16,6 +16,7 @@ this module produces, then animated.
 from __future__ import annotations
 
 import logging
+import random
 import shutil
 import tempfile
 import time
@@ -155,7 +156,11 @@ def render_character_still(
     ``should_stop`` ends the render once it answers True; the result then has
     ``metadata["stopped"]`` set.
     """
-    from backend.services.cast_lock import apply_lock, resolve_lora_strength
+    from backend.services.cast_lock import (
+        apply_lock,
+        resolve_lora_strength,
+        stacked_lora_strength,
+    )
     from backend.services.image_prompt_sanitize import sanitize_image_prompt
     from backend.services.media_model_registry import (
         get_profile,
@@ -292,6 +297,10 @@ def render_character_still(
         or "zimage-turbo"
     )
     strength = resolve_lora_strength(strength_model, lora_strength)
+    if lora_strength is None:
+        # A strength the caller set is used as given; the default is shared out
+        # when several LoRAs stack.
+        strength = stacked_lora_strength(strength_model, strength, len(paths))
 
     from backend.services.image_render_limits import resolve_canvas, strict_limits_enabled
     strict = strict_limits_enabled()
@@ -351,6 +360,7 @@ def render_character_still(
                 seed=seed,
                 model=route.get("offline_model_key") or "zimage-turbo",
                 auto_enhance=enhance not in (None, "none", False),
+                enhance_mode="offline" if enhance == "offline" else "picks",
                 restore_faces=False,
                 enhance_anatomy=False,
                 enhance_faces=False,
@@ -409,13 +419,16 @@ def render_character_still(
         if strict:
             w, h, _ = resolve_canvas(w, h, model_tag)
         gen = ComfyUIImageGenerator(lora_strength=strength)
+        if seed is None:
+            # A fixed fallback seed returned the same picture for every repeat of a prompt.
+            seed = random.randint(1, 2 ** 31 - 1)
         path = gen.generate_image(
             prompt=final_prompt,
             loras=list(paths) if paths else None,
             output_path=str(dest),
             width=w,
             height=h,
-            seed=seed if seed is not None else 42,
+            seed=seed,
             steps=st if st > 0 else (8 if family == "zimage" else (20 if family == "flux" else 30)),
             steps_explicit=steps_explicit,
             model=model_tag,

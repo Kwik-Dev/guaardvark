@@ -54,10 +54,16 @@ while a render or training job holds the GPU. `POST .../stop` ends it at its nex
 curl -s -X POST $B/api/infographic/generate -H 'Content-Type: application/json' -d '{
   "title": "Three numbers", "scene": "clean flat design, navy and white",
   "callouts": ["42% faster", "0 cloud calls", "1 GPU"], "hashtags": ["#localai"], "footer": "guaardvark.com",
-  "style": "flat", "aspect": "1:1", "seed": 3
+  "style": "flat_vector", "aspect": "1:1", "seed": 3
 }'
 ```
-`GET $B/api/infographic/status` for the job; the image lands in outputs.
+Styles: `editorial`, `flat_vector`, `photo_real`, `comic`; aspects `16:9`, `1:1`, `9:16`, `4:5`, `3:2`.
+With the GPU free, the call returns when the PNG is saved (`image_url`, also filed in the Library
+under Images › Infographics). If another job holds the GPU (a video render, training), it answers
+202 with `queued: true`, `batch_id` and `status_url` instead; follow `GET $B/api/batch-image/status/<batch_id>`,
+and the image is filed under Images › <batch id> when it finishes. `"queue_if_busy": false` waits in
+the call instead (up to 10 minutes, then 503). `model` is optional: Krea 2 Turbo when installed, else MOSS-Image, else Z-Image Turbo;
+`qwen-image-21` is non-commercial. `GET $B/api/infographic/status` lists the models and which is installed.
 
 ## Rules
 

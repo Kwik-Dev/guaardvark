@@ -4,9 +4,10 @@ Audio Foundry API — proxy endpoints for the audio_foundry plugin service.
 Modeled on upscaling_api.py: thin Flask blueprint that forwards JSON requests
 to the FastAPI service running on port 8206 and returns its responses verbatim.
 
-No auth token — audio_foundry runs locally and unauthenticated, same as
-vision_pipeline. If that ever changes, mirror upscaling_api.py's
-_get_auth_token + _auth_headers pattern here.
+No auth token: audio_foundry listens on loopback and is unauthenticated.
+(The vision_pipeline sidecar is not: it requires a bearer token, see
+backend/utils/sidecar_guard.py.) If that ever changes here, mirror
+upscaling_api.py's _get_auth_token + _auth_headers pattern.
 
 Generation endpoints get a long timeout (10 min) because ACE-Step can take
 1-4 minutes to render a song and Chatterbox can take ~30s for long text.
@@ -29,6 +30,14 @@ from backend.utils.path_guard import PathEscapesRoot, contained, contained_path
 
 logger = logging.getLogger(__name__)
 
+
+def _license_refusal_body(blocked) -> dict:
+    """The body of a Commercial-safe models refusal; ``license`` is what the
+    person can acknowledge to go ahead, None for a non-commercial licence."""
+    from backend.services.model_license import refusal_details
+    return {"success": False, "error": str(blocked), "error_kind": "license_not_commercial",
+            "license": refusal_details(blocked)}
+
 # Where uploaded reference clips live. Lives under data/uploads/ so it gets
 # the standard backup/portability treatment, but in its own subdirectory so
 # voice references don't get mixed into the user's general document tree.
@@ -43,6 +52,12 @@ def _consent():
     """Voice-cloning consent rules, shared with the plugin (backends/voice_consent.py)."""
     from backend.services.audio_foundry_models import voice_consent
     return voice_consent()
+
+
+def _saved():
+    """Saved-voice rules, shared with the plugin (backends/saved_voices.py)."""
+    from backend.services.audio_foundry_models import saved_voices
+    return saved_voices()
 
 
 def _voice_ref_dir() -> Path:
@@ -62,6 +77,15 @@ def _truthy(value) -> bool:
 # The import names a clip after its file: a secure_filename stem, plus the
 # Files-app " (n)" it adds when that name is taken (filename_resolver).
 _COLLISION_SUFFIX = re.compile(r" \([1-9][0-9]{0,3}\)$")
+
+
+def _without_audio_ext(name: str) -> str:
+    """``name`` without a trailing audio extension. An import is named after
+    its file (``me.wav``); a recorded voice after what the person typed, where
+    a dot or a slash is part of the name (``Dr. Dean``)."""
+    name = str(name or "").strip()
+    suffix = Path(name).suffix
+    return name[: -len(suffix)] if suffix.lower() in _ALLOWED_AUDIO_EXTS else name
 
 
 def _valid_clip_ref(ref: str) -> bool:
@@ -160,7 +184,14 @@ def _proxy_get(path: str, timeout: int = QUICK_TIMEOUT):
 def _proxy_post(path: str, json_data: dict, timeout: int):
     try:
         resp = requests.post(f"{AUDIO_FOUNDRY_URL}{path}", json=json_data, timeout=timeout)
-        return jsonify(resp.json()), resp.status_code
+        try:
+            body = resp.json()
+        except ValueError:
+            explanation = " ".join(resp.text.split())[:500] or "empty response"
+            return jsonify({"detail": f"Audio Foundry HTTP {resp.status_code}: {explanation}"}), (
+                resp.status_code if resp.status_code >= 400 else 502
+            )
+        return jsonify(body), resp.status_code
     except requests.ConnectionError:
         return _not_running()
     except requests.Timeout:
@@ -345,6 +376,7 @@ def voices():
     catalog file and the same local Hugging Face cache check the plugin uses,
     with ``plugin_running: false``: the Audio Studio and the Cast page's voice
     pickers list the voices, and which are installed, with the plugin stopped.
+    ``saved`` lists the saved cloned voices either way.
     """
     try:
         resp = requests.get(f"{AUDIO_FOUNDRY_URL}/voices", timeout=QUICK_TIMEOUT)
@@ -360,13 +392,38 @@ def voices():
     except Exception as e:  # noqa: BLE001 - the catalog ships in the checkout
         logger.warning("Kokoro voice catalog unreadable: %s", e)
         return _not_running("voice catalog unreadable")
-    return jsonify({"kokoro": kokoro, "plugin_running": False}), 200
+    body = {"kokoro": kokoro, "plugin_running": False, "saved": _saved().list_voices(_voice_ref_dir())}
+    try:
+        from backend.services.audio_foundry_models import chatterbox_multilingual_voices
+        body["chatterbox"] = {"type": "reference_clip", "multilingual": chatterbox_multilingual_voices()}
+    except Exception as e:  # noqa: BLE001 - the Kokoro list stands on its own
+        logger.warning("Chatterbox language list unreadable: %s", e)
+    return jsonify(body), 200
 
 
 # ---------- Model catalog / install (plugin-offline safe) -------------------
 #
 # Weights live in the shared Hugging Face cache. Listing and download run in
 # this process so a stopped sidecar does not hide the Install button.
+
+
+@audio_foundry_bp.route("/system-voice", methods=["GET"])
+def get_system_voice():
+    """The voice spoken with when a caller names none (backend/services/system_voice.py)."""
+    from backend.services import system_voice
+    return jsonify(system_voice.describe()), 200
+
+
+@audio_foundry_bp.route("/system-voice", methods=["POST"])
+def set_system_voice():
+    """Choose the system voice. Body: ``{"voice": "<id>"}``; an empty id clears it."""
+    from backend.services import system_voice
+    body = flask_request.get_json(silent=True) or {}
+    try:
+        system_voice.set_system_voice(str(body.get("voice") or ""))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(system_voice.describe()), 200
 
 
 @audio_foundry_bp.route("/models", methods=["GET"])
@@ -387,6 +444,23 @@ def download_model():
     return jsonify(payload), status
 
 
+@audio_foundry_bp.route("/models/<model_id>/removal", methods=["GET"])
+def model_removal_plan(model_id):
+    """What Remove would delete for this model (paths and bytes), and whether it is busy.
+    ``?environment=1`` includes the model's own Python environment when it may go."""
+    from backend.services.audio_foundry_removal import removal_plan
+    payload, status = removal_plan(model_id, _truthy(flask_request.args.get("environment")))
+    return jsonify(payload), status
+
+
+@audio_foundry_bp.route("/models/<model_id>", methods=["DELETE"])
+def remove_model(model_id):
+    """Delete what GET /models/<id>/removal lists, with the same ``?environment=1``."""
+    from backend.services.audio_foundry_removal import remove_model as _remove
+    payload, status = _remove(model_id, _truthy(flask_request.args.get("environment")))
+    return jsonify(payload), status
+
+
 @audio_foundry_bp.route("/models/download-status", methods=["GET"])
 def download_status():
     from backend.services.audio_foundry_models import download_status as _status
@@ -397,6 +471,16 @@ def download_status():
 def generate_voice():
     data = flask_request.get_json(silent=True) or {}
     ref = data.get("reference_clip_path")
+    voice_id = data.get("voice_id")
+    if not ref and _saved().is_saved_voice_id(voice_id):
+        # A saved voice is a consented clip named by id. Checked here so the
+        # refusal reaches the caller as needs_consent; the plugin resolves
+        # the id itself.
+        consent = _consent()
+        try:
+            _saved().resolve(voice_id, _voice_ref_dir())
+        except consent.ConsentRequired as e:
+            return jsonify({"error": str(e), "needs_consent": True}), 403
     if ref:
         # A clone needs a clip in voice_references with an explicit consent
         # record. The plugin checks again where it clones.
@@ -408,28 +492,144 @@ def generate_voice():
         # Forward the real path that was checked. A relative value would
         # otherwise be read against the sidecar's working directory.
         data = {**data, "reference_clip_path": str(clip)}
+    from backend.services.audio_foundry_models import generation_block_reason
+    # ``backend`` names the engine ("kokoro", "chatterbox"); without it the sidecar chooses.
+    engine = str(data.get("backend") or "").strip().lower()
+    blocked = generation_block_reason("voice", engine if engine in ("kokoro", "chatterbox") else None)
+    if blocked:
+        return jsonify(_license_refusal_body(blocked)), 409
     body, status_code = _proxy_generate("/generate/voice", data)
     return _record_audio_generation("voice", data, body, status_code)
+
+
+@audio_foundry_bp.route("/plan-music", methods=["POST"])
+def plan_music():
+    """ACE-Step 1.5: turn a description into a caption, lyrics and metadata.
+
+    No audio. The planner is the 1.7B model already loaded with ACE-Step 1.5,
+    so this does not call Ollama. ACE-Step v1 still uses /rewrite-music-prompt.
+    """
+    payload = flask_request.get_json(silent=True) or {}
+    text = (payload.get("style_prompt") or payload.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "style_prompt is required"}), 400
+    from backend.services import audio_foundry_models as afm
+    missing = afm.missing_parts("ace-step-1.5")
+    if missing:
+        entry = afm.get_entry("ace-step-1.5")
+        note = afm.environment_card_note(entry) or afm.card_refusal(entry)
+        return jsonify({"success": False, "needs_install": "ace-step-1.5", "error": note or (
+            f"ACE-Step 1.5 is not installed (missing {missing[0]}). Open Audio Studio → "
+            "Manage models and Install it; arranging never downloads on its own.")}), 400
+    body, status_code = _proxy_post(
+        "/plan/music",
+        {**payload, "style_prompt": text, "model": "ace-step-1.5"},
+        GENERATION_TIMEOUT,
+    )
+    return body, status_code
+
+
+@audio_foundry_bp.route("/polish-song", methods=["POST"])
+def polish_song_route():
+    """ACE-Step 1.5: tempo, key, meter, language and length for a song, with the
+    style and words left as typed (backend/services/song_polisher.py). No audio."""
+    from backend.services.song_polisher import polish_song
+    data = flask_request.get_json(silent=True) or {}
+    style = (data.get("style") or "").strip()
+    if not style:
+        return jsonify({"success": False, "error": "style is required"}), 400
+    given = {k: data.get(k) for k in ("bpm", "keyscale", "timesignature", "vocal_language", "duration_s")}
+    result = polish_song(style, data.get("lyrics") or "", bool(data.get("instrumental")), given)
+    return jsonify({"success": True, **result}), 200
+
+
+@audio_foundry_bp.route("/write-song", methods=["POST"])
+def write_song_route():
+    """A title, style caption and lyrics from a plain-language description, written by
+    the local chat model (backend/services/song_writer.py). No audio.
+
+    Body: {"description": str, "style", "lyrics", "mode": "write"|"rewrite",
+           "structure": [str], "instrumental": bool, "language": str, "seed": int}
+    Returns 200 {"title", "style", "lyrics", "language", "seed", "model", "notes",
+    "fallback", "seconds"}, plus "reason" when the chat model did not answer
+    (fallback true); 400 when the description is empty.
+    """
+    from backend.services.song_writer import write_song
+    data = flask_request.get_json(silent=True) or {}
+    description = str(data.get("description") or "").strip()
+    if not description:
+        return jsonify({"error": "description is required"}), 400
+    result = write_song(
+        description,
+        style=str(data.get("style") or ""),
+        lyrics=str(data.get("lyrics") or ""),
+        mode=str(data.get("mode") or "write"),
+        structure=data.get("structure"),
+        instrumental=bool(data.get("instrumental")),
+        language=data.get("language") or None,
+        seed=data.get("seed"),
+    )
+    return jsonify(result), 200
+
+
+@audio_foundry_bp.route("/text-usage", methods=["POST"])
+def text_usage():
+    """Tokens a song's caption and lyrics take of what ACE-Step 1.5 reads. No GPU."""
+    from backend.services.audio_foundry_models import ace15_text_usage
+    data = flask_request.get_json(silent=True) or {}
+    usage = ace15_text_usage(
+        data.get("caption") or "", data.get("lyrics") or "", bpm=data.get("bpm"),
+        keyscale=data.get("keyscale") or "", timesignature=data.get("timesignature") or "",
+        duration_s=data.get("duration_s") or 60, vocal_language=data.get("vocal_language") or "",
+    )
+    if usage is None:
+        return jsonify({"success": False, "error": "ACE-Step 1.5 is not installed"}), 404
+    return jsonify({"success": True, **usage}), 200
 
 
 @audio_foundry_bp.route("/generate/music", methods=["POST"])
 def generate_music():
     """Music generation. ``model`` picks the backend: the sidecar's ACE-Step v1
-    (default, or "ace-step"), the sidecar's optional ACE-Step 1.5
-    ("ace-step-1.5"), or MiniMax Music 3 through ComfyUI, which returns a job id
-    to poll at /generate/music/status/<id> like the sidecar's own jobs. Any other
-    value is refused rather than answered by a different model."""
-    payload = flask_request.get_json(silent=True) or {}
+    ("ace-step"), the sidecar's optional ACE-Step 1.5 ("ace-step-1.5"), or
+    MiniMax Music 3 through ComfyUI, which returns a job id to poll at
+    /generate/music/status/<id> like the sidecar's own jobs. Without one it is
+    the first installed model in MUSIC_DEFAULT_ORDER. Any other value is
+    refused rather than answered by a different model."""
+    return start_music(flask_request.get_json(silent=True) or {})
+
+
+def start_music(payload: dict):
+    """(response, status) for a music request; shared by the route and the
+    Media page's Regenerate (media_recipe_api), so both take the same checks."""
     model = str(payload.get("model") or "").strip()
+    if not model:
+        from backend.services.audio_foundry_models import MUSIC_CATALOG_DEFAULT, installed_default_music_model
+        default = installed_default_music_model()
+        # The catalog default is what the sidecar runs when no model is named.
+        if default != MUSIC_CATALOG_DEFAULT:
+            model = default
+            payload = {**payload, "model": model}
+    from backend.services.audio_foundry_models import generation_block_reason
+    blocked = generation_block_reason("music", model)
+    if blocked:
+        return jsonify(_license_refusal_body(blocked)), 409
+    # Verbatim Prompts covers a song no one arranged on purpose, such as a chat request.
+    if model == "ace-step-1.5" and not payload.get("arrangement_accepted") and "direct" not in payload:
+        from backend.services.media_director import verbatim_prompts_enabled
+        if verbatim_prompts_enabled():
+            payload = {**payload, "direct": True}
     if model and model != "ace-step" and not model.startswith("minimax-music3"):
-        from backend.services.audio_foundry_models import missing_parts
+        from backend.services import audio_foundry_models as afm
         if model != "ace-step-1.5":
             return jsonify({"success": False, "error": (
                 f"Unknown music model {model!r}: use 'ace-step' (default), 'ace-step-1.5' "
                 "or a MiniMax Music 3 id")}), 400
-        missing = missing_parts(model)
+        missing = afm.missing_parts(model)
         if missing:
-            return jsonify({"success": False, "needs_install": model, "error": (
+            # On a card its torch has no kernels for, the reason is the card, not a missing file.
+            entry = afm.get_entry(model)
+            note = afm.environment_card_note(entry) or afm.card_refusal(entry)
+            return jsonify({"success": False, "needs_install": model, "error": note or (
                 f"ACE-Step 1.5 is not installed (missing {missing[0]}). Open Audio Studio → "
                 "Manage models and Install it; generation never downloads on its own.")}), 400
     if model.startswith("minimax-music3"):
@@ -474,19 +674,21 @@ def music_job_status(job_id):
 
 @audio_foundry_bp.route("/rewrite-music-prompt", methods=["POST"])
 def rewrite_music_prompt():
-    """Translate natural-language music intent to ACE-Step-friendly tag prompts.
+    """Translate natural-language music intent to ACE-Step-friendly tag prompts
+    for the prompt wand, which writes them into the style box.
 
-    Runs on the main backend (where Ollama lives) BEFORE the frontend hits
-    /generate/music. Order matters: this call must complete while Ollama is
-    still in VRAM. The subsequent /generate/music call requests VRAM via the
-    orchestrator and will evict Ollama to make room for ACE-Step.
+    While a render holds the GPU the render-time model answers, on the CPU
+    unless it is already on the card (music_prompt_rewriter).
 
-    Body: {"text": str, "instrumental": bool}
+    Body: {"text": str, "instrumental": bool, "direction"?: str, "instruction"?: str};
+    direction is one of prompt_wand.directions_for("music") and instruction a
+    typed change ("add a saxophone").
     Returns:
-        200 {"style_prompt": str, "negative_prompt": "", "tags_used": [str]}
-            (negative_prompt stays empty: ACE-Step v1 has no negative conditioning)
+        200 {"style_prompt": str, "negative_prompt": "", "tags_used": [str], "status": str|null}
+            (negative_prompt stays empty: ACE-Step v1 has no negative conditioning),
+            plus "variations": [str] for direction "variations"
         200 {"fallback": true, "reason": str, "style_prompt": text} if rewrite failed
-        400 if text is empty
+        400 if text is empty or the direction is not offered
     """
     data = flask_request.get_json(silent=True) or {}
     text = (data.get("text") or "").strip()
@@ -494,6 +696,31 @@ def rewrite_music_prompt():
 
     if not text:
         return {"error": "text is required"}, 400
+
+    direction = data.get("direction") or None
+    instruction = data.get("instruction") or None
+    if direction or instruction:
+        from backend.services.prompt_wand import WandRefused, rewrite_prompts
+        try:
+            res = rewrite_prompts([text], medium="music", direction=direction,
+                                  instruction=instruction, instrumental=instrumental)
+        except WandRefused as e:
+            return {"error": str(e)}, 400
+        except Exception as e:
+            logger.exception("rewrite-music-prompt unexpected failure")
+            res = {"prompts": [text], "changed": 0, "status": None, "error": str(e)}
+        body = {
+            "fallback": not res.get("changed"),
+            "style_prompt": res["prompts"][0],
+            "negative_prompt": "",
+            "tags_used": [],
+            "status": res.get("status"),
+        }
+        if "variations" in res:
+            body["variations"] = res["variations"]
+        if not res.get("changed"):
+            body["reason"] = res.get("error") or "rewriter unavailable or refused; using raw prompt"
+        return body, 200
 
     # Local import — keeps cold-start light and lets the rest of the file load
     # even if backend.utils.music_prompt_rewriter has an issue at import time.
@@ -528,12 +755,44 @@ def rewrite_music_prompt():
         "style_prompt": result["style_prompt"],
         "negative_prompt": result["negative_prompt"],
         "tags_used": result["tags_used"],
+        "status": result.get("status"),
     }, 200
 
 
 @audio_foundry_bp.route("/generate/fx", methods=["POST"])
 def generate_fx():
-    payload = flask_request.get_json(silent=True) or {}
+    return start_fx(flask_request.get_json(silent=True) or {})
+
+
+def start_fx(payload: dict):
+    """(response, status) for a sound effect or instrumental request (see start_music).
+
+    ``model`` picks Stable Audio Open ("stable-audio-open") or the optional
+    Stable Audio 3 Medium ("stable-audio-3-medium"). Without one it is the first
+    installed model in FX_DEFAULT_ORDER. A named model that is not installed is
+    refused rather than answered by the other one."""
+    from backend.services import audio_foundry_models as afm
+
+    model = str(payload.get("model") or "").strip()
+    blocked = afm.generation_block_reason(
+        "fx", model or afm.installed_default_fx_model())
+    if blocked:
+        return jsonify(_license_refusal_body(blocked)), 409
+    if not model:
+        default = afm.installed_default_fx_model()
+        # The catalog default is what the sidecar runs when no model is named.
+        if default != afm.FX_CATALOG_DEFAULT:
+            payload = {**payload, "model": default}
+    elif model not in afm.FX_DEFAULT_ORDER:
+        return jsonify({"success": False, "error": (
+            f"Unknown sound model {model!r}: use 'stable-audio-open' or 'stable-audio-3-medium'")}), 400
+    elif model != afm.FX_CATALOG_DEFAULT:
+        missing = afm.missing_parts(model)
+        if missing:
+            note = afm.environment_card_note(afm.get_entry(model))
+            return jsonify({"success": False, "needs_install": model, "error": note or (
+                f"Stable Audio 3 Medium is not installed (missing {missing[0]}). Open Audio Studio → "
+                "Manage models and Install it; generation never downloads on its own.")}), 400
     body, status_code = _proxy_generate("/generate/fx", payload)
     return _record_audio_generation("sfx", payload, body, status_code)
 
@@ -650,12 +909,19 @@ def list_voice_clips():
     try:
         d = _voice_ref_dir()
         consent = _consent()
+        saved = _saved()
         clips = []
         for f in sorted(d.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             if f.is_file() and f.suffix.lower() in _ALLOWED_AUDIO_EXTS:
+                meta = saved.read_meta(f)
                 clips.append({
                     "id": f.stem,
                     "filename": f.name,
+                    # What pickers show, and the id a consented clip is
+                    # spoken with as a saved voice.
+                    "display_name": saved.display_name(f),
+                    "voice_id": saved.voice_id_for(f),
+                    "source": meta.get("source"),
                     "path": str(f.resolve()),
                     "size_bytes": f.stat().st_size,
                     "modified_ts": f.stat().st_mtime,
@@ -679,6 +945,10 @@ def upload_voice_clip():
     (``GET /voice-clips`` returns it as ``consent_statement``), and a consent
     record is written for it. Without that the clip is stored but cannot be
     cloned, which suits other uses such as the Video page's audio guide.
+
+    ``name`` is the name the voice is listed under, and ``source``
+    (``recorded`` or ``imported``) says how the clip was made; both are kept
+    beside the clip (backends/saved_voices.py).
     """
     if "file" not in flask_request.files:
         return {"error": "No file part in request (expected multipart field 'file')"}, 400
@@ -702,7 +972,7 @@ def upload_voice_clip():
     # path separators and weird control chars. secure_filename strips the
     # extension if the user supplied one in display_name (e.g. "my voice.wav"),
     # so we re-attach raw_ext to be sure.
-    safe_stem = secure_filename(Path(display_name).stem) or "voice_clip"
+    safe_stem = secure_filename(_without_audio_ext(display_name)) or "voice_clip"
     desired = f"{safe_stem}{raw_ext}"
 
     from backend.utils.filename_resolver import resolve_filesystem_filename
@@ -717,6 +987,7 @@ def upload_voice_clip():
     # not cover the new recording, even when the bytes are the same.
     try:
         _consent().remove_record(target)
+        _saved().remove_meta(target)
     except OSError as e:
         logger.warning("stale consent record for %s not removed: %s", target.name, e)
         return jsonify({"error": f"An old consent record for '{target.name}' could not be removed: {e}"}), 500
@@ -748,14 +1019,49 @@ def upload_voice_clip():
         except OSError as e:
             logger.warning("voice clip consent record not written for %s: %s", target.name, e)
 
+    saved = _saved()
+    given_name = flask_request.form.get("name")
+    source = flask_request.form.get("source")
+    if given_name or source in saved.SOURCES:
+        try:
+            saved.write_meta(target, name=_without_audio_ext(given_name) if given_name else None, source=source)
+        except OSError as e:
+            logger.warning("voice name record not written for %s: %s", target.name, e)
+
     return {
         "id": asset_id,
         "filename": target.name,
-        "display_name": display_name,
+        "display_name": saved.display_name(target),
+        "voice_id": saved.voice_id_for(target),
         "path": str(target.resolve()),
         "size_bytes": written,
         "consented": consented,
     }, 201
+
+
+@audio_foundry_bp.route("/voice-clips/<clip_id>", methods=["PATCH"])
+def rename_voice_clip(clip_id):
+    """Change the name a clip is listed under. Body: ``{"name": "..."}``.
+
+    The file keeps its name, so the voice's id, and everything that stored
+    it, still points at the same clip."""
+    if not _valid_clip_ref(clip_id):
+        return {"error": "Invalid clip id"}, 400
+    body = flask_request.get_json(silent=True) or {}
+    saved = _saved()
+    name = saved.clean_name(body.get("name"))
+    if not name:
+        return {"error": "A voice needs a name."}, 400
+    clip = _clip_file(clip_id)
+    if clip is None:
+        return {"error": "Clip not found"}, 404
+    try:
+        saved.write_meta(clip, name=name)
+    except OSError as e:
+        logger.exception("voice rename failed")
+        return jsonify({"error": f"The name could not be saved: {e}"}), 500
+    return {"id": clip.stem, "filename": clip.name, "display_name": name,
+            "voice_id": saved.voice_id_for(clip)}, 200
 
 
 @audio_foundry_bp.route("/voice-clips/<clip_id>/consent", methods=["POST"])
@@ -860,6 +1166,7 @@ def delete_voice_clip(clip_id):
         return jsonify({"error": f"The clip was not deleted: its consent record could not be removed ({e})."}), 500
     try:
         clip.unlink()
+        _saved().remove_meta(clip)
     except OSError as e:
         logger.exception("voice clip not deleted")
         return jsonify({"error": f"Consent for '{clip.name}' was withdrawn, but the clip could not be deleted: {e}",

@@ -1,0 +1,233 @@
+{
+  "modes": {
+    "identity": "New scene, same face",
+    "edit": "Edit the photo",
+    "expand": "Expand",
+    "background": "Remove background"
+  },
+  "modeHelp": {
+    "identity": "Keeps the face from your photos and puts the person in a scene you describe.",
+    "edit": "Changes something in the photo and keeps the rest: same picture, same pose.",
+    "expand": "Extends the picture past its edges and fills the new area to match.",
+    "background": "Cuts the subject out, on a transparent background or on a color you pick."
+  },
+  "unavailable": "Not installed",
+  "install": "Install",
+  "loading": "Reading what this machine can do…",
+  "capabilitiesFailed": "Could not read what this machine can edit: {{message}}",
+  "photos": {
+    "faces": "Face photos",
+    "facesHelp": "Up to three photos of the same person. PuLID averages their faces into one likeness.",
+    "source": "Photo",
+    "editSource": "Photo to edit",
+    "references": "Reference photos (optional)",
+    "referencesHelp": "Another person, object or style to bring into the edit. Only Qwen-Image-Edit uses them.",
+    "add": "Add photo",
+    "addAnother": "Add another",
+    "addReference": "Add a reference photo",
+    "drop": "Drop a photo here, paste one, or click to choose",
+    "uploading": "Uploading…",
+    "remove": "Remove photo",
+    "uploadFailed": "The photo could not be added: {{message}}",
+    "notAnImage": "That file is not a picture."
+  },
+  "people": {
+    "only": "Only this person",
+    "onlyHelp": "One render: everyone in the picture gets this face, so describe a scene with this person alone.",
+    "others": "With other people",
+    "othersHelp": "The scene is made first. Then you click the face that should be this person, and only that face changes; everyone else keeps their own.",
+    "second": "Second person (optional)",
+    "secondHelp": "Photos of another person to put on another face in the same scene. Leave empty to keep whoever the scene makes.",
+    "addSecond": "Add a photo of the second person"
+  },
+  "scene": {
+    "title": "Choose the faces",
+    "help": "Click the face that should be your person.",
+    "helpSecond": "Now click the face for the second person.",
+    "you": "Your person",
+    "second": "Second person",
+    "pickFor": "Choosing:",
+    "apply": "Put the faces on",
+    "newScene": "New scene",
+    "noFaces": "No faces were found in this scene. Try a new scene, or a closer shot in the description.",
+    "faceNumber": "Face {{number}}"
+  },
+  "faces": {
+    "checking": "Checking for a face…",
+    "found": "Face found",
+    "foundMany": "{{count}} faces: the largest is used",
+    "none": "No face found",
+    "noneHelp": "PuLID would skip this photo. Use one where the face is larger, in focus, and seen from the front or at three-quarters.",
+    "unavailable": "Face check unavailable",
+    "showBox": "Show the face it found"
+  },
+  "consent": {
+    "question": "Do you have the right to use this person's likeness? It is your own photo, or the person agreed to this use.",
+    "confirm": "Yes, I may use it",
+    "confirmed": "Permission given",
+    "failed": "The confirmation could not be saved: {{message}}"
+  },
+  "prompt": {
+    "identity": "The new scene",
+    "identityPlaceholder": "A man driving a 1950s convertible down a Los Angeles boulevard, black and white film photo",
+    "identityHelp": "Keep the face in view: a medium or close shot with the face toward the camera. In a wide or rear view the likeness has nowhere to show.",
+    "edit": "What to change",
+    "editPlaceholder": "Put a red scarf around his neck",
+    "expand": "What the new area shows (optional)",
+    "expandPlaceholder": "Continue the street and the palm trees",
+    "framing": "Add to the scene:"
+  },
+  "framing": {
+    "faceToCamera": "face toward the camera",
+    "mediumCloseUp": "medium close-up",
+    "threeQuarter": "three-quarter view",
+    "lookingAtCamera": "looking at the camera"
+  },
+  "settings": {
+    "title": "Settings",
+    "size": "Size",
+    "sizes": {
+      "portrait": "Portrait 768 × 1024",
+      "square": "Square 1024 × 1024",
+      "landscape": "Landscape 1024 × 768",
+      "video": "Video 16:9 1360 × 768",
+      "fullhd": "Full HD 16:9 1920 × 1088",
+      "vertical": "Vertical Full HD 1088 × 1920"
+    },
+    "strength": "Likeness strength",
+    "strengthHelp": "1.0 is the measured default. Higher holds the face harder and can start to override the scene; lower lets the scene change the face more.",
+    "seed": "Seed",
+    "randomSeed": "New seed each run",
+    "engine": "Editing model",
+    "engineAuto": "Automatic (best installed)",
+    "steps": "Steps",
+    "stepsHelp": "Leave empty for the model's own count.",
+    "sides": "Pixels to add",
+    "left": "Left",
+    "right": "Right",
+    "top": "Top",
+    "bottom": "Bottom",
+    "presetAll": "All sides",
+    "presetWider": "Wider",
+    "presetTaller": "Taller",
+    "insideFrame": "Only FLUX.1 Kontext is installed, so the picture keeps its size and the view widens inside it. Qwen-Image-Edit adds real canvas.",
+    "takes": "Takes",
+    "takesHelp": "How many versions one run queues. Each take after the first gets a new seed.",
+    "takesTwoStep": "With other people makes one scene at a time."
+  },
+  "run": {
+    "identity": "Generate",
+    "edit": "Apply edit",
+    "expand": "Expand",
+    "background": "Remove background",
+    "needPhoto": "Add a photo first.",
+    "needFace": "Every face photo needs a face the check can find.",
+    "needConsent": "Confirm the likeness for every face photo.",
+    "needPrompt": "Describe what you want.",
+    "needSides": "Choose how far to extend at least one side.",
+    "startFailed": "Could not start: {{message}}",
+    "identityScene": "Make the scene"
+  },
+  "job": {
+    "running": "Working… {{seconds}} s"
+  },
+  "result": {
+    "title": "Result",
+    "empty": "The result shows here. Your photos stay next to it so you can compare.",
+    "before": "Your photo",
+    "beforeMany": "Your photos",
+    "after": "Result",
+    "failed": "It did not work",
+    "open": "Open",
+    "download": "Download",
+    "useAsPhoto": "Edit this result",
+    "again": "Run again",
+    "reuseSeed": "Keep seed {{seed}}",
+    "seed": "Seed {{seed}}",
+    "loras": "LoRAs: {{names}}",
+    "masked": "painted area only"
+  },
+  "likeness": {
+    "strong": "Likeness {{score}}: strong",
+    "partial": "Likeness {{score}}: partial",
+    "not_taken": "Likeness {{score}}: the face did not take",
+    "no_face": "No face in the result to compare",
+    "no_reference_face": "Not measured: no face found in your photos",
+    "help": "Measured after the render with the face-recognition model PuLID uses: the face in the result against the photos. Where the face took, renders scored 0.56 to 0.78; a different person 0.2 or less.",
+    "onMany": "This face went onto {{count}} people. To put it on one of them, turn on “With other people”.",
+    "retryPulid": "Try again with PuLID",
+    "retryPulidHelp": "Kontext changed the face. PuLID draws a new picture around the face in your photos."
+  },
+  "identityEngine": {
+    "pulid": "New picture (PuLID)",
+    "kontext": "Restage the photo (Kontext)",
+    "pulidHelp": "Draws a new picture around the face. Best for costumes and characters.",
+    "kontextHelp": "Turns your photo into the new scene. Best for putting the person somewhere new or beside other people. Uses the first photo; describe anyone else in the scene."
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "Your {{family}} LoRAs. Each is off until you turn it on; the slider is its strength.",
+    "none": "No {{family}} LoRA is installed, and that is the kind this editing model takes.",
+    "add": "Add a LoRA",
+    "strengthOf": "Strength of {{name}}",
+    "max_one": "{{count}} LoRA is the most one edit stacks.",
+    "max_other": "{{count}} LoRAs are the most one edit stacks.",
+    "forOtherModels_one": "{{count}} more LoRA is for another model, not {{family}}.",
+    "forOtherModels_other": "{{count}} more LoRAs are for other models, not {{family}}."
+  },
+  "backdrop": {
+    "title": "Background",
+    "transparent": "Transparent",
+    "white": "White",
+    "black": "Black",
+    "custom": "Color",
+    "pick": "Background color",
+    "help": "Transparent saves a PNG with no background. A color fills the space behind the subject."
+  },
+  "area": {
+    "paint": "Paint the area to change",
+    "change": "Repaint the area",
+    "remove": "Clear the area",
+    "off": "Without a painted area the edit may change anything in the photo.",
+    "on": "Only the painted area changes. The rest of the photo is kept exactly as it is.",
+    "notThisModel": "The painted area is not used by this editing model, so the whole photo is edited. Qwen-Image-Edit uses it.",
+    "title": "Paint the area to change",
+    "help": "Brush over the part the edit may change, a little past its edges. Say what to change in the box as usual.",
+    "brush": "Brush",
+    "eraser": "Eraser",
+    "size": "Brush size",
+    "undo": "Undo",
+    "clear": "Clear",
+    "cancel": "Cancel",
+    "done": "Use this area",
+    "canvas": "The photo, to paint on",
+    "failed": "The painted area could not be saved: {{message}}"
+  },
+  "queue": {
+    "title": "Queue",
+    "active_one": "{{count}} active",
+    "active_other": "{{count}} active",
+    "waiting": "Waiting, number {{position}} in line",
+    "stopping": "Stopping…",
+    "failed": "Failed",
+    "cancelled": "Cancelled",
+    "retry": "Retry",
+    "cancel": "Take out of the queue",
+    "stop": "Stop this edit",
+    "dismiss": "Remove from the list",
+    "clear": "Clear failed and cancelled",
+    "listFailed": "The list of edits could not be read: {{message}}",
+    "cancelFailed": "Could not cancel: {{message}}"
+  },
+  "history": {
+    "title": "Previous edits",
+    "help": "Click one to see it. Adjust & retry puts its photos, words and settings back in the form.",
+    "adjust": "Adjust & retry",
+    "delete": "Delete this edit",
+    "deleteConfirm": "Delete this edit? Its picture is removed from disk.",
+    "deleteAction": "Delete",
+    "scene": "Scene",
+    "loaded": "That edit's photos, words and settings are back in the form. Change what you like, then run it.",
+    "loadFailed": "That edit could not be loaded: {{message}}"
+  }
+}

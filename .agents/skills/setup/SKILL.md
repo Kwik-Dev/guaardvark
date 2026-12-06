@@ -63,12 +63,14 @@ If the backend is not reachable, tell the user to start it from the Guaardvark c
 | Skill | Use for |
 |---|---|
 | image | one image, edits, cast characters, batch image runs |
+| 3d | one picture or Cast sample to a textured 3D model (.glb) |
 | video | one clip, image-to-video, first/last frame, batch video runs, MiniMax H3 with sound |
 | music-video | a song in, a beat-cut music video out, with the approval gate |
 | film-crew | screenplay to finished short: writer, casting, storyboards, render, edit |
 | voice | narration, TTS, consent-gated voice cloning |
 | music | full songs with lyrics, instrumentals, sound effects |
 | upscale | 2x to 8K upscaling of images and video |
+| video-editor | edit existing clips: cut to a song's beat, trim dead air, titles, Shotcut projects |
 | cast | Cast Library subjects and LoRA training for consistent characters |
 | models | add any Hugging Face model or LoRA from a URL |
 | swarm | parallel coding agents in git worktrees from a plan file |

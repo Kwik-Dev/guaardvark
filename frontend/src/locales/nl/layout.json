@@ -1,0 +1,171 @@
+{
+  "notAvailable": "N.V.",
+  "modelStatus": {
+    "loaded": "Geladen",
+    "notLoaded": "Niet geladen",
+    "textModel": "Tekst Model: {{model}}",
+    "textNotAvailable": "Tekst: N.V.",
+    "visionModel": "Vision Model: {{model}} ({{status}})",
+    "vision": "Vision",
+    "imageGenModel": "Afbeelding Gen Model: {{model}} ({{status}})",
+    "imageGen": "Afbeelding Gen"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "Productie",
+      "lora_train": "Trainingsonderwerp",
+      "indexing": "Indexeren",
+      "image_generation": "Afbeelding Gen",
+      "video_gen": "Video Gen",
+      "video_render": "Video Gen",
+      "upscale": "Upscale",
+      "model_download": "Modeldownload",
+      "csv_processing": "CSV Gen",
+      "file_generation": "Bestandsgen",
+      "analysis": "Analyse",
+      "upload": "Upload",
+      "llm_processing": "LLM",
+      "web_scraping": "Web Scrape",
+      "backup": "Backup",
+      "training": "Training",
+      "task_processing": "Taak",
+      "voice_processing": "Stem",
+      "document_processing": "Documenten",
+      "wordpress_pull": "WP Pull",
+      "wordpress_push": "WP Push",
+      "wordpress_processing": "WordPress",
+      "outreach": "Outreach",
+      "code": "Code",
+      "processing": "Verwerken",
+      "unknown": "Werken"
+    },
+    "chips": {
+      "image": "Afbeelding",
+      "video": "Video",
+      "upscale": "Upscale"
+    },
+    "rendering": "Renderen",
+    "waitingForGpu": "Wachten op GPU",
+    "queued": "In wachtrij",
+    "processing": "Verwerken...",
+    "indexingRunning": "{{text}} ({{running}} draaiende, {{waiting}} wachtend)",
+    "documentsWaiting": "{{count}} documenten wachten op start",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: wachten op GPU",
+    "chipWaitingSystem": "{{label}}: wachten op het Systeem",
+    "chipQueued": "{{label}}: in wachtrij",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "Inactief",
+    "failedWithReason": "{{label}}: Gefaald — {{reason}}",
+    "failedNoReason": "{{label}}: Gefaald — geen reden opgegeven",
+    "complete": "{{label}}: Voltooid",
+    "itemCount": "{{current}} van {{total}} ({{percent}}%)",
+    "showJobs": "Toon elke taak in uitvoering",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — wachten",
+    "downloadProgress": "{{name}} · {{done}} van {{total}}",
+    "downloadStarting": "{{name}} · starten",
+    "downloadInstalling": "{{name}} · instellen",
+    "renderError": "Voortgangsbalkfout - controleer console"
+  },
+  "systemMetrics": {
+    "fetchFailed": "Fout bij ophalen van Systeememetrics: {{message}}",
+    "connecting": "VERBINDEN...",
+    "memory": "GEHEUGEN",
+    "utilization": "BEZIG",
+    "temperature": "TEMP",
+    "noGpuTools": "GEEN GPU TOOLS"
+  },
+  "taskQueue": {
+    "fetchFailed": "Ophalen van wachtrijgegevens mislukt",
+    "summary": "Taakwachtrij: {{running}} bezig, {{pending}} in afwachting",
+    "runningCount": "{{count}} bezig",
+    "title": "Taakwachtrij",
+    "runningChip": "{{count}} Bezig",
+    "pendingChip": "{{count}} Wachten",
+    "todayChip": "{{count}} Vandaag",
+    "failedChip": "{{count}} Gefaald",
+    "activeTasks": "Actieve taken",
+    "nextScheduled": "Volgende geplande: {{handler}} om {{time}}",
+    "byHandler": "Op handler",
+    "empty": "Geen actieve taken in de wachtrij"
+  },
+  "windowControls": {
+    "closeHint": "Om de applicatie te sluiten, druk op Alt+F4 of gebruik de vensterbediening van je Systeem.",
+    "restore": "Klik om venster te herstellen",
+    "exitKiosk": "Verlaat Kiosk-modus (F11)",
+    "minimize": "Minimaliseer venster (Verberg inhoud)",
+    "close": "Sluit applicatie (Ctrl+Q of Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "Reset kaartindeling",
+    "layout": "Indeling",
+    "cards": {
+      "prompt": "Prompt",
+      "settings": "Instellingen",
+      "queue": "Wachtrij",
+      "results": "Resultaten",
+      "status": "Status"
+    },
+    "queueEmpty": "Er staat niets in de wachtrij of er wordt niets gerenderd.",
+    "useLayout": "Layout: {{name}}",
+    "layouts": {
+      "columns": "Kolommen",
+      "library": "Brede Bibliotheek",
+      "compose": "Componeren",
+      "tiles": "Tegels",
+      "stacked": "Gestapeld"
+    },
+    "status": {
+      "model": "Model",
+      "size": "Grootte",
+      "steps": "Stappen",
+      "queue": "Wachtrij",
+      "idle": "Inactief",
+      "active": "{{count}} actief",
+      "running": "Draaiend",
+      "queued": "In wachtrij",
+      "none": "Geen gekozen"
+    },
+    "fullScreen": "Volledig scherm",
+    "exitFullScreen": "Volledig scherm afsluiten"
+  },
+  "power": {
+    "button": "Aan/uit",
+    "runningNow": "Nu bezig",
+    "gpuJob": "Een taak gebruikt de GPU",
+    "failed": "Dat lukte niet",
+    "keeps": "documenten, chats, media, regels en instellingen.",
+    "shutdown": {
+      "label": "Afsluiten",
+      "hint": "Elke service stoppen",
+      "title": "Guaardvark afsluiten",
+      "description": "Stopt de backend, de workers, ComfyUI en deze interface. Elke generatie, indexeertaak en chatreactie die nog bezig is, gaat verloren. Guaardvark blijft uit totdat het opnieuw vanuit een terminal wordt gestart.",
+      "confirm": "Nu afsluiten"
+    },
+    "restart": {
+      "label": "Herstarten",
+      "hint": "Volledige herstart: controleert pakketten en bouwt de interface opnieuw",
+      "title": "Guaardvark herstarten",
+      "description": "Herstart de backend, de workers en ComfyUI, en controleert onderweg de pakketten en bouwt de interface opnieuw. Elke generatie, indexeertaak en chatreactie die nog bezig is, gaat verloren, en deze pagina verliest de verbinding totdat de services weer draaien.",
+      "confirm": "Nu herstarten"
+    },
+    "fast": {
+      "label": "Snelle herstart",
+      "hint": "Slaat de pakketcontrole en het bouwen van de interface over",
+      "title": "Snelle herstart",
+      "description": "Herstart de backend, de workers en ComfyUI met de geïnstalleerde pakketten zoals ze zijn en zonder de interface opnieuw te bouwen. Elke generatie, indexeertaak en chatreactie die nog bezig is, gaat verloren, en deze pagina verliest de verbinding totdat de services weer draaien.",
+      "confirm": "Nu herstarten"
+    },
+    "stopped": {
+      "title": "Guaardvark is afgesloten",
+      "description": "Elke service is gestopt. Voer dit uit in een terminal op de machine waarop het draait om het weer te starten:",
+      "reload": "Laad deze pagina opnieuw zodra het draait."
+    }
+  },
+  "savedSettings": {
+    "reset": "Instellingen resetten",
+    "resetHint": "Zet de instellingen van deze pagina terug naar de standaardwaarden. Je keuzes hier worden onthouden totdat je dat doet.",
+    "resetDone": "De instellingen staan weer op de standaardwaarden."
+  }
+}

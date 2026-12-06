@@ -153,7 +153,8 @@ def _stub_generator(monkeypatch, *, wait_result="images", fetch_ok=True):
 
     gen = ComfyUIImageGenerator(comfy_url="http://127.0.0.1:1")
     monkeypatch.setattr(gen, "_available", lambda: True)
-    monkeypatch.setattr(gen, "_preflight_loras", lambda paths: None)
+    # upstream's _preflight_loras grew a `link` flag; the stub takes anything
+    monkeypatch.setattr(gen, "_preflight_loras", lambda paths, **kwargs: None)
     monkeypatch.setattr(
         gen, "_build_workflow",
         lambda **kwargs: {"sampler": {"class_type": "KSampler", "inputs": {"steps": 9}}},

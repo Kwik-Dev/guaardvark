@@ -9,7 +9,9 @@
      Asset registry: https://github.com/guaardvark/guaardvark/issues/64
      batman:    c6d9d18b-cfff-4ae2-8220-dc7f329fee5d
      bladevark: 158c431c-0ff8-4b25-a1b2-b5fbebdc81d4
-     batvark:   b8f28582-6c1d-45b8-862e-9206a28cf103 -->
+     batvark:   b8f28582-6c1d-45b8-862e-9206a28cf103
+     hey babe:  6ee72d6a-3a25-4380-92a9-a4b66e8b7e05
+     in motion 3.8: e7bab24c-e92f-4f40-80df-e4ed65fa9add -->
 
 <div align="center">
 
@@ -46,20 +48,20 @@
 
 [Quick start](#quick-start) · [Features](#features) · [Videos](#watch-it-work) · [FAQ](#faq) · [Full capability list](CAPABILITIES.md) · [guaardvark.com](https://guaardvark.com)
 
-https://github.com/user-attachments/assets/c6d9d18b-cfff-4ae2-8220-dc7f329fee5d
+https://github.com/user-attachments/assets/e7bab24c-e92f-4f40-80df-e4ed65fa9add
 
 </div>
 
 ## Why Guaardvark
 
 - **It runs on your machine.** Language models, retrieval, agents and every generator run on your own hardware, through Ollama, ComfyUI and Guaardvark's own GPU services. No cloud API keys, no per-token or per-minute fees, nothing reported home. Web access, posting and every other outbound path stay off until you switch them on or start them, and all of them are declared in one file, [`egress.json`](scripts/inbound_guard/egress.json).
-- **One install is the whole studio.** Chat and RAG, screen agents, coding swarms and a full media pipeline share one GPU through a single orchestrator, so a video render and a language model take turns instead of fighting over VRAM.
-- **Your coding agent can drive it.** A built-in MCP server, fifteen [agent skills](.agents/skills/README.md) and a Claude Code plugin let Claude Code, Cursor, Codex, Gemini CLI and other agents run every flow: "make a music video from this song", "film this script", "train a LoRA of this character", "swarm this refactor".
+- **One 16 GB card runs the whole studio.** Every image model and every video model except the two larger MiniMax H3 builds run on a single 16 GB NVIDIA card, along with chat and RAG, screen agents, coding swarms, music and voice. One orchestrator hands the GPU to each job, so a render and a language model never fight over VRAM ([what runs on 16 GB](docs/HARDWARE.md#tier-c--the-16-gb-design-target)).
+- **Your coding agent can drive it.** A built-in MCP server, sixteen [agent skills](.agents/skills/README.md) and plugins for Claude Code, Grok Build and Antigravity let Claude Code, Grok, Antigravity, Cursor, Codex, Gemini CLI and other agents run every flow: "make a music video from this song", "film this script", "train a LoRA of this character", "swarm this refactor".
 - **You approve what matters.** Nothing posts and no voice is cloned without an explicit yes from you, and fixes Guaardvark writes for its own code wait for your review. The MCP server hides desktop, shell and browser tools unless you allowlist them.
 
 ## Quick start
 
-**Linux with an NVIDIA GPU** (16 GB for video, 12 GB for the Wan 2.2 5B; chat, RAG and agents run on less, see the [hardware tiers](docs/HARDWARE.md)). A fresh Ubuntu desktop has no `curl` or `git`; run `sudo apt install -y curl git` first.
+**Linux with an NVIDIA GPU** (16 GB for every video model except the two larger MiniMax H3 builds, which need 24 and 48 GB; the Wan 2.2 5B renders from 6 GB and the Wan 2.2 14B image-to-video from 8 GB; chat, RAG and agents run on less, see the [hardware tiers](docs/HARDWARE.md)). A fresh Ubuntu desktop has no `curl` or `git`; run `sudo apt install -y curl git` first.
 
 ```bash
 GUAARDVARK_REPO_URL=https://github.com/Kwik-Dev/guaardvark.git \
@@ -82,20 +84,25 @@ Then open **http://localhost:5173**. The script is [install.sh](install.sh) from
 /plugin install guaardvark@guaardvark
 ```
 
-Other ways in: [Docker](INSTALL.md#alternative-docker-linux-core-stack-only) · [macOS on Apple Silicon](INSTALL.md#install-macos-apple-silicon) · [the CLI from PyPI](#cli) · [the full install guide](INSTALL.md). The current release is in the [VERSION](VERSION) file.
+Other ways in: [Windows 11 through WSL2](INSTALL.md#install-windows-11-through-wsl2) · [Docker, on Linux or Docker Desktop for Windows 11](INSTALL.md#alternative-docker-linux) · [macOS on Apple Silicon](INSTALL.md#install-macos-apple-silicon) · [the CLI from PyPI](#cli) · [the full install guide](INSTALL.md). The current release is in the [VERSION](VERSION) file.
 
 ## Features
 
+<p align="center"><img src="docs/media/readme/cards.gif" width="100%" alt="Cards on the Guaardvark dashboard being dragged, recoloured, folded and rearranged by the Layout button"></p>
+
+**Card workspaces on every page.** Drag a card, give it a colour, fold it to its bar, and switch between four layouts with one button.
+
 - **Chat with your own files.** Local RAG on pgvector: keyword and vector search fused per query, cross-encoder reranking, source citations, and retrieval that shows the chunks and scores behind an answer. Autoresearch tunes retrieval overnight. [▶ Ep 3](https://www.youtube.com/watch?v=pT_J93qTCL0)
-- **Agents on a real desktop.** Screen agents get an Ubuntu desktop of their own, see it with a vision model, click with closed-loop targeting, and work in a real browser while you watch from any page. [▶ Ep 4](https://www.youtube.com/watch?v=3VfHrJmqYos)
+- **Plan mode.** Turn it on with `/plan` and every request is looked into with read-only tools first, then comes back as a plan card you approve, edit or reject; approved steps run one at a time and pause when one fails. It is offered on a model only once that model passes the plan-mode test.
+- **Agents on a real desktop.** Screen agents get an Ubuntu desktop of their own, see it with a vision model, click with closed-loop targeting, and work in a real browser while you watch from any page. [▶ Ep 4](https://www.youtube.com/watch?v=oMFCPXrxd_M)
 - **Parallel coding agents.** A swarm of coding agents, each in its own git worktree, merged back in dependency order. Runs on Claude Code or fully locally through Ollama.
 - **MCP, both ways.** An MCP server that plugs into Claude Code, Cursor, Codex, Gemini CLI, Zed and more with one command, and an MCP client so chat can use tools from other servers. [▶ Ep 21](https://www.youtube.com/watch?v=VScsEFn6ZoY) · [▶ Ep 16](https://www.youtube.com/watch?v=1qc6GZBLy5k)
-- **Video generation.** 13 local video models across five families (Wan 2.2, LTX, HunyuanVideo, CogVideoX, and MiniMax H3 with its own soundtrack), video LoRAs, a batch queue, frame interpolation, and one click into ComfyUI. [▶ Ep 6](https://www.youtube.com/watch?v=9rae9IJhXow)
+- **Video generation.** 15 local video models across six families (Wan 2.2, LTX, HunyuanVideo, CogVideoX, PAN 2, and MiniMax H3 with its own soundtrack), video LoRAs, a batch queue, frame interpolation, and one click into ComfyUI. [▶ Ep 6](https://www.youtube.com/watch?v=9rae9IJhXow)
 - **LoRA training and consistent characters.** Train character, environment and prop LoRAs from a few reference photos on your own GPU, import LoRAs trained elsewhere, and keep the same character across images, video, music videos and Film Crew productions. [Details](#lora-training-and-consistent-characters)
-- **Images.** Z-Image, FLUX.1, Krea 2, SDXL and Sana Sprint (1024 stills in seconds, even on 8 GB cards) generation, photo edits by instruction, inpainting and outpainting, and 4K/8K upscaling. [▶ Ep 5](https://www.youtube.com/watch?v=s9I_0gD9Iko)
+- **Images.** Z-Image, FLUX.1, FLUX 3 Klein, Krea 2, MOSS-Image, Qwen-Image 2.1, SDXL and Sana Sprint generation (Sana Sprint runs even on 8 GB cards), an Image Edit page that keeps a face across new scenes and scores the likeness, photo edits by instruction, inpainting and outpainting, and 4K/8K upscaling. [▶ Ep 5](https://www.youtube.com/watch?v=s9I_0gD9Iko)
 - **Music and voice.** Full songs with vocals, sound effects, three neural text-to-speech engines, consent-gated voice cloning, and hands-free voice chat. [▶ Ep 7](https://www.youtube.com/watch?v=BXlm7p-SxtU)
 - **Directors.** A beat-synced music-video director, a five-role Film Crew that turns a logline into a finished video, and a built-in video editor. [▶ Ep 8](https://www.youtube.com/watch?v=l2LqKA9GQDc) · [▶ Ep 9](https://www.youtube.com/watch?v=sq104u9N4Qg)
-- **Self-improvement.** Guaardvark tests itself, drafts fixes and stages them for your review behind a codebase lock; the System Map draws the whole codebase from its real imports. [▶ Ep 11](https://www.youtube.com/watch?v=7kHvi_2vT6U) · [▶ Ep 14](https://www.youtube.com/watch?v=yEy1tVKxsF0)
+- **Self-improvement.** Ask how part of Guaardvark works and it answers from its own source with checked `file:line` links. A change it makes to itself is planned, checked, undone when a check fails, and one button reverts it. The System Map draws the whole codebase from its real imports. [▶ Ep 11](https://www.youtube.com/watch?v=RuduOwfy2fI) · [▶ Ep 14](https://www.youtube.com/watch?v=yEy1tVKxsF0)
 - **Command center.** A GPU orchestrator, a plugin manager with a live VRAM budget, jobs and scheduling, schema-aware backups, and a multi-machine Interconnector. [▶ Ep 12](https://www.youtube.com/watch?v=A1-_ykcHOhQ)
 - **Terminal and API.** The `guaardvark` [CLI](#cli) with an interactive REPL, plus REST and Socket.IO. [▶ Ep 20](https://www.youtube.com/watch?v=Z3nXVtfdlSI)
 
@@ -105,11 +112,15 @@ The complete, enumerated list of models, tools, plugins and pages is in **[CAPAB
 
 ## Chat with your own files (local RAG)
 
+<p align="center"><img src="docs/media/readme/chat.gif" width="100%" alt="A question about a film's score agreement answered in Guaardvark chat, naming the document it came from"></p>
+
+**Chat with your files.** Answers come from your own index, from a model on your own machine, and name the document they used.
+
 Upload documents, build a knowledge base per project, and ask questions. Answers are grounded in your files and cite where they came from.
 
 - **Hybrid retrieval.** Postgres full-text keyword search and vector search, fused with a per-query weighting that leans toward keywords for identifier-like queries and toward meaning for prose.
 - **Cross-encoder reranking.** A reranker (one Install in Settings) reads the query and passage together and reorders the candidates. It is admitted against free VRAM and falls back to CPU rather than competing with image or video generation.
-- **Layout-aware parsing.** PDF, DOCX and PPTX are parsed for reading order and section headers, and PDF passages carry the page they came from. (Scanned documents need OCR, which is not installed by default; they say so rather than indexing as empty.)
+- **Layout-aware parsing.** PDF, DOCX and PPTX are parsed for reading order and section headers, and PDF passages carry the page they came from. PDF layout needs its models (one Install in Settings); until then PDFs are indexed as plain text, without sections or page numbers. (Scanned documents need OCR, which is not installed by default; they say so rather than indexing as empty.)
 - **Grounded citations.** Every chunk carries its source file and section breadcrumb (and, for PDFs, the page), written into the embedded text as well, so a passage lifted from the middle of a document still says where it came from.
 - **Smart chunking.** Code gets AST-informed chunks, so a function stays one chunk; prose gets semantic splitting.
 - **Postgres-backed vector store.** Embeddings live in pgvector next to the rest of your data, with an ANN index and a persisted full-text index, covered by the same backups.
@@ -166,15 +177,18 @@ Launch several coding agents at once, each in an isolated git worktree on its ow
 
 Film Crew runs on the same orchestrator (see [Directors](#directors-film-crew-music-videos-and-the-editor)).
 
-## MCP server, agent skills and the Claude Code plugin
+## MCP server, agent skills and agent plugins
 
 Guaardvark speaks the Model Context Protocol both ways: it exposes its tools to any MCP client, and it can call tools on other MCP servers. [Episode 21](https://www.youtube.com/watch?v=VScsEFn6ZoY) shows five coding agents (opencode on a local model, Codex, Cursor, Grok and Antigravity) making pictures, clips, songs and voices through it.
 
 - **One-command setup.** `python -m backend.mcp install` finds the agent clients on your machine (Claude Code, Codex, Cursor, Grok, Antigravity, opencode, Claude Desktop, Zed, Gemini CLI) and writes the `guaardvark` server entry into their configs, backing up existing files and leaving other entries alone. `python -m backend.mcp doctor` diagnoses a broken setup with a server self-test, a real stdio handshake, and a scan for stale client configs.
 - **Claude Code plugin.** `/plugin marketplace add guaardvark/guaardvark`, then `/plugin install guaardvark@guaardvark`. It asks for the path of your Guaardvark checkout, starts the MCP server from there, and loads every skill as `/guaardvark:<skill>`.
-- **Agent skills.** [`.agents/skills/`](.agents/skills/README.md) has one skill per flow (images, video, music video, Film Crew, voice, music, upscaling, Cast and LoRA training, Hugging Face model onboarding, swarm, knowledge, code, outreach, operations, setup) in the [Agent Skills](https://agentskills.io) format, so Claude Code, Cursor, Codex and OpenClaw know which tool to call for each job. `python -m backend.mcp install --skills` links them into `~/.claude/skills`.
-- **As a server:** `python -m backend.mcp` (stdio) or `python -m backend.mcp http` (streamable HTTP on `127.0.0.1:8788/mcp`, loopback-only by default). `python -m backend.mcp list-tools` prints the live tool list. Generation tools queue by default and return a batch id for `get_generation_status`; every call runs under an enforced timeout.
+- **Grok Build plugin.** `grok plugin marketplace add guaardvark/guaardvark`, then `grok plugin install guaardvark --trust`. It installs the plugin repository at a pinned commit and loads every skill; the server finds your checkout once `python -m backend.mcp install` has run there.
+- **Antigravity plugin.** `agy plugin install .agents/plugins/guaardvark` from the checkout; opening the repository in Antigravity also loads it. It carries all sixteen skills, the MCP server and a short operating guide.
+- **Agent skills.** [`.agents/skills/`](.agents/skills/README.md) has one skill per flow (images, video, video editing, music video, Film Crew, voice, music, upscaling, Cast and LoRA training, Hugging Face model onboarding, swarm, knowledge, code, outreach, operations, setup) in the [Agent Skills](https://agentskills.io) format, so Claude Code, Cursor, Codex and OpenClaw know which tool to call for each job. `python -m backend.mcp install --skills` links them into `~/.claude/skills` and gives Antigravity the plugin instead of a bare server entry.
+- **As a server:** `python -m backend.mcp` (stdio) or `python -m backend.mcp http` (streamable HTTP on `127.0.0.1:8788/mcp`, loopback-only by default). `python -m backend.mcp list-tools` prints the live tool list. `--toolset media` (or `knowledge`, `research`, `code`, `content`, `ops`, `desktop`) serves one focused set of at most 15 tools, for a client that should see only that job; the default, `all`, serves every exposed tool, and `GUAARDVARK_MCP_TOOLSET` or `server.tools.toolset` in `data/config/mcp.json` picks one too. Generation tools queue by default and return a batch id for `get_generation_status`; every call runs under an enforced timeout.
 - **Default-deny policy** ([`backend/mcp/config.py`](backend/mcp/config.py)): desktop control, agent control, system and shell, browser automation, test execution and MCP meta-tools are hidden unless you allowlist them, and so are tools that need approval. More than 50 tools are exposed by default (RAG, files, generation, memory, code search, web), plus read-only `guaardvark://outputs/` resources.
+- **Talk to it.** [Mr. McBeak](https://github.com/guaardvark/mr-mcbeak), a hands-free voice front end for Claude Code, Codex, Grok, Antigravity, Cursor and Guaardvark itself, plugs in as an extension: link its `guaardvark/` folder to `extensions/mcbeak` and restart. A Mr. McBeak card on the Plugins page starts and stops the listener, and the Voice Team page picks who answers to which name. "Hey Guaardvark" sends the question to this install's `/api/enhanced-chat`. Speech is recognised by faster-whisper and spoken by Kokoro or Piper on the same machine; the plugin listens on `127.0.0.1:8214` and stays off until you switch it on.
 - **As a client:** `mcp_connect` and `mcp_execute`, with a live inventory so the chat model can find and use tools from other MCP servers by name. Audit logging, timeouts and circuit breakers are built in.
 
 More in [docs/mcp.md](docs/mcp.md).
@@ -185,28 +199,33 @@ All generation runs on your GPU. No cloud APIs, no per-minute billing.
 
 ### Video generation
 
+<p align="center"><img src="docs/media/readme/video.gif" width="100%" alt="A prompt typed into Video Gen, then finished dance clips opened one after another with their model, seed and settings"></p>
+
+**Video Gen.** Wan 2.2 on your GPU. Every clip opens with the prompt, model, seed and settings that made it.
+
 | Model | Type | Max duration | Native resolution | VRAM |
 |-------|------|-------------|-------------------|------|
-| **Wan 2.2 TI2V-5B** (default) | Text + image to video | ~5 s (up to 121 frames @ 24 fps) | 1280x704 | ~11 GB |
+| **Wan 2.2 TI2V-5B** (default) | Text + image to video | ~5 s (up to 121 frames @ 24 fps) | 1280x704 | 6 GB |
 | **Wan 2.2 14B MoE** | Text to video | 5 s (81 frames @ 16 fps) | 832x480 | 16 GB |
-| **Wan 2.2 14B I2V** | Image to video | 5 s (81 frames @ 16 fps) | 832x480 | 16 GB |
+| **Wan 2.2 14B I2V** | Image to video | 5 s (81 frames @ 16 fps) | 832x480 | 8 GB |
 | **CogVideoX-5B** | Text to video | 6 s (49 frames @ 8 fps) | 720x480 | 16 GB |
-| **CogVideoX-5B I2V** | Image to video | 6 s (49 frames @ 8 fps) | 720x480 | 16 GB |
+| **CogVideoX 1.5 5B I2V** | Image to video | 5 s (81 frames @ 16 fps) | 1360x768 | 16 GB |
 | **LTX-2.3 Distilled FP8** | Text + image to video | ~10 s (161 frames @ 16 fps) | 768x512 | 16 GB |
 | **LTX-2.5 Distilled Int8** | Text + image to video | ~10 s (161 frames @ 16 fps) | 768x512 | 16 GB |
 | **HunyuanVideo 13B** (GGUF Q5) | Text to video | ~3 s (73 frames @ 24 fps, up to 129) | 848x480 | 16 GB |
 | **HunyuanVideo 13B I2V** (GGUF Q5) | Image to video | ~3 s (73 frames @ 24 fps, up to 129) | 848x480 | 16 GB |
-| **MiniMax H3** (pruned Int8) | Text, first frame, last frame, first + last frame to video **with its own stereo soundtrack** (dialogue, ambience, score) | ~7 s offered (175 frames @ 24 fps; the model trains to 15 s) | 864x480 default, 1344x768 max | 16 GB card; measured 6.5 min for a 5 s clip at 864x480, 20 steps, on a 16 GB RTX 40-series card |
+| **PAN 2** (Int8; NVFP4 for RTX 50 cards) | Text + image to video | ~5 s (121 frames @ 24 fps) | 1248x704 | 16 GB |
+| **MiniMax H3** (pruned Int8) | Text, first frame, last frame, first + last frame to video **with its own stereo soundtrack** (dialogue, ambience, score) | ~7 s offered (175 frames @ 24 fps; the model trains to 15 s) | 864x480 default, 1344x768 max | 16 GB |
 | **MiniMax H3 Reference** (pruned Int8) | Up to 9 images, 3 clips and 3 audio files to video with soundtrack (identity, motion, voice, editing) | same | same | same |
 
-MiniMax H3 also comes as unpruned Int8 and BF16 builds for 24 GB and 48 GB cards, which makes 13 video models in all.
+MiniMax H3 also comes as unpruned Int8 and BF16 builds for 24 GB and 48 GB cards, which makes 15 video models in all.
 
 - **Resolutions** of 512, 576, 720, 1280 and 1920 px (1080p), aligned per model.
 - **Quality tiers:** Fast (10 steps), Standard (30), High (40), Maximum (50). Each model declares the fewest steps it renders well at, and a preset below that floor is raised to it (Wan and MiniMax H3: 20). MiniMax H3 also offers 8- and 4-step turbo profiles through its distilled LoRAs.
 - **Frame interpolation** with RIFE (1x raw, 2x frame rate, 2x plus upscale), **prompt enhancement** styles (Cinematic, Realistic, Artistic, Anime, or raw), a **low-VRAM mode** for Wan and CogVideoX, and a **batch queue** for prompt lists.
 - **ComfyUI integration:** one click into the node editor for custom workflows. Wan and LTX run through ComfyUI. LTX-2.5 needs ComfyUI ≥ 0.32.0 and a one-time license accept on [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (`HF_TOKEN` in `.env`); after the download, generation stays local.
 - **MiniMax H3** generates picture and sound in one pass. Guaardvark compiles your prompt into the model's structured format (numbered shots with cut times, speaker ids, tagged dialogue), and the Film Crew renders each scene as one spoken window on it. It is licensed under the MiniMax H3 Community License, which names the EU, UK, South Korea and USA as territories that need MiniMax's application form; the Video Models dialog shows the license and the link, and posts carrying H3 clips add a "Generated with MiniMax H3" line.
-- Video generation needs a 16 GB-class card, except the Wan 2.2 5B, which is admitted from 11 GB; see [docs/HARDWARE.md](docs/HARDWARE.md).
+- Video generation needs a 16 GB-class card, except the Wan 2.2 5B (from 6 GB) and the Wan 2.2 14B image-to-video (from 8 GB); see [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ### LoRA training and consistent characters
 
@@ -220,23 +239,28 @@ Train your own LoRAs on your own GPU and keep the same character, place or objec
 
 ### Images and upscaling
 
-- **Image generation** with Z-Image, FLUX.1, Krea 2, SDXL and Stable Diffusion 1.5 fine-tunes, batch runs from a prompt list or CSV, and anatomy controls.
+- **Image generation** with Z-Image, FLUX.1, FLUX 3 Klein, Krea 2, MOSS-Image, Qwen-Image 2.1, SDXL, Sana Sprint and Stable Diffusion 1.5 fine-tunes, batch runs from a prompt list or CSV, and anatomy controls. Qwen-Image 2.1 is licensed for non-commercial use.
+- **New scene, same face** on the Image Edit page: up to three photos of one person, a face check and consent step for each, a measured likeness score on the result, and a way to put the face on one person in a group scene.
 - **Photo editing** by instruction (Qwen-Image-Edit, FLUX.1 Kontext), inpainting, outpainting and background removal, from the Images pages or straight from chat.
 - **Add any Hugging Face model** (checkpoint or LoRA) from its URL.
-- **4K and 8K upscaling** on the GPU with nine models, from HAT-L (maximum-quality restoration) to anime-tuned Real-ESRGAN variants: two-pass mode, FP16/BF16 with optional `torch.compile`, frame-by-frame video upscaling, and an optional watch folder. The model table is in [CAPABILITIES.md](CAPABILITIES.md#gpu-image--video-upscaling).
+- **4K and 8K upscaling** on the GPU with nine models. 4x Foolhardy Remacri is the default, and HAT-L, 4x-UltraSharp and anime-tuned Real-ESRGAN variants install from the Upscaling page: two-pass mode, FP16/BF16 with optional `torch.compile`, frame-by-frame video upscaling, and an optional watch folder. The model table is in [CAPABILITIES.md](CAPABILITIES.md#gpu-image--video-upscaling).
 
 ### Music, sound and voice
 
 The Audio Foundry plugin runs three audio backends with shared GPU arbitration, so they don't trample each other or fight Ollama for VRAM.
 
-- **Music:** ACE-Step v1 (3.5B) writes full songs with vocals, or instrumentals. Pick genre, mood and instrument chips, with an optional LLM "Polish" pass that turns plain English into ACE-Step's tag vocabulary plus a paired negative prompt. ACE-Step 1.5 is an optional install.
+- **Music:** ACE-Step v1 (3.5B) writes full songs with vocals, or instrumentals. Pick genre, mood and instrument chips; the wand beside the style box rewrites them and your plain English into ACE-Step's tag vocabulary, in the box, when you click it. ACE-Step 1.5 is an optional install. Its Polish step leaves your style and lyrics as written and fills in tempo, key, meter, language and length from them, so the same request comes out the same way; with Polish off they go straight to the model, and the same seed gives the same song, bit for bit. ACE-Step's own planner is still under Advanced Settings for when you want it to write the lyrics. Songs with words are sung in English unless the lyrics or the style are in another language ("sung in Spanish"), or you pick one under Language. MiniMax Music 3 is a second optional install, through ComfyUI: songs with vocals from a caption and tagged lyrics, up to about 5 minutes.
 - **FX Lab:** Stable Audio Open for sound effects and short ambient pieces.
-- **Neural voice:** Chatterbox as the main text-to-speech engine, Kokoro as a fast fallback, and Piper for narration. Used for chat narration, video voiceover and voice chat.
+- **Neural voice:** Chatterbox as the main text-to-speech engine, Kokoro as a fast fallback, and Piper for narration. Used for chat narration, lines spoken in chat ("say this out loud"), video voiceover and voice chat.
 - **Voice cloning:** opt-in, behind an explicit consent prompt before any clone is created or used. Reference clips stay under your control, and nothing is cloned from incidental audio.
 - **Voice chat:** local Whisper speech-to-text, one microphone for the whole app, hands-free conversation, and a narrate button on every chat reply.
 - Generated audio opens in an in-app player.
 
 ### Directors: Film Crew, music videos and the editor
+
+<p align="center"><img src="docs/media/readme/film.gif" width="100%" alt="A finished Film Crew short playing, then its pipeline and approved storyboard"></p>
+
+**Film Crew.** A logline becomes a script, a cast, a storyboard you approve shot by shot, and a finished short.
 
 **Film Crew** turns a one-line idea into a finished video with five roles, with human checkpoints at casting and storyboard ([Episode 9](https://www.youtube.com/watch?v=sq104u9N4Qg)):
 
@@ -254,8 +278,13 @@ The Audio Foundry plugin runs three audio backends with shared GPU arbitration, 
 
 ## Self-improvement, System Map and code intelligence
 
-- **Self-improvement.** Guaardvark runs its own tests, sends a code agent to read the failure and the source, drafts a fix, verifies it, and stages it as a pending fix for your review; applying fixes on its own stays off unless you turn it on. Three modes: scheduled (every six hours), reactive (after repeated server errors) and directed (tasks you give it). A codebase lock stops all changes, and what it learns can be shared with your other machines over the Interconnector ([Episode 11](https://www.youtube.com/watch?v=7kHvi_2vT6U)).
-- **System Map.** A live, force-directed constellation of the whole codebase computed from its real imports, with lifecycle tags (active, dormant, auto-loaded, test, script, config) and ranked findings you can hand to the self-improvement agent; findings with a mechanical fix arrive as an exact proposal for review ([Episode 14](https://www.youtube.com/watch?v=yEy1tVKxsF0)).
+<p align="center"><img src="docs/media/readme/map.gif" width="100%" alt="The System Map lighting up layers of the codebase, zooming into modules, finding one by name and jumping to a finding"></p>
+
+**System Map.** Every module drawn from its real imports: light up a layer, find a module, jump from a finding to the exact code.
+
+- **Self-improvement.** Guaardvark runs its own tests, sends a code agent to read the failure and the source, drafts a fix, verifies it, and stages it as a pending fix for your review; applying fixes on its own stays off unless you turn it on. Three modes: scheduled (every six hours), reactive (after repeated server errors) and directed (tasks you give it). A codebase lock stops all changes, and what it learns can be shared with your other machines over the Interconnector ([Episode 11](https://www.youtube.com/watch?v=RuduOwfy2fI)).
+- **Self-analysis and self-edits.** A question about Guaardvark itself ("where does the seed box keep its value?") starts from the System Map: the files most likely involved, the functions read by name, their callers and tests. Each `file:line` in the answer is checked against the file. A change to its own code is planned first, copies the files it touches to a restore point, runs a syntax check, an import check and the tests that cover those files, and puts them back if one fails. Revert is on the chat card and on the Self-improvement page.
+- **System Map.** A force-directed constellation of every Python and JavaScript module in the checkout, drawn from its real imports, with lifecycle tags (active, dormant, auto-loaded, test, script, config) and ranked findings you can hand to the self-improvement agent, which stages a proposed fix for your review. Ask it about the code with `system_map_query` in chat or over MCP, or `/sysmap <question>`: where a feature lives, what calls a function, what depends on a module, which tests to run after changing it ([Episode 14](https://www.youtube.com/watch?v=yEy1tVKxsF0)).
 - **Code intelligence.** A Monaco code editor with tabs and an assistant pane, repository maps, dependency graphs and AST-aware search (`get_repository_map`, `read_ast_node`, `search_code`, also over MCP). Every AI code write goes through one verified exact-replacement gate behind the codebase lock.
 
 ## Privacy and safety
@@ -263,7 +292,11 @@ The Audio Foundry plugin runs three audio backends with shared GPU arbitration, 
 - **Local by default.** Your data, models, LoRAs and generated media stay on your machine unless you choose to send them. Every outbound path is declared in [`scripts/inbound_guard/egress.json`](scripts/inbound_guard/egress.json) and is off until a setting or a person turns it on: models download when you install one or first use one that isn't on disk, and web access is a switch in Settings, off by default.
 - **Works offline.** With models downloaded, chat, RAG, agents and generation run without internet, and the Swarm has a dedicated Flight Mode.
 - **Approvals.** Publishes, outreach drafts and held code changes wait on the Approvals page, each in its own tab.
+- **What a chat model can reach.** Python and JavaScript the model writes run with no network (inside a bubblewrap network namespace on Linux; where none can be made they do not run) unless Web access and its "+ Code it runs" option are both on in Settings → Chat; turning Web access off, or the kill switch, turns that option off too. Web fetches go only to sites named in the chat or returned by a search made in it. A self-edit that names an outside host, imports a hosted AI client or turns off TLS checks shows an approval card every time.
 - **MCP default-deny.** Desktop, agent control, shell, browser and test tools are hidden from MCP clients unless you allowlist them.
+- **Signed releases.** Release tags are signed with hardware security keys, and `install.sh` and the updater install a release only when its signature checks out against [`packaging/release-signers`](packaging/release-signers). To check a tag yourself, compare these fingerprints with `ssh-keygen -lf` on that file's keys:
+  - `SHA256:PRbR9/FdWP02esftH0rGbJD56mzuyPQ562fees1/q6E` (release key A, ED25519-SK)
+  - `SHA256:GStyjsg0Pf0kgpWKzOEX+HgtQUMlGrFx61n6s/tqpS0` (release key B, ECDSA-SK)
 - **Inbound guard.** [`scripts/check_inbound.py`](scripts/check_inbound.py) reads code before it lands, in pull requests and inside the product, and in Enforce mode holds risky changes for a person to read.
 - **Uncle Claude** is an optional second opinion and code reviewer that calls Anthropic's API. Without an `ANTHROPIC_API_KEY` in the environment it sends nothing. With a key, it runs only when you start it, unless you change one of two settings:
   - **When you start it:** `/claude …` in chat sends that message and the last 10 messages; Test connection sends a fixed test line; advice you ask for sends your GPU memory figures; a code change the agent makes at your request is sent for review as a file excerpt (up to 3,000 characters) and the diff.
@@ -275,10 +308,15 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## More built in
 
-- **Supervised outreach.** Drafts replies to threads on Reddit, YouTube, Discord and Facebook, grounded in your own indexed documents, graded for relevance before they reach the queue, with nothing posted until you approve it. Reddit, YouTube and Facebook posts go out one at a time while you watch the Agent Screen. Kill switch, per-platform cadence limits and a JSONL audit trail.
+<p align="center"><img src="docs/media/readme/memory.gif" width="100%" alt="Chat told to remember brand colours, a new chat recalling them, the saved memory on the Agent Memory page, then the Rules page"></p>
+
+**Memory and rules.** Say "remember this" once and a new chat still knows it. Each memory is listed with its type, source and tags, to edit or delete.
+
+- **Supervised outreach.** Drafts replies to threads on Reddit, YouTube, Discord and Facebook from the thread itself and a pitch sheet you write, graded for relevance before they reach the queue, with nothing posted until you approve it. Reddit, YouTube and Facebook posts go out one at a time while you watch the Agent Screen, or through YouTube's official API for a channel you connect. Kill switch, per-platform cadence limits and a JSONL audit trail.
 - **Files and projects.** A desktop-style file manager (folders as windows, drag and drop, right-click menus) with clients, projects, websites and notes linked together and indexed recursively. Files stream into the browser's own players and viewers, so video plays without a codec pack and PDFs start rendering before they finish downloading.
 - **Rules, prompts, lessons and memory.** Portable rule bundles, lessons that teach the agent from a good run, and "remember …" notes that carry across chats.
-- **Discord bot** plugin for chat, `/imagine` images and search against your own install.
+- **Social posting.** Connect Bluesky, Discord, LinkedIn, Mastodon, Telegram and YouTube accounts; posts wait for your approval, can be edited first, and can be scheduled.
+- **Discord bot** plugin for chat, `/imagine` images and search against your own install, with a public mode for installs that hold private data.
 - **WordPress** (opt-in): pull pages and posts from your sites, generate content in bulk, and push it back.
 - **Multi-machine Interconnector.** Master and client nodes with approval gates, code and data sync, and shared learnings.
 - **Operations.** Jobs and scheduling (Celery beat), schema-aware backup and restore, live GPU and CPU monitoring, and 11 first-party plugins with health checks and a GPU memory orchestrator.
@@ -288,10 +326,10 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 1. **Discover.** The agent scouts target threads from a URL you paste or from platform entry points (subscribed subreddits, Discord channels, Facebook groups).
 2. **Context.** For each candidate it fetches the post and top comments: Reddit through its JSON API, Discord and Facebook through the agent's logged-in Firefox session, with a vision-model fallback when page selectors drift.
-3. **Draft.** Your local model writes a reply grounded in the thread and in citations from your indexed documents, shaped by one configurable persona (voice, expertise, citation style, what never to say).
+3. **Draft.** Your local model writes a reply from the thread and your pitch sheet (`data/agent/PITCH.md`), shaped by one configurable persona (voice, expertise, citation style, what never to say).
 4. **Grade.** Every draft is scored against a relevance and quality rubric; anything below the threshold is dropped. Generic "great post!" replies don't survive.
 5. **Review.** Drafts land in a queue. Nothing posts without your approval, and there is no setting that changes that.
-6. **Post.** Approved Discord replies go out through the Discord bot. Reddit comments and link posts, Facebook comments and YouTube comments go through the agent's logged-in browser, so each one starts only when you press **Post now, I'm watching** on the Approvals page with the Agent Screen open: one click, one post, driven on screen while you watch, cadence-gated. Closing the Agent Screen before the submit step stops it. The Reddit and Facebook posters read the page at every step: they check the browser is still on the approved post, read the text back out of the box before submitting, and count a post only once it shows on the page. `/outreach …` in chat or `guaardvark outreach "…"` runs recon and drafting; posting still needs your approval and your click. X and LinkedIn are not offered: both forbid driving an account with browser automation.
+6. **Post.** Approved Discord replies go out through the Discord bot. Reddit comments and link posts and Facebook comments go through the agent's logged-in browser, so each one starts only when you press **Post now, I'm watching** on the Approvals page with the Agent Screen open: one click, one post, driven on screen while you watch, cadence-gated. YouTube comments work the same way unless you connect a channel under Social Accounts and switch comments on for it; then **Post now** sends them through YouTube's official API, still one click per comment and cadence-gated, with no browser involved. Closing the Agent Screen before the submit step stops it. The Reddit and Facebook posters read the page at every step: they check the browser is still on the approved post, read the text back out of the box before submitting, and count a post only once it shows on the page. `/outreach …` in chat or `guaardvark outreach "…"` runs recon and drafting; posting still needs your approval and your click. X and LinkedIn are not offered: both forbid driving an account with browser automation.
 
 Safety: a system-wide kill switch stops every pipeline mid-flight; every post needs a person's approval; at most one post per 30 minutes per platform; every scout, draft, grade, approval, rejection, post and failure is recorded in a JSONL audit trail. Manual draft mode and on-demand passes for one platform or subreddit are available from the UI.
 
@@ -305,9 +343,9 @@ The local-AI ecosystem has excellent tools for every slice: chat UIs, RAG worksp
 |---|:---:|:---:|:---:|:---:|:---:|:---|
 | Local chat + RAG | core | core | — | — | via tools | core ([Ep 3](https://www.youtube.com/watch?v=pT_J93qTCL0)) |
 | Media production (video · image · music · voice) | — | — | image/video graphs | — | via connected tools | core, with director engines ([Eps 5–9](https://www.youtube.com/playlist?list=PLYycooXIy1Qs)) |
-| Agents on a real desktop | — | — | — | — | browser/tool use | core ([Ep 4](https://www.youtube.com/watch?v=3VfHrJmqYos)) |
+| Agents on a real desktop | — | — | — | — | browser/tool use | core ([Ep 4](https://www.youtube.com/watch?v=oMFCPXrxd_M)) |
 | Parallel coding swarms | — | — | — | usually one agent | — | up to 20 in git worktrees |
-| Self-improvement behind human gates | — | — | — | — | — | core ([Ep 11](https://www.youtube.com/watch?v=7kHvi_2vT6U)) |
+| Self-improvement behind human gates | — | — | — | — | — | core ([Ep 11](https://www.youtube.com/watch?v=RuduOwfy2fI)) |
 | One-GPU resource arbitration | — | — | — | — | — | core ([Ep 12](https://www.youtube.com/watch?v=A1-_ykcHOhQ)) |
 | Integrations and plugins | varies | varies | **enormous** | growing | **enormous** | 11 first-party plugins, plus MCP both ways |
 | Hosted or mobile option | often | often | often | often | often | none, by design: it's your machine |
@@ -336,12 +374,12 @@ A newer category: the coding agent runs the studio. As of October 2026, from eac
 |---|---|---|---|---|---|---|
 | What it is | Agentic video production system: 12 pipelines and 100+ tools driven by your coding assistant | Desktop AI video workbench with 24 MCP tools | Local video, image, music and voice studio with a Director mode and a timeline editor | Comfy Org's official MCP servers: local (beta, 40 tools) and Comfy Cloud | One-click image and video apps, about $32–$97 one-time | The whole studio, driven by your agent, the CLI or the Studio UI |
 | Generation runs | Cloud APIs, or local models (Wan, Hunyuan, LTX, Stable Diffusion) with no API keys | Your local ComfyUI or cloud providers | Local (built on WanGP) | Your ComfyUI, or Comfy Cloud on subscription | Local; Promptus and SimpliGen also sell cloud credits | Local |
-| Agent driving it | Skills, instruction files and a CLI (Claude Code, Cursor, Codex, Copilot, Windsurf) | MCP (Claude Code, Codex, Cursor) | In-app local LLM planner | MCP: runs workflows, installs nodes, downloads models, manages ComfyUI | — | MCP (more than 50 tools), 15 skills, a CLI, and the built-in agent brain |
+| Agent driving it | Skills, instruction files and a CLI (Claude Code, Cursor, Codex, Copilot, Windsurf) | MCP (Claude Code, Codex, Cursor) | In-app local LLM planner | MCP: runs workflows, installs nodes, downloads models, manages ComfyUI | — | MCP (more than 50 tools), 16 skills, a CLI, and the built-in agent brain |
 | Music, voice, voice clone | Music through cloud services; speech local (Piper) or cloud | Speech dubbing through OpenAI-compatible or cloud endpoints | Music (ACE-Step, MiniMax-Music3, YuE2), speech, voice cloning | Through ComfyUI nodes (ACE-Step music; speech through partner or community nodes) | Promptus lists music for its upcoming local app | ACE-Step songs, Stable Audio Open effects, three TTS engines, consent-gated voice cloning |
 | Film crew, director, storyboard | Pipelines, a storyboard approval gate, a live board, director skills | Storyboard, a 3D director for posing characters and cameras, a timeline | Director mode, multi-track editor | Workflow templates | — | Five-role Film Crew, beat-synced music-video director, video editor |
 | Coding swarm, screen agents, outreach, RAG | — | — | — | — | — | Built in |
 | LoRA, upscaling, Hugging Face models | Real-ESRGAN upscaling | ComfyUI LoRA picker, upscale inputs | CivitAI LoRA browser, music-style training, upscaling, Hugging Face downloads | Downloads models and LoRAs from Hugging Face or CivitAI URLs; upscale workflows | — | LoRA training (character, environment, prop) and import, video and image LoRAs, upscaling, models and LoRAs from Hugging Face URLs |
-| OS | macOS, Linux, Windows | macOS, Windows | Windows, Linux; NVIDIA; via Pinokio | macOS, Linux, Windows | Windows (all three), macOS (Promptus, LocalForge), Linux (LocalForge) | Linux; Apple Silicon partial (Metal); WSL2 being verified |
+| OS | macOS, Linux, Windows | macOS, Windows | Windows, Linux; NVIDIA; via Pinokio | macOS, Linux, Windows | Windows (all three), macOS (Promptus, LocalForge), Linux (LocalForge) | Linux; Windows 11 through WSL2 (NVIDIA); Apple Silicon partial (Metal) |
 | License | AGPL-3.0 | AGPL-3.0 | WanGP Non-Commercial | AGPL-3.0 or commercial | Proprietary | MIT |
 
 *"—" means the project's own docs don't list it. Every cell can be checked at the linked repository or site; corrections are welcome in an issue.*
@@ -352,6 +390,8 @@ A newer category: the coding agent runs the studio. As of October 2026, from eac
 
 Short screen recordings of the real system doing real work, narrated by its own local speech engine. **[Watch the full playlist](https://www.youtube.com/playlist?list=PLYycooXIy1Qs).**
 
+**In motion** ([watch, 0:43](https://www.youtube.com/watch?v=uzMIYsmd9Fg)): card workspaces, chat with your files, Video Gen and Film Crew, recorded on one machine and cut to "One Machine" (the song was made in Suno).
+
 | Episode | What it shows |
 |---|---|
 | [**21 · Five coding agents, one studio**](https://www.youtube.com/watch?v=VScsEFn6ZoY) (2:45) | opencode on a local model, Codex, Cursor, Grok and Antigravity each use Guaardvark's MCP tools; every picture, clip, song and voice is made on the local machine |
@@ -361,13 +401,13 @@ Short screen recordings of the real system doing real work, narrated by its own 
 | [**14 · A map of everything**](https://www.youtube.com/watch?v=yEy1tVKxsF0) | Every module drawn from its real imports; findings that carry their own fix |
 | [**13 · The new front door**](https://www.youtube.com/watch?v=3-3XHJHHVmA) | The Workspaces bar, and everything new since the first series |
 | [**12 · Command center**](https://www.youtube.com/watch?v=A1-_ykcHOhQ) | See everything, gate everything, kill everything |
-| [**11 · Self-repair**](https://www.youtube.com/watch?v=7kHvi_2vT6U) | It fixes its own code, behind a gate you control |
+| [**11 · Self-repair**](https://www.youtube.com/watch?v=RuduOwfy2fI) | It fixes its own code, behind a gate you control |
 | [**9 · Film Crew**](https://www.youtube.com/watch?v=sq104u9N4Qg) | Script, cast, storyboard, cut |
 | [**8 · Music video**](https://www.youtube.com/watch?v=l2LqKA9GQDc) | Drop a song, get a film |
 | [**7 · Voice clone**](https://www.youtube.com/watch?v=BXlm7p-SxtU) | Consent-gated and self-checking |
 | [**6 · Video generation**](https://www.youtube.com/watch?v=9rae9IJhXow) | Seven models, one GPU |
 | [**5 · Image generation**](https://www.youtube.com/watch?v=s9I_0gD9Iko) | One prompt, a whole story |
-| [**4 · Screen agent**](https://www.youtube.com/watch?v=3VfHrJmqYos) | Its own desktop, eyes and hands |
+| [**4 · Screen agent**](https://www.youtube.com/watch?v=oMFCPXrxd_M) | Its own desktop, eyes and hands |
 | [**3 · File desktop**](https://www.youtube.com/watch?v=pT_J93qTCL0) | Your files get a desktop, plus RAG that shows its work |
 | [**2 · Chat brain**](https://www.youtube.com/watch?v=5HcSAf96j_M) | One chat box, three speeds |
 
@@ -382,7 +422,7 @@ More screenshots are on [guaardvark.com](https://guaardvark.com).
 | Dependency | Version | Notes |
 |-----------|---------|-------|
 | Python | 3.12 only | Backend. 3.13/3.14 are not supported yet: the ML stack (numpy<2.0, mediapipe, basicsr/gfpgan) has no wheels for them. `./start.sh` installs 3.12 for you. |
-| Node.js | 20.19+ or 22.12+ | Frontend build (Vite 8). On Linux, `start.sh` installs Node 22 to `~/.local/node` when the system one is older. |
+| Node.js | 20.19+ or 22.12+ | Frontend build (Vite 8). On Linux, `start.sh` installs Node 26 LTS to `~/.local/node` when the system one is older. |
 | PostgreSQL | 14+ | Auto-installed |
 | Redis | 5.0+ | Auto-installed |
 | Ollama | latest | Local LLM inference |
@@ -394,14 +434,15 @@ More screenshots are on [guaardvark.com](https://guaardvark.com).
 |---------|---------|-------------|
 | Chat + RAG | 4 GB | 8 GB |
 | Image generation | 6 GB | 12 GB |
-| Wan 2.2 5B video | 11 GB* | 16 GB |
-| Wan 2.2 14B video | 16 GB | 16 GB |
+| Wan 2.2 5B video | 6 GB* | 12 GB |
+| Wan 2.2 14B image-to-video | 8 GB* | 16 GB |
+| Wan 2.2 14B text-to-video | 16 GB | 16 GB |
 | CogVideoX-5B video | 16 GB | 20 GB |
 | Upscaling | 0.5 GB | 2–4 GB |
 
-\* The Wan 2.2 5B declares an 11 GB floor: an 11 GB card can select it by hand, and from 12 GB the automatic pick chooses it. A full render on 12 GB has not been confirmed yet. Every other video family needs a 16 GB-class card; see [docs/HARDWARE.md](docs/HARDWARE.md).
+\* Below 12 GB (5B) and 16 GB (14B image-to-video), the weights the card cannot hold stay in system memory and pass through the card as it samples. Both floors were measured on a 16 GB card with a second process holding all but 6 GB or 8 GB and 59 GB of system memory, not yet on a real 6 or 8 GB card. Every other video family needs a 16 GB-class card; see [docs/HARDWARE.md](docs/HARDWARE.md).
 
-**Platforms.** Linux with one NVIDIA card is the primary target. Apple Silicon is supported, with GPU features arriving through Metal (what works today is in [INSTALL.md](INSTALL.md#install-macos-apple-silicon)). Windows through WSL2 is being verified.
+**Platforms.** Linux with one NVIDIA card is the primary target. Apple Silicon is supported, with GPU features arriving through Metal (what works today is in [INSTALL.md](INSTALL.md#install-macos-apple-silicon)). Windows 11 runs it through WSL2 or Docker Desktop on an NVIDIA card ([INSTALL.md](INSTALL.md#install-windows-11-through-wsl2)). AMD Radeon cards on Linux run the published ROCm image, `guaardvark/guaardvark:latest-rocm`: on an RX 7900 XTX it ran chat with a 27B model, document search, SDXL Turbo pictures and Wan 2.2 14B video ([AMD in HARDWARE.md](docs/HARDWARE.md#amd-rocm), [Podman Quadlet setup](docker/quadlet/README.md)).
 
 ## Running Guaardvark
 
@@ -453,6 +494,10 @@ Chat and agent latency depend on a few settings, all in **Settings** unless note
 
 ## CLI
 
+<p align="center"><img src="docs/media/readme/cli.gif" width="100%" alt="The guaardvark command in a terminal: status, a document search with reranker scores, the REPL logo, an answer from an indexed agreement, and an image generated inside the terminal"></p>
+
+**The `guaardvark` CLI.** Status, search with reranker scores, the REPL, answers from your files, and pictures drawn right in the terminal.
+
 ```bash
 pip install guaardvark
 ```
@@ -465,6 +510,7 @@ guaardvark status                       # System dashboard
 guaardvark chat "explain this codebase" # Chat with RAG context
 guaardvark search "query"               # Semantic search
 guaardvark files upload report.pdf      # Upload and index
+guaardvark images generate "a brass telescope" --wait --save telescope.png
 guaardvark plugins list                 # ComfyUI / Ollama / …
 guaardvark gpu status                   # VRAM and owner lock
 guaardvark mcp install --client cursor  # Wire Guaardvark into Cursor
@@ -492,6 +538,8 @@ guaardvark completion zsh               # Shell completion script
 
 Tab completion works with or without a leading `/`; `/help imagine` shows one command; unknown commands suggest a close match. While a reply is on its way, a status line says what is happening and for how long (`⠋ Searching the web… · 14s · esc to stop`); piped and `--json` output never show it, and `GUAARDVARK_NO_SPINNER=1` turns it off in a terminal too.
 
+Scripting: `--json` returns one envelope on stdout, `{"status": "success", "data": …}` or `{"status": "error", "error": {"code", "message"}}`; without it, a piped command writes its error to stderr. Exit codes: `0` done, `1` error, `2` usage, `3` server unreachable, `4` not found, `5` not authorized, `6` job failed or cancelled, `7` timed out.
+
 Config: `~/.guaardvark/cli.json` (legacy `~/.llx/config.json` is still read). Themes: `default`, `teal`, `musk`, `hacker`, `vader`, `guaardvark`, `day`, `auto`. Short terminals get a compact aardvark banner.
 
 </details>
@@ -505,7 +553,7 @@ Config: `~/.guaardvark/cli.json` (legacy `~/.llx/config.json` is still read). Th
 Browser / CLI (PyPI: guaardvark) / MCP Client (Claude Desktop, Cursor, etc.)
     | HTTP + WebSocket / stdio MCP
     v
-Flask (about 96 API modules, auto-discovered) + Socket.IO
+Flask (about 100 API modules, auto-discovered) + Socket.IO
     |
     +-- AgentBrain (3-tier routing: Reflex → Instinct → Deliberation)
     |
@@ -530,8 +578,8 @@ PostgreSQL  Redis  Ollama  Agent Display (:99, on-demand)  ComfyUI / Audio Found
 - Many components (blueprints, tool registry, plugins) are discovered or declared at runtime; exact counts drift between releases.
 - `backend/mcp/config.py` controls the MCP server's default-deny policy.
 
-**Frontend:** React 18 · Vite · Material-UI v5 · Zustand · Monaco Editor · Socket.IO<br>
-**Core models and engines:** Gemma4 / Llama-family / Moondream (vision) · Z-Image / FLUX.1 / Krea 2 / SDXL · Wan 2.2 / LTX / HunyuanVideo / CogVideoX / MiniMax H3 · ACE-Step / Stable Audio Open / Chatterbox / Kokoro / Piper · Real-ESRGAN family + HAT · Whisper
+**Frontend:** React 19 · Vite · Material UI v9 · Zustand · Monaco Editor · Socket.IO<br>
+**Core models and engines:** Gemma4 / Llama-family / Moondream (vision) · Z-Image / FLUX.1 / FLUX 3 Klein / Krea 2 / MOSS-Image / Qwen-Image 2.1 / SDXL · Wan 2.2 / LTX / HunyuanVideo / CogVideoX / PAN 2 / MiniMax H3 · ACE-Step / MiniMax Music 3 / Stable Audio Open / Chatterbox / Kokoro / Piper · Real-ESRGAN family + HAT · Whisper
 
 More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [agent mental model](docs/AGENT_MENTAL_MODEL.md).
 
@@ -562,13 +610,13 @@ No, not unless you turn something on. Models run locally, and every outbound pat
 Yes, once the models you use are downloaded. Only features that reach other services by design, such as web search, posting and the Discord bot, need a connection.
 
 **What hardware do I need?**
-Linux with one NVIDIA GPU. Chat, RAG, voice and the coding swarm run CPU-only; 8–12 GB adds vector RAG, screen agents, images, upscaling and music; video generation needs a 16 GB-class card. Details in [docs/HARDWARE.md](docs/HARDWARE.md).
+Linux with one NVIDIA GPU, or an AMD Radeon card through the ROCm image (`latest-rocm`). Chat, RAG, voice and the coding swarm run CPU-only; 8–12 GB adds vector RAG, screen agents, images, upscaling, music and Wan 2.2 video (the 5B from 6 GB, the 14B image-to-video from 8 GB); a 16 GB card runs every video model except the two larger MiniMax H3 builds. Details in [docs/HARDWARE.md](docs/HARDWARE.md).
 
 **Does it run on macOS or Windows?**
-Apple Silicon is supported, with GPU features arriving through Metal; see [INSTALL.md](INSTALL.md#install-macos-apple-silicon). Windows through WSL2 is being verified.
+Apple Silicon is supported, with GPU features arriving through Metal; see [INSTALL.md](INSTALL.md#install-macos-apple-silicon). Windows 11 runs it on an NVIDIA card two ways, both on WSL2, the Linux system Windows 11 includes: the one-line installer in Ubuntu ([INSTALL.md](INSTALL.md#install-windows-11-through-wsl2)), or Docker Desktop with the images from Docker Hub ([INSTALL.md](INSTALL.md#alternative-docker-linux)). On Windows 11 Home with an RTX 5060 Ti 16 GB, both ran chat on Gemma 4, Z-Image Turbo pictures and Wan 2.2 5B video on the card.
 
 **Can I use it from Claude Code, Cursor or Codex?**
-Yes. Install the Claude Code plugin with the two lines in [Quick start](#quick-start), or run `python -m backend.mcp install` to wire the MCP server into every agent client it finds. See [MCP server, agent skills and the Claude Code plugin](#mcp-server-agent-skills-and-the-claude-code-plugin).
+Yes. Install the Claude Code plugin with the two lines in [Quick start](#quick-start), or run `python -m backend.mcp install` to wire the MCP server into every agent client it finds. See [MCP server, agent skills and agent plugins](#mcp-server-agent-skills-and-agent-plugins).
 
 **How is it different from ComfyUI or Open WebUI?**
 They are excellent at one slice each. Guaardvark puts chat, RAG, agents, coding swarms and the whole media pipeline in one install that shares one GPU, and it hands off to ComfyUI with one click when you want the node graph. See [How Guaardvark compares](#how-guaardvark-compares).
@@ -586,7 +634,7 @@ Guaardvark is open source (MIT) and built in public. Whether you want to try the
 
 | Where | What |
 |-------|------|
-| **Discord** | The Discord bot ships as a plugin: connect it to your own server for local chat, `/imagine` images and search against your own install (see `plugins/discord/`). |
+| **Discord** | The Discord bot ships as a plugin: put your bot token in `.env` as `DISCORD_BOT_TOKEN` (and your server's id as `DISCORD_GUILD_ID` so slash commands appear at once) for local chat, `/imagine` images and search against your own install (see `plugins/discord/`). |
 | **[GitHub Issues](https://github.com/guaardvark/guaardvark/issues)** | Bugs, features, and labeled starter work |
 | **[GitHub Discussions](https://github.com/guaardvark/guaardvark/discussions)** | Questions, ideas and show-and-tell |
 

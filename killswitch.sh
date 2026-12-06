@@ -5,6 +5,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$SCRIPT_DIR/scripts/lib/proc_owner.sh"   # proc_alive
 export GUAARDVARK_ROOT="$SCRIPT_DIR"
 
 echo "=== GUAARDVARK KILL SWITCH ACTIVATED ==="
@@ -13,7 +15,8 @@ echo "Timestamp: $(date -Iseconds)"
 # 1. Set codebase_locked=true in database
 echo "[1/5] Locking codebase in database..."
 if [ -f "$GUAARDVARK_ROOT/.env" ]; then
-    source "$GUAARDVARK_ROOT/.env"
+    # A value python-dotenv accepts (an unquoted space) must not end the kill switch.
+    source "$GUAARDVARK_ROOT/.env" 2>/dev/null || true
 fi
 # A Docker install keeps only its database password in .env, not DATABASE_URL.
 DB_URL="${DATABASE_URL:-postgresql://guaardvark:${GUAARDVARK_POSTGRES_PASSWORD:-guaardvark}@localhost:5432/guaardvark}"
@@ -47,7 +50,7 @@ if [ -n "$worker_pids" ]; then
     while :; do
         alive=""
         for pid in $worker_pids; do
-            if kill -0 "$pid" 2>/dev/null; then alive="$alive $pid"; fi
+            if proc_alive "$pid"; then alive="$alive $pid"; fi
         done
         if [ -z "$alive" ] || [ "$waited" -ge "$WORKER_GRACE_S" ]; then break; fi
         sleep 1
@@ -68,7 +71,7 @@ if [ -d "$GUAARDVARK_ROOT/pids" ]; then
     for pidfile in "$GUAARDVARK_ROOT/pids"/*.pid; do
         [ -f "$pidfile" ] || continue
         pid=$(cat "$pidfile")
-        if kill -0 "$pid" 2>/dev/null; then
+        if proc_alive "$pid"; then
             kill "$pid" 2>/dev/null
             echo "  Killed process $pid ($(basename "$pidfile"))"
         fi

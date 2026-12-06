@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from backend.tests.fixtures.model_files import write_model_file
+
 try:
     from flask import Flask
     from backend.api import batch_image_generation_api as api
@@ -30,7 +32,7 @@ def _stub_image_inspect(monkeypatch, *, hf_repo, files, has_model_index=False, u
 
     listed = list(files)
 
-    def fake(_url):
+    def fake(_url, **_kwargs):
         return {
             "hf_repo": hf_repo,
             "revision": "main",
@@ -52,6 +54,20 @@ def _stub_lora_header(monkeypatch, problem):
     """The Z-Image LoRA add check reads the file header from the Hub; keep tests offline."""
     from backend.services import zimage_lora_check
     monkeypatch.setattr(zimage_lora_check, "hf_lora_problem", lambda *_a, **_k: problem)
+
+
+@pytest.fixture(autouse=True)
+def _encoder_headers_offline(monkeypatch):
+    """The add route reads a picked file's header from the Hub; keep tests offline."""
+    monkeypatch.setattr("backend.services.text_encoder_check.hf_header", lambda *_a, **_k: None)
+    monkeypatch.setattr("backend.services.text_encoder_check.hf_tensors", lambda *_a, **_k: None)
+
+
+_T5_HEADER = {"shared.weight": [32128, 4096], "encoder.block.0.layer.0.SelfAttention.q.weight": [4096, 4096]}
+_CLIP_L_HEADER = {
+    "text_model.embeddings.token_embedding.weight": [49408, 768],
+    "text_model.encoder.layers.0.self_attn.q_proj.weight": [768, 768],
+}
 
 
 @pytest.fixture
@@ -122,7 +138,7 @@ def test_user_add_and_delete(client, tmp_path, monkeypatch):
 def test_user_add_ignores_forged_model_index_when_url_inspected(client, monkeypatch):
     from backend.services import user_image_models as uim
 
-    def fake_preview(_url):
+    def fake_preview(_url, **_kwargs):
         return {
             "hf_repo": "x/y",
             "revision": "main",
@@ -323,8 +339,7 @@ def test_generator_missing_files_reads_the_registry_plan(monkeypatch, tmp_path):
     for eid in vmr.install_plan("qwen-image-21"):
         entry = vmr.VIDEO_MODEL_REGISTRY[eid]
         p = vmr.resolve_entry_dir(entry) / entry["check_files"][0]
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"x")
+        write_model_file(p)
     assert gen._is_model_downloaded("comfy:qwen-image-21") is True
     assert gen.missing_files_for("qwen-image-21") == []
 
@@ -383,6 +398,94 @@ def test_list_auto_prompt_style_follows_what_auto_renders_with(client, monkeypat
     assert data["auto_prompt_style"] in ("natural", "tags")
 
 
+def _ram_rows(monkeypatch, *, total_ram, wsl=False):
+    """The list on a machine with ``total_ram`` GB, with the registry's RAM needs
+    (Z-Image 21, Krea 2 24, FLUX 16, SDXL 10, Realistic Vision 6)."""
+    from backend.services import system_load_gate as slg
+    from backend.services import user_image_models as uim
+
+    monkeypatch.setattr(slg, "total_ram_gb", lambda: total_ram)
+    monkeypatch.setattr(slg, "running_under_wsl", lambda: wsl)
+    monkeypatch.delenv("GUAARDVARK_RAM_HARD_MIN_GB", raising=False)
+    gen = api.get_batch_image_generator().image_generator
+    base = {"downloaded": False, "availability": "downloadable", "selectable": True,
+            "description": "", "user": False, "kind": "diffusers"}
+    gen.get_available_models = lambda probe_remote=True: {
+        "zimage-turbo": {**base, "id": "Tongyi-MAI/Z-Image-Turbo", "label": "Z", "family": "zimage",
+                         "recommended": True, "order": 0, "engine": "offline"},
+        "flux-dev": {**base, "id": "comfy:flux-dev", "label": "FLUX", "family": "flux",
+                     "recommended": False, "order": 1, "engine": "comfy"},
+        "krea2-turbo": {**base, "id": "krea/Krea-2-Turbo", "label": "K", "family": "krea2",
+                        "recommended": False, "order": 2, "engine": "offline"},
+        "sd-xl": {**base, "id": "stabilityai/sdxl", "label": "SDXL", "family": "sdxl",
+                  "recommended": False, "order": 4, "engine": "offline"},
+        "realistic-vision": {**base, "id": "SG161222/rv", "label": "RV", "family": "sd",
+                             "recommended": False, "order": 6, "engine": "offline"},
+    }
+    needs = {"zimage-turbo": 21.0, "flux-dev": 16.0, "krea2-turbo": 24.0, "sd-xl": 10.0,
+             "realistic-vision": 6.0}
+    gen.model_ram_need_gb = needs.get
+    gen.model_vram_need_mb = lambda key: {"zimage-turbo": 11000, "sd-xl": 8000}.get(key)
+    monkeypatch.setattr(uim, "catalog_rows", lambda _g: [])
+    monkeypatch.setattr(uim, "family_choices", lambda: [])
+    return gen
+
+
+def test_list_sends_each_models_ram_and_vram_need_and_the_machine(client, monkeypatch):
+    _ram_rows(monkeypatch, total_ram=15.0, wsl=True)
+    data = client.get("/api/batch-image/models").get_json()["data"]
+    rows = {m["id"]: m for m in data["models"]}
+    assert rows["zimage-turbo"]["ram_gb"] == 21.0
+    assert rows["zimage-turbo"]["vram_mb"] == 11000
+    assert rows["realistic-vision"]["vram_mb"] is None
+    assert rows["zimage-turbo"]["fits_ram"] is False
+    assert rows["flux-dev"]["fits_ram"] is False        # 16 + 1.5 > 15
+    assert rows["sd-xl"]["fits_ram"] is True
+    assert data["machine"] == {"total_ram_gb": 15.0, "ram_floor_gb": 1.5, "wsl": True}
+
+
+def test_the_suggestion_moves_to_the_best_model_that_fits(client, monkeypatch):
+    _ram_rows(monkeypatch, total_ram=15.0)
+    rows = client.get("/api/batch-image/models").get_json()["data"]["models"]
+    # Z-Image and Krea 2 cannot be held; FLUX would fit nothing either and needs
+    # ComfyUI; SDXL is the first offline model by catalog order that fits.
+    assert [m["id"] for m in rows if m["recommended"]] == ["sd-xl"]
+
+
+def test_the_suggestion_is_unchanged_where_the_ram_is_there(client, monkeypatch):
+    _ram_rows(monkeypatch, total_ram=64.0)
+    rows = client.get("/api/batch-image/models").get_json()["data"]["models"]
+    assert [m["id"] for m in rows if m["recommended"]] == ["zimage-turbo"]
+    assert all(m["fits_ram"] for m in rows)
+
+
+def test_the_suggestion_stays_when_nothing_fits(client, monkeypatch):
+    _ram_rows(monkeypatch, total_ram=6.0)
+    rows = client.get("/api/batch-image/models").get_json()["data"]["models"]
+    assert [m["id"] for m in rows if m["recommended"]] == ["zimage-turbo"]
+
+
+@pytest.mark.parametrize("availability, says", [
+    ("comfyui_down", "ComfyUI is not running"),
+    ("no_engine", "ComfyUI is running but has no image engine"),
+])
+def test_the_comfyui_router_row_says_which_of_its_two_reasons(client, monkeypatch, availability, says):
+    from backend.services import user_image_models as uim
+
+    gen = api.get_batch_image_generator().image_generator
+    gen.get_available_models = lambda probe_remote=True: {
+        "comfyui": {"id": "comfy:comfyui", "downloaded": False, "availability": availability,
+                    "selectable": False, "label": "ComfyUI (auto backend)", "description": "",
+                    "recommended": False, "user": False, "family": None, "order": 1, "engine": "comfy"},
+    }
+    monkeypatch.setattr(uim, "catalog_rows", lambda _g: [])
+    monkeypatch.setattr(uim, "family_choices", lambda: [])
+    data = client.get("/api/batch-image/models").get_json()["data"]
+    (row,) = data["unavailable_models"]
+    assert row["reason"].startswith(says)
+    assert "could not be reached" not in row["reason"]
+
+
 def test_dir_bytes_counts_dest_including_incomplete(tmp_path):
     dest = tmp_path / "unet"
     dest.mkdir()
@@ -393,6 +496,32 @@ def test_dir_bytes_counts_dest_including_incomplete(tmp_path):
     (hub / "huge.incomplete").write_bytes(b"z" * 1_000_000)
     assert api._dir_bytes(dest) == 150
     assert api._dir_bytes(hub) == 1_000_000
+
+
+def test_bytes_fetched_counts_an_sd_transfer_once(tmp_path):
+    # from_pretrained fills the hub cache, save_pretrained then writes the same
+    # weights into the install folder: one transfer, two copies on disk.
+    dest = tmp_path / "Realistic_Vision_V5.1_noVAE"
+    hub = tmp_path / "hub" / "models--SG161222--Realistic_Vision_V5.1_noVAE"
+    hub.mkdir(parents=True)
+    (hub / "unet.safetensors").write_bytes(b"x" * 4000)
+    assert api._bytes_fetched([dest], 0, hub, 0) == 4000
+
+    dest.mkdir()
+    (dest / "unet.safetensors").write_bytes(b"x" * 2000)  # fp32 saved as fp16
+    assert api._bytes_fetched([dest], 0, hub, 0) == 4000
+
+    (hub / "unet.safetensors").unlink()  # the install removes the cache copy
+    assert api._bytes_fetched([dest], 0, hub, 0) == 2000
+
+
+def test_bytes_fetched_without_a_hub_cache_sums_the_install_folders(tmp_path):
+    unet, vae = tmp_path / "unet", tmp_path / "vae"
+    unet.mkdir()
+    vae.mkdir()
+    (unet / "model.safetensors").write_bytes(b"x" * 300)
+    (vae / "ae.safetensors").write_bytes(b"y" * 50)
+    assert api._bytes_fetched([unet, vae], 100, None, 0) == 250
 
 
 def test_download_409_while_thread_still_marked_running(client, monkeypatch):
@@ -420,3 +549,74 @@ def test_download_409_while_thread_still_marked_running(client, monkeypatch):
     finally:
         with api.model_download_lock:
             api.model_download_status["is_downloading"] = False
+
+
+def test_user_add_refuses_a_text_encoder_as_a_flux_model(client, monkeypatch):
+    _stub_image_inspect(monkeypatch, hf_repo="comfyanonymous/flux_text_encoders",
+                        files=[{"src": "t5xxl_fp16.safetensors", "size": 9}])
+    monkeypatch.setattr("backend.services.text_encoder_check.hf_tensors", lambda *_a, **_k: _T5_HEADER)
+    body = {
+        "url": "https://huggingface.co/comfyanonymous/flux_text_encoders/blob/main/t5xxl_fp16.safetensors",
+        "role": "generation", "family": "flux", "files": [{"src": "t5xxl_fp16.safetensors"}], "install": False,
+    }
+    payload = client.post("/api/batch-image/models/user", json=body).get_json()
+    assert payload["success"] is False
+    assert "is a T5-XXL text encoder, not a FLUX.1 model" in payload["error"]["message"]
+
+
+def test_user_add_refuses_an_encoder_in_the_wrong_slot(client, monkeypatch):
+    _stub_image_inspect(monkeypatch, hf_repo="someone/better-clip", files=[{"src": "clip.safetensors", "size": 9}])
+    monkeypatch.setattr("backend.services.text_encoder_check.hf_tensors", lambda *_a, **_k: _CLIP_L_HEADER)
+    body = {
+        "url": "https://huggingface.co/someone/better-clip/blob/main/clip.safetensors",
+        "role": "encoder", "family": "flux", "slot": "t5", "files": [{"src": "clip.safetensors"}], "install": False,
+    }
+    payload = client.post("/api/batch-image/models/user", json=body).get_json()
+    assert payload["success"] is False
+    assert "the T5-XXL slot reads a T5-XXL" in payload["error"]["message"]
+
+
+def test_user_add_encoder_is_listed_with_its_slot(client, monkeypatch):
+    from backend.services import user_image_models as uim
+    _stub_image_inspect(monkeypatch, hf_repo="someone/flan-t5", files=[{"src": "flan.safetensors", "size": 9}])
+    monkeypatch.setattr("backend.services.text_encoder_check.hf_tensors", lambda *_a, **_k: _T5_HEADER)
+    body = {
+        "url": "https://huggingface.co/someone/flan-t5/blob/main/flan.safetensors",
+        "role": "encoder", "family": "flux", "slot": "t5", "files": [{"src": "flan.safetensors"}],
+        "name": "Flan T5", "install": False,
+    }
+    payload = client.post("/api/batch-image/models/user", json=body).get_json()
+    assert payload["success"], payload
+    mid = payload["data"]["id"]
+    try:
+        assert payload["data"]["entry"]["slot"] == "t5"
+        assert payload["data"]["entry"]["files"][0]["dst"] == f"user/{mid}/flan.safetensors"
+        rows = uim.encoder_rows(api.get_batch_image_generator().image_generator)
+        assert [(r["id"], r["slot_label"], r["is_downloaded"]) for r in rows] == [(mid, "T5-XXL", False)]
+    finally:
+        uim.remove_user_model(api.get_batch_image_generator().image_generator, mid)
+
+
+def test_status_of_a_pack_handed_to_the_video_downloader_says_so(client, monkeypatch):
+    # The frontend reads both routes; the flag lets it count the run once.
+    from backend.api import batch_video_generation_api as video_api
+
+    monkeypatch.setattr(api, "model_download_status", api._idle_image_download_status())
+    monkeypatch.setattr(api, "_DELEGATED_PACK", "qwen-edit")
+    monkeypatch.setattr(video_api, "_video_model_download_status", {
+        "is_downloading": True,
+        "current_model": "qwen-edit-vae",
+        "progress": 20,
+        "status": "downloading",
+        "updated_at": time.time(),
+    })
+    data = client.get("/api/batch-image/models/download-status").get_json()["data"]
+    assert data["current_model"] == "qwen-edit"
+    assert data["delegated_to"] == "video"
+
+    # The image downloader's own run carries no flag.
+    monkeypatch.setattr(api, "_DELEGATED_PACK", None)
+    monkeypatch.setattr(video_api, "_video_model_download_status", {"is_downloading": False, "status": "idle", "updated_at": 0})
+    data = client.get("/api/batch-image/models/download-status").get_json()["data"]
+    assert "delegated_to" not in data
+

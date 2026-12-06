@@ -50,6 +50,19 @@ _model_device: Optional[str] = None
 _load_failed_reason: Optional[str] = None
 _model_vram_mb: int = 0     # weights + headroom, 0 when not GPU-resident
 _inflight: int = 0          # predict() passes in progress; blocks unload
+_deferred_reason: Optional[str] = None  # why the last _get_model() did not load (a GPU job)
+
+
+def _release_idle() -> bool:
+    """For the idle timer: False while a query runs (try again later)."""
+    return bool(unload().get("unloaded"))
+
+
+from backend.utils.idle_release import IdleRelease  # noqa: E402
+
+# Unloads the model after GUAARDVARK_GPU_IDLE_TIMEOUT (300 s) without a query,
+# whether or not this process runs the GPU orchestrator.
+_idle = IdleRelease("reranker", _release_idle)
 
 
 def is_enabled() -> bool:
@@ -65,6 +78,9 @@ def model_name() -> str:
 # Install takes the files CrossEncoder reads, not the repo's other formats.
 _INSTALL_PATTERNS = ["*.json", "*.safetensors", "*.model", "*.txt"]
 INSTALL_SIZE_GB = {"BAAI/bge-reranker-v2-m3": 2.3}
+# Licence of each model Install knows (backend/services/model_license.py), read
+# 2026-12-02. A model named in GUAARDVARK_RERANK_MODEL that is not here has none on record.
+MODEL_LICENSES = {"BAAI/bge-reranker-v2-m3": "Apache-2.0"}
 
 _install_lock = threading.Lock()
 _install: Dict[str, Any] = {"state": "idle", "model": None, "progress": None,
@@ -81,7 +97,11 @@ def _local_snapshot(name: str) -> Optional[str]:
         return None
     folder = os.fspath(path)
     has_config = os.path.isfile(os.path.join(folder, "config.json"))
-    has_weights = any(f.endswith(".safetensors") for f in os.listdir(folder))
+    from backend.utils.model_file_integrity import file_complete
+    has_weights = any(
+        f.endswith(".safetensors") and file_complete(os.path.join(folder, f))
+        for f in os.listdir(folder)
+    )
     return folder if has_config and has_weights else None
 
 
@@ -128,27 +148,41 @@ def relevance_floor() -> Optional[float]:
 
 
 def drop_unrelated(results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
-    """Keep the retrieved passages this reranker rates related to the question.
+    """Keep the retrieved passages rated related to the question.
 
-    Applies only when the reranker scored this retrieval and its model has a
-    floor. A hit it did not score, such as a dependency-expansion chunk, stays
-    only beside a surviving scored hit from the same source. Returns (kept,
+    When this reranker scored the retrieval, its floor decides, if its model
+    has one. Otherwise the search's ``vector_related`` mark decides
+    (indexing_service._judge_by_vector_score), where the embedding model has a
+    floor. A hit that was not rated, such as a dependency-expansion chunk, stays
+    only beside a surviving rated hit from the same source. Returns (kept,
     number dropped).
     """
-    floor = relevance_floor()
-    scored = [r for r in results if r.get("rerank_score") is not None]
-    if not floor or not scored:
+    if any(r.get("rerank_score") is not None for r in results):
+        floor = relevance_floor()
+        if not floor:
+            return results, 0
+
+        def _rated(r):
+            return r.get("rerank_score") is not None
+
+        def _related(r):
+            return r["rerank_score"] >= floor
+    else:
+        def _rated(r):
+            return r.get("vector_related") is not None
+
+        def _related(r):
+            return r["vector_related"]
+
+    rated = [r for r in results if _rated(r)]
+    if not rated:
         return results, 0
 
     def _source(r):
         return (r.get("metadata") or {}).get("source_filename")
 
-    related_sources = {_source(r) for r in scored if r["rerank_score"] >= floor}
-    kept = [
-        r for r in results
-        if (r["rerank_score"] >= floor if r.get("rerank_score") is not None
-            else _source(r) in related_sources)
-    ]
+    related_sources = {_source(r) for r in rated if _related(r)}
+    kept = [r for r in results if (_related(r) if _rated(r) else _source(r) in related_sources)]
     return kept, len(results) - len(kept)
 
 
@@ -171,6 +205,17 @@ def _cuda_unusable_reason() -> Optional[str]:
         return f"CUDA check failed ({e.__class__.__name__})"
 
 
+def _gpu_job_reason() -> Optional[str]:
+    """Why the card belongs to a GPU job now (the cross-process GPU lease, or a
+    ComfyUI render), or None. Never raises."""
+    try:
+        from backend.utils.gpu_check import gpu_reserved_reason
+        return gpu_reserved_reason()
+    except Exception as e:  # noqa: BLE001 - an unreadable signal is no job
+        logger.debug("Reranker: GPU job probe failed (%s)", e)
+        return None
+
+
 def _why_not_cuda() -> Optional[str]:
     """Why the model should not load on the GPU here now, or None when it may.
 
@@ -186,6 +231,12 @@ def _why_not_cuda() -> Optional[str]:
     unusable = _cuda_unusable_reason()
     if unusable:
         return f"no usable GPU in this process ({unusable})"
+    # The free-memory floor is not enough on its own: mid-render a ComfyUI job
+    # leaves ~3.3 GB free on a 16 GB card, the model took 1.3 GB of it, and the
+    # next booking of the same job came up short.
+    held = _gpu_job_reason()
+    if held:
+        return f"{held}; the GPU is left to it"
     try:
         floor_mb = int(os.environ.get("GUAARDVARK_RERANK_MIN_VRAM_MB", "3000"))
         from backend.services.gpu_resource_coordinator import has_gpu, get_available_vram
@@ -232,6 +283,26 @@ def _measure_vram_mb(model) -> int:
         return 0
 
 
+def _deferred_for_gpu_job() -> Optional[str]:
+    """Why this query skips the cross-encoder, or None to rerank as usual.
+
+    While a GPU job holds the card a model not yet loaded is not loaded at all
+    in a process that could put it on the GPU: on the card it would take memory
+    the job counts on, and a CPU copy takes 27-67 s per retrieval and stays on
+    the CPU after the job. The query keeps the fused order, as when the model
+    is not installed, and chat answers at once. A model already loaded keeps
+    serving.
+    """
+    if _model is not None or _load_failed_reason is not None:
+        return None
+    if in_mcp_process() or _cuda_unusable_reason():
+        return None   # CPU here whatever the card is doing
+    held = _gpu_job_reason()
+    if not held:
+        return None
+    return f"skipped while {held}"
+
+
 def _get_model():
     """Load the cross-encoder once. Returns None if unavailable (never raises).
 
@@ -239,9 +310,13 @@ def _get_model():
     failure to remember: the next query checks again, so an Install takes
     effect without a restart.
     """
+    global _deferred_reason
     if _model is not None or _load_failed_reason is not None:
         return _model
     if not is_installed():
+        return None
+    _deferred_reason = _deferred_for_gpu_job()
+    if _deferred_reason:
         return None
     with _lock:
         if _model is None and _load_failed_reason is None:
@@ -293,6 +368,10 @@ def _load_locked(device: str) -> None:
         _model = CrossEncoder(name, local_files_only=True, **kwargs)
         _model_device = device
         _model_vram_mb = _measure_vram_mb(_model) if device == "cuda" else 0
+        # On the GPU it gives the card back; a CPU copy in a process that could
+        # use the GPU leaves so the next query can load it there.
+        if device == "cuda" or (_cuda_unusable_reason() is None and not in_mcp_process()):
+            _idle.arm()
         logger.info(
             "Reranker: ready (%s on %s%s)", name, device,
             f", ~{_model_vram_mb}MB VRAM" if _model_vram_mb else "",
@@ -312,6 +391,23 @@ def status() -> Dict[str, Any]:
         "in_use": _inflight,
         "model": model_name(),
     }
+
+
+def _license_pair(name: str):
+    return {"license": MODEL_LICENSES.get(name)}, name
+
+
+def license_entries():
+    """``(entry, name)`` for the reranker model this install is set to use, as
+    the gate hands it to model_license."""
+    yield _license_pair(model_name())
+
+
+def commercial_block_reason(name: Optional[str] = None) -> Optional[str]:
+    """Why Commercial-safe models refuses to install the reranker model, or None."""
+    from backend.services import model_license
+
+    return model_license.commercial_block_reason(*_license_pair(name or model_name()))
 
 
 def install_status() -> Dict[str, Any]:
@@ -334,6 +430,15 @@ def start_install() -> Dict[str, Any]:
     name = model_name()
     if is_installed():
         return install_status()
+    blocked = commercial_block_reason(name)
+    if blocked:
+        with _install_lock:
+            if _install["state"] != "running":
+                _install.update({"state": "failed", "model": name, "progress": None, "error": blocked})
+        return install_status()
+    from backend.utils import network_access as na
+
+    na.require(na.hugging_face_url(), "model-install")
     with _install_lock:
         # install_status() takes _install_lock too, so it is called only
         # after the lock is released: a second Install used to hang here.
@@ -462,8 +567,10 @@ def _predict(model, query: str, texts: List[str]) -> List[float]:
     """One score per text, in order. Chat and the backend's score route both
     score through here, so the same inputs give the same scores."""
     pairs = [(query, t[:PASSAGE_CHARS]) for t in texts]
+    _idle.touch()
     with _pinned():
         scores = model.predict(pairs, show_progress_bar=False)
+    _idle.touch()
     return [float(s) for s in scores]
 
 
@@ -623,7 +730,7 @@ def rerank(query: str, results: List[Dict[str, Any]],
     if scores is None:
         model = _get_model()
         if model is None:
-            info["reason"] = _load_failed_reason or (
+            info["reason"] = _deferred_reason or _load_failed_reason or (
                 "model unavailable" if is_installed() else not_installed_reason())
             return results, info
         try:

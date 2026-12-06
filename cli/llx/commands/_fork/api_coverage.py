@@ -29,6 +29,12 @@ from __future__ import annotations
 # --- exposed ---------------------------------------------------------------
 # area -> the command group(s) that drive it
 EXPOSED: dict[str, str] = {
+    # Upstream's own command groups (3.6-3.9); they landed with the same merge.
+    "media_recipe": "style recipe inspection (commands/recipes.py)",
+    "update": "update",
+    "varkvid": "varkvid",
+    "video_gif": "gif",
+    "video_style": "style",
     "agent_chat": "chat (REPL agent mode)",
     "agent_control": "chat --abort (REPL)",
     "agents": "agents",
@@ -91,6 +97,20 @@ PLANNED: dict[str, str] = {}
 # --- not exposed -----------------------------------------------------------
 # area -> the reason there is no CLI command
 NOT_EXPOSED: dict[str, str] = {
+    # Areas upstream added after this table was written (3.4-3.9) that stay Studio-side.
+    "long_shot": "the long-shot builder is an Editor surface; its render is a job the CLI can watch",
+    "night_shift": "scheduling is set on the page that starts the job; MCP has schedule_job",
+    "ollama_models": "the Manage Chat Models catalog dialog; models drives /api/model instead",
+    "self_edit": "reviewing and reverting Guaardvark's own code changes is a Studio surface",
+    # Areas upstream added after this table was written (3.4-3.9). Each is a Studio
+    # or MCP surface; the generic `api request` escape hatch still reaches them.
+    "agent_browser": "installs the agent's browser build; Settings > Chat is the surface",
+    "agent_undo": "undo copies of file changes agent tools made; the Studio reviews and restores them",
+    "camera": "browser camera frames for video chat; a per-turn upload from the chat page",
+    "chat_plans": "plan-mode plans are approved and run inside chat, so the chat group covers them",
+    "image_edit": "the Image Edit page (face checks, likeness consent, runs); photos are a Studio surface",
+    "image_to_3d": "the Image-to-3D page; the generate_3d_model tool is reached through chat and MCP",
+    "library": "Library folder consent; adding a folder is a person's consent, so it stays in the Studio",
     "addresses": "contacts / address book — Studio-only surface",
     "admin_filename_cleanup": "maintenance endpoint for filename cleanup; no user-facing command",
     "auth": "web session login; the CLI authenticates with an API key instead",
@@ -105,7 +125,6 @@ NOT_EXPOSED: dict[str, str] = {
     "code_search": "exact-text search; reached through code-intelligence for CLI purposes",
     "csv_compare": "CSV comparison UI",
     "diagnostics": "diagnostics bundle for support",
-    "distributed": "distributed execution internals",
     "doc_query": "document Q&A internals; search serves the CLI",
     "docs": "in-app documentation browser",
     "enhanced_context_generation": "context generation internals",
@@ -114,7 +133,6 @@ NOT_EXPOSED: dict[str, str] = {
     "file_operations": "bulk file operations used by the documents UI",
     "google_indexing": "search-engine submission workflow (Studio)",
     "gpu_orchestrator": "GPU budget internals; gpu and dashboard surface the state",
-    "hierarchy": "folder-tree internals; files uses the files API",
     "image": "raw image serving for the Studio",
     "index_mgmt": "index administration internals",
     "log": "log API for the Studio viewer; the CLI reads the log directory directly",

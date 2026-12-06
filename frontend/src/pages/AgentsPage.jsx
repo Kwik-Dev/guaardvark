@@ -1,13 +1,12 @@
 // frontend/src/pages/AgentsPage.jsx
-// The built-in agents as tiles in four groups, or as one table. A click opens
-// the editor; a right-click offers Edit, Test, Enable/Disable, Copy id and Reset.
+// The built-in agents as tiles, each group a card on the shared board, or as
+// one table. A click opens the editor; a right-click offers Edit, Test, Enable/Disable, Copy id and Reset.
 /* eslint-env browser */
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import PageLayout from "../components/layout/PageLayout";
 import CollapsibleAlertSnackbar from "../components/common/CollapsibleAlertSnackbar";
 import {
-  Alert,
   Box,
   CircularProgress,
   Dialog,
@@ -25,6 +24,7 @@ import {
   ToggleButton,
   ToggleButtonGroup,
   Tooltip,
+  Typography,
 } from "@mui/material";
 import CollapsibleAlert from "../components/common/CollapsibleAlert";
 import {
@@ -41,7 +41,8 @@ import ViewModule from "@mui/icons-material/ViewModule";
 import EmptyState from "../components/common/EmptyState";
 import EntityContextMenu from "../components/common/EntityContextMenu";
 import { ContextualLoader } from "../components/common/LoadingStates";
-import { ActionButton, Cluster } from "../components/settings/ui";
+import { ActionButton } from "../components/settings/ui";
+import { CardWorkspace } from "../components/board";
 import AgentTile, { agentEdits, agentStatus, agentTone } from "../components/agents/AgentTile";
 import AgentEditDialog, { ResetAgentDialog } from "../components/agents/AgentEditDialog";
 import useContextMenu from "../hooks/useContextMenu";
@@ -49,30 +50,32 @@ import copyText from "../utils/copyText";
 import { executeAgent, getAgents, resetAgent, toggleAgent } from "../api/agentsService";
 import { createPlan } from "../api/orchestratorService";
 import { useStatus } from "../contexts/StatusContext";
+import { translate, useUiTranslation } from "../i18n";
 
-const GROUPS = [
+// A function, so the labels are worded in the interface language when the groups are built.
+const agentGroups = () => [
   {
     key: "create",
-    label: "Create",
-    help: "Agents that write pages, code and data files.",
+    label: translate("agents.groups.create"),
+    help: translate("agents.groups.createHelp"),
     order: ["content_creator", "code_assistant", "data_analyst"],
   },
   {
     key: "web",
-    label: "Web",
-    help: "Agents that search, read and drive web pages. They need web access on in Settings.",
+    label: translate("agents.groups.web"),
+    help: translate("agents.groups.webHelp"),
     order: ["research_agent", "browser_automation"],
   },
   {
     key: "computer",
-    label: "This computer",
-    help: "Agents that act on this machine: the agent's own screen, the desktop and media playback.",
+    label: translate("agents.groups.computer"),
+    help: translate("agents.groups.computerHelp"),
     order: ["agent_vision_control", "desktop_automation", "media_control"],
   },
   {
     key: "routing",
-    label: "Routing",
-    help: "General Assistant takes what no specialist matches; Task Orchestrator splits a multi-step request across agents.",
+    label: translate("agents.groups.routing"),
+    help: translate("agents.groups.routingHelp"),
     order: ["general_assistant", "orchestrator_agent"],
   },
 ];
@@ -80,8 +83,9 @@ const GROUPS = [
 const isOrchestrator = (agent) => agent?.agent_type === "orchestrator";
 
 function groupAgents(agents) {
-  const known = new Set(GROUPS.map((g) => g.key));
-  const groups = GROUPS.map((group) => ({
+  const definitions = agentGroups();
+  const known = new Set(definitions.map((g) => g.key));
+  const groups = definitions.map((group) => ({
     ...group,
     agents: agents
       .filter((a) => a.group === group.key)
@@ -92,18 +96,26 @@ function groupAgents(agents) {
       }),
   }));
   const other = agents.filter((a) => !known.has(a.group));
-  if (other.length) groups.push({ key: "other", label: "Other", help: "", agents: other });
+  if (other.length) groups.push({ key: "other", label: translate("agents.groups.other"), help: "", agents: other });
   return groups.filter((g) => g.agents.length > 0);
 }
 
 
-// Fixed-width tiles: they wrap instead of stretching across the row when a
-// group has only one or two agents.
+// Tiles share the width of their group's card and wrap as it narrows.
 const TILE_GRID = {
   display: "grid",
-  gridTemplateColumns: "repeat(auto-fill, minmax(300px, 360px))",
+  gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
   gap: 1.5,
 };
+
+// Where each group's card sits by default; a group without a place goes under the rest.
+const GROUP_CARD_LAYOUT = {
+  create: { x: 0, y: 0, w: 110, h: 23 },
+  web: { x: 110, y: 0, w: 65, h: 23 },
+  computer: { x: 0, y: 23, w: 110, h: 23 },
+  routing: { x: 110, y: 23, w: 65, h: 23 },
+};
+const EXTRA_GROUP_LAYOUT = { x: 0, y: 46, w: 175, h: 23 };
 
 // Tiles or table, remembered in this browser.
 const VIEW_KEY = "agentsPageViewMode";
@@ -127,19 +139,21 @@ const TONE_COLOR = { ok: "success.main", warn: "warning.main", off: "text.disabl
 const HEAD_CELL = { fontWeight: 700, fontSize: "0.72rem", whiteSpace: "nowrap" };
 
 /** Every agent in one table, in the same group order as the tiles. */
-const AgentsTable = ({ groups, onOpen, onContextMenu }) => (
+const AgentsTable = ({ groups, onOpen, onContextMenu }) => {
+  const { t } = useUiTranslation();
+  return (
   <TableContainer component={Paper} variant="outlined">
-    <Table size="small" aria-label="Agents">
+    <Table size="small" aria-label={t("agents.table.label")}>
       <TableHead>
         <TableRow>
-          <TableCell sx={HEAD_CELL}>Agent</TableCell>
-          <TableCell sx={HEAD_CELL}>Group</TableCell>
-          <TableCell sx={HEAD_CELL}>What it does</TableCell>
-          <TableCell sx={HEAD_CELL}>Status</TableCell>
-          <TableCell sx={HEAD_CELL} align="right">Tools</TableCell>
-          <TableCell sx={HEAD_CELL} align="right">Max steps</TableCell>
-          <TableCell sx={HEAD_CELL}>Model</TableCell>
-          <TableCell sx={HEAD_CELL}>Edited</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.agent")}</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.group")}</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.whatItDoes")}</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.status")}</TableCell>
+          <TableCell sx={HEAD_CELL} align="right">{t("agents.table.tools")}</TableCell>
+          <TableCell sx={HEAD_CELL} align="right">{t("agents.table.maxSteps")}</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.model")}</TableCell>
+          <TableCell sx={HEAD_CELL}>{t("agents.table.edited")}</TableCell>
         </TableRow>
       </TableHead>
       <TableBody>
@@ -191,7 +205,7 @@ const AgentsTable = ({ groups, onOpen, onContextMenu }) => (
                 <TableCell align="right">{isOrchestrator(agent) ? "—" : tools}</TableCell>
                 <TableCell align="right">{isOrchestrator(agent) ? "—" : agent.max_iterations}</TableCell>
                 <TableCell sx={{ color: agent.model ? "text.primary" : "text.secondary", whiteSpace: "nowrap" }}>
-                  {agent.model || "Chat model"}
+                  {agent.model || t("agents.table.chatModel")}
                 </TableCell>
                 <TableCell sx={{ color: "text.secondary" }}>{edits.length ? edits.join(", ") : "—"}</TableCell>
               </TableRow>
@@ -201,9 +215,11 @@ const AgentsTable = ({ groups, onOpen, onContextMenu }) => (
       </TableBody>
     </Table>
   </TableContainer>
-);
+  );
+};
 
 const AgentsPage = () => {
+  const { t, language } = useUiTranslation();
   const { activeModel, isLoadingModel, modelError } = useStatus();
   const [agents, setAgents] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -241,10 +257,10 @@ const AgentsPage = () => {
       if (response?.success) {
         setAgents(response.agents || []);
       } else {
-        setError(response?.error || "Failed to load agents");
+        setError(response?.error || t("agents.page.loadFailed"));
       }
     } catch (err) {
-      setError(err?.message || "Failed to load agents");
+      setError(err?.message || t("agents.page.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -254,7 +270,7 @@ const AgentsPage = () => {
     loadAgents();
   }, [loadAgents]);
 
-  const groups = useMemo(() => groupAgents(agents), [agents]);
+  const groups = useMemo(() => groupAgents(agents), [agents, language]);
   const editing = agents.find((a) => a.id === editingId) || null;
 
   const replaceAgent = useCallback((updated) => {
@@ -271,12 +287,16 @@ const AgentsPage = () => {
         if (res?.success) {
           if (res.agent) replaceAgent(res.agent);
           else setAgents((prev) => prev.map((a) => (a.id === agent.id ? { ...a, enabled: res.enabled } : a)));
-          notify(`${agent.name} ${res.enabled ? "enabled" : "disabled"}`);
+          notify(
+            res.enabled
+              ? t("agents.page.enabled", { name: agent.name })
+              : t("agents.page.disabled", { name: agent.name }),
+          );
         } else {
-          notifyError(res?.error || "Toggle failed");
+          notifyError(res?.error || t("agents.page.toggleFailed"));
         }
       } catch (err) {
-        notifyError(err?.message || "Toggle failed");
+        notifyError(err?.message || t("agents.page.toggleFailed"));
       }
     },
     [notify, notifyError, replaceAgent],
@@ -285,8 +305,8 @@ const AgentsPage = () => {
   const copyId = useCallback(
     async (agent) => {
       // copyText falls back to execCommand: navigator.clipboard is absent over plain http on the LAN.
-      if (await copyText(agent.id)) notify(`Copied ${agent.id}`);
-      else notifyError("Could not copy to the clipboard");
+      if (await copyText(agent.id)) notify(t("agents.page.copied", { id: agent.id }));
+      else notifyError(t("agents.page.copyFailed"));
     },
     [notify, notifyError],
   );
@@ -298,13 +318,13 @@ const AgentsPage = () => {
       const res = await resetAgent(resetTarget.id);
       if (res?.success) {
         replaceAgent(res.agent);
-        notify(`${resetTarget.name} reset to default`);
+        notify(t("agents.reset.done", { name: resetTarget.name }));
         setResetTarget(null);
       } else {
-        notifyError(res?.error || "Reset failed");
+        notifyError(res?.error || t("agents.reset.failed"));
       }
     } catch (err) {
-      notifyError(err?.message || "Reset failed");
+      notifyError(err?.message || t("agents.reset.failed"));
     } finally {
       setResetting(false);
     }
@@ -323,7 +343,7 @@ const AgentsPage = () => {
     try {
       context = testContextJson?.trim() ? JSON.parse(testContextJson) : {};
     } catch (_e) {
-      setTestResult({ success: false, error: "Context must be valid JSON" });
+      setTestResult({ success: false, error: t("agents.test.invalidContext") });
       return;
     }
     setTestRunning(true);
@@ -335,7 +355,7 @@ const AgentsPage = () => {
         : await executeAgent({ agent_id: testAgent.id, message: testMessage, context });
       setTestResult(res);
     } catch (err) {
-      setTestResult({ success: false, error: err?.message || "Agent execution failed" });
+      setTestResult({ success: false, error: err?.message || t("agents.test.executionFailedError") });
     } finally {
       setTestRunning(false);
     }
@@ -347,12 +367,12 @@ const AgentsPage = () => {
     if (!agent) return [];
     const edits = agentEdits(agent);
     return [
-      { label: "Edit", onClick: () => setEditingId(agent.id) },
-      { label: "Test", onClick: () => openTest(agent) },
-      { label: agent.enabled ? "Disable" : "Enable", onClick: () => handleToggle(agent) },
-      { label: "Copy id", onClick: () => copyId(agent) },
+      { label: t("agents.actions.edit"), onClick: () => setEditingId(agent.id) },
+      { label: t("agents.actions.test"), onClick: () => openTest(agent) },
+      { label: agent.enabled ? t("agents.actions.disable") : t("agents.actions.enable"), onClick: () => handleToggle(agent) },
+      { label: t("agents.actions.copyId"), onClick: () => copyId(agent) },
       {
-        label: "Reset to default",
+        label: t("agents.actions.resetToDefault"),
         dividerBefore: true,
         disabled: edits.length === 0,
         onClick: () => setResetTarget(agent),
@@ -362,29 +382,29 @@ const AgentsPage = () => {
 
   return (
     <PageLayout
-      title="Agents"
+      title={t("agents.page.title")}
       variant="standard"
       actions={
         <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-          <ToggleButtonGroup value={view} exclusive onChange={changeView} size="small" aria-label="Agents view">
-            <ToggleButton value="tiles" aria-label="Tile view">
-              <Tooltip title="Tile view">
+          <ToggleButtonGroup value={view} exclusive onChange={changeView} size="small" aria-label={t("agents.page.viewLabel")}>
+            <ToggleButton value="tiles" aria-label={t("agents.page.tileView")}>
+              <Tooltip title={t("agents.page.tileView")}>
                 <ViewModule fontSize="small" />
               </Tooltip>
             </ToggleButton>
-            <ToggleButton value="table" aria-label="Table view">
-              <Tooltip title="Table view">
+            <ToggleButton value="table" aria-label={t("agents.page.tableView")}>
+              <Tooltip title={t("agents.page.tableView")}>
                 <ViewList fontSize="small" />
               </Tooltip>
             </ToggleButton>
           </ToggleButtonGroup>
           <ActionButton startIcon={<Refresh />} onClick={loadAgents} disabled={loading}>
-            Refresh
+            {t("common.refresh")}
           </ActionButton>
         </Box>
       }
       modelStatus
-      activeModel={isLoadingModel ? "Loading..." : modelError ? "Error" : activeModel}
+      activeModel={isLoadingModel ? t("common.loading") : modelError ? t("common.error") : activeModel}
     >
       {error && (
         <CollapsibleAlert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
@@ -394,33 +414,44 @@ const AgentsPage = () => {
 
       {loading && agents.length === 0 ? (
         <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
-          <ContextualLoader loading message="Loading agents..." showProgress={false} inline />
+          <ContextualLoader loading message={t("agents.page.loading")} showProgress={false} inline />
         </Box>
       ) : agents.length === 0 ? (
         <EmptyState
           icon={<SmartToyOutlined />}
-          title="No agents found"
-          description="Agents will appear here once configured"
+          title={t("agents.page.emptyTitle")}
+          description={t("agents.page.emptyDescription")}
         />
       ) : view === "table" ? (
         <AgentsTable groups={groups} onOpen={(a) => setEditingId(a.id)} onContextMenu={(event, a) => menu.open(event, a)} />
       ) : (
-        <Box sx={{ display: "flex", flexDirection: "column", gap: 2.5 }}>
-          {groups.map((group) => (
-            <Cluster key={group.key} label={group.label} help={group.help || undefined}>
-              <Box sx={TILE_GRID}>
-                {group.agents.map((agent) => (
-                  <AgentTile
-                    key={agent.id}
-                    agent={agent}
-                    onOpen={(a) => setEditingId(a.id)}
-                    onContextMenu={(event, a) => menu.open(event, a)}
-                  />
-                ))}
+        <CardWorkspace
+          boardKey="agents"
+          cards={groups.map((group) => ({
+            id: group.key,
+            title: group.label,
+            layout: GROUP_CARD_LAYOUT[group.key] || EXTRA_GROUP_LAYOUT,
+            body: (
+              <Box sx={{ p: 1.5, display: "flex", flexDirection: "column", gap: 1 }}>
+                {group.help && (
+                  <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                    {group.help}
+                  </Typography>
+                )}
+                <Box sx={TILE_GRID}>
+                  {group.agents.map((agent) => (
+                    <AgentTile
+                      key={agent.id}
+                      agent={agent}
+                      onOpen={(a) => setEditingId(a.id)}
+                      onContextMenu={(event, a) => menu.open(event, a)}
+                    />
+                  ))}
+                </Box>
               </Box>
-            </Cluster>
-          ))}
-        </Box>
+            ),
+          }))}
+        />
       )}
 
       <EntityContextMenu
@@ -434,7 +465,11 @@ const AgentsPage = () => {
         onClose={() => setEditingId(null)}
         onSaved={(updated, { reset } = {}) => {
           replaceAgent(updated);
-          notify(reset ? `${updated?.name || "Agent"} reset to default` : "Agent updated");
+          notify(
+            reset
+              ? t("agents.reset.done", { name: updated?.name || t("agents.page.unnamedAgent") })
+              : t("agents.page.updated"),
+          );
         }}
         onToggle={handleToggle}
         onTest={openTest}
@@ -450,21 +485,20 @@ const AgentsPage = () => {
       />
 
       <Dialog open={Boolean(testAgent)} onClose={() => setTestAgent(null)} maxWidth="md" fullWidth>
-        <DialogTitle>Test {testAgent?.name}</DialogTitle>
+        <DialogTitle>{t("agents.test.title", { name: testAgent?.name })}</DialogTitle>
         <DialogContent>
           {isOrchestrator(testAgent) ? (
-            <Alert severity="info" sx={{ mb: 2 }}>
-              Shows the plan the orchestrator makes for this message; the steps are not run.
-            </Alert>
+            <CollapsibleAlert severity="info" sx={{ mb: 2 }}>
+              {t("agents.test.planOnly")}
+            </CollapsibleAlert>
           ) : (
-            <Alert severity="info" sx={{ mb: 2 }}>
-              Run really runs the agent with this message, the same as asking in chat: it uses its tools and may create
-              files in Guaardvark&apos;s outputs folder.
-            </Alert>
+            <CollapsibleAlert severity="info" sx={{ mb: 2 }}>
+              {t("agents.test.realRun")}
+            </CollapsibleAlert>
           )}
           <TextField
             fullWidth
-            label="Message"
+            label={t("agents.test.message")}
             value={testMessage}
             onChange={(e) => setTestMessage(e.target.value)}
             sx={{ mt: 1, mb: 2 }}
@@ -473,7 +507,7 @@ const AgentsPage = () => {
           />
           <TextField
             fullWidth
-            label="Context (JSON)"
+            label={t("agents.test.context")}
             value={testContextJson}
             onChange={(e) => setTestContextJson(e.target.value)}
             sx={{ mb: 2 }}
@@ -489,9 +523,9 @@ const AgentsPage = () => {
               >
                 {testOk
                   ? isOrchestrator(testAgent)
-                    ? "Plan made"
-                    : `Execution complete (${testResult?.result?.iterations || 0} iterations)`
-                  : testResult?.error || testResult?.result?.error || "Execution failed"}
+                    ? t("agents.test.planMade")
+                    : t("agents.test.complete", { iterations: testResult?.result?.iterations || 0 })
+                  : testResult?.error || testResult?.result?.error || t("agents.test.failed")}
               </CollapsibleAlert>
               <Box
                 component="pre"
@@ -515,14 +549,14 @@ const AgentsPage = () => {
           )}
         </DialogContent>
         <DialogActions>
-          <ActionButton onClick={() => setTestAgent(null)}>Close</ActionButton>
+          <ActionButton onClick={() => setTestAgent(null)}>{t("common.close")}</ActionButton>
           <ActionButton
             kind="primary"
             startIcon={testRunning ? <CircularProgress size={14} color="inherit" /> : <PlayArrow />}
             onClick={runTest}
             disabled={testRunning || !testMessage.trim()}
           >
-            Run
+            {t("agents.test.run")}
           </ActionButton>
         </DialogActions>
       </Dialog>

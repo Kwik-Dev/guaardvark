@@ -3,6 +3,7 @@ with GPU / plugin / plugin-HTTP all mocked. The real GPU generation + melt
 assembly are exercised separately on a short song (Phase 4/5)."""
 import contextlib
 import os
+import traceback
 from pathlib import Path
 
 import pytest
@@ -50,13 +51,24 @@ def stage_plugins(monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def _keyframe_default(monkeypatch):
+    """A new project's keyframe model without probing this machine.
+
+    The real default asks the image generator which weights are installed,
+    which reads ComfyUI's version through the PluginManager."""
+    monkeypatch.setattr("backend.services.music_video_service.default_keyframe_model",
+                        lambda: "flux-schnell")
+
+
 @pytest.fixture
 def no_plugin_manager(monkeypatch):
     """Records, and refuses, any reach for the PluginManager itself."""
     reached = []
 
     def refuse(*args, **kwargs):
-        reached.append(True)
+        # The callers, so a failing "== []" says who reached for it.
+        reached.append("".join(traceback.format_stack(limit=14)))
         raise AssertionError("the PluginManager was reached from a unit test")
 
     monkeypatch.setattr("backend.plugins.plugin_manager.get_plugin_manager", refuse)
@@ -135,7 +147,7 @@ def test_analyzer_seeds_cut_plan_and_gates(app, sent, monkeypatch, tmp_path, sta
     db.session.refresh(mv)
     assert mv.status != "failed_analyzing", mv.error_blob
     assert stage_plugins == [("music-video", "analyzing")]
-    assert no_plugin_manager == []
+    assert no_plugin_manager == [], "".join(no_plugin_manager)
     assert mv.cut_plan and len(mv.cut_plan) >= 1
     assert mv.clips and all(c["status"] == "pending" for c in mv.clips)
     # Director prompts are seeded per cut (distinct, not the global style).
@@ -188,7 +200,7 @@ def test_analyzer_stores_the_guarded_prompts_not_the_raw_shot_text(
     assert mv.status != "failed_analyzing", mv.error_blob
     assert mv.current_stage == "awaiting_approval"
     assert stage_plugins == [("music-video", "analyzing")]
-    assert no_plugin_manager == []
+    assert no_plugin_manager == [], "".join(no_plugin_manager)
 
     expected = director._ensure_distinct_and_energy_aware(
         [f"a lone crow on a wire, {style}"] * 3, cut_plan, style,
@@ -337,7 +349,9 @@ def test_assembler_sets_output_and_completes(app, sent, monkeypatch, tmp_path):
 
     def fake_post(url, json=None, timeout=None, **k):
         captured["body"] = json
-        return _Resp({"rendered_mp4": "/out/final.mp4", "documents": [{"id": 77}]})
+        # The editor registers the project file and the render; the render is the output.
+        return _Resp({"rendered_mp4": "/out/final.mp4", "documents": [
+            {"id": 76, "path": "/out/final.mlt"}, {"id": 77, "path": "/out/final.mp4"}]})
     monkeypatch.setattr(mvt.requests, "post", fake_post, raising=False)
 
     mvt.run_assembler(mv.id)
@@ -746,3 +760,129 @@ def test_an_approved_cut_lets_the_video_assemble(app, sent, tmp_path):
     db.session.refresh(mv)
     assert mv.current_stage == "assembling"
     assert ("music_video.run_assembler", (mv.id,)) in sent.calls
+
+
+# --- MOSS-Image keyframes ----------------------------------------------------
+
+class _StillRecorder:
+    """Stands in for ComfyUIImageGenerator; records each render's arguments."""
+    calls = []
+
+    def __init__(self, **kw):
+        self.init = kw
+
+    def generate_image(self, **kw):
+        _StillRecorder.calls.append(kw)
+        Path(kw["output_path"]).write_bytes(b"x")
+        return kw["output_path"]
+
+
+@pytest.fixture
+def still_recorder(monkeypatch):
+    import backend.services.comfyui_image_generator as cig
+    _StillRecorder.calls = []
+    monkeypatch.setattr(cig, "ComfyUIImageGenerator", _StillRecorder)
+    return _StillRecorder.calls
+
+
+def test_moss_keyframes_take_the_registry_settings(app, still_recorder, tmp_path):
+    svc = MusicVideoService(db.session)
+    mv = _mk(svc, settings={"keyframe_model": "moss-image"})
+    out = str(tmp_path / "kf.png")
+    assert mvt._render_stills_keyframe(mv, mvt._settings(mv), "a long prose shot", output_path=out, seed=7) == out
+    (call,) = still_recorder
+    assert call["model"] == "moss-image"
+    assert (call["width"], call["height"]) == (1344, 768)
+    assert (call["steps"], call["cfg"], call["steps_explicit"]) == (25, 2.5, False)
+    assert call["prompt"] == "a long prose shot"
+    # No negative is passed, so the graph uses MOSS-Image's own template negative.
+    assert call.get("negative_prompt") is None
+    assert call["seed"] == 7
+
+
+def test_moss_keyframes_keep_typed_steps_and_snap_the_canvas(app, still_recorder, tmp_path):
+    svc = MusicVideoService(db.session)
+    mv = _mk(svc, settings={"keyframe_model": "moss-image", "keyframe_steps": 40,
+                            "still_width": 1000, "still_height": 562})
+    mvt._render_stills_keyframe(mv, mvt._settings(mv), "p", output_path=str(tmp_path / "kf.png"), seed=1)
+    (call,) = still_recorder
+    assert (call["steps"], call["steps_explicit"]) == (40, True)
+    assert (call["width"], call["height"]) == (992, 560)
+
+
+def test_a_clip_on_moss_renders_its_keyframe_as_an_images_page_still(app, still_recorder, monkeypatch, tmp_path):
+    import backend.services.comfyui_video_generator as cvg
+    import backend.services.job_operation_gate as jog
+
+    svc = MusicVideoService(db.session)
+    mv = _mk(svc, settings={"keyframe_model": "moss-image", "i2v_engine": "wan"})
+    clip = {"index": 0, "start": 0.0, "end": 2.0, "clip_path": None, "status": "pending",
+            "prompt": "a distinct shot"}
+    mv.clips = [clip]
+    db.session.commit()
+
+    wan_out = tmp_path / "wan.mp4"
+    wan_out.write_bytes(b"x")
+    animated = {}
+
+    class _Result:
+        success = True
+        video_path = str(wan_out)
+        error = None
+
+    class _Gen:
+        def generate_video(self, req):
+            animated["image"] = req.metadata.get("image_path")
+            return _Result()
+    monkeypatch.setattr(cvg, "get_video_generator", lambda: _Gen())
+
+    class _Gate:
+        @contextlib.contextmanager
+        def gpu_exclusive(self, *a, **k):
+            yield
+    monkeypatch.setattr(jog, "get_gate", lambda: _Gate())
+    monkeypatch.setattr(mvt, "_comfyui_free_vram", lambda: None)
+    monkeypatch.setattr(mvt, "fill_clip_to_duration",
+                        lambda src, target_s, out, **kw: Path(out).write_bytes(b"x") and out)
+
+    mvt._generate_one_clip(mv, clip)
+
+    (call,) = still_recorder
+    assert call["model"] == "moss-image"
+    assert (call["steps"], call["cfg"]) == (25, 2.5)
+    assert (call["width"], call["height"]) == (1344, 768)
+    assert animated["image"] == call["output_path"]
+
+
+def test_the_storyboard_batch_on_moss_renders_images_page_stills(app, still_recorder, monkeypatch, tmp_path):
+    import backend.services.comfyui_video_generator as cvg
+    import backend.services.gpu_resource_policy as grp
+
+    booked = []
+    monkeypatch.setattr("backend.services.plugin_bridge.prepare_plugins_for_route", lambda *a, **k: None)
+    monkeypatch.setattr(cvg, "get_video_generator", lambda: type("VG", (), {"service_available": True})())
+    monkeypatch.setattr(grp, "gpu_session", lambda *a, **k: booked.append(k) or contextlib.nullcontext())
+    monkeypatch.setattr(grp, "free_comfyui_vram", lambda: None)
+    monkeypatch.setattr(mvt, "_clip_dir", lambda mv_id: tmp_path)
+    # The booking is priced from the keyframe model's registry row; the card is not probed here.
+    monkeypatch.setattr(mvt, "_keyframe_vram_mb",
+                        lambda s, ceiling: 8200 if s.get("keyframe_model") == "moss-image" else ceiling)
+
+    svc = MusicVideoService(db.session)
+    mv = _mk(svc, settings={"keyframe_model": "moss-image"})
+    mv.current_stage = "awaiting_approval"
+    mv.clips = [{"index": 0, "start": 0.0, "end": 2.0, "prompt": "first shot"},
+                {"index": 1, "start": 2.0, "end": 4.0, "prompt": "second shot"}]
+    db.session.commit()
+
+    mvt.run_storyboard_generator(mv.id)
+
+    assert [c["prompt"] for c in still_recorder] == ["first shot", "second shot"]
+    assert {(c["model"], c["steps"], c["cfg"], c["width"], c["height"]) for c in still_recorder} == {
+        ("moss-image", 25, 2.5, 1344, 768)}
+    assert [c["seed"] for c in still_recorder] == [2000, 2001]
+    assert booked[0]["vram_estimate_mb"] == 8200
+    db.session.refresh(mv)
+    assert [c["storyboard_path"] for c in mv.clips] == [
+        str(tmp_path / "storyboard_0.png"), str(tmp_path / "storyboard_1.png")]
+    assert not (mv.settings_json or {}).get("storyboard_error")

@@ -20,7 +20,10 @@ from pathlib import Path
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_file
 from werkzeug.utils import secure_filename
+from backend.services import model_license
+from backend.utils import network_access as na
 from backend.utils.response_utils import success_response, error_response
+from backend.utils.model_file_integrity import MISSING, file_complete, file_incomplete, file_problem
 from backend.utils.path_guard import PathEscapesRoot, contained, contained_path
 from backend.utils.privileged_apt import (
     escalation_method,
@@ -43,6 +46,14 @@ WHISPER_SERVER_URL = os.environ.get("GUAARDVARK_WHISPER_SERVER_URL", "http://127
 voice_bp = Blueprint("voice_api", __name__, url_prefix="/api/voice")
 
 logger = logging.getLogger(__name__)
+
+
+def _license_details(refusal):
+    """error.details for a Commercial-safe models refusal: the licence the
+    person can acknowledge to go ahead, when there is one."""
+    from backend.services.model_license import refusal_details
+    ack = refusal_details(refusal)
+    return {"license": ack} if ack else None
 
 # ── Voice Model Download Progress Tracking ───────────────────────────────
 _voice_download_lock = threading.Lock()
@@ -504,24 +515,24 @@ def get_system_status():
         }), 500
 
 def _kill_switch_web_access_off() -> dict:
-    """Turn web access off and make the agent browser follow. Never raises:
+    """Set Network Access to This machine only, turn web search and its "code
+    it runs" sub-option off, and make the agent browser follow. Never raises:
     a failure here is reported, the rest of the kill switch still runs."""
     out = {"allow_web_search": None}
     try:
-        from backend.models import Setting, db
-        setting = db.session.get(Setting, "allow_web_search")
-        if setting:
-            setting.value = "false"
-        else:
-            db.session.add(Setting(key="allow_web_search", value="false"))
-        db.session.commit()
-        out["allow_web_search"] = False
+        from backend.utils import network_access
+
+        out["network_access_mode"] = network_access.set_mode(network_access.OFF)
     except Exception as e:
-        try:
-            from backend.models import db
-            db.session.rollback()
-        except Exception:
-            pass
+        logger.error(f"Kill switch could not turn Network Access off: {e}")
+        out["network_access_error"] = f"could not turn Network Access off: {e}"
+    try:
+        from backend.utils import network_access
+
+        network_access.set_web_search(False)
+        out["allow_web_search"] = False
+        out["model_code_network"] = False
+    except Exception as e:
         logger.error(f"Kill switch could not turn web access off: {e}")
         out["error"] = f"could not turn web access off: {e}"
     try:
@@ -548,14 +559,15 @@ def kill_all_llm_processes():
         # Get system status after killing
         after_status = process_monitor.get_system_status()
 
-        # The kill switch also cuts outside access: web access goes off (it
-        # stays off until turned back on in Settings), the running screen
-        # task stops and the agent browser closes.
+        # The kill switch also cuts outside access: Network Access goes to
+        # This machine only, web access and internet for code the assistant
+        # runs go off (they stay off until turned back on in Settings), the
+        # running screen task stops and the agent browser closes.
         web_off = _kill_switch_web_access_off()
 
         return jsonify({
             "status": "success",
-            "message": "All LLM processes terminated; web access turned off",
+            "message": "All LLM processes terminated; Network Access set to This machine only",
             "web_access": web_off,
             "killed_processes": result["killed_processes"],
             "failed_processes": result["failed_processes"],
@@ -746,9 +758,12 @@ WHISPER_ENHANCED_PARAMS = {
     "word_thold": 0.01         # Word probability threshold
 }
 
+# ``license``: Whisper's weights, whisper.cpp's ggml conversions and the
+# faster-whisper conversions are all MIT (read 2026-12-02).
 # PERFORMANCE OPTIMIZATION: Multiple Whisper models for different use cases
 WHISPER_MODELS = {
     "tiny": {
+        "license": model_license.MIT,
         "path": "tools/voice/whisper.cpp/models/ggml-tiny.bin",
         "name": "Tiny (Fastest)",
         "description": "Fastest processing, good for real-time chat",
@@ -756,6 +771,7 @@ WHISPER_MODELS = {
         "avg_processing_ratio": 0.1  # 10% of audio length
     },
     "tiny.en": {
+        "license": model_license.MIT,
         "path": "tools/voice/whisper.cpp/models/ggml-tiny.en.bin", 
         "name": "Tiny English (Fastest)",
         "description": "Fastest English-only processing, optimal for voice chat",
@@ -763,6 +779,7 @@ WHISPER_MODELS = {
         "avg_processing_ratio": 0.08  # 8% of audio length
     },
     "base": {
+        "license": model_license.MIT,
         "path": "tools/voice/whisper.cpp/models/ggml-base.bin",
         "name": "Base (Balanced)",
         "description": "Good balance of speed and accuracy",
@@ -770,6 +787,7 @@ WHISPER_MODELS = {
         "avg_processing_ratio": 0.25  # 25% of audio length
     },
     "small": {
+        "license": model_license.MIT,
         "path": "tools/voice/whisper.cpp/models/ggml-small.bin",
         "name": "Small (Accurate)",
         "description": "More accurate, slower processing",
@@ -781,6 +799,7 @@ WHISPER_MODELS = {
     # repo as the others, so one id serves both engines. No avg_processing_ratio:
     # it has not been measured here.
     "large-v3-turbo": {
+        "license": model_license.MIT,
         "path": "tools/voice/whisper.cpp/models/ggml-large-v3-turbo.bin",
         "name": "Large v3 Turbo (Most accurate)",
         "description": "Most accurate, multilingual; the largest download",
@@ -851,38 +870,53 @@ WHISPER_ENHANCED_PARAMS = {
 }
 
 # Configuration for Piper TTS voices
+# ``license``: a Piper voice takes the licence of the recordings it was
+# trained on, named in its MODEL_CARD (rhasspy/piper-voices, read 2026-12-02).
+_LESSAC_LICENSE = {
+    "name": "Blizzard Challenge 2013 (Lessac) data licence",
+    "url": "https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html",
+    "commercial": "no",
+    "condition": "The recordings are licensed for research purposes only.",
+}
 PIPER_VOICES = {
     "kristin": {
+        "license": model_license.PUBLIC_DOMAIN,  # LibriVox recordings
         "model": "tools/voice/piper-models/en_US-kristin-medium.onnx",
         "name": "Kristin (English US)",
         "description": "Natural female American English voice"
     },
     "ryan": {
+        "license": model_license.CC_BY_NC_SA_4,  # RyanSpeech
         "model": "tools/voice/piper-models/en_US-ryan-high.onnx",
         "name": "Ryan (English US)",
         "description": "Natural male American English voice - High Quality"
     },
     "amy": {
+        "license": model_license.CC_BY_4,  # Hi-Fi TTS
         "model": "tools/voice/piper-models/en_US-amy-medium.onnx",
         "name": "Amy (English US)",
         "description": "Clear female American English voice"
     },
     "joe": {
+        "license": model_license.CC0_1,
         "model": "tools/voice/piper-models/en_US-joe-medium.onnx",
         "name": "Joe (English US)",
         "description": "Warm male American English voice"
     },
     "lessac": {
+        "license": _LESSAC_LICENSE,
         "model": "tools/voice/piper-models/en_US-lessac-high.onnx",
         "name": "Lessac (English US)",
         "description": "Clear American English voice - High Quality"
     },
     "libritts": {
+        "license": model_license.CC_BY_4,  # LibriTTS
         "model": "tools/voice/piper-models/en_US-libritts-high.onnx",
         "name": "LibriTTS (English US)",
         "description": "Natural expressive American English voice - High Quality"
     },
     "ljspeech": {
+        "license": model_license.PUBLIC_DOMAIN,  # LJ Speech
         "model": "tools/voice/piper-models/en_US-ljspeech-high.onnx",
         "name": "LJ Speech (English US)",
         "description": "Clear female American English voice - High Quality"
@@ -902,6 +936,49 @@ NO_VOICE_INSTALLED_MESSAGE = (
 )
 
 
+def _piper_label(config: dict) -> str:
+    return f"The Piper voice {config['name']}"
+
+
+def _whisper_label(config: dict) -> str:
+    return f"Whisper {config['name']}"
+
+
+def license_entries():
+    """``(entry, name)`` for every Piper voice and Whisper model, as the Commercial-safe models gates
+    hand them to model_license. model_license builds its index of licences
+    that can be acknowledged from this."""
+    for config in PIPER_VOICES.values():
+        yield config, _piper_label(config)
+    for config in WHISPER_MODELS.values():
+        yield config, _whisper_label(config)
+
+
+def piper_block_reason(voice_id: str) -> Optional[str]:
+    """Why Commercial-safe models refuses a Piper voice, or None (also for an id the table lacks)."""
+    config = PIPER_VOICES.get(voice_id)
+    if not config:
+        return None
+    return model_license.commercial_block_reason(config, _piper_label(config))
+
+
+def piper_file_block_reason(filename: str) -> Optional[str]:
+    """piper_block_reason for a voice named by its .onnx file. A file the
+    table does not list has no licence on record here and is not refused."""
+    for voice_id, config in PIPER_VOICES.items():
+        if os.path.basename(config["model"]) == os.path.basename(filename):
+            return piper_block_reason(voice_id)
+    return None
+
+
+def whisper_block_reason(model_id: str) -> Optional[str]:
+    """Why Commercial-safe models refuses a Whisper model, or None."""
+    config = WHISPER_MODELS.get(model_id)
+    if not config:
+        return None
+    return model_license.commercial_block_reason(config, _whisper_label(config))
+
+
 def _installed_piper_voice(voice: str) -> Optional[str]:
     """The Piper voice to speak with: the one asked for when its model is
     installed, else the default, else any installed voice; None when no Piper
@@ -911,7 +988,9 @@ def _installed_piper_voice(voice: str) -> Optional[str]:
 
     def installed(voice_id):
         config = PIPER_VOICES.get(voice_id)
-        return bool(config) and os.path.exists(os.path.join(backend_path, config["model"]))
+        # A voice Commercial-safe models refuses is passed over like one that is not here.
+        return (bool(config) and not piper_block_reason(voice_id)
+                and file_complete(os.path.join(backend_path, config["model"])))
 
     for candidate in (voice, DEFAULT_VOICE, *PIPER_VOICES):
         if installed(candidate):
@@ -1033,8 +1112,11 @@ def ensure_whisper_model_downloaded(model_config):
     backend_path = get_backend_path()
     model_path = os.path.join(backend_path, model_config["path"])
 
-    if os.path.exists(model_path):
+    problem = file_problem(model_path)
+    if problem is None:
         return True, model_path, None
+    if problem != MISSING:
+        return False, model_path, f"{os.path.basename(model_path)} is incomplete ({problem}); install it again"
 
     return False, model_path, f"{os.path.basename(model_path)} is not installed"
 
@@ -1049,7 +1131,7 @@ def _whisper_missing_parts(backend_path, model_id, model_config):
     """
     missing = []
     whisper_cli_built = os.path.exists(os.path.join(backend_path, WHISPER_CLI_PATH))
-    if whisper_cli_built and not os.path.exists(os.path.join(backend_path, model_config["path"])):
+    if whisper_cli_built and not file_complete(os.path.join(backend_path, model_config["path"])):
         missing.append("ggml")
     try:
         from backend.utils import faster_whisper_utils as fw
@@ -1112,6 +1194,13 @@ def _download_ggml_model_direct(model_name, model_path):
             f"Downloaded ggml-{model_name}.bin is suspiciously small "
             f"({size} bytes) — aborting")
     os.replace(tmp_path, model_path)
+
+def _narrations_dir() -> str:
+    """Folder narration audio is written to and served from, under the configured output root."""
+    from backend import config
+
+    return os.path.join(config.OUTPUT_DIR, "narrations")
+
 
 def get_backend_path():
     """Get the absolute path to the backend directory."""
@@ -1345,7 +1434,9 @@ def text_to_speech():
             return jsonify({"error": "Request must be JSON"}), 400
         
         text = data.get("text")
-        voice = data.get("voice", DEFAULT_VOICE)
+        # A caller that names no voice (the Discord bot, tools) speaks with
+        # the system voice when one is chosen.
+        voice = data["voice"] if "voice" in data else (_system_voice() or DEFAULT_VOICE)
         stream = bool(data.get("stream", False))
         
         if not text:
@@ -1376,10 +1467,18 @@ def text_to_speech():
         # Conversational TTS: try Audio Foundry (Kokoro — natural, fast) FIRST,
         # then fall through to Piper (CPU-floor) on miss/timeout. Mirrors the
         # /narrate expressive route so no-plugin installs still speak.
-        backend_path = get_backend_path()
-        guaardvark_root = os.environ.get("GUAARDVARK_ROOT", os.path.dirname(backend_path))
-        narrations_dir = os.path.join(guaardvark_root, "data", "outputs", "narrations")
+        narrations_dir = _narrations_dir()
         os.makedirs(narrations_dir, exist_ok=True)
+
+        if _is_saved_voice(voice):
+            # A saved voice is the person's own; no other voice stands in for
+            # it. Chatterbox does not stream, so the file path serves it.
+            af_result, failure = _speak_saved_voice(text_for_tts, "wav", narrations_dir, voice)
+            if failure is not None:
+                return failure
+            af_result["audio_url"] = f"/api/voice/audio/{af_result['filename']}"
+            af_result["text"] = text
+            return jsonify(af_result)
 
         # The voice setting names Piper voices; Kokoro speaks one only when it
         # is also a Kokoro voice id, and its default voice otherwise.
@@ -1403,6 +1502,10 @@ def text_to_speech():
 
         # The chosen voice may be a Kokoro id (Audio Foundry was running when
         # it was picked); Piper then speaks with its default or any installed voice.
+        blocked = piper_block_reason(voice)
+        if blocked:
+            return jsonify({"error": str(blocked), "code": "license_not_commercial",
+                            "license": model_license.refusal_details(blocked)}), 409
         piper_voice = _installed_piper_voice(voice)
         if piper_voice is None:
             return jsonify({
@@ -1451,7 +1554,7 @@ def stream_tts(stream_id):
     voice_config = PIPER_VOICES[voice]
     piper_model = os.path.join(backend_path, voice_config["model"])
     
-    if not os.path.exists(piper_model):
+    if not file_complete(piper_model):
         return jsonify({"error": f"Piper model not found: {voice}"}), 500
 
     # Get sample rate from config
@@ -1529,6 +1632,93 @@ def _kokoro_voice_for(voice: Optional[str]) -> Optional[str]:
         return None
 
 
+def _system_voice() -> str:
+    """The chosen system voice (backend/services/system_voice.py), '' when none."""
+    try:
+        from backend.services.system_voice import system_voice
+        return system_voice()
+    except Exception as e:  # noqa: BLE001 - settings unreadable: the caller's own default speaks
+        logger.warning("Voice API: system voice unreadable (%s)", e)
+        return ""
+
+
+def _is_saved_voice(voice) -> bool:
+    """Whether ``voice`` is a saved cloned voice id (``clone:<clip>``)."""
+    from backend.services.audio_foundry_models import is_saved_voice_id
+    return is_saved_voice_id(voice)
+
+
+def _saved_voice_name(voice: str) -> str:
+    from backend.services.audio_foundry_models import voice_label
+    label = voice_label(voice)
+    return label[len("clone:"):] if label == voice else label
+
+
+def _saved_voice_problem(voice: str) -> Optional[str]:
+    """Why the saved voice cannot be spoken with (its clip was deleted, or
+    consent was withdrawn), or None. Read from disk, so the reason is known
+    with Audio Foundry stopped."""
+    from backend.services.audio_foundry_models import saved_voices, voice_consent
+    try:
+        saved_voices().resolve(voice)
+    except (voice_consent().ConsentRequired, saved_voices().UnknownSavedVoice) as e:
+        return str(e)
+    return None
+
+
+def _speak_saved_voice(text: str, output_format: str, narrations_dir: str, voice: str):
+    """Speak ``text`` with a saved voice through Audio Foundry (Chatterbox).
+
+    Returns ``(result, None)``, or ``(None, error response)`` saying why the
+    voice could not speak. Never falls back to another voice: a person who
+    chose their own voice is told when it cannot be used.
+    """
+    name = _saved_voice_name(voice)
+    problem = _saved_voice_problem(voice)
+    if problem:
+        return None, (jsonify({
+            "error": f"Your saved voice '{name}' can no longer be used: {problem}",
+            "code": "saved_voice_unavailable",
+            "voice": voice,
+        }), 403)
+    result, failure = _request_audio_foundry_voice(text, output_format, narrations_dir, voice_id=voice)
+    if result is not None:
+        logger.info("Voice API: saved voice %s spoken via audio_foundry (%s)", voice, result["engine"])
+        return result, None
+    if failure["kind"] == "unreachable":
+        return None, (jsonify({
+            "error": (f"Your saved voice '{name}' is spoken by the Audio Foundry plugin, which is not "
+                      "running. Start Audio Foundry on the Plugins page, or choose another voice."),
+            "code": "audio_foundry_not_running",
+            "voice": voice,
+        }), 503)
+    if failure["kind"] == "refused":
+        # 403 is the plugin's consent check; other refusals (Chatterbox not
+        # installed, a bad request) carry their own status.
+        status = failure["status"] if 400 <= failure["status"] < 500 else 502
+        return None, (jsonify({
+            "error": f"Your saved voice '{name}' could not speak: {failure['message']}",
+            "code": "saved_voice_unavailable" if status == 403 else "saved_voice_failed",
+            "voice": voice,
+        }), status)
+    return None, (jsonify({
+        "error": f"Your saved voice '{name}' could not speak: {failure['message']}",
+        "code": "saved_voice_failed",
+        "voice": voice,
+    }), 502)
+
+
+def _audio_foundry_error_text(resp) -> str:
+    """The plugin's own words for a refusal (FastAPI's ``detail``), else the body."""
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    return (resp.text or "").strip()[:300] or f"Audio Foundry answered {resp.status_code}."
+
+
 def _open_audio_foundry_stream(text: str, voice_id: Optional[str]):
     """Start Audio Foundry's streamed Kokoro voice; an iterator of WAV bytes, or None.
 
@@ -1574,6 +1764,20 @@ def _try_audio_foundry_voice(text: str, output_format: str, narrations_dir: str,
     Multi-section scripts are flattened into a single text body; Chatterbox
     handles long-text chunking internally (see voice_gen_chatterbox.py).
     """
+    result, _failure = _request_audio_foundry_voice(text, output_format, narrations_dir, voice_id=voice_id)
+    return result
+
+
+def _request_audio_foundry_voice(text: str, output_format: str, narrations_dir: str,
+                                 voice_id: Optional[str] = None):
+    """One /generate/voice call. Returns ``(result, None)`` on success, else
+    ``(None, {"kind", "message", "status"})`` with kind ``unreachable`` (the
+    plugin did not answer), ``refused`` (it answered with an error status) or
+    ``failed`` (its answer or its file could not be used).
+
+    ``backend`` is sent as "kokoro" for every voice: the plugin speaks a saved
+    voice (``clone:<clip>``) with Chatterbox whatever backend is named.
+    """
     payload = {"text": text, "backend": "kokoro", "output_format": output_format}
     if voice_id:
         payload["voice_id"] = voice_id
@@ -1583,30 +1787,33 @@ def _try_audio_foundry_voice(text: str, output_format: str, narrations_dir: str,
             json=payload,
             timeout=(2, 180),  # 2s connect — fails fast when plugin is off
         )
+    except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as e:
+        # Connection refused / DNS / connect timeout. Plugin probably not running.
+        logger.info("Voice API: audio_foundry unreachable (%s)", e)
+        return None, {"kind": "unreachable", "message": str(e), "status": None}
     except requests.exceptions.RequestException as e:
-        # Connection refused / DNS / timeout. Plugin probably not running.
-        logger.info("Voice API: audio_foundry unreachable (%s) — using Piper fallback", e)
-        return None
+        logger.info("Voice API: audio_foundry request failed (%s)", e)
+        message = ("Audio Foundry took longer than 180 seconds to answer."
+                   if isinstance(e, requests.exceptions.ReadTimeout) else str(e))
+        return None, {"kind": "failed", "message": message, "status": None}
 
     if resp.status_code != 200:
-        logger.warning(
-            "Voice API: audio_foundry returned %d: %s — using Piper fallback",
-            resp.status_code, resp.text[:200],
-        )
-        return None
+        logger.warning("Voice API: audio_foundry returned %d: %s", resp.status_code, resp.text[:200])
+        return None, {"kind": "refused", "message": _audio_foundry_error_text(resp), "status": resp.status_code}
 
     try:
         body = resp.json()
         src_path = body["path"]
-        actual_backend = body.get("meta", {}).get("backend", "audio_foundry")
+        meta = body.get("meta") or {}
+        actual_backend = meta.get("backend", "audio_foundry")
         duration = body.get("duration_s", 0.0)
     except (ValueError, KeyError) as e:
-        logger.warning("Voice API: audio_foundry response malformed (%s) — using Piper fallback", e)
-        return None
+        logger.warning("Voice API: audio_foundry response malformed (%s)", e)
+        return None, {"kind": "failed", "message": "Audio Foundry's answer could not be read.", "status": None}
 
     if not os.path.exists(src_path):
-        logger.warning("Voice API: audio_foundry path %s missing — using Piper fallback", src_path)
-        return None
+        logger.warning("Voice API: audio_foundry path %s missing", src_path)
+        return None, {"kind": "failed", "message": "Audio Foundry's audio file is missing.", "status": None}
 
     # Copy into narrations dir under the existing naming so /voice/audio/ can
     # serve it without changing the security check on that endpoint.
@@ -1616,8 +1823,8 @@ def _try_audio_foundry_voice(text: str, output_format: str, narrations_dir: str,
         out_path = contained_path(narrations_dir, out_filename)
         shutil.copy2(src_path, out_path)
     except (OSError, IOError, PathEscapesRoot) as e:
-        logger.warning("Voice API: failed to stage audio_foundry output (%s) — using Piper fallback", e)
-        return None
+        logger.warning("Voice API: failed to stage audio_foundry output (%s)", e)
+        return None, {"kind": "failed", "message": f"The audio could not be saved: {e}", "status": None}
 
     return {
         "audio_url": f"/voice/audio/{out_filename}",
@@ -1625,10 +1832,10 @@ def _try_audio_foundry_voice(text: str, output_format: str, narrations_dir: str,
         "duration_seconds": round(float(duration), 2),
         "sections": 1,
         "total_sections": 1,
-        "voice": actual_backend,
+        "voice": meta.get("voice") or actual_backend,
         "output_format": output_format,
         "engine": actual_backend,  # "chatterbox" or "kokoro" — whichever ran
-    }
+    }, None
 
 
 @voice_bp.route("/narrate", methods=["POST"])
@@ -1651,6 +1858,8 @@ def narrate():
         script = data.get("script")
         engine = data.get("engine", "piper")
         voice = data.get("voice", DEFAULT_VOICE)
+        # Checked for a saved voice only: the voice named, else the system voice.
+        foundry_voice = data.get("voice") or _system_voice()
         pause_between = float(data.get("pause_between_sections", 1.0))
         output_format = data.get("output_format", "wav").lower()
 
@@ -1662,10 +1871,19 @@ def narrate():
             output_format = "wav"
 
         # Ensure narrations output directory exists — both engines write here.
+        narrations_dir = _narrations_dir()
         backend_path = get_backend_path()
-        guaardvark_root = os.environ.get("GUAARDVARK_ROOT", os.path.dirname(backend_path))
-        narrations_dir = os.path.join(guaardvark_root, "data", "outputs", "narrations")
         os.makedirs(narrations_dir, exist_ok=True)
+
+        # A saved voice is spoken by Audio Foundry on either engine (Piper has
+        # no cloned voices) and by nothing else: a failure is reported.
+        if _is_saved_voice(foundry_voice):
+            if isinstance(script, list):
+                text_body = "\n\n".join(s for s in script if isinstance(s, str) and s.strip())
+            else:
+                text_body = str(script)
+            af_result, failure = _speak_saved_voice(text_body, output_format, narrations_dir, foundry_voice)
+            return failure if failure is not None else jsonify(af_result)
 
         # Expressive route: try audio_foundry first, fall through to Piper on miss.
         # "bark" stays accepted for back-compat with older frontend builds.
@@ -1675,7 +1893,10 @@ def narrate():
                 if isinstance(script, list)
                 else str(script)
             )
-            af_result = _try_audio_foundry_voice(text_body, output_format, narrations_dir)
+            # The picked voice narrates when Audio Foundry has it; a Piper id
+            # is not one of its voices, so its default voice speaks then.
+            af_result = _try_audio_foundry_voice(
+                text_body, output_format, narrations_dir, voice_id=_kokoro_voice_for(voice))
             if af_result is not None:
                 logger.info("Voice API: Narration via audio_foundry (%s)", af_result["engine"])
                 return jsonify(af_result)
@@ -1693,11 +1914,17 @@ def narrate():
         if not sections:
             return jsonify({"error": "Script contains no non-empty sections"}), 400
 
-        if voice not in PIPER_VOICES:
+        # The voice setting lists Audio Foundry's voices while it runs; Piper
+        # narrates one of those ids with its own default voice.
+        if voice not in PIPER_VOICES and _kokoro_voice_for(voice) is None:
             return jsonify({
                 "error": f"Invalid voice. Must be one of: {list(PIPER_VOICES.keys())}"
             }), 400
 
+        blocked = piper_block_reason(voice)
+        if blocked:
+            return jsonify({"error": str(blocked), "code": "license_not_commercial",
+                            "license": model_license.refusal_details(blocked)}), 409
         piper_voice = _installed_piper_voice(voice)
         if piper_voice is None:
             return jsonify({"error": "No Piper voice is installed on this machine."}), 503
@@ -1853,11 +2080,9 @@ def get_audio_file(filename):
         if '/' in filename or '\\' in filename or '..' in filename:
             return jsonify({"error": "Invalid filename"}), 400
 
-        # Narration files are stored persistently in data/outputs/narrations/
+        # Narration files are stored persistently under the output root.
         if starts_with_narration:
-            backend_path = get_backend_path()
-            guaardvark_root = os.environ.get("GUAARDVARK_ROOT", os.path.dirname(backend_path))
-            search_dir = os.path.join(guaardvark_root, "data", "outputs", "narrations")
+            search_dir = _narrations_dir()
         else:
             search_dir = current_app.config.get("TEMP_DIR", tempfile.gettempdir())
 
@@ -1922,17 +2147,45 @@ def _piper_reply_voices():
     backend_path = get_backend_path()
     voices = []
     for voice_id, voice_config in PIPER_VOICES.items():
+        blocked = piper_block_reason(voice_id)
         voices.append({
             "id": voice_id,
             "name": voice_config["name"],
             "description": voice_config["description"],
-            "available": os.path.exists(os.path.join(backend_path, voice_config["model"])),
+            # Not available while Commercial-safe models refuses the voice's licence.
+            "available": not blocked and file_complete(os.path.join(backend_path, voice_config["model"])),
             "engine": "piper-tts",
+            **model_license.block_fields(blocked),
         })
     default = next((v["id"] for v in voices if v["id"] == DEFAULT_VOICE and v["available"]), None)
     if not default:
         default = next((v["id"] for v in voices if v["available"]), None)
     return voices, default
+
+
+def _saved_reply_voices():
+    """The saved cloned voices as the /voices shape. Chatterbox speaks them
+    inside Audio Foundry, so one can be chosen only while the plugin runs."""
+    from backend.services.audio_foundry_models import saved_voice_choices
+    running = _audio_foundry_running()
+    return [
+        {
+            "id": choice["id"],
+            "name": choice["label"],
+            "description": "Your saved voice, spoken by Chatterbox in Audio Foundry",
+            "available": running,
+            "engine": "chatterbox",
+        }
+        for choice in saved_voice_choices()
+    ]
+
+
+def _default_reply_voice(voices, engine_default):
+    """The system voice when one is chosen and listed, else the engine's default."""
+    chosen = _system_voice()
+    if chosen and any(v["id"] == chosen for v in voices):
+        return chosen
+    return engine_default
 
 
 def reply_tts_engine() -> str:
@@ -1956,26 +2209,33 @@ def get_available_voices():
     Piper, so with the plugin running the list is Kokoro's installed voices
     and the chosen id reaches Kokoro; otherwise it is the Piper voices. The
     `engine` field names which one.
+
+    The saved cloned voices are listed first under either engine, each with
+    ``engine: "chatterbox"`` and ``available`` false while Audio Foundry is
+    stopped. ``default_voice`` is the system voice when it is in the list.
     """
     engine = reply_tts_engine()
+    saved = _saved_reply_voices()
     if engine == "kokoro":
         voices, default = _kokoro_reply_voices()
         piper_voices, _piper_default = _piper_reply_voices()
+        voices = saved + voices
         return jsonify({
             "voices": voices,
-            "default_voice": default,
+            "default_voice": _default_reply_voice(voices, default),
             "engine": "kokoro",
             "models_installed": True,
             "fallback_engine": "piper-tts",
             "fallback_installed": any(v["available"] for v in piper_voices),
         })
 
-    voices, default = _piper_reply_voices()
+    piper_voices, default = _piper_reply_voices()
+    voices = saved + piper_voices
     return jsonify({
         "voices": voices,
-        "default_voice": default or DEFAULT_VOICE,
+        "default_voice": _default_reply_voice(voices, default or DEFAULT_VOICE),
         "engine": "piper-tts",
-        "models_installed": any(v["available"] for v in voices),
+        "models_installed": any(v["available"] for v in piper_voices),
     })
 
 @voice_bp.route("/models", methods=["GET"])
@@ -1987,7 +2247,7 @@ def get_available_models():
         
         for model_id, model_config in WHISPER_MODELS.items():
             model_path = os.path.join(backend_path, model_config["path"])
-            is_available = os.path.exists(model_path)
+            is_available = file_complete(model_path)
             
             available_models[model_id] = {
                 "name": model_config["name"],
@@ -2028,7 +2288,7 @@ def voice_status():
         available_models = []
         for model_id, model_config in WHISPER_MODELS.items():
             model_path = os.path.join(backend_path, model_config["path"])
-            if os.path.exists(model_path):
+            if file_complete(model_path):
                 available_models.append(model_id)
 
         whisper_available = whisper_cli_available and len(available_models) > 0
@@ -2044,15 +2304,12 @@ def voice_status():
         # Check FFmpeg availability
         ffmpeg_available = shutil.which("ffmpeg") is not None
 
-        # Check Piper TTS availability
-        piper_available = True
+        # Installed Piper voices
         available_voices = []
         for voice_id, voice_config in PIPER_VOICES.items():
             model_path = os.path.join(backend_path, voice_config["model"])
-            if os.path.exists(model_path):
+            if file_complete(model_path):
                 available_voices.append(voice_id)
-            else:
-                piper_available = False
 
         # Test Piper import
         try:
@@ -2060,10 +2317,15 @@ def voice_status():
             piper_import_ok = True
         except ImportError:
             piper_import_ok = False
-            piper_available = False
 
-        status = "available" if (whisper_available and piper_available) else "partial"
-        if not whisper_available and not piper_available:
+        # /text-to-speech speaks with Kokoro while Audio Foundry has a voice
+        # pack, else with any installed Piper voice (_installed_piper_voice).
+        # A catalog voice this machine never downloaded stops neither.
+        tts_engine = reply_tts_engine()
+        tts_available = tts_engine == "kokoro" or (piper_import_ok and bool(available_voices))
+
+        status = "available" if (whisper_available and tts_available) else "partial"
+        if not whisper_available and not tts_available:
             status = "unavailable"
 
         whisper_build = _whisper_build_dep_status() if not whisper_cli_available else {
@@ -2076,7 +2338,7 @@ def voice_status():
         return jsonify({
             "status": status,
             "speech_recognition": whisper_available,
-            "text_to_speech": piper_available,
+            "text_to_speech": tts_available,
             "piper_import": piper_import_ok,
             "whisper_installed": whisper_cli_available,
             "whisper_source_available": whisper_source_available,
@@ -2086,7 +2348,7 @@ def voice_status():
             "ffmpeg_available": ffmpeg_available,
             "supported_formats": list(SUPPORTED_AUDIO_FORMATS),
             "available_voices": available_voices,
-            "engine": f"local (whisper + {reply_tts_engine()})",
+            "engine": f"local (whisper + {tts_engine})",
             "missing_build_packages": whisper_build["missing_build_packages"],
             "can_auto_install": whisper_build["can_auto_install"],
             "install_method": whisper_build["install_method"],
@@ -2421,6 +2683,11 @@ def install_voice_model():
                 "available_voices": list(PIPER_VOICES.keys())
             }), 400
 
+        blocked = piper_block_reason(voice_id)
+        if blocked:
+            return jsonify({"success": False, "error": str(blocked),
+                            "license": model_license.refusal_details(blocked)}), 409
+
         voice_config = PIPER_VOICES[voice_id]
         model_rel_path = voice_config["model"]
         backend_path = get_backend_path()
@@ -2433,13 +2700,15 @@ def install_voice_model():
         config_path = model_path + ".json"
 
         # Check if already installed
-        if os.path.exists(model_path) and os.path.exists(config_path):
+        if file_complete(model_path) and os.path.exists(config_path):
             return jsonify({
                 "success": True,
                 "message": f"Voice model '{voice_config['name']}' is already installed",
                 "voice_id": voice_id,
                 "already_installed": True
             })
+
+        na.require("https://huggingface.co", "model-install")
 
         # Extract voice name components from model path
         # Format: en_US-libritts-high.onnx
@@ -2453,10 +2722,11 @@ def install_voice_model():
             from piper.download_voices import download_voice
             from pathlib import Path
 
+            _discard_incomplete_voice_model(model_path)
             download_voice(voice_name_full, Path(piper_models_dir))
 
             # Verify download was successful
-            if os.path.exists(model_path) and os.path.exists(config_path):
+            if file_complete(model_path) and os.path.exists(config_path):
                 model_size = os.path.getsize(model_path)
                 logger.info(f"Voice API: Successfully installed voice model '{voice_config['name']}' ({model_size / 1024 / 1024:.1f} MB)")
 
@@ -2537,6 +2807,8 @@ def install_voice_model():
                     "error": "Download completed but model files not found"
                 }), 500
 
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Voice API: Failed to install voice model: {e}", exc_info=True)
         return jsonify({
@@ -2628,12 +2900,21 @@ def download_voice_model():
             return error_response(f"Unknown Piper voice: {model_id}", 400)
         if model_type == "whisper" and model_id not in WHISPER_MODELS:
             return error_response(f"Unknown Whisper model: {model_id}", 400)
+        blocked = piper_block_reason(model_id) if model_type == "piper" else whisper_block_reason(model_id)
+        if blocked:
+            return error_response(str(blocked), 409, "LICENSE_NOT_COMMERCIAL", details=_license_details(blocked))
 
         whisper_missing = []
         if model_type == "whisper":
             whisper_missing = _whisper_missing_parts(
                 get_backend_path(), model_id, WHISPER_MODELS[model_id]
             )
+        # faster-whisper weights come through huggingface_hub (HF_ENDPOINT);
+        # Piper voices and whisper.cpp files from huggingface.co itself.
+        if "faster-whisper" in whisper_missing:
+            na.require(na.hugging_face_url(), "model-install")
+        if model_type == "piper" or "ggml" in whisper_missing:
+            na.require("https://huggingface.co", "model-install")
 
         with _voice_download_lock:
             if _voice_download_status["is_downloading"]:
@@ -2775,9 +3056,24 @@ def download_voice_model():
             "status": "downloading",
         })
 
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Error starting voice model download: {e}")
         return error_response(str(e), 500)
+
+
+def _discard_incomplete_voice_model(model_path):
+    """Remove a voice model that is on disk but cut short, so the download
+    replaces it instead of taking it for the finished file."""
+    reason = file_incomplete(model_path)
+    if not reason:
+        return
+    logger.warning("Voice API: replacing %s (%s)", model_path, reason)
+    try:
+        os.unlink(model_path)
+    except OSError as e:
+        logger.warning("Voice API: could not remove %s: %s", model_path, e)
 
 
 def _do_piper_download(backend_path, voice_id, voice_config):
@@ -2789,8 +3085,9 @@ def _do_piper_download(backend_path, voice_id, voice_config):
     model_path = os.path.join(backend_path, model_rel_path)
     config_path = model_path + ".json"
 
-    if os.path.exists(model_path) and os.path.exists(config_path):
+    if file_complete(model_path) and os.path.exists(config_path):
         return  # Already installed
+    _discard_incomplete_voice_model(model_path)
 
     model_filename = os.path.basename(model_rel_path)
     voice_name_full = model_filename.replace(".onnx", "")
@@ -2800,7 +3097,7 @@ def _do_piper_download(backend_path, voice_id, voice_config):
         from piper.download_voices import download_voice
         from pathlib import Path
         download_voice(voice_name_full, Path(piper_models_dir))
-        if os.path.exists(model_path) and os.path.exists(config_path):
+        if file_complete(model_path) and os.path.exists(config_path):
             return
     except ImportError:
         pass
@@ -2827,23 +3124,32 @@ def _do_piper_download(backend_path, voice_id, voice_config):
     }
 
     model_url = url_format.format(extension=".onnx", **format_args)
+    # An interrupted fetch must not leave its front part under the final name.
+    part_path = model_path + ".part"
     with urlopen(model_url) as response:
-        with open(model_path, "wb") as f:
+        with open(part_path, "wb") as f:
             _shutil.copyfileobj(response, f)
+    os.replace(part_path, model_path)
 
     config_url = url_format.format(extension=".onnx.json", **format_args)
     with urlopen(config_url) as response:
         with open(config_path, "wb") as f:
             _shutil.copyfileobj(response, f)
 
-    if not os.path.exists(model_path):
+    problem = file_problem(model_path)
+    if problem == MISSING:
         raise RuntimeError(f"Download completed but model file not found: {model_path}")
+    if problem:
+        raise RuntimeError(f"Downloaded voice model is incomplete ({problem}): {model_path}")
 
 
 def _do_whisper_download(backend_path, model_id, model_config):
     """Install one Whisper STT model: whichever of its ggml file and its
     faster-whisper weights are missing. This is the only path that downloads
     Whisper weights, and only a person's Install click reaches it."""
+    blocked = whisper_block_reason(model_id)
+    if blocked:
+        raise RuntimeError(blocked)
     missing = _whisper_missing_parts(backend_path, model_id, model_config)
 
     if "ggml" in missing:
@@ -2888,6 +3194,7 @@ def list_all_voice_models():
                 "category": "Speech-to-Text",
                 "is_downloaded": is_installed,
                 "size_mb": round(size_mb, 1),
+                **model_license.license_fields(model_config, _whisper_label(model_config)),
             })
 
         # Piper TTS models
@@ -2905,6 +3212,7 @@ def list_all_voice_models():
                 "category": "Text-to-Speech",
                 "is_downloaded": is_installed,
                 "size_mb": round(size_mb, 1),
+                **model_license.license_fields(voice_config, _piper_label(voice_config)),
             })
 
         return success_response({"models": models})
@@ -3094,6 +3402,7 @@ def install_whisper():
 
         missing_apt = _missing_whisper_apt()
         if missing_apt:
+            na.require_mode(na.INTERNET, "package-install")
             logger.info("Voice API: Installing whisper.cpp build tools: %s", missing_apt)
             apt = run_privileged_apt(
                 missing_apt,
@@ -3126,6 +3435,7 @@ def install_whisper():
 
         # Clone whisper.cpp
         if not os.path.isdir(whisper_dir):
+            na.require("https://github.com", "package-install")
             logger.info("Voice API: Cloning whisper.cpp from GitHub...")
             clone_result = subprocess.run(
                 ["git", "clone", "--depth", "1", "https://github.com/ggerganov/whisper.cpp.git", whisper_dir],
@@ -3188,6 +3498,8 @@ def install_whisper():
             "has_models": len([f for f in os.listdir(os.path.join(whisper_dir, "models")) if f.endswith(".bin")]) > 0 if os.path.isdir(os.path.join(whisper_dir, "models")) else False
         })
 
+    except na.NetworkAccessBlocked:
+        raise
     except subprocess.TimeoutExpired:
         logger.error("Voice API: Whisper.cpp installation timed out")
         return jsonify({
@@ -3227,6 +3539,11 @@ def install_whisper_model():
         model_config = WHISPER_MODELS[model_id]
         backend_path = get_backend_path()
         model_path = os.path.join(backend_path, model_config["path"])
+        missing = _whisper_missing_parts(backend_path, model_id, model_config)
+        if "faster-whisper" in missing:
+            na.require(na.hugging_face_url(), "model-install")
+        if "ggml" in missing:
+            na.require("https://huggingface.co", "model-install")
         try:
             _do_whisper_download(backend_path, model_id, model_config)
         except (OSError, RuntimeError, ImportError) as e:
@@ -3245,6 +3562,8 @@ def install_whisper_model():
             "model_size_mb": round(model_size / 1024 / 1024, 1)
         })
 
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"Voice API: Failed to install whisper model: {e}", exc_info=True)
         return jsonify({

@@ -62,17 +62,19 @@ def test_music_without_lyrics_is_sent_as_instrumental(monkeypatch):
         assert payload["instrumental_only"] is True and "lyrics" not in payload
 
 
-def test_music_model_15_is_sent_and_the_default_is_left_out(monkeypatch):
+def test_music_model_is_sent_when_named_and_left_out_otherwise(monkeypatch):
     from backend.tools.audio_tools import GenerateMusicTool
 
     sent = _fake_backend(monkeypatch, {"/api/audio-foundry/generate/music": {"job_id": "d" * 32}})
     res = GenerateMusicTool().execute(style="ambient", model="ace-step-1.5")
     assert res.success and sent[0][2]["model"] == "ace-step-1.5"
     GenerateMusicTool().execute(style="ambient", model="ace-step")
-    assert "model" not in sent[1][2]
+    assert sent[1][2]["model"] == "ace-step"
+    GenerateMusicTool().execute(style="ambient")
+    assert "model" not in sent[2][2]
     bad = GenerateMusicTool().execute(style="ambient", model="suno")
     assert bad.success is False and "ace-step-1.5" in bad.error
-    assert len(sent) == 2
+    assert len(sent) == 3
 
 
 def test_music_says_when_audio_foundry_is_off(monkeypatch):
@@ -114,14 +116,23 @@ def test_speech_refuses_overlong_text_and_offers_no_cloning():
 
 
 # ---- registration ------------------------------------------------------------------------
-def test_audio_tools_register_only_in_the_mcp_process(monkeypatch):
+def test_speech_registers_in_every_process_and_music_only_in_the_mcp_process(monkeypatch):
+    """Chat makes speech when a message asks to hear words; songs stay with MCP clients and the Studio."""
     from backend.tools import tool_registry_init
 
-    monkeypatch.setattr(tool_registry_init, "register_tool", lambda tool: None)
+    sent = []
+    monkeypatch.setattr(tool_registry_init, "register_tool", lambda tool: sent.append(tool.name))
+    monkeypatch.setattr(tool_registry_init, "_tool_categories", {})
     monkeypatch.delenv("GUAARDVARK_MCP_PROCESS", raising=False)
-    assert tool_registry_init.register_audio_tools() == []
+    assert tool_registry_init.register_audio_tools() == ["generate_speech"]
+    assert sent == ["generate_speech"]
+    assert tool_registry_init.get_tool_categories()["generate_speech"] == "audio"
+
+    sent.clear()
     monkeypatch.setenv("GUAARDVARK_MCP_PROCESS", "1")
     assert tool_registry_init.register_audio_tools() == ["generate_music", "generate_speech"]
+    assert sent == ["generate_music", "generate_speech"]
+    assert tool_registry_init.get_tool_categories()["generate_music"] == "audio"
 
 
 # ---- get_generation_status ---------------------------------------------------------------

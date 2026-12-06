@@ -4,7 +4,7 @@
 // separate click, and an approval only applies to the revision it was shown.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert,
+
   Box,
   CircularProgress,
   Dialog,
@@ -15,12 +15,14 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
+import CollapsibleAlert from "../common/CollapsibleAlert";
 
 import { editPublish, fetchProviders, preflightPublishEdit } from "../../api/connectionsService";
 import { ActionButton } from "../settings/ui";
 import PostFields, { useDebounced } from "../social/PostFields";
 import { defaultVisibility, describeRateLimit, visibilityChoices } from "../social/platformRules";
 import { draftedBy, editChanges, editableValues, withDisclosureLine } from "./publishEdit";
+import { useUiTranslation } from "../../i18n";
 
 /**
  * @param {boolean}  open
@@ -41,6 +43,7 @@ const EditPublishDialog = ({
   onClose,
   onSaved,
 }) => {
+  const { t } = useUiTranslation();
   // Parents clear the record as they close the dialog; the closing fade
   // keeps showing the last one.
   const lastRecord = useRef(givenRecord);
@@ -80,7 +83,7 @@ const EditPublishDialog = ({
         if (cancelled) return;
         const found = specs.find((s) => s.provider === platform);
         if (found) setSpec(found);
-        else setError(`${platform} is not available in this install, so this post cannot be edited.`);
+        else setError(t("connections.editDialog.unavailable", { platform }));
       })
       .catch((e) => !cancelled && setError(e.message));
     return () => {
@@ -159,24 +162,24 @@ const EditPublishDialog = ({
 
   return (
     <Dialog open={open} onClose={saving ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Edit before approving</DialogTitle>
+      <DialogTitle>{t("connections.editDialog.title")}</DialogTitle>
       <DialogContent dividers>
         {!ready ? (
           <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
-            {error ? <Alert severity="error">{error}</Alert> : <CircularProgress size={28} />}
+            {error ? <CollapsibleAlert severity="error">{error}</CollapsibleAlert> : <CircularProgress size={28} />}
           </Box>
         ) : (
           <Stack spacing={2} sx={{ mt: 1 }}>
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
               {accountLabel ? `${accountLabel} · ` : ""}
               {platformLabel}
             </Typography>
             {drafted && (
-              <Alert severity="info">
-                {drafted} What you save here is what goes out once you approve it.
-              </Alert>
+              <CollapsibleAlert severity="info">
+                {t("connections.editDialog.draftedNote", { drafted })}
+              </CollapsibleAlert>
             )}
-            {error && <Alert severity="error">{error}</Alert>}
+            {error && <CollapsibleAlert severity="error">{error}</CollapsibleAlert>}
 
             <PostFields
               specs={[spec]}
@@ -185,17 +188,21 @@ const EditPublishDialog = ({
               visibilityTargets={visibilityTargets}
               onVisibilityChange={(_key, value) => handleChange({ visibility: value })}
               preflight={preflight}
-              bodyLabel={record?.media_refs?.length ? "Caption" : "Text"}
+              bodyLabel={
+                record?.media_refs?.length
+                  ? t("connections.editDialog.caption")
+                  : t("connections.editDialog.text")
+              }
               showLink={Boolean(spec.capabilities?.supports_link || record?.link_url)}
               disclosureLocked={disclosureLocked}
               scheduleRefusal={spec.capabilities?.schedule_refusal || ""}
-              scheduleHelp="Still waits for your approval."
+              scheduleHelp={t("connections.editDialog.scheduleHelp")}
             />
 
             {goesOutAs !== null && (
               <Box>
-                <Typography variant="caption" color="text.secondary">
-                  Goes out as (with the lines {platformLabel} or the media&apos;s license requires):
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                  {t("connections.editDialog.goesOutAs", { platform: platformLabel })}
                 </Typography>
                 <Paper variant="outlined" sx={{ p: 1.5, mt: 0.5, whiteSpace: "pre-wrap" }}>
                   <Typography variant="body2">{goesOutAs}</Typography>
@@ -204,13 +211,13 @@ const EditPublishDialog = ({
             )}
 
             {(spec.capabilities?.rate_limits || []).map((limit) => (
-              <Typography key={limit.window_seconds} variant="caption" color="text.secondary">
+              <Typography key={limit.window_seconds} variant="caption" sx={{ color: "text.secondary" }}>
                 {describeRateLimit(limit)}
               </Typography>
             ))}
 
             {violations.length > 0 && (
-              <Alert severity="warning">
+              <CollapsibleAlert severity="warning">
                 <Stack spacing={0.5}>
                   {violations.map((v) => (
                     <Typography key={v} variant="body2">
@@ -218,17 +225,17 @@ const EditPublishDialog = ({
                     </Typography>
                   ))}
                 </Stack>
-              </Alert>
+              </CollapsibleAlert>
             )}
           </Stack>
         )}
       </DialogContent>
       <DialogActions>
-        <Typography variant="caption" color="text.secondary" sx={{ flex: 1, pl: 1 }}>
-          Saving keeps it waiting. Approve it afterwards.
+        <Typography variant="caption" sx={{ color: "text.secondary", flex: 1, pl: 1 }}>
+          {t("connections.editDialog.savingNote")}
         </Typography>
         <ActionButton onClick={onClose} disabled={saving}>
-          Cancel
+          {t("connections.editDialog.cancel")}
         </ActionButton>
         <ActionButton
           kind="primary"
@@ -236,7 +243,7 @@ const EditPublishDialog = ({
           disabled={!ready || !changed || violations.length > 0}
           onClick={handleSave}
         >
-          Save
+          {t("connections.editDialog.save")}
         </ActionButton>
       </DialogActions>
     </Dialog>

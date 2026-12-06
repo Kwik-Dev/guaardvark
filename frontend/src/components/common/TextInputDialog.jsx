@@ -14,6 +14,7 @@ import {
   DialogTitle,
   TextField,
 } from "@mui/material";
+import { translate, useUiTranslation } from "../../i18n";
 
 /**
  * @param {boolean}  open
@@ -35,12 +36,13 @@ const TextInputDialog = ({
   label,
   placeholder,
   initialValue = "",
-  submitLabel = "OK",
-  cancelLabel = "Cancel",
+  submitLabel = translate("common.ok"),
+  cancelLabel = translate("common.cancel"),
   inputType = "text",
   onSubmit,
   onClose,
 }) => {
+  useUiTranslation();
   const [value, setValue] = useState(initialValue);
   const inputRef = useRef(null);
 
@@ -76,11 +78,13 @@ const TextInputDialog = ({
       onClose={onClose}
       maxWidth="xs"
       fullWidth
-      TransitionProps={{
-        onEntered: () => {
-          inputRef.current?.focus();
-          inputRef.current?.select();
-        },
+      slotProps={{
+        transition: {
+          onEntered: () => {
+            inputRef.current?.focus();
+            inputRef.current?.select();
+          },
+        }
       }}
     >
       <DialogTitle sx={{ fontSize: "0.9rem" }}>{title}</DialogTitle>
@@ -102,8 +106,10 @@ const TextInputDialog = ({
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={handleKeyDown}
           onFocus={(e) => e.target.select()}
-          inputProps={{ "aria-label": label || title }}
           sx={{ mt: 1 }}
+          slotProps={{
+            htmlInput: { "aria-label": label || title }
+          }}
         />
       </DialogContent>
       <DialogActions>

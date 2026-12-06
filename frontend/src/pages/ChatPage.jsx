@@ -10,10 +10,11 @@ import StopCircleIcon from "@mui/icons-material/StopCircle";
 import LessonPearlsFloater from "../components/agent/LessonPearlsFloater";
 import LessonSummaryModal from "../components/modals/LessonSummaryModal";
 import { useAppStore } from "../stores/useAppStore";
+import { answerInReview, resumeReview, reviewOpen } from "../components/chat/outreachReview";
 import { BASE_URL, handleResponse } from "../api/apiClient";
 import ChatSessionDrawer from "../components/chat/ChatSessionDrawer";
 // AgentScreenViewer is now global in Sidebar — available on all pages
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { getChatHistory, sendChatMessage } from "../api";
 import { generateFileFromChat } from "../api/filegenService";
@@ -23,6 +24,8 @@ import ChatInput from "../components/chat/ChatInput";
 import MessageList from "../components/chat/MessageList";
 import FileDropOverlay from "../components/chat/FileDropOverlay";
 import useFileDropZone from "../hooks/useFileDropZone";
+import useRecipeOffer from "../components/share/useRecipeOffer";
+import useProjectMissing from "../hooks/useProjectMissing";
 import UnifiedUploadModal from "../components/modals/UnifiedUploadModal";
 import PageLayout from "../components/layout/PageLayout";
 import BackgroundWaveform from "../components/voice/BackgroundWaveform";
@@ -50,7 +53,6 @@ import UnifiedChatService, { steerAgent } from "../api/unifiedChatService";
 import { stopChatTurn } from "../api/chatStopService";
 import { formatUiError } from "../utils/uiError";
 import StreamingMessage from "../components/chat/StreamingMessage";
-import { webSearchSend } from "../components/chat/webSearchOffer";
 import { useUnifiedProgress } from "../contexts/UnifiedProgressContext";
 import extractSpeakableText from "../utils/extractSpeakableText";
 import useVoiceSink from "../hooks/useVoiceSink";
@@ -58,8 +60,12 @@ import { attachedPictures, chatErrorMessage } from "../utils/chatAttachment";
 
 import { createPlan } from "../api/orchestratorService";
 import { mergeActivePlanIntoMessages, hydrateOrchestratorFields } from "../utils/orchestratorChat";
+import { PlanActionsContext } from "../components/chat/planActions";
+import { applyMediaReady } from "../components/chat/pendingMedia";
 import { debugLog } from "../utils/debugLog";
+import { beginTurn, markTurn } from "../utils/turnTimeline";
 import { directToolOptions } from "../utils/slashCommandRegistry";
+import { useUiTranslation } from "../i18n";
 
 const USE_AGENT_ROUTING = () => {
   try {
@@ -79,8 +85,18 @@ const USE_UNIFIED_CHAT = () => {
   }
 };
 
+/** The plan-mode fields of a finished reply: a proposed plan shows as a card;
+ * a run's closing report keeps its text and updates the card it ran. */
+const planFields = (result) => {
+  if (!result?.plan) return {};
+  if (result.planResult) return { messageType: "plan_result" };
+  return { messageType: "plan", plan: result.plan, findings: result.findings || "" };
+};
+
 const ChatPage = () => {
+  const { t } = useUiTranslation();
   const { projectId } = useParams();
+  const projectMissing = useProjectMissing(projectId);
   const navHistory = useNavigate();
 
   const resourceManager = getResourceManager();
@@ -211,14 +227,20 @@ const ChatPage = () => {
   const showBudget = useAppStore.getState().getSessionMode(sessionId) === "agent" && budgetTelemetry;
 
   const [isSending, setIsSending] = useState(false);
+  const handleTurnErrorRef = useRef(null);
   useEffect(() => {
     if (!isSending) setAgentWorking(false);
   }, [isSending]);
   const chatInputRef = useRef(null);
   // The whole chat (messages and composer) takes dropped files; the composer
   // treats them exactly like the paperclip.
+  // A dropped picture or clip made here also offers its settings.
+  const recipeOffer = useRecipeOffer();
   const chatDrop = useFileDropZone({
-    onFiles: (files) => chatInputRef.current?.addFiles(files),
+    onFiles: (files) => {
+      chatInputRef.current?.addFiles(files);
+      recipeOffer.check(files);
+    },
   });
   const historyLoadedRef = useRef(false); // Track if we've already loaded history
   const historyLoadingRef = useRef(false); // Prevent concurrent history fetches
@@ -268,7 +290,7 @@ const ChatPage = () => {
       if (data.session_id !== sessionId) return;
       const newImg = {
         url: data.image_url,
-        alt: data.alt || "Generated image",
+        alt: data.alt || t("chatPage.messages.generatedImageAlt"),
         caption: data.caption || "",
       };
       // Update the most recent assistant message with the image
@@ -343,6 +365,21 @@ const ChatPage = () => {
     };
   }, [socketRef?.current, sessionId]);
 
+  // chat:media_ready — a video this chat queued finished (or failed): its
+  // reply swaps the placeholder for the clip.
+  useEffect(() => {
+    const socket = socketRef?.current;
+    if (!socket || !sessionId) return;
+    const handleMediaReady = (data) => {
+      if (!data || data.session_id !== sessionId) return;
+      setMessages((prev) => applyMediaReady(prev, data));
+    };
+    socket.on("chat:media_ready", handleMediaReady);
+    return () => {
+      socket.off("chat:media_ready", handleMediaReady);
+    };
+  }, [socketRef?.current, sessionId]);
+
   // chat:message_saved — the backend writes the assistant row after
   // chat:complete, so the row id arrives on its own event. Attach it to the
   // message with the same request_id (never touching `id`, the React key). If
@@ -377,6 +414,7 @@ const ChatPage = () => {
     const handleChatError = (data) => {
       if (!data || (data.session_id && data.session_id !== sessionId)) return;
       setComposerError(chatErrorMessage(data));
+      handleTurnErrorRef.current?.();
     };
     socket.on("chat:error", handleChatError);
     return () => {
@@ -404,6 +442,11 @@ const ChatPage = () => {
       localStorage.setItem(storageKey, storedSessionId);
     }
 
+    // A turn still running belongs to the chat being left; its reply is saved
+    // there. Without this the chat being opened shows Stop and a spinner.
+    setIsSending(false);
+    setIsStreamingMessage(false);
+    setAgentWorking(false);
     setMessages([]);
     historyLoadedRef.current = null;
     _setSessionId(storedSessionId);
@@ -489,7 +532,7 @@ const ChatPage = () => {
         // Graceful degradation — surface but don't crash. Most common reason:
         // backend restart orphaned the in-memory ACTIVE_LESSONS entry.
         console.warn("End lesson:", data?.error || `HTTP ${res.status}`);
-        setError(`The lesson ended but was not saved: ${formatUiError(data?.error) || `the backend answered HTTP ${res.status}`}.`);
+        setError({ notice: "lessonNotSaved", reason: formatUiError(data?.error), status: res.status });
         setActiveLessonId(null);
         clearLessonPearls();
         return;
@@ -504,7 +547,7 @@ const ChatPage = () => {
       clearLessonPearls();
     } catch (err) {
       console.error("End lesson error:", err);
-      setError(`The lesson ended but was not saved: ${formatUiError(err) || "the request failed"}.`);
+      setError({ notice: "lessonNotSaved", reason: formatUiError(err) });
       setActiveLessonId(null);
       clearLessonPearls();
     } finally {
@@ -530,10 +573,15 @@ const ChatPage = () => {
         .catch((e) => {
           // The badge says agent mode; without the saved mode the backend
           // treats the new chat as chat mode, so say it did not stick.
-          setError(`Agent mode was not saved for the new chat: ${formatUiError(e) || "the request failed"}. Send /agent to try again.`);
+          setError({ notice: "agentModeNotSaved", reason: formatUiError(e) });
         });
     }
 
+    // A turn still running belongs to the chat being left; its reply is saved
+    // there. Without this the chat being opened shows Stop and a spinner.
+    setIsSending(false);
+    setIsStreamingMessage(false);
+    setAgentWorking(false);
     setMessages([]);
 
     setError('');
@@ -581,7 +629,9 @@ const ChatPage = () => {
     originalMessage: null,
   });
 
-  const { speak, ttsEnabled, isPlaying: isAISpeaking } = useVoice();
+  const { speak, startReplySpeech, ttsEnabled, isPlaying: isAISpeaking } = useVoice();
+  // The spoken reply to the current voice turn, started while it streams.
+  const replySpeechRef = useRef(null);
 
   // Track whether current in-flight message was voice-initiated (for TTS on streaming complete)
   const pendingVoiceMessageRef = useRef(false);
@@ -789,6 +839,7 @@ const ChatPage = () => {
                   agentThinkingSteps: msg.agentThinkingSteps ?? msg.extra_data?.agentThinkingSteps,
                   agentNote: msg.agentNote ?? msg.extra_data?.agentNote,
                   generatedImages: msg.generatedImages ?? msg.extra_data?.generatedImages,
+                  pendingMedia: msg.pendingMedia ?? msg.extra_data?.pendingMedia,
                   // The pictures the user attached, saved by the HTTP route.
                   imageUrl: msg.imageUrl ?? msg.extra_data?.imageUrl,
                   imageUrls: msg.imageUrls ?? msg.extra_data?.imageUrls,
@@ -801,6 +852,13 @@ const ChatPage = () => {
                   synthesized: msg.synthesized
                     ?? msg.extra_data?.synthesized
                     ?? (Array.isArray(hydratedSteps) && hydratedSteps.some((s) => s?.synthesized === true)),
+                  // Plan mode: the plan a reply proposed, its research findings,
+                  // and which step of a running plan a row belongs to.
+                  plan: msg.plan ?? msg.extra_data?.plan,
+                  selfAnalysis: msg.selfAnalysis ?? msg.extra_data?.self_analysis,
+                  findings: msg.findings ?? msg.extra_data?.findings,
+                  planStep: msg.planStep ?? msg.extra_data?.planStep,
+                  planStepTitle: msg.planStepTitle ?? msg.extra_data?.planStepTitle,
                   // Note: these hydrated agentThinkingSteps come from persisted DB extra_data (backend drain on agent complete).
                   // They render via MessageItem + AgentThinkingTrail but are *not* live-streamed steps.
                 });
@@ -900,11 +958,125 @@ const ChatPage = () => {
       setMessages((prev) => [...prev, {
         id: `stop_err_${Date.now()}`,
         role: "system",
-        content: `Error: ${result.error}`,
+        content: t("chatPage.messages.error", { error: result.error }),
         timestamp: new Date().toISOString(),
       }]);
     });
   }, [resourceManager, processId, sessionId, isStreamingMessage, unifiedChatService]);
+
+  // The engine sends no chat:complete after a chat:error, so the error ends the
+  // turn in flight: what had streamed is kept and Stop goes back to Send.
+  const handleTurnError = useCallback(() => {
+    if (!isSending) return;
+    const partial = (isStreamingMessage && streamingMessageRef.current?.getPartialState()) || null;
+    if (partial && (partial.content || partial.toolCalls?.length || partial.agentThinkingSteps?.length
+      || partial.images?.length || partial.thinking)) {
+      setMessages((prev) => [...prev, {
+        id: `asst_unified_${Date.now()}_partial`,
+        role: "assistant",
+        content: partial.content || "",
+        toolCalls: partial.toolCalls || [],
+        agentThinkingSteps: partial.agentThinkingSteps || [],
+        thinkingText: partial.thinkingText || "",
+        thinking: partial.thinking || "",
+        truncated: partial.truncated === true,
+        isUnifiedChat: true,
+        timestamp: new Date().toISOString(),
+        generatedImages: partial.images || [],
+        status: "error",
+      }]);
+    }
+    setIsSending(false);
+    setIsStreamingMessage(false);
+    setAgentWorking(false);
+    streamingServiceRef.current = null;
+  }, [isSending, isStreamingMessage]);
+  handleTurnErrorRef.current = handleTurnError;
+
+  // Plan mode. A plan card starts a run (approve, retry, skip); the run then
+  // streams like a turn, one step at a time, until its own chat:complete.
+  const startPlanRun = useCallback(() => {
+    let serviceToUse = unifiedChatService;
+    if (!serviceToUse && socketRef?.current) {
+      serviceToUse = new UnifiedChatService(socketRef.current);
+      serviceToUse.joinSession(sessionId);
+      setUnifiedChatService(serviceToUse);
+    }
+    streamingServiceRef.current = serviceToUse || null;
+    setIsSending(true);
+    setIsStreamingMessage(true);
+  }, [unifiedChatService, socketRef, sessionId]);
+
+  const updatePlanInMessages = useCallback((plan) => {
+    if (!plan?.id) return;
+    setMessages((prev) => prev.map((m) => (m.plan?.id === plan.id ? { ...m, plan } : m)));
+  }, []);
+
+  const planActions = useMemo(() => ({
+    onRunStarted: startPlanRun,
+    onStop: handleStop,
+    onKeepPlanning: (text, opts) => {
+      if (opts?.planMode) useAppStore.getState().setSessionPlanMode(sessionId, true);
+      chatInputRef.current?.setText(text || "");
+    },
+    onPlanChanged: (plan, opts) => {
+      if (opts?.added) {
+        setMessages((prev) => [...prev, {
+          id: `asst_plan_${plan.id}`,
+          role: "assistant",
+          content: plan.markdown || "",
+          messageType: "plan",
+          plan,
+          findings: "",
+          timestamp: new Date().toISOString(),
+        }]);
+      } else {
+        updatePlanInMessages(plan);
+      }
+    },
+  }), [startPlanRun, handleStop, sessionId, updatePlanInMessages]);
+
+  // A running plan's progress and the chat's plan-mode switch, from the
+  // server: the card's step statuses, a heading per step, and plan mode
+  // turning off on approval (or on again for a replan).
+  useEffect(() => {
+    const socket = socketRef?.current;
+    if (!socket || !sessionId) return;
+    const onPlanUpdate = (data) => {
+      if (data?.session_id !== sessionId) return;
+      updatePlanInMessages(data.plan);
+    };
+    const onPlanStep = (data) => {
+      if (data?.session_id !== sessionId) return;
+      setMessages((prev) => [...prev, {
+        id: `plan_step_${data.plan_id}_${data.index}_${Date.now()}`,
+        role: "user",
+        messageType: "plan_step",
+        planStep: data.index,
+        planStepTitle: data.title,
+        content: data.title || "",
+        timestamp: new Date().toISOString(),
+      }]);
+    };
+    const onPlanMode = (data) => {
+      if (data?.session_id !== sessionId) return;
+      useAppStore.getState().setSessionPlanMode(sessionId, Boolean(data.plan_mode));
+    };
+    const onRunComplete = (data) => {
+      if (data?.session_id !== sessionId || !data.plan) return;
+      updatePlanInMessages(data.plan);
+    };
+    socket.on("chat:plan_update", onPlanUpdate);
+    socket.on("chat:plan_step", onPlanStep);
+    socket.on("chat:plan_mode", onPlanMode);
+    socket.on("chat:complete", onRunComplete);
+    return () => {
+      socket.off("chat:plan_update", onPlanUpdate);
+      socket.off("chat:plan_step", onPlanStep);
+      socket.off("chat:plan_mode", onPlanMode);
+      socket.off("chat:complete", onRunComplete);
+    };
+  }, [socketRef?.current, sessionId, updatePlanInMessages]);
 
   // Writes the file a chat request asked for: from the card's Create, or at
   // once when the person chose to always allow that tool.
@@ -951,9 +1123,9 @@ const ChatPage = () => {
         const successMessage = {
           id: `success_${Date.now()}`,
           role: "system",
-          content: `Bulk CSV generation started! Generating ${fileData.quantity || "multiple"
-            } entries for "${fileData.filename
-            }". This may take several minutes to complete.`,
+          content: fileData.quantity
+            ? t("chatPage.messages.bulkStarted", { quantity: fileData.quantity, filename: fileData.filename })
+            : t("chatPage.messages.bulkStartedNoQuantity", { filename: fileData.filename }),
         };
         setMessages((prev) => [...prev, successMessage]);
       } else {
@@ -997,7 +1169,7 @@ const ChatPage = () => {
         const successMessage = {
           id: `success_${Date.now()}`,
           role: "system",
-          content: `File "${fileData.filename}" generated successfully! You can download it from the outputs folder.`,
+          content: t("chatPage.messages.fileGenerated", { filename: fileData.filename }),
         };
         setMessages((prev) => [...prev, successMessage]);
       }
@@ -1007,8 +1179,9 @@ const ChatPage = () => {
       const errorMessage = {
         id: `error_${Date.now()}`,
         role: "system",
-        content: `${fileData.isBulkRequest ? "Bulk CSV generation" : "File generation"
-          } failed: ${error.message}`,
+        content: fileData.isBulkRequest
+          ? t("chatPage.messages.bulkFailed", { error: error.message })
+          : t("chatPage.messages.fileFailed", { error: error.message }),
       };
       setMessages((prev) => [...prev, errorMessage]);
     } finally {
@@ -1100,8 +1273,7 @@ const ChatPage = () => {
             {
               id: `info_${Date.now()}`,
               role: "system",
-              content:
-                "**File Generation Mode**: Analyzing your request for code/file generation...",
+              content: t("chatPage.messages.modes.fileGeneration"),
             },
           ]);
           return await sendChatMessage(
@@ -1120,7 +1292,7 @@ const ChatPage = () => {
             {
               id: `info_${Date.now()}`,
               role: "system",
-              content: "**Coding Mode**: Providing programming assistance...",
+              content: t("chatPage.messages.modes.coding"),
             },
           ]);
           return await sendChatMessage(
@@ -1139,8 +1311,7 @@ const ChatPage = () => {
             {
               id: `info_${Date.now()}`,
               role: "system",
-              content:
-                "**Web Research Mode**: Searching for current information...",
+              content: t("chatPage.messages.modes.web"),
             },
           ]);
           return await sendChatMessage(
@@ -1159,7 +1330,7 @@ const ChatPage = () => {
             {
               id: `info_${Date.now()}`,
               role: "system",
-              content: "**Data Tools Mode**: Processing data request...",
+              content: t("chatPage.messages.modes.data"),
             },
           ]);
           return await sendChatMessage(
@@ -1214,12 +1385,36 @@ const ChatPage = () => {
     [sessionId]
   );
 
+  // Messages an outreach review adds to this chat (outreachReview.js).
+  const addReviewMessage = useCallback(
+    (msg) => setMessages((prev) => [...prev, { ...msg, id: msg.tempId }]),
+    []
+  );
+  // A review left open in this chat shows its current draft again.
+  useEffect(() => {
+    resumeReview(sessionId, { addMessage: addReviewMessage });
+  }, [sessionId, addReviewMessage]);
+
   const handleSendMessage = useCallback(
     async (inputText, file, voiceOptions) => {
       // Allow image analysis messages through even when inputText is empty
       if (!inputText.trim() && !file && !voiceOptions?.isImageAnalysis) return;
       if (isSending) return;
       setComposerError("");
+
+      // An open outreach review reads the message as its answer ("yes",
+      // "skip", "change it to ..."); the model does not see it.
+      if (!file && !voiceOptions?.isImageAnalysis && reviewOpen(sessionId)) {
+        const taken = await answerInReview(
+          sessionId,
+          inputText,
+          { spoken: Boolean(voiceOptions?.isVoiceMessage) },
+          { addMessage: addReviewMessage }
+        );
+        // false tells a voice turn that no reply will stream (useVoiceSink),
+        // so the mic is free again for a "stop".
+        if (taken) return false;
+      }
 
 
       const messageKey = `${inputText.trim()}_${voiceOptions?.isImageAnalysis ? `image_${Date.now()}` : voiceOptions?.isVoiceMessage ? "voice" : "text"
@@ -1343,21 +1538,13 @@ const ChatPage = () => {
   // While this page is open, global-mic transcripts come here instead of the
   // floating chat. A turn spoken while a reply streams waits for it.
   const sendVoiceTurn = useCallback(
-    (text) => handleSendMessage(text, null, { isVoiceMessage: true }),
+    (text, turn) => {
+      beginTurn(turn?.id, { speechEnd: turn?.speechEndAt, sttDone: turn?.at });
+      return handleSendMessage(text, null, { isVoiceMessage: true });
+    },
     [handleSendMessage]
   );
   useVoiceSink({ id: "chat-page", priority: 10, busy: isSending, send: sendVoiceTurn });
-
-  // A reply's "Search the web for this" offer. Returns false while a turn is
-  // running (handleSendMessage would drop the send), so the offer stays open.
-  const searchWebRef = useRef(null);
-  searchWebRef.current = (query) => {
-    if (isSending) return false;
-    const { text, options } = webSearchSend(query);
-    handleSendMessage(text, null, options);
-    return true;
-  };
-  const handleSearchWeb = useCallback((query) => searchWebRef.current(query), []);
 
   const processMessage = useCallback(
     async (inputText, file, voiceOptions, chatMode, sessionId, projectId) => {
@@ -1395,7 +1582,7 @@ const ChatPage = () => {
         const errorMessage = {
           id: `error_${Date.now()}`,
           role: "system",
-          content: `Message too long: ${inputText.length} characters. Maximum allowed: 100,000 characters.`,
+          content: t("chatPage.messages.tooLong", { length: inputText.length }),
         };
         setMessages((prev) => [...prev, errorMessage]);
         return;
@@ -1439,8 +1626,8 @@ const ChatPage = () => {
         return;
       }
 
-      if (inputText.trim().startsWith('/plan ')) {
-        const planRequest = inputText.trim().substring(6);
+      if (inputText.trim().startsWith('/orchestrate ')) {
+        const planRequest = inputText.trim().substring('/orchestrate '.length);
 
         setIsSending(true);
         updateMessageStatus(userMessageTempId, { status: "sent" });
@@ -1471,14 +1658,14 @@ const ChatPage = () => {
             }
 
           } else {
-            throw new Error(response.error || "Failed to create plan");
+            throw new Error(response.error || t("chatPage.messages.planNotCreated"));
           }
         } catch (e) {
           console.error("Orchestrator error:", e);
           setMessages(prev => [...prev, {
             id: `err_${Date.now()}`,
             role: 'system',
-            content: `Failed to create plan: ${e.message}`
+            content: t("chatPage.messages.planFailed", { error: e.message })
           }]);
         } finally {
           setIsSending(false);
@@ -1499,7 +1686,10 @@ const ChatPage = () => {
       // bypass file generation detection entirely. These are handled specially later
       // via direct_tool options in the unified send. Otherwise, /imagine inputText
       // can lead to null fileDetection and crash on .isCSVRequest.
-      if (voiceOptions?.direct_tool) {
+      // In plan mode the backend researches and plans the request, so the
+      // page's own routing (the agent loop, the file card) stays out of it.
+      const planModeOn = useAppStore.getState().getSessionPlanMode(sessionId);
+      if (voiceOptions?.direct_tool || planModeOn) {
         fileDetection = { isCSVRequest: false, isCodeRequest: false };
       } else if (useAgentRouting) {
         try {
@@ -1535,7 +1725,7 @@ const ChatPage = () => {
         const thinkingMessage = {
           id: agentMsgId,
           role: "assistant",
-          content: "Agent is actively reasoning and routing your request...",
+          content: t("chatPage.messages.agentWorking"),
           isAgentLoop: true,
           agentLoopStatus: "thinking",
           timestamp: new Date().toISOString(),
@@ -1569,9 +1759,9 @@ const ChatPage = () => {
               result?.error;
             if (!content) {
               if (agentResult?.success === false) {
-                content = "Agent execution failed (no response from the model).";
+                content = t("chatPage.messages.agentFailedNoResponse");
               } else {
-                content = "Agent execution completed with no response.";
+                content = t("chatPage.messages.agentEmptyResponse");
               }
             }
             const screenshotUrls = agentResult?.screenshot_urls || [];
@@ -1602,7 +1792,7 @@ const ChatPage = () => {
                 return {
                   id: agentMsgId,
                   role: "assistant",
-                  content: `Agent execution failed: ${agentError.message}`,
+                  content: t("chatPage.messages.agentFailed", { error: agentError.message }),
                   timestamp: new Date().toISOString(),
                 };
               }
@@ -1699,7 +1889,7 @@ const ChatPage = () => {
           const infoMessage = {
             id: `info_${Date.now()}`,
             role: "system",
-            content: "File generation is already in progress. I'll continue our conversation while that processes.",
+            content: t("chatPage.messages.fileGenerationBusy"),
           };
           setMessages((prev) => [...prev, infoMessage]);
         }
@@ -1911,8 +2101,31 @@ const ChatPage = () => {
           if (pathMatch && (modifiedInputText.toLowerCase().includes('analyze') || modifiedInputText.toLowerCase().includes('suggest') || modifiedInputText.toLowerCase().includes('review'))) {
             sendOptions.project_root = pathMatch[1];
           }
+          replySpeechRef.current?.cancel();
+          replySpeechRef.current = null;
+          if (isVoice && serviceToUse && startReplySpeech) {
+            // Speak each sentence as soon as it is written, not after the whole reply.
+            const speech = startReplySpeech();
+            if (speech) {
+              replySpeechRef.current = speech;
+              let streamed = "";
+              serviceToUse.onToken((data) => {
+                if (data.session_id !== sessionId || replySpeechRef.current !== speech) return;
+                if (data.reset) {
+                  streamed = "";
+                  speech.reset();
+                }
+                streamed += data.content || "";
+                speech.update(streamed);
+              });
+            }
+          }
           const _ackResult = await (serviceToUse || unifiedChatService).sendMessage(sessionId, modifiedInputText, sendOptions, imageBase64, isVoice);
           console.debug(`[SOCKET-CHAT] POST-SEND ack (normal) session=${sessionId}`);
+          // Shown on the bubble, not stored: the camera frame this turn carried.
+          if (_ackResult?.cameraSeenAt && userMessageTempId) {
+            updateMessageStatus(userMessageTempId, { cameraSeenAt: _ackResult.cameraSeenAt });
+          }
         } catch (unifiedError) {
           console.error("UNIFIED_CHAT: Failed to send:", unifiedError);
           setIsStreamingMessage(false);
@@ -1923,7 +2136,7 @@ const ChatPage = () => {
             {
               id: `error_${Date.now()}`,
               role: "system",
-              content: `Error: ${unifiedError.message}`,
+              content: t("chatPage.messages.error", { error: unifiedError.message }),
             },
           ]);
         } finally {
@@ -2034,12 +2247,9 @@ const ChatPage = () => {
         }
 
         // Only now show the guidance message. Agent mode really shouldn't use the no-tools path.
-        const reason = useUnifiedChat
-          ? "the unified chat socket is not connected (recovery attempted)"
-          : "unified chat is disabled";
-        const content =
-          `Agent mode requires unified chat tools, but ${reason}. ` +
-          "Reconnect (or reload) or type `/chat` to return to normal chat mode.";
+        const content = useUnifiedChat
+          ? t("chatPage.messages.agentModeSocketDown")
+          : t("chatPage.messages.agentModeUnifiedDisabled");
 
         console.warn("CHAT_PATH: Blocked enhanced-chat fallback in agent mode (after recovery attempt)", {
           useUnifiedChat,
@@ -2120,6 +2330,7 @@ const ChatPage = () => {
                       )
                     );
                   },
+                  null,
                   signal
                 );
               },
@@ -2134,7 +2345,9 @@ const ChatPage = () => {
             if (attempt === maxRetries) {
               result = {
                 success: true,
-                content: `I apologize, but I'm experiencing technical difficulties processing your message: "${inputText.substring(0, 100)}${inputText.length > 100 ? '...' : ''}"\n\nThe system encountered connectivity issues, but your message has been preserved in our conversation history. Please try asking your question again, or rephrase it if you'd like.`,
+                content: t("chatPage.messages.technicalDifficulties", {
+                  excerpt: `${inputText.substring(0, 100)}${inputText.length > 100 ? '...' : ''}`,
+                }),
                 enhanced: false,
                 fallback: true,
                 technicalError: true
@@ -2155,7 +2368,6 @@ const ChatPage = () => {
                   ...m,
                   content: result.content,
                   // The browser never searches by itself; the reply offers it.
-                  web_search_offer: result.webSearchOffer || null,
                   claudeFix: {
                     responseReceived: true,
                     enhanced: result.enhanced,
@@ -2203,7 +2415,7 @@ const ChatPage = () => {
             {
               id: `warn_${Date.now()}`,
               role: "system",
-              content: `Warning: ${warningText}`,
+              content: t("chatPage.messages.warning", { warning: warningText }),
             },
           ]);
         }
@@ -2221,7 +2433,7 @@ const ChatPage = () => {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
-                ? { ...m, role: "system", content: "Request stopped by user" }
+                ? { ...m, role: "system", content: t("chatPage.messages.stopped") }
                 : m
             )
           );
@@ -2233,7 +2445,7 @@ const ChatPage = () => {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
-                ? { ...m, role: "system", content: `Error: ${errorText}` }
+                ? { ...m, role: "system", content: t("chatPage.messages.error", { error: errorText }) }
                 : m
             )
           );
@@ -2271,11 +2483,25 @@ const ChatPage = () => {
     const successMessage = {
       id: `success_${Date.now()}`,
       role: "system",
-      content: `File uploaded successfully! Indexing has been started in the background. Check the System Dashboard to monitor progress.`,
+      content: t("chatPage.messages.uploaded"),
     };
     setMessages((prev) => [...prev, successMessage]);
 
   }, []);
+
+  // Page errors are kept as what went wrong and worded when shown, so the
+  // banner follows a change of interface language.
+  const pageErrorText = ({ notice, reason, status }) => {
+    if (notice === "agentModeNotSaved") {
+      return reason
+        ? t("chatPage.errors.agentModeNotSaved", { reason })
+        : t("chatPage.errors.agentModeNotSavedRequestFailed");
+    }
+    if (reason) return t("chatPage.errors.lessonNotSaved", { reason });
+    return status === undefined
+      ? t("chatPage.errors.lessonNotSavedRequestFailed")
+      : t("chatPage.errors.lessonNotSavedHttp", { status });
+  };
 
   return (
     <PageLayout variant="fullscreen" noPadding>
@@ -2291,6 +2517,7 @@ const ChatPage = () => {
       }}
     >
       <FileDropOverlay active={chatDrop.isDragActive} />
+      {recipeOffer.element}
       <BackgroundWaveform
         isVoiceChatActive={voiceState.isListening}
         isUserSpeaking={voiceState.isUserSpeaking}
@@ -2316,10 +2543,10 @@ const ChatPage = () => {
             <ChevronRightIcon fontSize="small" />
           </IconButton>
           <Typography variant="h5" component="h1" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            Chat
+            {t("chatPage.header.title")}
             {messages.length > 0 && (
               <Chip
-                label={`${messages.length} msg${messages.length !== 1 ? 's' : ''}`}
+                label={t("chatPage.header.messageCount", { count: messages.length })}
                 size="small"
                 variant="outlined"
                 sx={{ height: 20, fontSize: '0.7rem' }}
@@ -2331,7 +2558,7 @@ const ChatPage = () => {
         {}
         <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
           {!activeLessonId ? (
-            <Tooltip title="Begin Lesson — thumbs-ups will string into a lesson summary">
+            <Tooltip title={t("chatPage.header.beginLesson")}>
               <span>
                 <IconButton
                   onClick={handleBeginLesson}
@@ -2348,7 +2575,7 @@ const ChatPage = () => {
               </span>
             </Tooltip>
           ) : (
-            <Tooltip title="End Lesson — distill pearls into an editable summary">
+            <Tooltip title={t("chatPage.header.endLesson")}>
               <span>
                 <IconButton
                   onClick={handleEndLesson}
@@ -2365,7 +2592,7 @@ const ChatPage = () => {
               </span>
             </Tooltip>
           )}
-          <Tooltip title="All chats">
+          <Tooltip title={t("chatPage.header.allChats")}>
             <span>
               <IconButton
                 onClick={() => setPreviousChatsOpen(true)}
@@ -2380,7 +2607,7 @@ const ChatPage = () => {
               </IconButton>
             </span>
           </Tooltip>
-          <Tooltip title="Start a new chat session">
+          <Tooltip title={t("chatPage.header.newChat")}>
             <span>
               <IconButton
                 onClick={handleNewChat}
@@ -2400,39 +2627,53 @@ const ChatPage = () => {
           </Tooltip>
 
           <Tooltip
-            title={`Active Model: ${isLoadingModel ? "Loading..." : modelError ? "Error fetching model" : activeModel || "N/A"}`}
+            title={t("chatPage.header.activeModel", {
+              model: isLoadingModel
+                ? t("chatPage.header.modelLoading")
+                : modelError
+                  ? t("chatPage.header.modelFetchError")
+                  : activeModel || t("chatPage.header.modelUnknown"),
+            })}
           >
             <span>
               <Typography variant="caption" sx={{ color: "text.secondary" }}>
-                Model:{" "}
-                {isLoadingModel
-                  ? "Loading..."
-                  : modelError
-                    ? "Error"
-                    : activeModel || "Default"}
+                {t("chatPage.header.model", {
+                  model: isLoadingModel
+                    ? t("chatPage.header.modelLoading")
+                    : modelError
+                      ? t("chatPage.header.modelError")
+                      : activeModel || t("chatPage.header.modelDefault"),
+                })}
               </Typography>
             </span>
           </Tooltip>
         </Box>
       </Box>
 
+      {projectMissing && (
+        <CollapsibleAlert severity="warning" sx={{ mx: 2, mb: 1 }}>
+          {t("projects.missingFromAddress", { id: projectId })}
+        </CollapsibleAlert>
+      )}
+
       {!llmReady && (
         <CollapsibleAlert severity="info" sx={{ mx: 2, mb: 1 }}>
-          Model is loading into GPU memory... Chat will be ready in a moment.
+          {t("chatPage.status.modelWarmingUp")}
         </CollapsibleAlert>
       )}
 
       {/* Agent screen floating panel renders via portal from the chip in the header */}
-      {error && <CollapsibleAlert severity="error" sx={{ mx: 2, mb: 1 }}>{error}</CollapsibleAlert>}
+      {error && <CollapsibleAlert severity="error" sx={{ mx: 2, mb: 1 }}>{pageErrorText(error)}</CollapsibleAlert>}
 
       {}
 
-      <MessageList
-        messages={messages}
-        sessionId={sessionId}
-        onOrchestratorUpdate={handleOrchestratorUpdate}
-        onSearchWeb={handleSearchWeb}
-      />
+      <PlanActionsContext.Provider value={planActions}>
+        <MessageList
+          messages={messages}
+          sessionId={sessionId}
+          onOrchestratorUpdate={handleOrchestratorUpdate}
+        />
+      </PlanActionsContext.Provider>
 
       {}
       {(() => {
@@ -2451,6 +2692,24 @@ const ChatPage = () => {
             ref={streamingMessageRef}
             chatService={unifiedChatService || streamingServiceRef.current}
             sessionId={sessionId}
+            onSegment={(result) => {
+              // A finished step of a running plan: kept as its own reply while
+              // the run goes on (isSending stays set until the run ends).
+              setMessages((prev) => [...prev, {
+                id: `asst_plan_step_${Date.now()}`,
+                role: "assistant",
+                request_id: result.requestId || null,
+                content: result.content || "",
+                toolCalls: result.toolCalls || [],
+                isUnifiedChat: true,
+                timestamp: new Date().toISOString(),
+                generatedImages: result.generatedImages || [],
+                pendingMedia: result.pendingMedia || [],
+                agentThinkingSteps: result.agentThinkingSteps || [],
+                thinking: result.thinking || "",
+                planStep: result.planStep,
+              }]);
+            }}
             onComplete={(result) => {
               debugLog('[ChatPage] Streaming onComplete handler (from child): agentSteps in result=', (result.agentThinkingSteps||[]).length, 'will append to messages and clear isStreaming');
               setIsStreamingMessage(false);
@@ -2470,31 +2729,40 @@ const ChatPage = () => {
                   isUnifiedChat: true,
                   timestamp: new Date().toISOString(),
                   generatedImages: result.generatedImages || [],
+                  pendingMedia: result.pendingMedia || [],
                   thinkingText: result.thinkingText || "",
                   agentThinkingSteps: result.agentThinkingSteps || [],
                   thinking: result.thinking || "",
                   truncated: result.truncated === true,
                   synthesized: result.synthesized === true,
                   verified: result.verified ?? null,
-                  web_search_offer: result.webSearchOffer || null,
                   iterations: result.iterations || 0,
                   budget: result.budget || budgetTelemetry,  // Phase 2.1 surface budget telemetry
+                  ...planFields(result),
+                  selfAnalysis: result.selfAnalysis || null,
                 };
                 if (result.budget) setBudgetTelemetry(result.budget);
                 setMessages((prev) => [...prev, completedMessage]);
 
                 // TTS for voice-initiated messages — extract only the conversational part
+                markTurn("replyComplete");
                 if (pendingVoiceMessageRef.current && ttsEnabled && result.content.trim()) {
                   pendingVoiceMessageRef.current = false;
                   try {
                     const ttsText = extractSpeakableText(result.content, result.generatedImages);
-                    speak(ttsText);
+                    const streaming = replySpeechRef.current;
+                    replySpeechRef.current = null;
+                    if (streaming) streaming.finish(ttsText);
+                    else speak(ttsText);
                   } catch (ttsError) {
                     console.warn("Voice TTS playback failed:", ttsError);
                   }
                 }
               }
               pendingVoiceMessageRef.current = false;
+              // A reply that is not spoken (empty, or spoken replies off) ends its speech here.
+              replySpeechRef.current?.finish("");
+              replySpeechRef.current = null;
 
               // Clean up old service listeners BEFORE creating new one.
               // Without this, old listeners stay registered on the shared socket,
@@ -2531,7 +2799,6 @@ const ChatPage = () => {
                           toolCalls: data.steps || [],
                           synthesized: data.synthesized === true
                             || (Array.isArray(data.steps) && data.steps.some((s) => s?.synthesized === true)),
-                          web_search_offer: data.web_search_offer || null,
                           timestamp: new Date().toISOString(),
                         },
                       ];
@@ -2547,12 +2814,15 @@ const ChatPage = () => {
 
       {isSending && !isStreamingMessage && (
         <Typography sx={{ p: 2, fontStyle: "italic" }} align="center">
-          Assistant is typing...
+          {t("chatPage.status.typing")}
         </Typography>
       )}
       {showBudget && (
         <Box sx={{ p: 1, bgcolor: 'warning.light', fontSize: '0.8em', border: '1px solid #ff9800' }}>
-          Agent mode is on: each message is a task the assistant carries out with its tools, up to {budgetTelemetry.total || 20} steps per message; the last task had {budgetTelemetry.remaining ?? '?'} steps left.
+          {t("chatPage.status.agentBudget", {
+            total: budgetTelemetry.total || 20,
+            remaining: budgetTelemetry.remaining ?? '?',
+          })}
         </Box>
       )}
       <ChatInput
@@ -2615,6 +2885,15 @@ const ChatPage = () => {
           }
           const storageKey = `guaardvark_chat_session_id_${projectId || 'global'}`;
           localStorage.setItem(storageKey, selectedSessionId);
+          // A turn still running belongs to the chat being left; its reply is saved
+          // there. Without this the chat being opened shows Stop and a spinner.
+          // Picking the chat already open leaves its running turn on screen.
+          if (selectedSessionId !== sessionId) {
+            setIsSending(false);
+            setIsStreamingMessage(false);
+            setAgentWorking(false);
+            streamingServiceRef.current = null;
+          }
           setMessages([]);
           historyLoadedRef.current = false;
           historyLoadingRef.current = false;

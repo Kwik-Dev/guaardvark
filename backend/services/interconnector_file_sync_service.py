@@ -47,8 +47,68 @@ _SENTINEL_FILE = _SENTINEL_DIR / ".sync_in_progress"
 # an atomic write.
 SYNC_TEMP_SUFFIX = ".sync-tmp"
 
-# Applied last: rewriting it restarts the Vite dev server, which reloads open pages.
+# Applied last: rewriting it restarts a Vite dev server, which reloads open pages.
 _WRITE_LAST = "frontend/vite.config.js"
+
+# The tracked part of the top-level extensions/ folder. Every other folder in it
+# belongs to one install (extensions/.gitignore) and never leaves it by a sync.
+EXTENSIONS_SCAFFOLD = (
+    "extensions/.gitignore",
+    "extensions/README.md",
+    "extensions/__init__.py",
+    "extensions/_template/",
+)
+# Comma-separated extension ids this install may send anyway, e.g. a vertical
+# its operator deploys to a box of their own. Unset, none are sent.
+SYNC_EXTENSIONS_ENV = "GUAARDVARK_SYNC_EXTENSIONS"
+
+
+def private_path_reason(project_root, file_path) -> Optional[str]:
+    """Why ``file_path`` must never leave this install by a sync, or None.
+
+    Two rules, both independent of the sync paths a caller asks for: a path whose
+    real location is outside the install (a symlinked folder or file), and
+    anything under extensions/ beyond the tracked scaffold.
+    """
+    root = os.path.abspath(os.fspath(project_root))
+    root_real = os.path.realpath(root)
+    lexical = os.path.abspath(os.path.join(root, os.fspath(file_path)))
+    real = os.path.realpath(lexical)
+    if real != root_real and not real.startswith(root_real.rstrip(os.sep) + os.sep):
+        return "its real location is outside the install"
+    rel = os.path.relpath(lexical, root).replace(os.sep, "/")
+    if rel == "extensions" or not rel.startswith("extensions/"):
+        return None
+    if any(rel == s.rstrip("/") or (s.endswith("/") and rel.startswith(s)) for s in EXTENSIONS_SCAFFOLD):
+        return None
+    folder = rel.split("/")[1]
+    allowed = {
+        x.strip() for x in os.environ.get(SYNC_EXTENSIONS_ENV, "").split(",") if x.strip()
+    }
+    if folder in allowed and not folder.startswith((".", "_")):
+        return None
+    return "a private extension folder"
+
+
+def complete_frontend_sync_paths(sync_paths, include_patterns=None):
+    """Carry frontend dependency manifests and locale data with source profiles."""
+    paths = list(sync_paths)
+    patterns = list(include_patterns or [])
+    if not any(
+        p.replace("\\", "/").rstrip("/") in ("frontend", "frontend/src")
+        for p in paths
+    ):
+        return paths, patterns
+    manifests = ("frontend/package.json", "frontend/package-lock.json")
+    whole_frontend = any(p.replace("\\", "/").rstrip("/") == "frontend" for p in paths)
+    for manifest in manifests:
+        if not whole_frontend and manifest not in paths:
+            paths.append(manifest)
+    if patterns:
+        for pattern in (*manifests, "frontend/src/**/*.json"):
+            if pattern not in patterns:
+                patterns.append(pattern)
+    return paths, patterns
 
 
 def _apply_order(file_data: Dict) -> int:
@@ -66,7 +126,9 @@ def _sync_in_progress_sentinel():
     Tells the dep_reconciler to refuse to run while we're mid-sync.
     """
     _SENTINEL_DIR.mkdir(parents=True, exist_ok=True)
-    _SENTINEL_FILE.write_text("syncing")
+    # The owner's pid lets dep_reconciler tell a live sync from one whose
+    # process died mid-batch and never cleared the file.
+    _SENTINEL_FILE.write_text(str(os.getpid()))
     try:
         yield
     finally:
@@ -113,6 +175,7 @@ class InterconnectorFileSyncService:
             "backend/__init__.py",
             "backend/models.py",
             "backend/no_netrc.py",
+            "backend/nltk_data.py",
             "backend/rule_utils.py",
             "backend/seed_data.py",
             "backend/seed_models.py",
@@ -131,17 +194,20 @@ class InterconnectorFileSyncService:
             "frontend/package.json",
             "frontend/package-lock.json",
             "scripts/",
+            # The release keys updates are verified against (backend/utils/release_verify.py).
+            "packaging/release-signers",
             "start.sh",
             "stop.sh",
             "start_redis.sh",
             "start_celery.sh",
             "start_postgres.sh",
             "run_tests.py",
-            "CLAUDE.md",
             "cli/",
             "manager",
             "plugins/",
             "frontend/vite.config.js",
+            # Imported by vite.config.js; without it a client's dev server will not start.
+            "frontend/networkAccessGate.js",
             "frontend/index.html",
             # Static assets the bundle build copies as-is (icons, the voice-input
             # worklet); without them a client's rebuilt bundle serves stale or
@@ -181,6 +247,8 @@ class InterconnectorFileSyncService:
             "backend/pids/",
             "frontend/node_modules/",
             "frontend/dist/",
+            "frontend/dist.next/",
+            "frontend/dist.old/",
             "frontend/.env",
             "backend/tools/voice/whisper.cpp/",
             "backend/tools/voice/piper-models/",
@@ -199,6 +267,13 @@ class InterconnectorFileSyncService:
             # runtime artifacts, not code — shipping them bloated the sync and they never
             # converge (the master regenerates them). No git-tracked source lives under outputs/.
             "outputs/",
+            # Runtime caches (plugins/zvec_grep/cache/ holds its index and a
+            # private request key); no source lives in a folder of this name.
+            "cache/",
+            # Per-clone guard lists and agent instructions are git-ignored and
+            # describe this machine; they stay on it.
+            ".portable-local-",
+            "CLAUDE.md",
             "*.pth",
             "*.gguf",
             "*.onnx",
@@ -238,7 +313,28 @@ class InterconnectorFileSyncService:
             or segment.startswith(".venv")
         )
 
+    @staticmethod
+    def _path_inside_install(file_path: str) -> str:
+        """The part of ``file_path`` below the install root, when it is under one.
+
+        Exclude patterns describe the tree. Matched against an absolute path,
+        an install under /data, ~/build or ~/venv would exclude every file.
+        """
+        norm = file_path.replace("\\", "/")
+        if not os.path.isabs(norm):
+            return norm
+        roots = [str(_REPO_ROOT)]
+        env_root = os.environ.get("GUAARDVARK_ROOT")
+        if env_root:
+            roots.insert(0, str(Path(env_root).resolve()))
+        for root in roots:
+            prefix = root.replace("\\", "/").rstrip("/") + "/"
+            if norm.startswith(prefix):
+                return norm[len(prefix):]
+        return norm
+
     def should_exclude_file(self, file_path: str, patterns: Optional[List[str]] = None) -> bool:
+        file_path = self._path_inside_install(file_path)
         file_path_lower = file_path.lower()
         file_name = Path(file_path).name.lower()
         active_patterns = patterns or self.exclude_patterns
@@ -340,6 +436,10 @@ class InterconnectorFileSyncService:
             logger.info(f"[FILE_SYNC] Using default sync paths: {sync_paths}")
         else:
             logger.info(f"[FILE_SYNC] Using custom sync paths: {sync_paths}")
+
+        sync_paths, include_patterns = complete_frontend_sync_paths(
+            sync_paths, include_patterns
+        )
         
         if since:
             logger.info(f"[FILE_SYNC] Filtering files modified after: {since}")
@@ -358,6 +458,11 @@ class InterconnectorFileSyncService:
                 continue
             
             logger.debug(f"[FILE_SYNC] Scanning path: {sync_path} -> {full_path}")
+
+            refusal = private_path_reason(project_root, full_path)
+            if refusal:
+                logger.warning(f"[FILE_SYNC] Not sending {sync_path}: {refusal}")
+                continue
             
             if not full_path.exists():
                 logger.warning(f"[FILE_SYNC] Sync path does not exist: {full_path}")
@@ -426,10 +531,25 @@ class InterconnectorFileSyncService:
             if self.should_exclude_file(str(file_path)):
                 logger.warning(f"[FILE_SYNC] Requested path excluded by policy: {rel_path}")
                 continue
+            refusal = private_path_reason(project_root, file_path)
+            if refusal:
+                logger.warning(f"[FILE_SYNC] Not sending {rel_path}: {refusal}")
+                continue
             files_list.extend(
                 self._scan_file(file_path, project_root, since=None, include_content=include_content)
             )
         return files_list
+
+    def migration_version_paths(self) -> List[str]:
+        """Every Alembic version module this install has, as sync paths."""
+        versions = self.get_project_root() / "backend" / "migrations" / "versions"
+        if not versions.is_dir():
+            return []
+        return sorted(
+            f"backend/migrations/versions/{p.name}"
+            for p in versions.glob("*.py")
+            if p.is_file() and not self.should_exclude_file(str(p))
+        )
 
     def resolve_local_file(self, relative_path: str) -> Optional[Dict]:
         """Hash a single local path (fallback when a batch scan omitted it)."""
@@ -460,9 +580,20 @@ class InterconnectorFileSyncService:
         if self.should_exclude_file(file_str, exclude_patterns):
             logger.debug(f"[FILE_SYNC] File excluded: {file_path}")
             return files_list
+        refusal = private_path_reason(project_root, file_path)
+        if refusal:
+            logger.debug(f"[FILE_SYNC] Not sending {file_path}: {refusal}")
+            return files_list
 
         if include_patterns:
-            matched = any(fnmatch.fnmatch(file_str, pat) for pat in include_patterns)
+            try:
+                relative = file_path.relative_to(project_root).as_posix()
+            except ValueError:
+                return files_list
+            matched = any(
+                fnmatch.fnmatch(file_str, pat) or fnmatch.fnmatch(relative, pat)
+                for pat in include_patterns
+            )
             if not matched:
                 return files_list
         
@@ -490,62 +621,32 @@ class InterconnectorFileSyncService:
                 return files_list
             
             if include_content:
+                # Bytes, not text: a text read would drop non-UTF-8 bytes (icons,
+                # fonts, keys) and normalise CRLF, so the client would write a
+                # different file and the update would never converge. UTF-8 files
+                # travel as text, the rest as binary; the client writes these bytes.
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                    if content is None:
-                        logger.warning(f"[FILE_SYNC] File content is None: {file_path}")
-                        return files_list
-                    # Empty files (e.g. __init__.py) are valid — compress empty bytes
-                    if not content:
-                        compressed = gzip.compress(b"")
-                        files_list.append({
-                            "path": str(rel_path),
-                            "hash": file_hash,
-                            "size": 0,
-                            "modified_at": modified_time.isoformat(),
-                            "content_compressed": base64.b64encode(compressed).decode('ascii'),
-                            "compression": "gzip",
-                            "original_size": 0,
-                            "compressed_size": len(compressed),
-                        })
-                        return files_list
-
-                    compressed = gzip.compress(content.encode('utf-8'))
-                    files_list.append({
-                        "path": str(rel_path),
-                        "hash": file_hash,
-                        "size": stat.st_size,
-                        "modified_at": modified_time.isoformat(),
-                        "content_compressed": base64.b64encode(compressed).decode('ascii'),
-                        "compression": "gzip",
-                        "original_size": len(content.encode('utf-8')),
-                        "compressed_size": len(compressed),
-                    })
-                except (UnicodeDecodeError, TypeError):
-                    # Binary file — encode with base64 instead of skipping
-                    try:
-                        with open(file_path, 'rb') as f:
-                            raw = f.read()
-                        compressed = gzip.compress(raw)
-                        files_list.append({
-                            "path": str(rel_path),
-                            "hash": file_hash,
-                            "size": stat.st_size,
-                            "modified_at": modified_time.isoformat(),
-                            "content_compressed": base64.b64encode(compressed).decode('ascii'),
-                            "compression": "gzip",
-                            "content_type": "binary",
-                            "original_size": len(raw),
-                            "compressed_size": len(compressed),
-                        })
-                        logger.info(f"[FILE_SYNC] Binary file encoded: {file_path} ({len(raw)} bytes)")
-                    except Exception as e:
-                        logger.warning(f"[FILE_SYNC] Could not read binary file {file_path}: {e}")
-                    return files_list
+                    with open(file_path, 'rb') as f:
+                        raw = f.read()
                 except Exception as e:
                     logger.warning(f"[FILE_SYNC] Could not read file {file_path}: {e}")
                     return files_list
+                compressed = gzip.compress(raw)
+                entry = {
+                    "path": str(rel_path),
+                    "hash": file_hash,
+                    "size": stat.st_size,
+                    "modified_at": modified_time.isoformat(),
+                    "content_compressed": base64.b64encode(compressed).decode('ascii'),
+                    "compression": "gzip",
+                    "original_size": len(raw),
+                    "compressed_size": len(compressed),
+                }
+                try:
+                    raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    entry["content_type"] = "binary"
+                files_list.append(entry)
             else:
                 files_list.append({
                     "path": str(rel_path),

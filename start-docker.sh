@@ -9,18 +9,24 @@ cd "$SCRIPT_DIR"
 
 GPU_PROFILE=0
 DETACH=1
+USE_PUBLISHED=0
 for arg in "$@"; do
     case "$arg" in
         --gpu) GPU_PROFILE=1 ;;
+        --pull) USE_PUBLISHED=1 ;;
+        --pull=*) USE_PUBLISHED=1; export GUAARDVARK_IMAGE_TAG="${arg#--pull=}" ;;
         --foreground|-f) DETACH=0 ;;
         -h|--help)
-            echo "Usage: ./start-docker.sh [--gpu] [--foreground]"
+            echo "Usage: ./start-docker.sh [--gpu] [--pull[=TAG]] [--foreground]"
             echo ""
             echo "  --gpu          Enable NVIDIA GPU profile for Ollama/backend (requires nvidia-container-toolkit)"
+            echo "  --pull[=TAG]   Download the published images from Docker Hub instead of building"
+            echo "                 them here (TAG defaults to latest; RTX 20 series or newer with --gpu)"
             echo "  --foreground   Run in foreground (default: detached -d)"
             echo ""
-            echo "Core stack only: API, UI, PostgreSQL, Redis, Ollama."
-            echo "For the full native stack (plugins, agent display, ComfyUI), use ./start.sh"
+            echo "Runs the API, UI, workers, PostgreSQL, Redis and Ollama. ComfyUI, Audio"
+            echo "Foundry and Upscaling install and start from the Plugins page. The screen"
+            echo "agent's desktop is not in the default image; ./start.sh has it."
             exit 0
             ;;
     esac
@@ -55,41 +61,84 @@ if ! DOCKER_INFO_ERR="$(docker info 2>&1 >/dev/null)"; then
     else
         echo "Error: the Docker daemon is not answering:" >&2
         printf '  %s\n' "$DOCKER_INFO_ERR" | head -n 3 >&2
-        echo "  Start it with: sudo systemctl enable --now docker" >&2
+        if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+            echo "  On Windows: start Docker Desktop, and in its Settings > Resources > WSL integration" >&2
+            echo "  switch on this Ubuntu. Then re-run ./start-docker.sh." >&2
+        # Docker Desktop for Linux runs its own VM behind the desktop-linux context,
+        # with its socket under ~/.docker/desktop; the docker system service is not it.
+        elif [ "$(docker context show 2>/dev/null)" = desktop-linux ] \
+            || printf '%s\n%s\n' "$DOCKER_INFO_ERR" "${DOCKER_HOST:-}" | grep -q '/\.docker/desktop/'; then
+            echo "  Start Docker Desktop from the app menu, or with: systemctl --user start docker-desktop" >&2
+            echo "  Then re-run ./start-docker.sh." >&2
+        else
+            echo "  Start it with: sudo systemctl enable --now docker" >&2
+        fi
     fi
     exit 1
 fi
 
 COMPOSE_FILES=(-f docker-compose.yml)
+
+# The backend container answers to this machine's name, and says it in messages
+# that send someone here (docker-compose.yml, backend hostname).
+export GUAARDVARK_DOCKER_HOSTNAME="${GUAARDVARK_DOCKER_HOSTNAME:-$(hostname 2>/dev/null || echo guaardvark)}"
 if [ "$GPU_PROFILE" -eq 1 ]; then
     COMPOSE_FILES+=(-f docker-compose.gpu.yml)
 
-    # --gpu hands the NVIDIA GPU to containers through the nvidia runtime from
-    # NVIDIA Container Toolkit, which is not in Ubuntu's own archive. Without it
-    # the stack builds for minutes and then stops at "could not select device
-    # driver nvidia", so check first.
-    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
-        echo "Error: --gpu needs NVIDIA Container Toolkit, and Docker has no nvidia runtime." >&2
-        echo "  INSTALL.md (Docker section, GPU) has the commands, ending with:" >&2
+    # --gpu hands the NVIDIA GPU to containers. On Linux that takes the nvidia
+    # runtime from NVIDIA Container Toolkit, which is not in Ubuntu's own
+    # archive. Docker Desktop on Windows passes the GPU through WSL 2 and need
+    # not list that runtime, so when it is absent ask Docker for a GPU once,
+    # with the redis image the stack pulls anyway. Without a GPU the stack
+    # builds for minutes and then stops at "could not select device driver".
+    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' \
+        && ! docker run --rm --gpus all --entrypoint true redis:7-alpine >/dev/null 2>&1; then
+        echo "Error: --gpu needs a GPU Docker can hand to containers, and Docker could not." >&2
+        echo "  Linux: install NVIDIA Container Toolkit (INSTALL.md, Docker section, GPU), ending with:" >&2
         echo "  sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker" >&2
+        echo "  Windows: Docker Desktop with the WSL 2 backend, a current NVIDIA driver, and wsl --update." >&2
         echo "  Or run without --gpu (CPU only)." >&2
         exit 1
     fi
 
     # PyTorch for this card, the same table as hardware_policy.torch_channel.
     # The PyPI default build has no kernels below sm_75 (Pascal, Volta).
-    if [ -z "${GUAARDVARK_TORCH_CHANNEL:-}" ] && command -v nvidia-smi >/dev/null 2>&1; then
-        COMPUTE_MAJOR="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | cut -d. -f1 | tr -dc '0-9')"
+    # WSL keeps nvidia-smi in /usr/lib/wsl/lib; look there when it is not on PATH.
+    NVIDIA_SMI="$(command -v nvidia-smi || true)"
+    if [ -z "$NVIDIA_SMI" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
+        NVIDIA_SMI=/usr/lib/wsl/lib/nvidia-smi
+    fi
+    if [ -z "${GUAARDVARK_TORCH_CHANNEL:-}" ] && [ -n "$NVIDIA_SMI" ]; then
+        GPU_INFO="$("$NVIDIA_SMI" --query-gpu=compute_cap,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || true)"
+        COMPUTE_MAJOR="$(echo "$GPU_INFO" | cut -d, -f1 | cut -d. -f1 | tr -dc '0-9')"
+        COMPUTE_MINOR="$(echo "$GPU_INFO" | cut -d, -f1 | cut -d. -f2 | tr -dc '0-9')"
+        DRIVER_MAJOR="$(echo "$GPU_INFO" | cut -d, -f2 | cut -d. -f1 | tr -dc '0-9')"
         if [ -n "$COMPUTE_MAJOR" ]; then
-            if [ "$COMPUTE_MAJOR" -ge 9 ]; then GUAARDVARK_TORCH_CHANNEL=cu128
-            elif [ "$COMPUTE_MAJOR" -ge 8 ]; then GUAARDVARK_TORCH_CHANNEL=cu124
-            elif [ "$COMPUTE_MAJOR" -ge 6 ]; then GUAARDVARK_TORCH_CHANNEL=cu118
-            else GUAARDVARK_TORCH_CHANNEL=cpu
+            # CUDA 13 (cu132) needs driver 580 and sm_75+; CUDA 12 needs driver 525.
+            CUDA13=0
+            [ -n "$DRIVER_MAJOR" ] && [ "$DRIVER_MAJOR" -ge 580 ] && CUDA13=1
+            if [ "$COMPUTE_MAJOR" -ge 10 ]; then
+                if [ "$CUDA13" = 1 ]; then GUAARDVARK_TORCH_CHANNEL=cu132; else GUAARDVARK_TORCH_CHANNEL=cu128; fi
+            elif [ "$COMPUTE_MAJOR" -lt 6 ]; then GUAARDVARK_TORCH_CHANNEL=cpu
+            elif [ -n "$DRIVER_MAJOR" ] && [ "$DRIVER_MAJOR" -lt 525 ]; then GUAARDVARK_TORCH_CHANNEL=cu118
+            elif [ "$CUDA13" = 1 ] && [ $((COMPUTE_MAJOR * 10 + ${COMPUTE_MINOR:-0})) -ge 75 ]; then
+                GUAARDVARK_TORCH_CHANNEL=cu132
+            else GUAARDVARK_TORCH_CHANNEL=cu126
             fi
-            echo "PyTorch build for this GPU (compute ${COMPUTE_MAJOR}.x): ${GUAARDVARK_TORCH_CHANNEL}"
+            echo "PyTorch build for this GPU (compute ${COMPUTE_MAJOR}.${COMPUTE_MINOR:-x}, driver ${DRIVER_MAJOR:-unknown}): ${GUAARDVARK_TORCH_CHANNEL}"
         fi
     fi
     export GUAARDVARK_TORCH_CHANNEL="${GUAARDVARK_TORCH_CHANNEL:-}"
+    # The published backend image carries one PyTorch build: cu132, for GTX 16
+    # and RTX 20 series cards and newer on driver 580 or later. Any other card
+    # or driver gets a build made for it here instead.
+    if [ "$USE_PUBLISHED" -eq 1 ] && [ -n "${COMPUTE_MAJOR:-}" ] && [ "$GUAARDVARK_TORCH_CHANNEL" != cu132 ]; then
+        echo "This GPU and driver need the ${GUAARDVARK_TORCH_CHANNEL} PyTorch build, which the published image does not carry; building here instead."
+        if [ $((COMPUTE_MAJOR * 10 + ${COMPUTE_MINOR:-0})) -ge 75 ] && [ -n "${DRIVER_MAJOR:-}" ] && [ "$DRIVER_MAJOR" -lt 580 ]; then
+            echo "  An NVIDIA driver 580 or newer lets this card use the published image."
+        fi
+        USE_PUBLISHED=0
+    fi
 fi
 
 # ── API key ────────────────────────────────────────────────────────────────
@@ -172,7 +221,29 @@ if [ -z "${GUAARDVARK_POSTGRES_PASSWORD:-}" ] && [ -z "$(env_file_value GUAARDVA
     fi
 fi
 
+# ── Database indexes ───────────────────────────────────────────────────────
+# A database first created by the postgres:16-alpine image (musl) sorts text
+# differently from pgvector/pgvector:pg16 (glibc), so its text indexes would
+# return wrong results. Rebuild them once per database volume; a marker in the
+# data directory skips this afterwards, and on a new volume it takes a moment.
+echo "Starting PostgreSQL..."
+"${COMPOSE[@]}" "${COMPOSE_FILES[@]}" up -d --wait postgres
+if ! "${COMPOSE[@]}" "${COMPOSE_FILES[@]}" exec -T -u postgres postgres sh -c '
+        marker="$PGDATA/.guaardvark-indexes-rebuilt"
+        [ -f "$marker" ] && exit 0
+        echo "Rebuilding database indexes once for this PostgreSQL image..."
+        psql -v ON_ERROR_STOP=1 -q -U guaardvark -d guaardvark -c "REINDEX DATABASE guaardvark" \
+            && touch "$marker"'; then
+    echo "Warning: could not rebuild the database indexes; they are tried again on the next start." >&2
+fi
+
 UP_ARGS=(up --build)
+if [ "$USE_PUBLISHED" -eq 1 ]; then
+    COMPOSE_FILES+=(-f docker-compose.images.yml)
+    echo "Downloading the Guaardvark images (tag ${GUAARDVARK_IMAGE_TAG:-latest})..."
+    "${COMPOSE[@]}" "${COMPOSE_FILES[@]}" pull backend frontend
+    UP_ARGS=(up --no-build)
+fi
 if [ "$DETACH" -eq 1 ]; then
     UP_ARGS+=(-d)
 fi
@@ -184,11 +255,16 @@ fi
 
 "${COMPOSE[@]}" "${COMPOSE_FILES[@]}" "${UP_ARGS[@]}"
 
+WEB_PORT="${GUAARDVARK_FRONTEND_PUBLISH_PORT:-$(env_file_value GUAARDVARK_FRONTEND_PUBLISH_PORT)}"
+API_PORT="${GUAARDVARK_BACKEND_PUBLISH_PORT:-$(env_file_value GUAARDVARK_BACKEND_PUBLISH_PORT)}"
 echo ""
-echo "  Web UI:       http://localhost:5173"
-echo "  API:          http://localhost:5000"
-echo "  Health:       http://localhost:5000/api/health"
+echo "  Web UI:       http://localhost:${WEB_PORT:-5173}"
+echo "  API:          http://localhost:${API_PORT:-5000}"
+echo "  Health:       http://localhost:${API_PORT:-5000}/api/health"
 echo "  Stop:         docker compose down"
+echo ""
+echo "  Only this machine can open these. To use the Web UI from another device,"
+echo "  INSTALL.md (Docker, Ports) shows the one line to add to .env."
 echo ""
 if [ -n "$NEW_API_KEY" ]; then
     echo "  ────────────────────────────────────────────────────────────────"
@@ -220,5 +296,9 @@ if [ "$STOCK_POSTGRES_PASSWORD" -eq 1 ]; then
     echo "  PostgreSQL still uses the stock password from when its database was"
     echo "  created. INSTALL.md (Docker → Passwords) shows how to change it."
 fi
-echo ""
-echo "  Note: Docker mode runs the core stack only. Use ./start.sh for the full install."
+# Ollama starts empty in its container; chat and document search need a model each.
+if ! "${COMPOSE[@]}" "${COMPOSE_FILES[@]}" exec -T ollama ollama list 2>/dev/null | awk 'NR > 1' | grep -q .; then
+    echo ""
+    echo "  Ollama has no models yet. Pull a chat model and nomic-embed-text once:"
+    echo "  INSTALL.md (Docker, First models) has the commands."
+fi

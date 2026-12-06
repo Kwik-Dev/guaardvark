@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import axios from 'axios';
 import {
   Box,
   Typography,
@@ -12,9 +13,13 @@ import {
   IconButton,
   Divider,
   Tooltip,
+
+  LinearProgress,
 } from '@mui/material';
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { Code, Map, GitMerge, X as CloseIcon } from 'lucide-react';
 import { useTheme } from '@mui/material/styles';
+import { useUiTranslation, uiLocale } from '../../i18n';
 
 // The dialogs render in a portal, but React still bubbles their events up the
 // component tree into the folder window's title bar, where a double mousedown
@@ -29,10 +34,13 @@ const keepEventsInDialog = {
 // A repository folder's analysis, opened from a small INTEL button so it does
 // not take room above the folder's files.
 const CodeRepoDashboard = ({ folder }) => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
   const [intelOpen, setIntelOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
+  // The live repo mount's map and graph are built on request, not sent with the folder listing.
+  const [liveMap, setLiveMap] = useState({ loading: false, data: null, error: null });
 
   if (!folder || !folder.is_repository) {
     return null;
@@ -48,14 +56,26 @@ const CodeRepoDashboard = ({ folder }) => {
     metadata = {};
   }
 
+  const isLiveRepo = metadata.source_type === 'live_repo';
   const {
     languages = {},
     frameworks = [],
     file_count = 0,
-    repository_map = '',
-    dependency_graph = {},
     analyzed_at,
   } = metadata;
+  const repository_map = liveMap.data?.repository_map ?? metadata.repository_map ?? '';
+  const dependency_graph = liveMap.data?.dependency_graph ?? metadata.dependency_graph ?? {};
+
+  const loadLiveMap = async () => {
+    if (!isLiveRepo || liveMap.data || liveMap.loading) return;
+    setLiveMap({ loading: true, data: null, error: null });
+    try {
+      const res = await axios.get('/api/files/live-repo/code-map');
+      setLiveMap({ loading: false, data: res.data?.data || res.data, error: null });
+    } catch (e) {
+      setLiveMap({ loading: false, data: null, error: e.response?.data?.error?.message || e.response?.data?.message || e.message });
+    }
+  };
 
   const languageEntries = Array.isArray(languages)
     ? languages.map((lang) => [lang, null])
@@ -72,14 +92,14 @@ const CodeRepoDashboard = ({ folder }) => {
   const dependencyCount = Object.keys(dependencyGraph).length;
 
   const formatAnalyzedAt = (dateString) => {
-    if (!dateString) return 'Never';
+    if (!dateString) return t('documents.codeRepo.never');
     const date = new Date(dateString);
-    return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString();
+    return Number.isNaN(date.getTime()) ? t('documents.codeRepo.unknown') : date.toLocaleString(uiLocale());
   };
 
   return (
     <>
-      <Tooltip title="Code Repository Intelligence: languages, frameworks, repository map and dependencies">
+      <Tooltip title={t('documents.codeRepo.buttonTooltip')}>
         <Button
           variant="outlined"
           size="small"
@@ -87,7 +107,7 @@ const CodeRepoDashboard = ({ folder }) => {
             e.stopPropagation();
             setIntelOpen(true);
           }}
-          aria-label={`Code Repository Intelligence for ${folder.name}`}
+          aria-label={t('documents.codeRepo.buttonLabel', { name: folder.name })}
           sx={{
             ml: 0.5,
             minWidth: 0,
@@ -100,7 +120,7 @@ const CodeRepoDashboard = ({ folder }) => {
             letterSpacing: '0.05em',
           }}
         >
-          INTEL
+          {t('documents.codeRepo.button')}
         </Button>
       </Tooltip>
 
@@ -108,9 +128,9 @@ const CodeRepoDashboard = ({ folder }) => {
         <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
             <Code size={24} color={theme.palette.primary.main} />
-            <Typography variant="h6" noWrap>Code Repository Intelligence</Typography>
+            <Typography variant="h6" noWrap>{t('documents.codeRepo.title')}</Typography>
           </Box>
-          <IconButton onClick={() => setIntelOpen(false)} size="small" aria-label="Close">
+          <IconButton onClick={() => setIntelOpen(false)} size="small" aria-label={t('documents.actions.close')}>
             <CloseIcon size={20} />
           </IconButton>
         </DialogTitle>
@@ -118,8 +138,8 @@ const CodeRepoDashboard = ({ folder }) => {
         <DialogContent>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 2, mb: 2 }}>
             <Typography variant="subtitle1" noWrap>{folder.name}</Typography>
-            <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
-              Analyzed: {formatAnalyzedAt(analyzed_at)}
+            <Typography variant="caption" sx={{ color: "text.secondary", flexShrink: 0 }}>
+              {t('documents.codeRepo.analyzed', { date: formatAnalyzedAt(analyzed_at) })}
             </Typography>
           </Box>
 
@@ -130,9 +150,9 @@ const CodeRepoDashboard = ({ folder }) => {
           )}
 
           <Grid container spacing={2} sx={{ mb: 2 }}>
-            <Grid item xs={12} sm={6}>
-              <Typography variant="subtitle2" color="text.secondary" gutterBottom>
-                Languages & Frameworks
+            <Grid size={{ xs: 12, sm: 6 }}>
+              <Typography variant="subtitle2" gutterBottom sx={{ color: "text.secondary" }}>
+                {t('documents.codeRepo.languagesFrameworks')}
               </Typography>
               <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
                 {frameworkList.map((fw) => (
@@ -142,18 +162,18 @@ const CodeRepoDashboard = ({ folder }) => {
                   <Chip key={lang} label={count == null ? lang : `${lang} (${count})`} size="small" variant="outlined" />
                 ))}
                 {frameworkList.length === 0 && topLanguages.length === 0 && (
-                  <Chip label="Analysis pending" size="small" variant="outlined" />
+                  <Chip label={t('documents.codeRepo.analysisPending')} size="small" variant="outlined" />
                 )}
               </Box>
             </Grid>
-            <Grid item xs={12} sm={6}>
-              <Typography variant="subtitle2" color="text.secondary" gutterBottom>
-                Statistics
+            <Grid size={{ xs: 12, sm: 6 }}>
+              <Typography variant="subtitle2" gutterBottom sx={{ color: "text.secondary" }}>
+                {t('documents.codeRepo.statistics')}
               </Typography>
               <Box sx={{ display: 'flex', gap: 1 }}>
-                <Chip label={`${file_count} files`} size="small" />
+                <Chip label={t('documents.codeRepo.fileCount', { count: file_count })} size="small" />
                 {dependencyCount > 0 && (
-                  <Chip label={`${dependencyCount} mapped files`} size="small" />
+                  <Chip label={t('documents.codeRepo.mappedFileCount', { count: dependencyCount })} size="small" />
                 )}
               </Box>
             </Grid>
@@ -163,67 +183,85 @@ const CodeRepoDashboard = ({ folder }) => {
             <Button
               variant="outlined"
               startIcon={<Map size={16} />}
-              onClick={() => setMapOpen(true)}
-              disabled={!repository_map}
+              onClick={() => { setMapOpen(true); loadLiveMap(); }}
+              disabled={!isLiveRepo && !repository_map}
               size="small"
             >
-              View Repository Map
+              {t('documents.codeRepo.viewMap')}
             </Button>
             <Button
               variant="outlined"
               startIcon={<GitMerge size={16} />}
-              onClick={() => setGraphOpen(true)}
-              disabled={dependencyCount === 0}
+              onClick={() => { setGraphOpen(true); loadLiveMap(); }}
+              disabled={!isLiveRepo && dependencyCount === 0}
               size="small"
             >
-              View Dependencies
+              {t('documents.codeRepo.viewDependencies')}
             </Button>
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setIntelOpen(false)}>Close</Button>
+          <Button onClick={() => setIntelOpen(false)}>{t('documents.actions.close')}</Button>
         </DialogActions>
       </Dialog>
 
       {/* Repository Map Dialog */}
       <Dialog open={mapOpen} onClose={() => setMapOpen(false)} maxWidth="lg" fullWidth {...keepEventsInDialog}>
         <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          Repository Map
+          {t('documents.codeRepo.mapTitle')}
           <IconButton onClick={() => setMapOpen(false)} size="small">
             <CloseIcon size={20} />
           </IconButton>
         </DialogTitle>
         <Divider />
         <DialogContent>
-          <Box sx={{ bgcolor: 'background.default', p: 2, borderRadius: 1, overflowX: 'auto' }}>
+          {liveMap.loading && (
+            <Box sx={{ mb: 2 }}>
+              <Typography variant="body2" sx={{ color: "text.secondary", mb: 1 }}>{t('documents.codeRepo.mapping')}</Typography>
+              <LinearProgress />
+            </Box>
+          )}
+          {liveMap.error && (
+            <CollapsibleAlert severity="error" sx={{ mb: 2 }}>{t('documents.codeRepo.mappingFailed', { error: liveMap.error })}</CollapsibleAlert>
+          )}
+          <Box sx={{ bgcolor: 'background.default', p: 2, borderRadius: 1, overflowX: 'auto', display: liveMap.loading ? 'none' : 'block' }}>
             <Typography variant="body2" component="pre" sx={{ fontFamily: 'monospace' }}>
-              {repository_map || 'No map available.'}
+              {repository_map || t('documents.codeRepo.noMap')}
             </Typography>
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setMapOpen(false)}>Close</Button>
+          <Button onClick={() => setMapOpen(false)}>{t('documents.actions.close')}</Button>
         </DialogActions>
       </Dialog>
 
       {/* Dependency Graph Dialog */}
       <Dialog open={graphOpen} onClose={() => setGraphOpen(false)} maxWidth="lg" fullWidth {...keepEventsInDialog}>
         <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          Dependency Graph
+          {t('documents.codeRepo.graphTitle')}
           <IconButton onClick={() => setGraphOpen(false)} size="small">
             <CloseIcon size={20} />
           </IconButton>
         </DialogTitle>
         <Divider />
         <DialogContent>
-          <Box sx={{ bgcolor: 'background.default', p: 2, borderRadius: 1, overflowX: 'auto' }}>
+          {liveMap.loading && (
+            <Box sx={{ mb: 2 }}>
+              <Typography variant="body2" sx={{ color: "text.secondary", mb: 1 }}>{t('documents.codeRepo.mapping')}</Typography>
+              <LinearProgress />
+            </Box>
+          )}
+          {liveMap.error && (
+            <CollapsibleAlert severity="error" sx={{ mb: 2 }}>{t('documents.codeRepo.mappingFailed', { error: liveMap.error })}</CollapsibleAlert>
+          )}
+          <Box sx={{ bgcolor: 'background.default', p: 2, borderRadius: 1, overflowX: 'auto', display: liveMap.loading ? 'none' : 'block' }}>
             <Typography variant="body2" component="pre" sx={{ fontFamily: 'monospace' }}>
               {JSON.stringify(dependencyGraph, null, 2)}
             </Typography>
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setGraphOpen(false)}>Close</Button>
+          <Button onClick={() => setGraphOpen(false)}>{t('documents.actions.close')}</Button>
         </DialogActions>
       </Dialog>
     </>

@@ -587,6 +587,30 @@ def get_default_llm() -> Ollama:
     return llm
 
 
+if Ollama is not None:
+    class LoadedWindowOllama(Ollama):
+        """An ``Ollama`` that asks for the window its model is loaded with.
+
+        The Celery worker's startup LLM lives as long as the worker and shares the
+        chat model with the web process, which loads and pins it. See
+        ``ollama_resource_manager.follow_loaded_window``.
+        """
+
+        @property
+        def metadata(self):
+            from backend.utils.ollama_resource_manager import follow_loaded_window
+            follow_loaded_window(self)
+            return super().metadata
+
+        @property
+        def _model_kwargs(self):
+            from backend.utils.ollama_resource_manager import follow_loaded_window
+            follow_loaded_window(self)
+            return super()._model_kwargs
+else:
+    LoadedWindowOllama = None  # type: ignore
+
+
 def get_llm_for_startup() -> Ollama:
     """Return an Ollama instance using the last active model if available.
 
@@ -605,22 +629,39 @@ def get_llm_for_startup() -> Ollama:
     from backend.config import LLM_REQUEST_TIMEOUT, get_chat_keep_alive
 
     # Probe what Ollama actually has pulled — ground truth beats stored config.
-    installed = []
+    tags = []
     try:
         import requests
         resp = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
         if resp.status_code == 200:
-            installed = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+            tags = [m for m in resp.json().get("models", []) if m.get("name")]
     except Exception as e:
         logger.warning("Could not list Ollama models at startup: %s", e)
+    installed = [m["name"] for m in tags]
 
     model_name = DEFAULT_LLM
     try:
         saved_name = get_saved_active_model_name()
+        listed = None
+        if saved_name and installed:
+            from backend.utils.ollama_resource_manager import installed_name_for, listed_name_for_alias
+            if saved_name not in installed:
+                listed = installed_name_for(saved_name, tags)
+            elif listed_name_for_alias(saved_name, tags) != saved_name:
+                # An alias Ollama still lists: the plain name of its build.
+                listed = listed_name_for_alias(saved_name, tags)
         if saved_name:
-            if not installed or saved_name in installed:
+            if (not installed or saved_name in installed) and not listed:
                 model_name = saved_name
                 logger.info("Using saved active model: %s", saved_name)
+            elif listed:
+                # The same build under the name Ollama lists. Saving it keeps
+                # every reader of the saved name (chat, Keep ready, the GPU
+                # orchestrator) on one model instead of a fallback.
+                model_name = listed
+                persist_active_model_name(listed)
+                logger.info("Saved active model '%s' is installed as '%s'; using and saving that name.",
+                            saved_name, listed)
             else:
                 logger.warning(
                     "Saved active model '%s' is not installed in Ollama. "
@@ -672,7 +713,8 @@ def get_llm_for_startup() -> Ollama:
     start = time.time()
     timeout_value = min(LLM_REQUEST_TIMEOUT, 180.0)  # Cap at 3 minutes for startup
     temperature, sampling_kwargs = _default_chat_sampling()
-    llm = Ollama(
+    in_worker = os.environ.get("CELERY_WORKER_MODE", "false").lower() == "true"
+    llm = (LoadedWindowOllama if in_worker and LoadedWindowOllama else Ollama)(
         model=model_name,
         base_url=OLLAMA_BASE_URL,
         request_timeout=timeout_value,
@@ -705,18 +747,27 @@ def get_default_embed_model():
 
     try:
         from backend.config import get_active_embedding_model, get_embedding_keep_alive
-        from llama_index.embeddings.ollama import OllamaEmbedding
+        from backend.services.embedding_prompts import index_prompts
+        from backend.utils.index_embedding import IndexOllamaEmbedding
 
         model_name = get_active_embedding_model()
-        logger.info(f"Using Ollama embedding model: {model_name}")
+        # This client embeds every passage the index stores and every query that
+        # searches it, so both sides take the prompts recorded on the index.
+        query_prompt, document_prompt = index_prompts(model_name)
+        logger.info(
+            f"Using Ollama embedding model: {model_name} "
+            f"(query prompt {query_prompt!r}, document prompt {document_prompt!r})"
+        )
 
-        embed_model = OllamaEmbedding(
+        embed_model = IndexOllamaEmbedding(
             model_name=model_name,
             base_url=OLLAMA_BASE_URL,
             ollama_additional_kwargs={"mirostat": 0},
             # A short idle TTL: consecutive queries reuse the loaded model instead of
             # paying a cold load each, and VRAM still frees between sessions.
             keep_alive=get_embedding_keep_alive(),
+            query_instruction=query_prompt,
+            text_instruction=document_prompt,
         )
         return embed_model
 
@@ -729,9 +780,19 @@ def get_default_embed_model():
 
 
 def persist_active_model_name(model_name: str) -> None:
-    """Persist the active model name to ACTIVE_MODEL_FILE (JSON) and database."""
+    """Persist the active model name to ACTIVE_MODEL_FILE (JSON) and database.
+
+    A ``llamacpp:<digest>`` alias is saved as the plain name of its build when
+    Ollama lists one, so no caller can store an alias.
+    """
     import json
     from datetime import datetime
+
+    try:
+        from backend.utils.ollama_resource_manager import listed_name_for_alias
+        model_name = listed_name_for_alias(model_name)
+    except Exception as e:
+        logger.debug("Alias check skipped for %s: %s", model_name, e)
 
     # Save to JSON file
     try:

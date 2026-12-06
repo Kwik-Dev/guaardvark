@@ -3,7 +3,7 @@
 import typer
 
 from llx import output
-from llx.client import LlxConnectionError, LlxError, get_client
+from llx.client import LlxError, get_client
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 
@@ -35,8 +35,8 @@ def _session(session: str | None) -> str:
 def lessons_begin(
     session: str = typer.Option(None, "--session", help="Chat session id (default: your latest chat)"),
     title: str = typer.Option(None, "--title", "-t", help="A name for the lesson"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Start a lesson bracket."""
     json_out = json_out or get_global_json()
@@ -51,19 +51,15 @@ def lessons_begin(
             return
         lesson_id = data.get("lesson_id", data.get("id", "")) if isinstance(data, dict) else ""
         output.print_success(f"Lesson started{': ' + str(lesson_id) if lesson_id else ''}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @lessons_app.command("end")
 def lessons_end(
-    lesson_id: str = typer.Argument(..., help="Lesson id from /lessons begin"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    lesson_id: str = typer.Argument(..., help="Lesson id from: guaardvark lessons begin"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """End a lesson and distill it into memory."""
     json_out = json_out or get_global_json()
@@ -74,19 +70,15 @@ def lessons_end(
             output.print_json({"status": "success", "data": data})
             return
         output.print_success("Lesson ended and distilled")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @lessons_app.command("list")
 def lessons_list(
     session: str = typer.Option(None, "--session", help="Chat session id (default: your latest chat)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show the active lesson of a chat session: your latest chat in this CLI, or --session.
 
@@ -99,7 +91,7 @@ def lessons_list(
             output.print_json({"status": "success", "data": data})
             return
         if not data or (isinstance(data, dict) and not data.get("active")):
-            console.print("[llx.dim]No active lesson. /lessons begin to start one.[/llx.dim]")
+            console.print("[llx.dim]No active lesson. Start one with: guaardvark lessons begin[/llx.dim]")
             return
         if isinstance(data, dict):
             output.print_kv({k: v for k, v in data.items()
@@ -107,9 +99,5 @@ def lessons_list(
                             title="Active lesson")
         else:
             console.print(data)
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

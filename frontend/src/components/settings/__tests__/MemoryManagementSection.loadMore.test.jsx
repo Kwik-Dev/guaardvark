@@ -20,7 +20,8 @@ const page = (url) => {
 
 const params = (call) => new URL(call.url).searchParams;
 
-describe("Agent Memory list past the first page", () => {
+// Each test renders 100 to 230 rows; 3 to 4 s on an idle 4-CPU runner, against a 5 s default.
+describe("Agent Memory list past the first page", { timeout: 20000 }, () => {
   let calls;
   beforeEach(() => {
     calls = [];
@@ -64,7 +65,7 @@ describe("Agent Memory list past the first page", () => {
     render(<MemoryManagementSection />);
     await screen.findByText("fact 1");
     const first = screen.getByText("fact 1").closest("tr");
-    fireEvent.click(within(first).getByRole("button", { name: "Wrong" }));
+    fireEvent.click(within(first).getByRole("button", { name: /Wrong/i }));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
 
     fireEvent.click(screen.getByRole("button", { name: /Load more/ }));

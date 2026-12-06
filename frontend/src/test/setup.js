@@ -5,6 +5,7 @@
 import { expect, afterEach, vi } from 'vitest';
 import { cleanup } from '@testing-library/react';
 import * as matchers from '@testing-library/jest-dom/matchers';
+import '../i18n';
 
 // Extend Vitest's expect with testing-library matchers
 expect.extend(matchers);
@@ -47,3 +48,12 @@ vi.mock('dompurify', () => ({
     sanitize: (input) => input,
   },
 }));
+
+// jsdom has no ResizeObserver; components that measure themselves need one to exist.
+if (!global.ResizeObserver) {
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}

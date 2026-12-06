@@ -14,13 +14,15 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.parse import quote
 
 from flask import Blueprint, request, send_file
 
+from backend.utils import network_access as na
 from backend.utils.response_utils import success_response, error_response
 from backend.utils.path_guard import PathEscapesRoot, contained
+from backend.utils.prompt_enhancer import video_enhance_level
 from backend.services.batch_video_generator import VideoRenameError, _derive_display_name, get_batch_video_generator
 from backend.services.job_types import RenderErrorKind, batch_failure, describe_failure, failure_kind
 from backend.services.video_consistency_metrics import NEEDS_REVIEW
@@ -38,6 +40,9 @@ from backend.services.video_model_registry import (
     clip_defaults_for,
     LORA_STACK_TYPES,
     TEXT_ENCODER_SWAP_TYPES,
+    commercial_block_reason,
+    license_fields,
+    license_notice,
 )
 from backend.services.user_video_models import (
     preview_hf_url,
@@ -57,6 +62,14 @@ except ImportError:
     get_gpu_coordinator = None
 
 logger = logging.getLogger(__name__)
+
+
+def _license_details(refusal):
+    """error.details for a Commercial-safe models refusal: the licence the
+    person can acknowledge to go ahead, when there is one."""
+    from backend.services.model_license import refusal_details
+    ack = refusal_details(refusal)
+    return {"license": ack} if ack else None
 
 
 def _gpu_queue_hint():
@@ -172,6 +185,15 @@ def _failure_response(message, default_kind=RenderErrorKind.INVALID_REQUEST, sta
     return error_response(str(message), status_code, details={"failure": describe_failure(kind, message)})
 
 
+def _enhance_prompt_on(data) -> bool:
+    """False when the request asks for the prompt as typed: enhance="none" or
+    enhance_prompt false. Otherwise words are added at the level
+    ``enhance`` names (prompt_enhancer.video_enhance_level; default picks)."""
+    if str(data.get("enhance") or "").strip().lower() == "none":
+        return False
+    return str(data.get("enhance_prompt", "true")).lower() != "false"
+
+
 def _withheld_style_error(params: dict):
     """400 when the request asks for a prompt style its model does not offer."""
     if not params.get("enhance_prompt"):
@@ -191,9 +213,53 @@ def _resolve_request_model(data, role: str):
     return model_id, None
 
 
+def _canvas_for_ratio(ratio: str, model_id: str, default_w: int, default_h: int) -> tuple:
+    """(width, height) for an ``aspect_ratio`` like "9:16": the model's own canvas
+    in that shape. A ratio the model does not declare is refused with the same
+    words as the generate_video tool. A model with a declared canvas takes its
+    size for the ratio; any other keeps the default frame's pixel area,
+    aligned to its grid, so 9:16 on a 1312x736 default renders 736x1312."""
+    import math
+    from backend.services.video_model_registry import declared_canvas
+
+    try:
+        w_part, h_part = (float(x) for x in str(ratio).split(":"))
+        if w_part <= 0 or h_part <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise _BadField(f"aspect_ratio must look like 16:9, got {ratio!r}.")
+    caps = model_capabilities(model_id) or {}
+    ratios = caps.get("aspect_ratios") or []
+    if ratios and ratio not in ratios:
+        name = (VIDEO_MODEL_REGISTRY.get(model_id) or {}).get("name") or model_id
+        raise _BadField(f"{name} renders {', '.join(ratios)}; {ratio} is not one of them.")
+    from backend.services.video_render_limits import ASPECT_TOLERANCE
+    r = w_part / h_part
+    if abs((default_w / default_h) / r - 1.0) <= ASPECT_TOLERANCE:
+        return default_w, default_h
+    if declared_canvas(model_id, default_w, default_h) == (default_w, default_h):
+        fixed = declared_canvas(model_id, int(w_part * 100), int(h_part * 100))
+        if fixed:
+            return fixed
+    align = int(caps.get("dimension_alignment") or 16) or 16
+    width = math.sqrt(default_w * default_h * r)
+    height = width / r
+    return (max(align, int(round(width / align)) * align),
+            max(align, int(round(height / align)) * align))
+
+
 def _clip_params(data, model_id: str) -> dict:
-    """Fill omitted fps/frames/steps/canvas from the model's native defaults."""
+    """Fill omitted fps/frames/steps/canvas from the model's native defaults.
+
+    ``aspect_ratio`` sets the canvas when neither width nor height is given;
+    an explicit width or height wins."""
     defaults = clip_defaults_for(model_id)
+    ratio = str(data.get("aspect_ratio") or "").strip()
+    if ratio and data.get("width") in (None, "") and data.get("height") in (None, ""):
+        defaults = dict(defaults)
+        defaults["width"], defaults["height"] = _canvas_for_ratio(
+            ratio, model_id, int(defaults["width"]), int(defaults["height"]),
+        )
     def _num(key, fallback):
         raw = data.get(key)
         if raw in (None, ""):
@@ -242,7 +308,8 @@ def _render_params(data, model_id: str) -> dict:
         "combine_frames": str(data.get("combine_frames", "false")).lower() == "true",
         "interpolation_multiplier": _int_field(data, "interpolation_multiplier", 2),
         "prompt_style": data.get("prompt_style", "cinematic"),
-        "enhance_prompt": str(data.get("enhance_prompt", "true")).lower() != "false",
+        "enhance_prompt": _enhance_prompt_on(data),
+        "enhance_level": video_enhance_level(data.get("enhance")),
         "fidelity_mode": str(data.get("fidelity_mode", data.get("preserve_text_fidelity", "false"))).lower() == "true",
         "wan_sampler_profile": (data.get("wan_sampler_profile") or None),
         "negative_prompt": data.get("negative_prompt", "") or "",
@@ -250,7 +317,8 @@ def _render_params(data, model_id: str) -> dict:
         # and every routed video model is a transformer, so it never applied.
         "face_restore": str(data.get("face_restore", "false")).lower() == "true",
         "lora_name": data.get("lora_name"),
-        "lora_strength": _float_field(data, "lora_strength", 1.0),
+        # None when not sent: a catalog LoRA then renders at its own strength.
+        "lora_strength": _parse_float(data.get("lora_strength"), "lora_strength"),
         "adapters": data.get("adapters") if isinstance(data.get("adapters"), list) else [],
         "text_encoder": (data.get("text_encoder") or "").strip() or None,
         # Capability-contract knobs; the generator validates them against
@@ -341,6 +409,36 @@ def _start_frames(refs):
     return frames, None
 
 
+def _guides(data):
+    """Per-item guides with each file resolved like a start image, or
+    (None, why): a library document or link, a served URL, or a path inside
+    the install, uploads or outputs; a path anywhere else only from a caller
+    on this machine, and never a file named like a credential."""
+    import os
+    from backend.utils.path_safety import is_sensitive
+    raw = data.get("guides") if isinstance(data.get("guides"), list) else []
+    resolved = []
+    for per_item in raw:
+        if not isinstance(per_item, list):
+            resolved.append(per_item)
+            continue
+        item_guides = []
+        for guide in per_item:
+            text = str(guide.get("path") or "").strip() if isinstance(guide, dict) else ""
+            if text:
+                path, err = _media_path(text, "Guide file")
+                if err:
+                    if not _caller_is_this_machine() or not os.path.isfile(text):
+                        return None, err
+                    if is_sensitive(text) or is_sensitive(os.path.realpath(text)):
+                        return None, err
+                    path = text
+                guide = {**guide, "path": str(path)}
+            item_guides.append(guide)
+        resolved.append(item_guides)
+    return resolved, None
+
+
 def _last_frames(data, model_id: str):
     """Index-paired end frames, resolved, or (None, why) on a model without
     a last-frame mode or a frame that cannot be read."""
@@ -394,7 +492,9 @@ def generate_text_to_video_batch():
             return _failure_response(preflight_err)
         # Per-prompt guides (audio or image anchors) on models that declare
         # audio_in: a list per prompt of {"kind", "path", "frame_idx", ...}.
-        guides = data.get("guides") if isinstance(data.get("guides"), list) else []
+        guides, guide_err = _guides(data)
+        if guide_err:
+            return _failure_response(guide_err)
         # Per-prompt end frames on models that declare l2v: video that ends
         # on a picture, with no start image.
         last_frame_paths, frame_err = _last_frames(data, model_id)
@@ -452,7 +552,9 @@ def generate_image_to_video_batch():
             return _failure_response(start_err)
         # Index-paired with image_paths on models that declare l2v/flf2v and
         # audio_in. guides is a list per item of {"kind", "path", "frame_idx", ...}.
-        guides = data.get("guides") if isinstance(data.get("guides"), list) else []
+        guides, guide_err = _guides(data)
+        if guide_err:
+            return _failure_response(guide_err)
 
         model_id, resolve_err = _resolve_request_model(data, "i2v")
         if resolve_err:
@@ -520,6 +622,28 @@ def _reference_file(ref, kind: str, index: int):
     return path, None
 
 
+def _voice_reference_refusal(path) -> Optional[str]:
+    """Why ``path`` may not be a voice reference, or None when it may.
+
+    A clip in Audio Studio's voice references folder shapes the dialogue into
+    that person's voice, so it needs the consent record Chatterbox cloning
+    needs (plugins/audio_foundry/backends/voice_consent.py). Audio from
+    anywhere else is not checked here.
+    """
+    from backend import config
+    from backend.services.audio_foundry_models import voice_consent
+    from backend.utils.path_safety import is_within
+    consent = voice_consent()
+    folder = consent.references_dir(config.UPLOAD_DIR)
+    if not is_within(str(path), [str(folder)]):
+        return None
+    try:
+        consent.require_consent(os.path.realpath(str(path)), folder)
+    except consent.ConsentRequired as e:
+        return str(e)
+    return None
+
+
 def _resolve_references(board, model_id: str):
     """The reference board as (render inputs, intent spec) or (None, why).
 
@@ -562,6 +686,8 @@ def _resolve_references(board, model_id: str):
         spec["videos"].append({"role": entry.get("role"), "name": entry.get("name"), "soundtrack": soundtrack})
     for j, entry in enumerate(audios, start=1):
         path, err = _reference_file(entry.get("ref"), "audio", j)
+        if not err and entry.get("role") == "voice":
+            err = _voice_reference_refusal(path)
         if err:
             return None, err
         inputs["ref_audios"].append(path)
@@ -676,6 +802,39 @@ def probe_reference():
         logger.error(f"Failed to probe reference: {e}")
         return error_response(str(e), 500)
 
+
+@batch_video_bp.route("/rewrite-prompt", methods=["POST"])
+def rewrite_prompt():
+    """The prompt wand: the Video Director's rewrite of the prompts in the box,
+    returned for the box, never sent to the model (services/prompt_wand.py).
+
+    Body: {"prompts": [str], "style"?: str, "director_guidance"?: str,
+    "direction"?: str, "instruction"?: str, "motion"?: bool}. style is the prompt
+    style and look the rewrite should honor; direction is one of
+    prompt_wand.DIRECTIONS and instruction a typed change ("add rain");
+    motion rewrites an image-to-video motion prompt instead of a scene.
+    Returns {"prompts": [str], "changed": int, "status": str|null}, plus
+    "variations": [str] for direction "variations".
+    """
+    from backend.services.prompt_wand import WandRefused, rewrite_prompts
+    data = request.get_json(silent=True) or {}
+    prompts = data.get("prompts")
+    if not isinstance(prompts, list):
+        return error_response("prompts must be a list of strings", 400)
+    try:
+        return success_response(rewrite_prompts(
+            prompts,
+            medium="motion" if data.get("motion") is True else "video",
+            style=str(data.get("style") or ""),
+            extra_guidance=(data.get("director_guidance") or None),
+            direction=(data.get("direction") or None),
+            instruction=(data.get("instruction") or None),
+        ))
+    except WandRefused as e:
+        return error_response(str(e), 400)
+    except Exception as e:
+        logger.error(f"Prompt wand failed: {e}")
+        return error_response(str(e), 500)
 
 
 @batch_video_bp.route("/ffmpeg/stills", methods=["POST"])
@@ -847,11 +1006,12 @@ def enhance_prompt_preview():
         # the typed text (comfyui_video_generator); the reference compiler keeps
         # the board's roles and drops only the style opening (_reference_prompt).
         verbatim = bool(verbatim_prompts_enabled())
-        # With Enhance prompt off the render sends the typed prompt on every
-        # path (comfyui_video_generator gates on request.enhance_prompt; the
-        # references route only compiles the board when it is on). Parsed as
-        # _render_params parses it.
-        enhance = str(data.get("enhance_prompt", "true")).lower() != "false"
+        # With enhance="none" (or enhance_prompt false) the render sends the
+        # typed prompt on every path (comfyui_video_generator gates on
+        # request.enhance_prompt; the references route only compiles the board
+        # when it is on). Parsed as _render_params parses it.
+        enhance = _enhance_prompt_on(data)
+        level = video_enhance_level(data.get("enhance"))
 
         reference_prompt = None
         if enhance and isinstance(data.get("references"), dict) and model:
@@ -884,6 +1044,7 @@ def enhance_prompt_preview():
                 fidelity_mode=fidelity,
                 model_family=model_family,
                 motion_strength=data.get("motion_strength"),
+                level=level,
             )
 
         # Default negative that the backend would inject if user left it blank
@@ -902,6 +1063,7 @@ def enhance_prompt_preview():
             "fidelity_mode": fidelity,
             "verbatim": verbatim,
             "enhance_prompt": enhance,
+            "enhance_level": level,
             "has_text_intent": has_text_intent(prompt),
             "model_family": model_family,
             "style": style,
@@ -963,8 +1125,10 @@ def get_batch_status(batch_id: str):
                 "output_dir": status.output_dir,
                 "retry_data": getattr(status, "retry_data", None),
                 "error": getattr(status, "error", None),
-                # Why it stopped, the same record for the batch and each clip.
-                "failure": batch_failure(status),
+                # Why it stopped, the same record for the batch and each clip. A
+                # batch still rendering has not stopped: one failed clip is that
+                # clip's failure, reported on its own result.
+                "failure": None if status.status in ("pending", "queued", "running") else batch_failure(status),
             }
         )
     except Exception as e:
@@ -1015,7 +1179,7 @@ def get_video(batch_id: str, video_name: str):
     try:
         generator = get_batch_video_generator()
         try:
-            batch_dir = contained(generator.base_output_dir, batch_id)
+            batch_dir = generator._get_batch_dir(batch_id)
             video_path = contained(batch_dir, video_name)
         except PathEscapesRoot:
             return error_response("Invalid video path", 400)
@@ -1113,6 +1277,38 @@ def cancel_batch(batch_id: str):
         return error_response("Batch not found or not in a cancellable state", 404)
     except Exception as e:
         logger.error(f"Failed to cancel batch: {e}")
+        return error_response(str(e), 500)
+
+
+@batch_video_bp.route("/batch/<batch_id>/pause", methods=["POST"])
+def pause_batch(batch_id: str):
+    """Hold a queued or running batch. A running one finishes the clip in
+    progress first; the reply says which."""
+    try:
+        generator = get_batch_video_generator()
+        if not generator.pause_batch(batch_id):
+            return error_response("Batch not found, or not queued or running", 404)
+        status = generator.get_batch_status(batch_id)
+        paused = bool(status and status.status == "paused")
+        return success_response({
+            "batch_id": batch_id, "status": "paused" if paused else "pausing",
+            "message": "Batch paused" if paused else "The batch pauses after the clip in progress",
+        })
+    except Exception as e:
+        logger.error(f"Failed to pause batch: {e}")
+        return error_response(str(e), 500)
+
+
+@batch_video_bp.route("/batch/<batch_id>/resume", methods=["POST"])
+def resume_batch(batch_id: str):
+    """Put a paused batch back in line; it renders the clips it has not finished."""
+    try:
+        generator = get_batch_video_generator()
+        if generator.resume_batch(batch_id):
+            return success_response({"batch_id": batch_id, "message": "Batch resumed"})
+        return error_response("Batch not found or not paused", 404)
+    except Exception as e:
+        logger.error(f"Failed to resume batch: {e}")
         return error_response(str(e), 500)
 
 
@@ -1263,7 +1459,7 @@ def download_batch(batch_id: str):
     try:
         generator = get_batch_video_generator()
         try:
-            batch_dir = contained(generator.base_output_dir, batch_id)
+            batch_dir = generator._get_batch_dir(batch_id)
         except PathEscapesRoot:
             return error_response("Batch not found", 404)
         if not batch_dir.exists():
@@ -1408,17 +1604,24 @@ _reconcile_download_status_on_load()
 
 
 def _check_model_downloaded(model_id: str) -> bool:
-    """Check if a video model's files exist and are non-empty (wherever the
+    """Check if a video model's files exist and are whole (wherever the
     entry's `dest` says they live; see video_model_registry.resolve_entry_dir)."""
     from backend.services.video_model_registry import entry_files_present
     return entry_files_present(VIDEO_MODEL_REGISTRY.get(model_id))
 
 
 def _missing_check_files(model_id: str) -> List[str]:
-    """The check_files (model + companions) absent on disk: the precise reason a
-    model is not ready (video_model_registry.missing_plan_files)."""
+    """The check_files (model + companions) absent or cut short on disk: the
+    precise reason a model is not ready (video_model_registry.missing_plan_files)."""
     from backend.services.video_model_registry import missing_plan_files
     return missing_plan_files(model_id)
+
+
+def _incomplete_check_files(model_id: str) -> Dict[str, str]:
+    """Of the missing files, those on disk but truncated or unreadable, with the
+    reason (video_model_registry.incomplete_plan_files)."""
+    from backend.services.video_model_registry import incomplete_plan_files
+    return incomplete_plan_files(model_id)
 
 
 def _resolve_download_plan(model_id: str) -> List[str]:
@@ -1446,7 +1649,14 @@ def list_video_models():
         total_vram_mb = _detected_total_vram_mb()
         active_t2v, _ = resolve_active_video_model("t2v", comfyui_down_ok=True)
         active_i2v, _ = resolve_active_video_model("i2v", comfyui_down_ok=True)
+        from backend.services.comfyui_version import comfyui_version, offered
+        from backend.services.video_render_limits import card_below_vram_floor, card_vram_floor_gb
+        comfy_ver = comfyui_version()
         for model_id, info in VIDEO_MODEL_REGISTRY.items():
+            # A model whose graph needs a newer ComfyUI than this install runs
+            # is neither offered nor installable until ComfyUI is updated.
+            if not offered(model_id, comfy_ver):
+                continue
             plan = _resolve_download_plan(model_id)
             requires = info.get("requires", [])
             caps = model_capabilities(model_id)
@@ -1456,7 +1666,11 @@ def list_video_models():
                 "description": info["description"],
                 "type": info["type"],
                 "size_gb": info["size_gb"],
+                # vram_mb is what a render is booked for (typical use);
+                # min_vram_gb is the card size the preflight refuses below.
                 "vram_mb": info["vram_mb"],
+                "min_vram_gb": card_vram_floor_gb(model_id),
+                "below_card_floor": card_below_vram_floor(model_id, total_vram_mb),
                 # UI/SSOT dimension helpers (mirror videoGeneratorPresets MODEL_OPTIONS).
                 "dimension_alignment": info.get("dimension_alignment"),
                 "max_pixel_area": info.get("max_pixel_area"),
@@ -1467,6 +1681,9 @@ def list_video_models():
                 # The exact files still missing (model + companions) — empty when
                 # ready. Makes a partial/wrong-quant install diagnosable (issue #36).
                 "missing_files": _missing_check_files(model_id),
+                # Of those, the files that are on disk but cut short or
+                # unreadable, with the reason; Install fetches them again.
+                "incomplete_files": _incomplete_check_files(model_id),
                 "requires": requires,
                 # Total bytes an Install click will fetch (model + missing deps).
                 "install_size_gb": round(
@@ -1479,7 +1696,8 @@ def list_video_models():
                 # so the page seeds its controls without knowing the tiers.
                 "capabilities": caps,
                 "tier_defaults": tier_defaults_for(model_id, total_vram_mb) if caps else {},
-                "license": info.get("license"),
+                "license": license_notice(info),
+                **license_fields(model_id),
                 # LoRA companions name the generation entries they apply to;
                 # adapter False marks one no picker may offer.
                 "applies_to": info.get("applies_to", []),
@@ -1493,7 +1711,12 @@ def list_video_models():
                 "encoder_swap": info.get("type") in TEXT_ENCODER_SWAP_TYPES,
                 "lora_stack": info.get("type") in LORA_STACK_TYPES,
             })
-        return success_response({"models": models, "active_t2v": active_t2v, "active_i2v": active_i2v})
+        return success_response({
+            "models": models, "active_t2v": active_t2v, "active_i2v": active_i2v,
+            # This machine's card, 0 when unread; the page names it in the
+            # warning on a model the card is under.
+            "total_vram_mb": total_vram_mb,
+        })
     except Exception as e:
         logger.error(f"Error listing video models: {e}")
         return error_response(str(e), 500)
@@ -1558,14 +1781,25 @@ def start_video_model_download(model_id):
     try:
         if model_id not in VIDEO_MODEL_REGISTRY:
             return error_response(f"Unknown model: {model_id}", 400)
+        from backend.services.comfyui_version import refusal as comfyui_too_old
+        too_old = comfyui_too_old(model_id, VIDEO_MODEL_REGISTRY[model_id].get("name"))
+        if too_old:
+            return error_response(too_old, 409)
 
         # Build the install plan: the model itself plus any required companion
         # models (a WAN unet needs its VAE + text encoder, etc.). Dedupe while
         # preserving order. Only entries that aren't already on disk get pulled.
         plan = _resolve_download_plan(model_id)
+        # Commercial-safe models: the model and every companion Install would fetch.
+        blocked = commercial_block_reason(model_id)
+        if blocked:
+            return error_response(str(blocked), 409, "LICENSE_NOT_COMMERCIAL", details=_license_details(blocked))
         pending = [eid for eid in plan if not _check_model_downloaded(eid)]
         if not pending:
-            return success_response({"message": f"{model_id} is already installed"})
+            return success_response({"message": f"{model_id} is already installed", "already_installed": True})
+        from backend.services.video_model_registry import require_entry_network
+        for eid in pending:
+            require_entry_network(VIDEO_MODEL_REGISTRY[eid])
 
         with _video_model_download_lock:
             now = time.time()
@@ -1767,6 +2001,9 @@ def start_video_model_download(model_id):
             "message": f"Started downloading {', '.join(pending)}",
             "status": "downloading",
         })
+    except na.NetworkAccessBlocked as e:
+        # Returned, not raised: the user-model and image routes read this as a response.
+        return na.error_response(e)
     except Exception as e:
         logger.error(f"Error starting video model download: {e}")
         return error_response(str(e), 500)
@@ -1779,10 +2016,13 @@ def preview_hf_video_model():
     url = (data.get("url") or "").strip()
     if not url:
         return error_response("Paste a Hugging Face URL or org/repo.", 400)
+    na.require(na.hugging_face_url(), "model-lookup")
     repo_id = None
     try:
         repo_id = parse_hf_url(url)["hf_repo"]
         preview = preview_hf_url(url)
+        from backend.services.model_license import card_license_fields
+        preview.update(card_license_fields(preview.get("license"), preview["hf_repo"]))
         return success_response(preview)
     except ValueError as e:
         return error_response(str(e), 400)
@@ -1806,6 +2046,7 @@ def add_user_video_model():
             src = files[0].get("src")
         url = hf_inspect_url(hf_repo, revision, src)
     if url:
+        na.require(na.hugging_face_url(), "model-lookup")
         try:
             inspected = preview_hf_url(url)
         except ValueError as e:
@@ -1826,8 +2067,16 @@ def add_user_video_model():
             "Pick at least one weight file. Pasting a repo root does not snapshot the whole repo.",
             400,
         )
+    # Commercial-safe models: a non-commercial repo is not added. One whose
+    # licence can be acknowledged is, so its row can offer that; its Install
+    # is refused until then.
+    from backend.services.model_license import card_license_fields
+    card = card_license_fields((inspected or {}).get("license"), hf_repo)
+    if card["commercial_blocked"] and not card["commercial_ack"]:
+        return error_response(card["commercial_block_reason"], 409, "LICENSE_NOT_COMMERCIAL")
     try:
         mid, entry, problems = add_user_model(
+            license=(inspected or {}).get("license"),
             role=(data.get("role") or "").strip(),
             like_id=(data.get("like") or "").strip(),
             hf_repo=hf_repo,

@@ -10,6 +10,7 @@ so UI/API defaults are not SD-era 20/7.5/512 for modern models.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -41,7 +42,8 @@ def _build_family_defaults() -> dict[str, dict[str, Any]]:
     from backend.services.image_render_limits import defaults_for
 
     table: dict[str, dict[str, Any]] = {}
-    for key in ("zimage", "krea2-turbo", "krea2-raw", "sdxl", "sd", "flux", "sana", "qwen-image-21"):
+    for key in ("zimage", "krea2-turbo", "krea2-raw", "sdxl", "sd", "flux", "sana", "qwen-image-21",
+                "moss-image", "flux3-klein", "minimax-h3-t2i"):
         d = defaults_for(key, strict=False)
         entry: dict[str, Any] = {}
         if d["min_steps"] is not None:
@@ -87,6 +89,16 @@ _LEGACY_STEPS = 20
 _LEGACY_GUIDANCE = 7.5
 
 
+_RAW_SEGMENT = re.compile(r"(?:^|[^a-z0-9])raw(?:$|[^a-z0-9])")
+
+
+def is_krea2_raw(model: str | None) -> bool:
+    """Whether a Krea 2 id names the Raw checkpoint: "raw" as a whole id segment
+    (krea2-raw, krea/Krea-2-Raw), not inside a word of a user model's name
+    ("drawing", "strawberry"), which samples like Turbo."""
+    return bool(_RAW_SEGMENT.search((model or "").lower()))
+
+
 def model_family(model: str | None) -> str:
     """Map catalog key / HF id / auto to a sampling family key."""
     mid = (model or "").strip().lower()
@@ -101,10 +113,16 @@ def model_family(model: str | None) -> str:
             mid = "zimage-turbo"
     if "qwen-image-21" in mid:
         return "qwen-image-21"
+    if "moss-image" in mid:
+        return "moss-image"
+    if "minimax-h3-t2i" in mid:
+        return "minimax-h3-t2i"
+    if "flux3" in mid:
+        return "flux3-klein"
     if "flux" in mid:
         return "flux"
     if "krea" in mid:
-        if "raw" in mid:
+        if is_krea2_raw(mid):
             return "krea2-raw"
         return "krea2-turbo"
     if "z-image" in mid or "zimage" in mid:
@@ -190,6 +208,8 @@ def resolve_stills_defaults(
             "krea2-raw": "Krea 2 Raw", "sdxl": "SDXL",
             "sd": "Stable Diffusion", "flux": "FLUX", "sana": "Sana Sprint",
             "comfyui": "ComfyUI (Z-Image)", "qwen-image-21": "Qwen-Image 2.1",
+            "moss-image": "MOSS-Image", "flux3-klein": "FLUX 3 Image Klein",
+            "minimax-h3-t2i": "MiniMax H3 Stills",
         }[family]
         notice = f"{label} needs at least {floor} steps; raised {resolved_steps} to {floor}."
         resolved_steps = floor

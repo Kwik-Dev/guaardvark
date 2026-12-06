@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Alert,
+
   Box,
   Button,
   Dialog,
@@ -22,6 +22,7 @@ import {
   updateConnection,
 } from "../../api/connectionsService";
 import { codeFromPaste } from "../social/oauthCode";
+import { translate, uiLocale, useUiTranslation, Trans } from "../../i18n";
 
 const MASK_PLACEHOLDER = "••••••••••••••••";
 const REDIRECT_PLACEHOLDER = "{redirect_uri}";
@@ -46,6 +47,7 @@ const SetupStep = ({ text, redirectUri }) => {
  * a provider added on the backend appears here without a frontend change.
  */
 const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, onSaved }) => {
+  const { t } = useUiTranslation();
   const spec = providerSpec;
   // A connection created in this dialog: an OAuth one stays open on it so
   // the person can authorize straight away.
@@ -101,7 +103,7 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
       if (isOAuth) setCreated(saved);
       onFeedback?.({
         open: true,
-        message: isEdit ? "Connection updated." : "Connection created.",
+        message: isEdit ? translate("dialogs.connection.updated") : translate("dialogs.connection.created"),
         severity: "success",
       });
       onSaved?.(saved);
@@ -139,7 +141,7 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
       const result = await completeOAuth(current.id, pasted.code, redirectUri);
       onFeedback?.({
         open: true,
-        message: result.message || "Authorized.",
+        message: result.message || translate("dialogs.connection.authorized"),
         severity: result.ok ? "success" : "warning",
       });
       onSaved?.(result.connection);
@@ -156,18 +158,18 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
       <DialogTitle>
-        {isEdit ? `Edit ${spec.label}` : `Connect ${spec.label}`}
+        {isEdit ? t("dialogs.connection.editTitle", { provider: spec.label }) : t("dialogs.connection.connectTitle", { provider: spec.label })}
       </DialogTitle>
       <DialogContent dividers>
         <Stack spacing={2} sx={{ mt: 1 }}>
           {spec.setup_help && (
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
               {spec.setup_help}
               {spec.docs_url && (
                 <>
                   {" "}
                   <Link href={spec.docs_url} target="_blank" rel="noopener">
-                    Documentation
+                    {t("dialogs.connection.documentation")}
                   </Link>
                 </>
               )}
@@ -184,35 +186,36 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
             </Box>
           )}
 
-          {spec.notice && <Alert severity="info">{spec.notice}</Alert>}
+          {spec.notice && <CollapsibleAlert severity="info">{spec.notice}</CollapsibleAlert>}
 
           {spec.review_required && (
             <CollapsibleAlert severity="warning">
-              This platform requires app review before its API can post on your
-              behalf.
+              {t("dialogs.connection.reviewRequired")}
             </CollapsibleAlert>
           )}
 
           {isEnvManaged && (
             <CollapsibleAlert severity="info">
-              This credential comes from the environment variable{" "}
-              <code>{current.credential_env_key}</code> and is managed outside
-              the app.
+              <Trans
+                i18nKey="dialogs.connection.envManaged"
+                values={{ envKey: current.credential_env_key }}
+                components={{ code: <code /> }}
+              />
             </CollapsibleAlert>
           )}
 
           {error && <CollapsibleAlert severity="error">{error}</CollapsibleAlert>}
 
           <TextField
-            label="Account name"
+            label={t("dialogs.connection.accountName")}
             value={accountSlug}
             onChange={(e) => setAccountSlug(e.target.value)}
             disabled={isEdit}
             size="small"
-            helperText="Distinguishes multiple accounts on the same platform."
+            helperText={t("dialogs.connection.accountNameHelp")}
           />
           <TextField
-            label="Display name"
+            label={t("dialogs.connection.displayName")}
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
             size="small"
@@ -256,7 +259,7 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
                   }
                   helperText={
                     alreadySet
-                      ? `Configured (${current.credential_hint}). Leave blank to keep.`
+                      ? t("dialogs.connection.configured", { hint: current.credential_hint })
                       : field.help
                   }
                 />
@@ -264,8 +267,8 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
             })}
 
           {isOAuth && !isEdit && (
-            <Typography variant="body2" color="text.secondary">
-              Save first; the authorization step appears here once the connection exists.
+            <Typography variant="body2" sx={{ color: "text.secondary" }}>
+              {t("dialogs.connection.saveFirst")}
             </Typography>
           )}
 
@@ -274,30 +277,31 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
               {tokenExpiry && (
                 <Typography
                   variant="body2"
-                  color={tokenExpiry < new Date() ? "error" : "text.secondary"}
-                  sx={{ mb: 1 }}
+                  sx={{ color: tokenExpiry < new Date() ? "error.main" : "text.secondary", mb: 1 }}
                 >
-                  {tokenExpiry < new Date() ? "Authorization expired" : "Authorization lasts until"}{" "}
-                  {tokenExpiry.toLocaleDateString()}.
+                  {tokenExpiry < new Date()
+                    ? t("dialogs.connection.expired", { date: tokenExpiry.toLocaleDateString(uiLocale()) })
+                    : t("dialogs.connection.lastsUntil", { date: tokenExpiry.toLocaleDateString(uiLocale()) })}
                 </Typography>
               )}
               <Button variant="outlined" onClick={handleStartOAuth} size="small">
-                Authorize with {spec.label}
+                {t("dialogs.connection.authorizeWith", { provider: spec.label })}
               </Button>
               {oauth && (
                 <Stack spacing={1} sx={{ mt: 2 }}>
                   <Typography variant="body2">
-                    Open this URL, approve access, then paste the address your browser lands
-                    on, or just the code in it.
+                    {t("dialogs.connection.oauthInstructions")}
                   </Typography>
                   <TextField
                     value={oauth.authorize_url}
                     size="small"
-                    InputProps={{ readOnly: true }}
                     onFocus={(e) => e.target.select()}
+                    slotProps={{
+                      input: { readOnly: true }
+                    }}
                   />
                   <TextField
-                    label="Address or code"
+                    label={t("dialogs.connection.addressOrCode")}
                     value={oauthCode}
                     onChange={(e) => setOauthCode(e.target.value)}
                     size="small"
@@ -308,7 +312,7 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
                     disabled={!oauthCode.trim() || saving}
                     onClick={handleCompleteOAuth}
                   >
-                    Complete authorization
+                    {t("dialogs.connection.complete")}
                   </Button>
                 </Stack>
               )}
@@ -317,9 +321,9 @@ const ConnectionModal = ({ open, onClose, connection, providerSpec, onFeedback, 
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
+        <Button onClick={onClose}>{t("dialogs.shared.cancel")}</Button>
         <Button variant="contained" onClick={handleSave} disabled={saving}>
-          {saving ? "Saving…" : "Save"}
+          {saving ? t("dialogs.connection.saving") : t("dialogs.shared.save")}
         </Button>
       </DialogActions>
     </Dialog>

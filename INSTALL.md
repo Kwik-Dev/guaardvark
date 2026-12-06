@@ -1,4 +1,4 @@
-# Guaardvark Code Release
+# Guaardvark — the Kwik-Dev fork
 
 > **This is the `Kwik-Dev` fork — read this before you install.**
 >
@@ -37,27 +37,30 @@ curl -fsSL https://guaardvark.com/install.sh | bash
 
 (The domain 302-redirects to `raw.githubusercontent.com/guaardvark/guaardvark/main/install.sh`; use that URL directly if you prefer to pin the source.)
 
-Clones to `~/guaardvark` (override with `GUAARDVARK_HOME=/path`) and hands off to `./start.sh`. Re-running updates an existing install; `GUAARDVARK_NO_START=1` clones without launching.
+Installs the newest release to `~/guaardvark` (override with `GUAARDVARK_HOME=/path`) and hands off to `./start.sh`. Re-running moves an existing install to the newest release; `GUAARDVARK_NO_START=1` installs without launching. A release is a signed tag, and the installer checks the signature against the release keys in `packaging/release-signers` once a release carries them. To install the tip of `main` instead, for development, set `GUAARDVARK_BRANCH=main`; that copy is not a verified release.
 
 **Not sure what your machine can run?** See [docs/HARDWARE.md](docs/HARDWARE.md) — a tier-by-tier guide to what works CPU-only, on 8–12 GB cards, on the 16 GB design target, and beyond.
 
-**Or from a release zip:**
+**Or from a clone:**
 
-1. **Extract:**
-   ```bash
-   unzip guaardvark-release.zip
-   cd guaardvark
-   chmod +x start.sh start-docker.sh
-   ```
+```bash
+git clone https://github.com/guaardvark/guaardvark.git
+cd guaardvark
+./start.sh
+```
 
-2. **Start:**
-   ```bash
-   ./start.sh
-   ```
+**Or from a release zip:** download *Source code (zip)* from the [latest release](https://github.com/guaardvark/guaardvark/releases/latest), then
+
+```bash
+unzip guaardvark-*.zip
+cd guaardvark-*/
+chmod +x start.sh start-docker.sh
+./start.sh
+```
 
 The startup script handles everything: Python 3.12 (auto-installed if needed), dependencies, database, frontend build, and all services.
 
-**Ubuntu 26.04 and other distros with Python 3.13+:** Your system `python3` may be 3.14 — that is fine. `./start.sh` installs Python 3.12 automatically via apt (deadsnakes PPA) or [uv](https://github.com/astral-sh/uv) when sudo is unavailable.
+**Ubuntu 26.04 and other distros with Python 3.13+:** Your system `python3` may be 3.14 — that is fine. `./start.sh` installs Python 3.12 automatically with [uv](https://github.com/astral-sh/uv), inside your home folder, without adding a package source to your system.
 
 | Service | URL |
 |---------|-----|
@@ -117,16 +120,84 @@ A fresh Apple Silicon runner installs and imports the backend in CI on every pus
 regression in the above shows up before a person hits it. Report anything else under the
 `mac` label — the install thread is issue #41.
 
-## Alternative: Docker (Linux, core stack only)
+## Install (Windows 11, through WSL2)
 
-If you want to evaluate the UI/API without a native Python install:
+Guaardvark runs on Windows 11 inside WSL2, the Linux system Microsoft ships with Windows. On Windows 11 Home with an RTX 5060 Ti 16 GB and the default Ubuntu, chat on Gemma 4, Z-Image Turbo pictures, the ComfyUI plugin and Wan 2.2 5B video all run on the card.
+
+1. Put a current NVIDIA driver on Windows. WSL passes the card through to Ubuntu, so Ubuntu needs no driver of its own.
+2. In PowerShell run `wsl --install` and restart when Windows asks. Ubuntu then opens and asks you to pick a username and password.
+3. Give Ubuntu its memory. Ubuntu gets half of the PC's RAM unless your `.wslconfig` says otherwise, and Guaardvark can use only what Ubuntu sees (`free -h` in Ubuntu shows it). Open `%UserProfile%\.wslconfig` in Notepad (create it if it is missing), add these lines with a size that leaves Windows some RAM of its own, save, run `wsl --shutdown` in PowerShell and open Ubuntu again:
+
+   ```ini
+   [wsl2]
+   memory=24GB
+   ```
+
+   Manage Image Models shows each model's RAM need on its card and warns before installing one that needs more than Ubuntu has. Z-Image Turbo needs 21 GB free on top of everything else running, more than a 32 GB PC usually has to spare; there Image Gen suggests a model that fits instead.
+4. In the Ubuntu window:
+
+   ```bash
+   curl -fsSL https://guaardvark.com/install.sh | bash
+   ```
+
+5. Open `http://localhost:5173` in your Windows browser.
+
+**Run it in the background.** Run this once from `~/guaardvark` and Guaardvark keeps running after the Ubuntu window closes:
 
 ```bash
-./start-docker.sh          # CPU
-./start-docker.sh --gpu    # NVIDIA GPU (requires nvidia-container-toolkit)
+./start.sh --wsl-keep-alive
 ```
 
-Docker runs the **core stack** (API, UI, PostgreSQL, Redis, Ollama). It does not include plugins, ComfyUI, or the virtual agent display. For the full experience, use `./start.sh`.
+It sets `instanceIdleTimeout=-1` and `vmIdleTimeout=-1` in your Windows `.wslconfig` and saves the file it found as `.wslconfig.before-guaardvark`. Then run `wsl --shutdown` in PowerShell, open Ubuntu again and run `./start.sh`. From then on `./stop.sh` stops Guaardvark and `wsl --shutdown` stops Ubuntu.
+
+**More memory.** The `memory=` line from step 3 sits under `[wsl2]` in the same `.wslconfig`. `./start.sh` prints the RAM Ubuntu sees under its ready card, and an image job that needs more than that is refused at once with the same advice.
+
+**Or in containers.** Docker Desktop runs the same studio from the images on Docker Hub; its steps are under [On Windows 11 (Docker Desktop)](#alternative-docker-linux) below. Both ways run on WSL2, so `wsl --install` comes first either way. Pictures and clips from each are at [guaardvark.com/windows](https://guaardvark.com/windows/).
+
+## Alternative: Docker (Linux)
+
+To run Guaardvark without a native Python install:
+
+```bash
+./start-docker.sh --gpu --pull   # NVIDIA GPU, images downloaded from Docker Hub
+./start-docker.sh --pull         # CPU
+```
+
+`--pull` downloads [guaardvark/guaardvark](https://hub.docker.com/r/guaardvark/guaardvark) and its web UI image, built from each release with PyTorch 2.14.1 for GTX 16 and RTX 20 series cards onward on an NVIDIA driver 580 or newer. Leave it off to build the images on your machine, which also covers older cards and drivers; `--pull` does that by itself when it finds one. On Linux `--gpu` needs NVIDIA Container Toolkit (below).
+
+Docker runs five containers: the backend (the API, Celery and its scheduler), the UI, PostgreSQL with pgvector, Redis and Ollama. ComfyUI (the image and video models), Audio Foundry and Upscaling run inside the backend container: install and start them from their cards on the **Plugins** page, and each model from its own Install button, as in a native install. The screen agent's desktop is not in the default image; use `./start.sh` for it.
+
+**AMD Radeon (Linux).** Each release also publishes `guaardvark/guaardvark:latest-rocm` (and `<version>-rocm`, such as `3.6.0-rocm`): PyTorch 2.14.1 on ROCm 7.2, with `rocm-smi` for the card's VRAM and metrics. It runs with rootless Podman and the systemd units in [docker/quadlet/](docker/quadlet/README.md), which pass the card through (`/dev/kfd`, `/dev/dri`). What has run on an RX 7900 XTX is in [docs/HARDWARE.md](docs/HARDWARE.md#amd-rocm).
+
+**On Windows 11 (Docker Desktop).** The same containers run on Docker Desktop with its WSL 2 backend, and they reach an NVIDIA card with no Container Toolkit step:
+
+1. Install a current NVIDIA driver and [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) on Windows, with Ubuntu from `wsl --install`.
+2. In Docker Desktop open Settings > Resources > WSL integration and switch on your Ubuntu.
+3. In the Ubuntu window:
+
+   ```bash
+   git clone https://github.com/guaardvark/guaardvark.git
+   cd guaardvark
+   ./start-docker.sh --gpu --pull
+   ```
+
+4. Pull the two first models (below), then open `http://localhost:5173` in your Windows browser.
+
+**First models.** Ollama starts empty under Docker. Pull a chat model and the embedding model document search uses, once:
+
+```bash
+docker compose exec backend python -m backend.services.hardware_policy model_tier   # the two for this machine
+docker compose exec ollama ollama pull gemma4:12b
+docker compose exec ollama ollama pull nomic-embed-text
+```
+
+`gemma4:12b` is the pick for a graphics card with 12 GB or more; smaller machines get `qwen3.5:4b`.
+
+**The `guaardvark` command.** It is installed in the backend container: `docker compose exec backend guaardvark status`. From this machine's own shell, `pip install guaardvark` reaches the container on port 5000; for the actions that need the API key, set `GUAARDVARK_ROOT` to this folder (the CLI then reads the key from `.env` here) or export `GUAARDVARK_API_KEY`.
+
+**Extensions.** The `extensions/` folder next to `docker-compose.yml` is mounted into the backend read-only: copy an extension there (see `extensions/README.md`), then `docker compose restart backend`. Its backend part loads; pages it adds to the web UI do not, since the UI image is built without them, and its `requirements.txt` is not installed.
+
+**What is kept.** Models, the plugins' apps and Python environments, uploads, generated media, the database and your settings live in Docker volumes, so restarts, `docker compose down` and image rebuilds keep them; `docker compose down -v` deletes them. Leave room on the disk Docker uses: Audio Foundry's three Python environments come to about 23 GB, built on its first start (several minutes), and the models are several GB each (Wan 2.2 5B with its encoders is 17 GB).
 
 **Before the first start (Ubuntu).** A fresh Ubuntu has no Docker, and Ubuntu's `docker.io` does not bring Compose or buildx with it:
 
@@ -146,7 +217,16 @@ sudo apt update && sudo apt install -y nvidia-container-toolkit
 sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker
 ```
 
-`./start-docker.sh` checks each of these before it builds anything and says which one is missing. With `--gpu` it also builds PyTorch for your card: `cu118` for GTX 10/16 and RTX 20 cards, `cu124` for RTX 30/40, `cu128` for newer ones. Set `GUAARDVARK_TORCH_CHANNEL` to pick one yourself.
+`./start-docker.sh` checks each of these before it builds anything and says which one is missing. With `--gpu` it also builds PyTorch for your card and driver: `cu132` (PyTorch 2.14.1) for GTX 16, RTX 20 and newer on driver 580 or later, `cu126` (2.14.1) for GTX 10 and Volta cards or a driver from 525 to 579, `cu128` (2.11) for RTX 50 cards on a driver below 580, and `cu118` (2.7.1) for a driver older than 525. Set `GUAARDVARK_TORCH_CHANNEL` to pick one yourself.
+
+**Updating.** In the folder you cloned, bring the code up to date and start again:
+
+```bash
+git pull
+./start-docker.sh --gpu --pull     # leave out --gpu on a CPU install
+```
+
+`--pull` downloads the newest release's images and recreates the containers on the same volumes, so everything under **What is kept** carries over. To pin one release instead, check out its tag and name it: `git checkout v3.5.2`, then `./start-docker.sh --gpu --pull=3.5.2`. An install on Windows 11 with Docker Desktop went from 3.5.1 to 3.5.2 with `git checkout v3.5.2` and `./start-docker.sh --gpu --pull`, and came back with its chat models, its indexed documents, its pictures and video, and ComfyUI running.
 
 **Restarts.** The containers start again on their own after a reboot or a crash. `docker compose down` stops them until the next `./start-docker.sh`.
 
@@ -154,11 +234,30 @@ sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart doc
 
 **API key.** Under Docker the UI reaches the backend through the frontend container, so every browser, this host's included, counts as another device, and protected actions (running tools, automation, backups, file edits) need this install's API key. The first `./start-docker.sh` creates one, saves it as `GUAARDVARK_API_KEY` in `.env` next to `docker-compose.yml`, and prints it. Open the Web UI, go to **Settings → Access**, paste it and press Save. That signs the browser in once (it keeps a sign-in cookie, not the key); do the same once in each browser you use. Later starts leave the key alone; `grep GUAARDVARK_API_KEY .env` shows it again. To change it, edit that line (or delete it and let the next start make a new one) and run `./start-docker.sh` again; every browser then signs in again with the new key. Running `docker compose up` yourself skips this step, and protected actions stay refused until `GUAARDVARK_API_KEY` is set in `.env`.
 
-**Ports.** The Web UI (5173) and the API (5000) are published on every interface, so other devices can use them with the API key. PostgreSQL (5432), Redis (6379) and Ollama (11434) are published on `127.0.0.1` only: the backend reaches them inside Docker's network, and the host ports are there for `psql`, `redis-cli` or `ollama` on this machine. Ollama has no login, so publishing it to the network gives everyone on it your models; PostgreSQL and Redis are behind the passwords below. To publish one anyway for a setup that needs it, set `GUAARDVARK_POSTGRES_PUBLISH_HOST=0.0.0.0`, `GUAARDVARK_REDIS_PUBLISH_HOST=0.0.0.0` or `GUAARDVARK_OLLAMA_PUBLISH_HOST=0.0.0.0` (or one address of this machine) in the `.env` next to `docker-compose.yml` and run `./start-docker.sh` again.
+**Ports.** Every port is published on `127.0.0.1` only, so only this machine can open the Web UI (5173) and the API (5000). Docker writes its own firewall rules for published ports, and they bypass UFW, so a port published on every interface would be open to your whole network whatever UFW says. The Web UI passes its API calls to the backend inside Docker's network, so it does not need port 5000. PostgreSQL (5432), Redis (6379) and Ollama (11434) are there for `psql`, `redis-cli` or `ollama` on this machine. To use the Web UI from another device, set `GUAARDVARK_FRONTEND_PUBLISH_HOST=0.0.0.0` (or one address of this machine) in the `.env` next to `docker-compose.yml` and run `./start-docker.sh` again; that device signs in with the API key, and a name other than an IP address goes in `GUAARDVARK_CORS_ORIGINS` (see Troubleshooting). `GUAARDVARK_BACKEND_PUBLISH_HOST` does the same for the API, which the CLI, MCP clients and the Interconnector on other machines use. `GUAARDVARK_POSTGRES_PUBLISH_HOST`, `GUAARDVARK_REDIS_PUBLISH_HOST` and `GUAARDVARK_OLLAMA_PUBLISH_HOST` exist too; Ollama has no login, so publishing it gives everyone on the network your models, and PostgreSQL and Redis are behind the passwords below. Each also has a `_PUBLISH_PORT` (`GUAARDVARK_FRONTEND_PUBLISH_PORT=15173`, for example) that moves its port on this machine, for a machine that already runs Guaardvark natively or anything else on those ports.
 
 **Passwords.** The first `./start-docker.sh` also writes random `GUAARDVARK_POSTGRES_PASSWORD` and `GUAARDVARK_REDIS_PASSWORD` into that `.env`; the backend reads them from there, and you need them only for `psql` or `redis-cli` on this machine. Running `docker compose up` yourself without them falls back to the stock password `guaardvark` for both. PostgreSQL reads its password only when it creates the database, so an install whose database volume is older than this keeps the stock one, and the start script says so. To change it: run `ALTER USER guaardvark PASSWORD '…';` in `psql` (use letters and digits so it fits in a URL), put the same value in `.env` as `GUAARDVARK_POSTGRES_PASSWORD=…`, and run `./start-docker.sh` again. Redis keeps nothing on disk, so editing `GUAARDVARK_REDIS_PASSWORD` and starting again is enough.
 
 Stop: `docker compose down`
+
+## Updating
+
+Guaardvark never looks for updates by itself. When you want to check:
+
+- **In the studio:** Settings → Updates → **Check for updates**. If a newer release exists, **Update now** backs up the
+  database, installs it and restarts. If the new version does not start, Guaardvark goes back to the one you had.
+- **In a terminal:** `guaardvark update` does the same (`guaardvark update --check` only looks).
+- **Or re-run the installer:** the one-liner above moves an existing install to the newest release.
+
+The check asks GitHub (`api.github.com`, then a `git fetch` from `github.com`) and nowhere else, and needs Web access
+turned on in Settings. An update is installed only when its tag is signed with a release key your install already
+carries in `packaging/release-signers`; anything else is refused and nothing changes. A checkout with commits of its
+own is left alone, and the page gives the `git` command to use instead. Edits to tracked files are set aside in a
+`git stash` and listed. The backup taken before each update is kept under `data/updater/backups/`.
+
+This covers installs made with `install.sh` or `git clone` on Linux, macOS and WSL, including the Guaardvark that the
+Windows desktop app runs. Docker installs update with the commands under [Docker](#alternative-docker-linux). To
+upgrade a `pip`-installed `guaardvark` command by itself: `pip install --upgrade guaardvark`.
 
 ## Custom plugin ports
 
@@ -213,6 +312,14 @@ The optional web terminal (`scripts/terminal_server.sh start`, ttyd on port 7682
   after; the ComfyUI plugin's start log prints the backend it chose. Measured on
   MiniMax H3 (16 GB RTX 40-series, 864x480, 20 steps): `ck` took 339 s against
   390 s with frames indistinguishable at the same seed.
+- **A chat model gets a smaller context window than your card can hold**: Guaardvark sizes each
+  model's window (`num_ctx`) from free GPU and system memory and a per-family estimate of what a
+  token costs, up to 32,768. To choose it yourself, name the models in `GUAARDVARK_NUM_CTX` in
+  `.env` (under Docker, the `.env` next to `docker-compose.yml`), e.g.
+  `GUAARDVARK_NUM_CTX=qwen3.8:27b=32768,gemma4:12b=65536` (a name without a tag means `:latest`),
+  and restart the backend. The size is sent as given; what does not fit on the card Ollama keeps in
+  system memory, which is slower. The backend log names where each window came from:
+  `Adaptive context for '<model>'` when sized, `from GUAARDVARK_NUM_CTX` when set there.
 - **Video clips from chat or MCP look washed out or over-cooked**: a request that names no
   guidance renders with the model's own template value (LTX 1, Wan 14B 3.5, Wan 5B 5). Set
   `GUAARDVARK_VIDEO_REFERENCE_DEFAULTS=1` in `.env` (off by default) and restart the backend to

@@ -21,6 +21,7 @@ export const JOB_KINDS = {
   VIDEO_GEN: "video_gen",
   MUSIC_VIDEO: "music_video",
   VIDEO_RENDER: "video_render",
+  IMAGE_BATCH: "image_batch",
   OUTREACH: "outreach",
   WEBSITE: "website",
   PUBLISH: "publish",
@@ -36,6 +37,15 @@ export const JOB_KINDS_FOR_JOBS_PAGE = [
   JOB_KINDS.VIDEO_GEN,
   JOB_KINDS.MUSIC_VIDEO,
   JOB_KINDS.VIDEO_RENDER,
+  JOB_KINDS.IMAGE_BATCH,
+];
+
+// The media panel on the Jobs page. Scheduler tasks stay on the cards.
+export const JOB_KINDS_FOR_MEDIA_PANEL = [
+  JOB_KINDS.VIDEO_GEN,
+  JOB_KINDS.MUSIC_VIDEO,
+  JOB_KINDS.VIDEO_RENDER,
+  JOB_KINDS.IMAGE_BATCH,
 ];
 
 export const JOB_KINDS_FOR_ACTIVITY_PAGE = [
@@ -108,9 +118,21 @@ export const cancelJob = async (jobId) => {
   return res.data;
 };
 
+// Pause holds a job without losing it (a video batch keeps its finished
+// clips; a running one stops after the clip in progress). Resume lets it go on.
+export const pauseJob = async (jobId) => {
+  const res = await axios.post(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/pause`);
+  return res.data;
+};
+
+export const resumeJob = async (jobId) => {
+  const res = await axios.post(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/resume`);
+  return res.data;
+};
+
 // Phase 9 — GET /api/jobs/gate. Returns a JobOperationGate snapshot:
 // {gpu_busy, gpu_holder: {kind, native_id, duration_s}, gpu_cooldown_remaining_s,
-//  in_progress: {kind: [native_id]}, gpu_exclusive_kinds: [...]}.
+//  gpu_waiting: ["kind:native_id"], in_progress: {kind: [native_id]}, gpu_exclusive_kinds: [...]}.
 // Used by Jobs/Activity pages and the editor's Render button to know whether
 // the GPU is currently held by another exclusive job.
 export const getJobsGate = async () => {

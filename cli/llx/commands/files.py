@@ -4,7 +4,7 @@ from pathlib import Path
 import typer
 from rich.tree import Tree
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 from llx import output
@@ -16,8 +16,8 @@ files_app = typer.Typer(help="File and folder management", no_args_is_help=True)
 @files_app.command("list")
 def files_list(
     path: str = typer.Option("/", "--path", "-p", help="Folder path to browse"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List files and folders."""
     server = server or get_global_server()
@@ -52,12 +52,8 @@ def files_list(
             tree.add(f"[llx.tree.file]{name}[/llx.tree.file]  [llx.tree.meta]{size_str}  id:{doc_id}[/llx.tree.meta]")
         console.print(tree)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @files_app.command("upload")
@@ -66,8 +62,8 @@ def files_upload(
     folder: str = typer.Option(None, "--folder", "-f", help="Target folder path"),
     tags: str = typer.Option(None, "--tags", "-t", help="Comma-separated tags"),
     index: bool = typer.Option(True, "--index/--no-index", help="Trigger indexing after upload (default: on)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Upload a file. Indexing is triggered by default for RAG."""
     server = server or get_global_server()
@@ -104,19 +100,15 @@ def files_upload(
             msg += " — indexing in progress"
         output.print_success(msg)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @files_app.command("download")
 def files_download(
     doc_id: int = typer.Argument(..., help="Document ID to download"),
     dest: Path = typer.Option(Path("."), "--dest", "-d", help="Destination directory"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Download a file by ID."""
     server = server or get_global_server()
@@ -124,46 +116,38 @@ def files_download(
         client = get_client(server)
         info = client.get(f"/api/files/document/{doc_id}")
         doc_data = info.get("data", info)
-        filename = doc_data.get("filename", f"document_{doc_id}")
+        # The name comes from the server; keep it inside the destination.
+        filename = Path(str(doc_data.get("filename") or "")).name or f"document_{doc_id}"
         dest_file = dest / filename
         client.download(f"/api/files/document/{doc_id}/download", dest_file)
         output.print_success(f"Downloaded: {dest_file}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @files_app.command("delete")
 def files_delete(
     doc_id: int = typer.Argument(..., help="Document ID to delete"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a file by ID."""
     server = server or get_global_server()
-    if not force:
-        typer.confirm(f"Delete document {doc_id}?", abort=True)
+    output.confirm_destructive(f"Delete document {doc_id}?", force)
     try:
         client = get_client(server)
         client.delete(f"/api/files/document/{doc_id}")
         output.print_success(f"Deleted document {doc_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @files_app.command("mkdir")
 def files_mkdir(
     name: str = typer.Argument(..., help="Folder name"),
     parent: str = typer.Option("", "--parent", "-p", help="Parent folder path, e.g. research/2026"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a folder."""
     server = server or get_global_server()
@@ -171,18 +155,14 @@ def files_mkdir(
     output.set_json_mode(json_out)
     try:
         client = get_client(server)
-        data = client.post("/api/files/folder", json={"name": name, "parent_path": parent or ""})
+        data = client.post("/api/files/folder", json={"name": name, "parent_path": (parent or "").strip("/")})
         result = data.get("data", data)
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": result})
         else:
             output.print_success(f"Created folder: {name}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 def _format_size(size_bytes: int) -> str:

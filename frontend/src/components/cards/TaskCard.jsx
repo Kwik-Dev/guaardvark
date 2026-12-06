@@ -1,384 +1,223 @@
-// frontend/src/components/cards/TaskCard.jsx
-// TaskCard component for the unified task dashboard
+// A job on the Jobs page: what it is (picture or kind, title, settings), where
+// it stands (status, when it runs or what it made), and the two things done
+// to it most. The whole card opens the job's editor.
 
-import React from "react";
-import {
-  Card,
-  CardContent,
-  Typography,
-  Box,
-  Chip,
-  IconButton,
-  Tooltip,
-  Grid,
-} from "@mui/material";
+import React, { useState } from "react";
+import { Box, Card, IconButton, LinearProgress, Tooltip, Typography } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import StopIcon from "@mui/icons-material/Stop";
-import CloseIcon from "@mui/icons-material/Close";
+import MovieOutlinedIcon from "@mui/icons-material/MovieOutlined";
+import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
+import AssignmentOutlinedIcon from "@mui/icons-material/AssignmentOutlined";
 import { useUnifiedProgress } from "../../contexts/UnifiedProgressContext";
-import { processTaskQueue } from "../../api/taskService";
+import StatusPill from "../settings/ui/StatusPill";
+import { jobSummary, kindLabel } from "../jobs/jobSummary";
+import { uiLocale, useUiTranslation } from "../../i18n";
 
-const TaskStatusChip = ({ status, retryCount }) => {
-  const getStatusConfig = (status) => {
-    const cleanStatus = status?.replace('CSV Gen', '').trim().toLowerCase() || "unknown";
-
-    switch (cleanStatus) {
-      case "pending":
-        return { color: "info", label: "Pending", variant: "outlined" };
-      case "queued":
-        return { color: "info", label: "Queued", variant: "filled" };
-      case "in-progress":
-      case "running":
-        return { color: "warning", label: "Running", variant: "filled" };
-      case "paused":
-        return { color: "secondary", label: "Paused", variant: "outlined" };
-      case "completed":
-        return { color: "success", label: "Completed", variant: "filled" };
-      case "failed":
-      case "error":
-        return { color: "error", label: "Failed", variant: "filled" };
-      case "cancelled":
-        return { color: "warning", label: "Cancelled", variant: "outlined" };
-      default:
-        return { color: "default", label: status || "Unknown", variant: "outlined" };
-    }
-  };
-
-  const config = getStatusConfig(status);
-
-  // Show retry count if task has retried
-  const label = retryCount && retryCount > 0
-    ? `${config.label} (${retryCount}x)`
-    : config.label;
-
-  return (
-    <Chip
-      label={label}
-      color={config.color}
-      variant={config.variant}
-      size="small"
-      sx={{ fontWeight: "medium", minWidth: 80 }}
-    />
-  );
+const statusTone = (status) => {
+  switch (status) {
+    case "pending":
+    case "queued":
+    case "in-progress":
+    case "running":
+    case "processing":
+      return "info";
+    case "paused":
+    case "cancelled":
+    case "canceled":
+      return "warn";
+    case "completed":
+    case "complete":
+      return "ok";
+    case "failed":
+    case "error":
+      return "error";
+    default:
+      return "neutral";
+  }
 };
 
-const TaskCard = ({ 
-  task, 
-  onEdit, 
-  _onDuplicate, 
-  onDelete, 
-  onStartJob,
-  availableProjects = [] 
-}) => {
-  // Guard clause for null/undefined task
-  if (!task) {
-    return null;
-  }
-  
+const KIND_ICON = { video: MovieOutlinedIcon, images: ImageOutlinedIcon };
+
+const shortTime = (date) =>
+  date && !Number.isNaN(date.getTime())
+    ? date.toLocaleString(uiLocale(), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+    : "";
+
+// tasks.due_date and updated_at hold UTC without a zone; created_at and last_run_at are this machine's time.
+const utc = (value) => (value ? new Date(`${String(value).replace(/Z$/, "")}Z`) : null);
+const local = (value) => (value ? new Date(value) : null);
+
+const TaskCard = ({ task, onEdit, onStartJob, onStopJob }) => {
+  const { t } = useUiTranslation();
   const theme = useTheme();
-  const { _activeProcesses, getProcess } = useUnifiedProgress();
+  const { getProcess } = useUnifiedProgress();
+  // A preview that is not there (a batch whose files were deleted) gives way to the kind's icon.
+  const [brokenThumb, setBrokenThumb] = useState(null);
 
-  // BUG FIX #7: Safely get process data with null checks
-  const processData = task?.job_id && getProcess && typeof getProcess === 'function'
-    ? getProcess(task.job_id)
-    : null;
-  const realTimeProgress = processData?.progress || 0;
-  const realTimeStatus = processData?.status || task?.status || 'unknown';
-  
-  const isQueued = realTimeStatus === "queued";
-  const isRunning = realTimeStatus === "in-progress" || realTimeStatus === "running";
-  const isCompleted = realTimeStatus === "completed" || realTimeStatus === "complete";
-  const isFailed = realTimeStatus === "failed" || realTimeStatus === "error";
+  if (!task) return null;
 
-  const handleCardClick = () => {
-    onEdit(task);
-  };
+  const processData = task.job_id && typeof getProcess === "function" ? getProcess(task.job_id) : null;
+  const cleanStatus = String(processData?.status || task.status || "unknown")
+    .replace("CSV Gen", "")
+    .trim()
+    .toLowerCase();
 
-  const handleJobAction = async (action, event) => {
-    if (event && typeof event.stopPropagation === 'function') {
-      event.stopPropagation();
-    }
+  const isQueued = cleanStatus === "queued";
+  const isRunning = ["in-progress", "running", "processing"].includes(cleanStatus);
+  const isWaiting = cleanStatus === "waiting";
+  const isDone = ["completed", "complete"].includes(cleanStatus);
+  const isFailed = ["failed", "error"].includes(cleanStatus);
+  const isFinished = isDone || isFailed || ["cancelled", "canceled"].includes(cleanStatus);
+  const canStop = Boolean(task.job_id);
+  const progress = Math.round(processData?.progress ?? task.progress ?? 0);
 
-    // BUG FIX #8: Improved error handling for dynamic imports with proper fallbacks
-    try {
-      if (action === 'start') {
-        // Call the onStartJob prop if provided
-        if (onStartJob && typeof onStartJob === 'function') {
-          await onStartJob(task.id, task);
-        } else {
-          // Use taskService processTaskQueue with static import
-          let taskStarted = false;
-          try {
-            await processTaskQueue();
-            taskStarted = true;
-          } catch (importError) {
-            console.warn('Failed to run processTaskQueue, trying fallback:', importError);
-          }
+  const statusLabelKey = cleanStatus === "processing" || cleanStatus === "in-progress"
+    ? "running"
+    : cleanStatus === "complete"
+      ? "completed"
+      : cleanStatus === "canceled"
+        ? "cancelled"
+        : cleanStatus === "error"
+          ? "failed"
+          : cleanStatus;
+  const statusText = t(`layoutCards.task.status.${statusLabelKey}`, { defaultValue: cleanStatus });
+  const pillLabel = task.retry_count > 0
+    ? t("layoutCards.task.statusWithRetries", { status: statusText, retries: task.retry_count })
+    : statusText;
 
-          // Fallback to basic task start API if taskService failed
-          if (!taskStarted) {
-            try {
-              const apiModule = await import('../../api');
-              if (apiModule.startTask && typeof apiModule.startTask === 'function') {
-                await apiModule.startTask(task.id);
-              } else {
-                throw new Error('startTask function not found in API module');
-              }
-            } catch (fallbackError) {
-              console.error('Failed to start task with fallback:', fallbackError);
-              throw new Error(`Unable to start task: ${fallbackError.message}`);
-            }
-          }
+  const summary = jobSummary(task, t);
+  const title = summary.title || t("layoutCards.task.untitled");
+  const KindIcon = KIND_ICON[summary.kind] || AssignmentOutlinedIcon;
+  const settings = [kindLabel(summary.kind, t), ...summary.details].join(" · ");
+  // The prompt is the title of a job nothing named; do not say it twice.
+  const text = summary.text && summary.text !== title ? summary.text : "";
+
+  // One line on where the job stands: what it made, why it failed, or when it runs.
+  const standing = isFailed && task.error_message ? { text: task.error_message, color: "error.main" }
+    : isRunning ? { text: processData?.message || t("jobs.card.startedAt", { time: shortTime(local(task.last_run_at)) }) }
+      : isQueued ? { text: t("layoutCards.task.queuedForExecution") }
+        : isWaiting ? {
+          text: task.schedule_type === "night_shift" ? t("jobs.nightShift.when.night")
+            : task.schedule_type === "at" && task.due_date ? t("jobs.card.at", { time: shortTime(utc(task.due_date)) })
+              : t("jobs.card.held"),
         }
-      } else if (action === 'pause' || action === 'stop') {
-        // Import and use cancelJob from API
-        if (!task.job_id) {
-          console.warn('No job_id found for task:', task.id, '- Cannot cancel job without job_id');
-          throw new Error('Cannot stop task: No active job found. The task may not have been started yet.');
-        }
+          // The pill beside it already says how it ended.
+          : isFinished ? { text: shortTime(utc(task.updated_at)) }
+            : { text: t("jobs.card.created", { time: shortTime(local(task.created_at)) }) };
 
-        try {
-          const apiModule = await import('../../api');
-          if (apiModule.cancelJob && typeof apiModule.cancelJob === 'function') {
-            await apiModule.cancelJob(task.job_id);
-          } else {
-            throw new Error('cancelJob function not available');
-          }
-        } catch (cancelError) {
-          console.error('Failed to cancel job:', cancelError);
-          throw new Error(`Unable to cancel job: ${cancelError.message}`);
-        }
-      }
-    } catch (error) {
-      console.error(`Failed to ${action} job for task ${task.id}:`, error);
-      // You might want to show user feedback here
-    }
-  };
-
-  const formatDate = (dateString) => {
-    if (!dateString) return "-";
-    try {
-      return new Date(dateString).toLocaleString("en-US", {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    } catch (error) {
-      return "-";
-    }
-  };
-
-  const getProjectName = () => {
-    if (task.project?.name) return task.project.name;
-    if (task.project_id && availableProjects.length > 0) {
-      const project = availableProjects.find(p => p.id === task.project_id);
-      return project?.name || `Project ${task.project_id}`;
-    }
-    return task.project_id ? `Project ${task.project_id}` : "No Project";
-  };
+  const borderColor = isRunning
+    ? theme.palette.info.main
+    : isFailed
+      ? theme.palette.error.main
+      : theme.palette.divider;
 
   return (
     <Card
+      data-testid={`job-card-${task.id}`}
       sx={{
         position: "relative",
-        display: "flex",
-        flexDirection: "column",
         height: "100%",
-        border: "2px solid",
-        borderColor: isQueued ? theme.palette.info.light :
-                    isRunning ? theme.palette.info.main :
-                    isCompleted ? theme.palette.success.main :
-                    isFailed ? theme.palette.error.main : "divider",
-        borderRadius: 3,
-        transition: "all 0.2s ease-in-out",
-        "&:hover": {
-          boxShadow: theme.shadows[6],
-          transform: "translateY(-2px)",
-        },
+        border: "1px solid",
+        borderColor,
+        borderRadius: 2,
+        boxShadow: "none",
+        "&:hover": { borderColor: theme.palette.text.secondary },
       }}
     >
       <Box
-        onClick={handleCardClick}
+        role="button"
+        tabIndex={0}
+        onClick={() => onEdit?.(task)}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            onEdit?.(task);
+          }
+        }}
         sx={{
-          flexGrow: 1,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "stretch",
-          p: 1.5,
-          cursor: "pointer",
-          "&:hover": {
-            backgroundColor: theme.palette.action.hover,
-          },
+          display: "flex", gap: 1.25, p: 1.25, cursor: "pointer", minWidth: 0, height: "100%",
+          "&:focus-visible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: -2 },
         }}
       >
-        <CardContent sx={{ flexGrow: 1, p: 0 }}>
-          <Grid container spacing={1} alignItems="flex-start">
-            <Grid item xs={9}>
-              <Typography
-                variant="h6"
-                component="div"
-                gutterBottom
-                noWrap
-                title={task.name || "Untitled Task"}
-                sx={{ fontSize: "1rem", fontWeight: "medium" }}
-              >
-                {task.name || "Untitled Task"}
-              </Typography>
-              
-              <Typography
-                variant="body2"
-                color="text.secondary"
-                sx={{ mb: 1 }}
-                noWrap
-                title={`${getProjectName()} • ${task?.client_name || "No Client"}`}
-              >
-                {getProjectName()} • {task?.client_name || "No Client"}
-              </Typography>
-
-              {/* Progress info for running/queued tasks - progress bar moved to ProgressFooterBar */}
-              {isQueued && (
-                <Box sx={{ mb: 1 }}>
-                  <Typography variant="caption" color="info.main" noWrap>
-                    Queued for execution...
-                  </Typography>
-                </Box>
-              )}
-              {isRunning && (
-                <Box sx={{ mb: 1 }}>
-                  <Typography variant="caption" color="info.main" noWrap>
-                    {processData?.message || "Processing..."} ({realTimeProgress}%)
-                  </Typography>
-                </Box>
-              )}
-
-              <Tooltip title={task.description || "No description available."}>
-                <Typography
-                  variant="body2"
-                  color="text.secondary"
-                  sx={{
-                    mb: 1,
-                    fontStyle: task.description ? "normal" : "italic",
-                    height: "3em",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    display: "-webkit-box",
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: "vertical",
-                  }}
-                >
-                  {task.description || "No description"}
-                </Typography>
-              </Tooltip>
-
-              <Box sx={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", alignItems: "flex-end" }}>
-                <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
-                  {task.type && (
-                    <Chip 
-                      label={task.type.replace('_', ' ')} 
-                      size="small" 
-                      variant="outlined"
-                      sx={{ textTransform: "capitalize", fontSize: "0.75rem" }}
-                    />
-                  )}
-                  {task.output_filename && (
-                    <Chip 
-                      label={task.output_filename} 
-                      size="small" 
-                      variant="outlined"
-                      color="secondary"
-                      sx={{ fontSize: "0.75rem" }}
-                    />
-                  )}
-                </Box>
-                
-                <Typography variant="caption" color="text.secondary">
-                  {formatDate(task.created_at)}
-                </Typography>
-              </Box>
-            </Grid>
-
-            <Grid item xs={3} sx={{ position: "relative" }}>
-              {/* Quick Delete Button - Top Right */}
-              <Tooltip title="Delete Task">
-                <IconButton
-                  size="small"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDelete(task.id, task.name, e);
-                  }}
-                  sx={{
-                    position: "absolute",
-                    top: -8,
-                    right: -8,
-                    backgroundColor: "transparent",
-                    "&:hover": {
-                      backgroundColor: "action.hover",
-                      color: "text.primary",
-                    },
-                    zIndex: 1,
-                  }}
-                >
-                  <CloseIcon fontSize="small" sx={{ color: "text.secondary" }} />
-                </IconButton>
-              </Tooltip>
-            </Grid>
-          </Grid>
-        </CardContent>
-      </Box>
-
-      {/* Enhanced Job Control Buttons - Middle Right (positioned relative to Card) */}
-      {!isCompleted && (
-        <Box sx={{
-          position: "absolute",
-          top: "50%",
-          right: 8,
-          transform: "translateY(-50%)",
-          zIndex: 2
-        }}>
-          {!isRunning && !isQueued ? (
-            <Tooltip title={task.status === 'pending' ? "Run Task" : "Start Job"}>
-              <IconButton
-                size="small"
-                color="success"
-                onClick={(e) => handleJobAction('start', e)}
-                sx={{
-                  backgroundColor: "success.light",
-                  color: "success.contrastText",
-                  "&:hover": {
-                    backgroundColor: "success.main",
-                  },
-                }}
-              >
-                <PlayArrowIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-          ) : (
-            <Tooltip title={isQueued ? "Cancel Queued Task" : "Stop Job"}>
-              <IconButton
-                size="small"
-                onClick={(e) => handleJobAction('stop', e)}
-                sx={{
-                  backgroundColor: "warning.light",
-                  color: "warning.contrastText",
-                  "&:hover": {
-                    backgroundColor: "warning.main",
-                  },
-                }}
-              >
-                <StopIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
+        {summary.thumb && brokenThumb !== summary.thumb ? (
+          <Box
+            component="img"
+            src={summary.thumb}
+            alt=""
+            loading="lazy"
+            onError={() => setBrokenThumb(summary.thumb)}
+            sx={{ width: 96, height: 72, objectFit: "cover", borderRadius: 1, flexShrink: 0, bgcolor: "action.hover" }}
+          />
+        ) : (
+          <Box
+            sx={{
+              width: 44, height: 44, borderRadius: 1, flexShrink: 0, bgcolor: "action.hover", color: "text.secondary",
+              display: "flex", alignItems: "center", justifyContent: "center",
+            }}
+          >
+            <KindIcon fontSize="small" />
+          </Box>
+        )}
+        <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 0.4 }}>
+          <Typography variant="body2" noWrap title={title} sx={{ fontWeight: 600 }}>
+            {title}
+          </Typography>
+          <Typography variant="caption" noWrap title={settings} sx={{ color: "text.secondary" }}>
+            {settings}
+          </Typography>
+          {text && (
+            <Typography
+              variant="caption"
+              title={text}
+              sx={{ color: "text.secondary", overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", lineHeight: 1.35 }}
+            >
+              {text}
+            </Typography>
           )}
+          <Box sx={{ mt: "auto", pt: 0.5, display: "flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+            {!isWaiting && <StatusPill label={pillLabel} tone={statusTone(cleanStatus)} />}
+            <Typography variant="caption" noWrap title={standing.text} sx={{ color: standing.color || "text.secondary", flex: 1, minWidth: 0 }}>
+              {isRunning && progress > 0 ? `${progress}% · ` : ""}{standing.text}
+            </Typography>
+            <Box sx={{ display: "flex", flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              {!isFinished && !isRunning && !isQueued && (
+                <Tooltip title={isWaiting ? t("jobs.card.runNow") : t("layoutCards.task.startJob")}>
+                  <IconButton
+                    size="small"
+                    aria-label={isWaiting ? t("jobs.card.runNow") : t("layoutCards.task.startJob")}
+                    onClick={() => onStartJob?.(task.id, task)}
+                  >
+                    <PlayArrowIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              )}
+              {(isRunning || isQueued) && (
+                <Tooltip title={canStop ? (isQueued ? t("layoutCards.task.cancelQueuedTask") : t("layoutCards.task.stopJob")) : t("layoutCards.task.noJobToStop")}>
+                  <span>
+                    <IconButton
+                      size="small"
+                      disabled={!canStop}
+                      aria-label={t("layoutCards.task.stopJob")}
+                      onClick={() => onStopJob?.(task)}
+                    >
+                      <StopIcon fontSize="small" />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+              )}
+            </Box>
+          </Box>
         </Box>
-      )}
-
-      {/* Status Chip - Bottom Right */}
-      <Box sx={{ position: "absolute", bottom: 8, right: 8 }}>
-        <TaskStatusChip status={realTimeStatus} retryCount={task.retry_count} />
       </Box>
-
+      {isRunning && (
+        <LinearProgress
+          variant={progress > 0 ? "determinate" : "indeterminate"}
+          value={progress}
+          sx={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 3 }}
+        />
+      )}
     </Card>
   );
 };

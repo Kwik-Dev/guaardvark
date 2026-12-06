@@ -9,8 +9,13 @@ import logging
 import time
 from pathlib import Path
 
-import mcp.types as mcp_types
 import pytest
+
+from backend.tests._mcp_sdk import use_mcp_sdk
+
+use_mcp_sdk()  # mcp below must be the SDK; see backend/tests/_mcp_sdk.py
+
+import mcp.types as mcp_types  # noqa: E402
 
 from backend.mcp import config as mcp_config
 from backend.mcp import tools_adapter
@@ -112,9 +117,8 @@ def test_the_timeout_text_names_the_servers_variable():
     text = tools_adapter._timeout_message("search_code", 120, read_only=True)
 
     assert "GUAARDVARK_MCP_SERVER_TIMEOUT" in text
-    # A read-only tool only times out when it is slow, so its message says the
-    # first run is still going instead of inviting an immediate retry.
-    assert "starts a second one behind it" in text
+    # The first run is still going, and a retry waits for it rather than stacking a second.
+    assert "waits for this run instead of starting a second one" in text
 
 
 @pytest.mark.parametrize("value", [0, -5, "0", True])
@@ -200,6 +204,7 @@ def test_argument_defaults_merge_with_the_built_in_map(mcp_json):
 class _Echo(BaseTool):
     name, description, read_only = "echo", "records what it is given", True
     parameters = {"text": ToolParameter(name="text", type="string", required=True)}
+    extra_arguments = ("extra",)
 
     def __init__(self):
         super().__init__()
@@ -284,3 +289,23 @@ def test_a_tools_own_still_running_answer_reaches_the_client(monkeypatch):
     result = _call(monkeypatch, _Waits(), {"wait_for_result": True}, MCPConfig(timeout_seconds=0.05))
 
     assert not result.is_error and "b-123" in result.content[0].text
+
+
+def test_config_env_overrides_or_skips_file(mcp_json, tmp_path, monkeypatch):
+    mcp_json({"server": {"enabled": False}})
+    monkeypatch.setenv(mcp_config.CONFIG_ENV, "none")
+    assert mcp_config.load_config().enabled is True
+
+    custom = tmp_path / "custom.json"
+    custom.write_text(json.dumps({"server": {"timeout_seconds": 333}}))
+    monkeypatch.setenv(mcp_config.CONFIG_ENV, str(custom))
+    assert mcp_config.load_config().timeout_seconds == 333
+
+
+def test_allow_extra_keeps_default_allowed_tools(mcp_json, monkeypatch):
+    monkeypatch.delenv(mcp_config.CONFIG_ENV, raising=False)
+    mcp_json({"server": {"tools": {"allow_extra": ["gui_screenshot"]}}})
+    cfg = mcp_config.load_config()
+    assert "update_memory" in cfg.tools.allow
+    assert "delete_memory" in cfg.tools.allow
+    assert "gui_screenshot" in cfg.tools.allow

@@ -5,6 +5,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$PLUGIN_ROOT/../.." && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$PROJECT_ROOT/scripts/lib/proc_owner.sh"   # proc_alive
 SERVICE_PORT=8201
 
 # Load env
@@ -15,9 +17,25 @@ export GUAARDVARK_ROOT="$PROJECT_ROOT"
 
 # Check if already running
 PID_FILE="$PROJECT_ROOT/pids/vision_pipeline.pid"
+# True when PID $1 is alive and its command line contains $2. A PID file
+# outlives a reboot or a crash, and by then the number can belong to another
+# process: one this script must neither report as the service nor signal.
+pid_is_service() {
+    proc_alive "$1" || return 1
+    local args=""
+    if [ -r "/proc/$1/cmdline" ]; then
+        args=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || args=""
+    else
+        args=$(ps -o args= -p "$1" 2>/dev/null) || args=""
+    fi
+    [ -n "$args" ] || return 0  # command line unreadable: trust the PID file
+    case "$args" in *"$2"*) return 0 ;; esac
+    return 1
+}
+
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE")
-    if kill -0 "$OLD_PID" 2>/dev/null; then
+    if pid_is_service "$OLD_PID" "--port $SERVICE_PORT"; then
         echo "Vision Pipeline already running (PID: $OLD_PID)"
         exit 0
     fi
@@ -38,7 +56,7 @@ source "$PROJECT_ROOT/backend/venv/bin/activate"
 # (install_pytorch.sh + backend/constraints.txt). An unconstrained pass here
 # pulled opencv-python-headless 5.x and with it numpy 2.x over the ML stack's
 # pin, corrupting C extensions mid-restart. Other plugin deps (fastapi,
-# imagehash, watchdog...) are still installed.
+# PyYAML...) are still installed.
 if [ -z "${PIP_CONSTRAINT:-}" ] && [ -f "$PROJECT_ROOT/backend/constraints.txt" ]; then
     export PIP_CONSTRAINT="$PROJECT_ROOT/backend/constraints.txt"
 fi
@@ -47,8 +65,25 @@ FILTERED_REQS="$(mktemp)"
 grep -v -iE '^(torch|torchvision|torchaudio|xformers|flash|pynvml|nvidia-ml-py|numpy)([<>=!~]|[[:space:]]|$)' \
     "$PLUGIN_ROOT/requirements.txt" > "$FILTERED_REQS" 2>/dev/null \
     || cp "$PLUGIN_ROOT/requirements.txt" "$FILTERED_REQS"
-pip install -q -r "$FILTERED_REQS" 2>/dev/null || true
+# Network Access (scripts/lib/network_access.sh): in Off or Local, pip below uses
+# only what is installed, so a satisfied requirement passes and a missing one
+# fails at once, without reaching out.
+# shellcheck source=../../../scripts/lib/network_access.sh
+. "$PROJECT_ROOT/scripts/lib/network_access.sh"
+if ! gv_network_run pip install -q -r "$FILTERED_REQS"; then
+    echo "Warning: pip could not install the Vision Pipeline requirements; checking what is already present"
+    gv_network_allows internet || echo "$(gv_network_refusal "$GV_NETWORK_MODE" internet "install missing packages")"
+fi
 rm -f "$FILTERED_REQS"
+# A missing module fails the start here, with its name, instead of a
+# ModuleNotFoundError buried in the log after uvicorn has forked.
+if ! python -c "import fastapi, uvicorn, PIL, numpy, yaml, requests, cv2" 2>/tmp/vision_pipeline_import_err.txt; then
+    echo "Error: Vision Pipeline requirements are missing from backend/venv:"
+    tail -1 /tmp/vision_pipeline_import_err.txt
+    rm -f /tmp/vision_pipeline_import_err.txt
+    exit 1
+fi
+rm -f /tmp/vision_pipeline_import_err.txt
 
 # Log file
 LOG_DIR="$PROJECT_ROOT/logs"

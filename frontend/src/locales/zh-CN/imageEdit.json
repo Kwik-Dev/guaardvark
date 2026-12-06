@@ -1,0 +1,230 @@
+{
+  "modes": {
+    "identity": "新场景，同面孔",
+    "edit": "编辑照片",
+    "expand": "扩图",
+    "background": "移除背景"
+  },
+  "modeHelp": {
+    "identity": "保留您照片中的面孔，并将此人置于您描述的场景中。",
+    "edit": "修改照片中的某些内容并保留其余部分：相同的图片，相同的姿势。",
+    "expand": "延伸图片边界并填充新区域以保持一致。",
+    "background": "抠出主体，置于透明背景或您选定的颜色上。"
+  },
+  "unavailable": "未安装",
+  "install": "安装",
+  "loading": "正在读取本机器的功能……",
+  "capabilitiesFailed": "无法读取本机器可编辑的内容：{{message}}",
+  "photos": {
+    "faces": "面孔照片",
+    "facesHelp": "最多三张同一人的照片。PuLID 会将这些面孔平均为一个相貌。",
+    "source": "照片",
+    "editSource": "待编辑照片",
+    "references": "参考照片（可选）",
+    "referencesHelp": "引入到编辑中的其他人物、物体或风格。仅 Qwen-Image-Edit 使用这些参考。",
+    "add": "添加照片",
+    "addAnother": "添加另一张",
+    "addReference": "添加参考照片",
+    "drop": "在此拖入照片、粘贴照片或点击选择",
+    "uploading": "上传中……",
+    "remove": "移除照片",
+    "uploadFailed": "无法添加照片：{{message}}",
+    "notAnImage": "该文件不是图片。"
+  },
+  "people": {
+    "only": "仅此人",
+    "onlyHelp": "单次渲染：画面中的所有人都会变成此人，因此请描述一个只有此人的场景。",
+    "others": "包含他人",
+    "othersHelp": "先生成场景。然后点击应由此人担任的脸部，仅该脸部会改变；其他人保持原样。",
+    "second": "第二人（可选）",
+    "secondHelp": "提供另一人的照片，用于替换同一场景中的另一张脸。留空则保留场景生成的原始面孔。",
+    "addSecond": "添加第二人的照片"
+  },
+  "scene": {
+    "title": "选择面孔",
+    "help": "点击应由你的角色担任的脸部。",
+    "helpSecond": "现在点击第二人的脸部。",
+    "you": "你的角色",
+    "second": "第二人",
+    "pickFor": "选择目标：",
+    "apply": "应用面孔",
+    "newScene": "新场景",
+    "noFaces": "此场景中未检测到面孔。请尝试新场景，或在描述中要求更近距离的镜头。",
+    "faceNumber": "面孔 {{number}}"
+  },
+  "faces": {
+    "checking": "正在检测面部……",
+    "found": "已找到面部",
+    "foundMany": "找到 {{count}} 个面部：已使用最大的一个",
+    "none": "未找到面部",
+    "noneHelp": "PuLID 将跳过此照片。请使用面部更大、对焦清晰、且为正面或四分之三侧面视角的照片。",
+    "unavailable": "面部检测不可用",
+    "showBox": "显示检测到的面部"
+  },
+  "consent": {
+    "question": "您有权使用此人的肖像吗？这是您自己的照片，或者该人已同意此项用途。",
+    "confirm": "是的，我可以使用",
+    "confirmed": "已获得许可",
+    "failed": "确认信息无法保存：{{message}}"
+  },
+  "prompt": {
+    "identity": "新场景",
+    "identityPlaceholder": "一名男子驾驶 1950 年代的敞篷车行驶在洛杉矶大道上，黑白电影照片",
+    "identityHelp": "确保面部在视野内：使用面部朝向镜头的中景或特写。在广角或背影视角中，肖像无法体现。",
+    "edit": "要更改的内容",
+    "editPlaceholder": "在他脖子上系一条红围巾",
+    "expand": "新区域的内容（可选）",
+    "expandPlaceholder": "延续街道和棕榈树",
+    "framing": "添加到场景中："
+  },
+  "framing": {
+    "faceToCamera": "面部朝向镜头",
+    "mediumCloseUp": "中特写",
+    "threeQuarter": "四分之三侧面视角",
+    "lookingAtCamera": "注视镜头"
+  },
+  "settings": {
+    "title": "设置",
+    "size": "尺寸",
+    "sizes": {
+      "portrait": "纵向 768 × 1024",
+      "square": "正方形 1024 × 1024",
+      "landscape": "横向 1024 × 768",
+      "video": "视频 16:9 1360 × 768",
+      "fullhd": "全高清 16:9 1920 × 1088",
+      "vertical": "竖屏全高清 1088 × 1920"
+    },
+    "strength": "相似度强度",
+    "strengthHelp": "1.0 是默认测量值。数值越高，越严格保留面部特征，但可能过度影响场景；数值越低，场景对面部的改变影响越大。",
+    "seed": "种子",
+    "randomSeed": "每次运行使用新种子",
+    "engine": "编辑模型",
+    "engineAuto": "自动（最佳已安装模型）",
+    "steps": "步数",
+    "stepsHelp": "留空则使用模型默认步数。",
+    "sides": "新增像素",
+    "left": "左侧",
+    "right": "右侧",
+    "top": "顶部",
+    "bottom": "底部",
+    "presetAll": "所有方向",
+    "presetWider": "更宽",
+    "presetTaller": "更高",
+    "insideFrame": "仅限安装了 FLUX.1 Kontext 时，图片保持原尺寸并在内部扩展视野。Qwen-Image-Edit 则会增加实际画布。",
+    "takes": "生成数量",
+    "takesHelp": "单次运行队列中的版本数量。除第一个版本外，每个版本都会获得新的种子。",
+    "takesTwoStep": "包含其他人物时，每次生成一个场景。"
+  },
+  "run": {
+    "identity": "生成",
+    "edit": "应用编辑",
+    "expand": "扩展",
+    "background": "移除背景",
+    "needPhoto": "请先添加照片。",
+    "needFace": "每张面部照片都必须包含可识别的面部。",
+    "needConsent": "确认每张面部照片的相似度。",
+    "needPrompt": "描述您想要的内容。",
+    "needSides": "选择至少一个方向的扩展范围。",
+    "startFailed": "无法启动：{{message}}",
+    "identityScene": "生成场景"
+  },
+  "job": {
+    "running": "工作中… {{seconds}} 秒"
+  },
+  "result": {
+    "title": "结果",
+    "empty": "结果显示在此。您的照片将保留在旁边以便对比。",
+    "before": "您的照片",
+    "beforeMany": "您的照片",
+    "after": "结果",
+    "failed": "工作失败",
+    "open": "打开",
+    "download": "下载",
+    "useAsPhoto": "编辑此结果",
+    "again": "重新运行",
+    "reuseSeed": "保留种子 {{seed}}",
+    "seed": "种子 {{seed}}",
+    "loras": "LoRAs: {{names}}",
+    "masked": "仅限涂抹区域"
+  },
+  "likeness": {
+    "strong": "相似度 {{score}}：高",
+    "partial": "相似度 {{score}}：部分",
+    "not_taken": "相似度 {{score}}：脸没有替换上",
+    "no_face": "结果中没有可比较的脸",
+    "no_reference_face": "未测量：你的照片中没有找到人脸",
+    "help": "生成后用 PuLID 所用的人脸识别模型测量：结果中的脸与照片对比。脸替换成功的图像得分为 0.56 到 0.78；不同的人为 0.2 或更低。",
+    "onMany": "这张脸出现在了 {{count}} 个人身上。要只放在其中一人身上，请打开“包含他人”。",
+    "retryPulid": "用 PuLID 重试",
+    "retryPulidHelp": "Kontext 已更改面部。PuLID 会在您照片的面部周围绘制新图像。"
+  },
+  "identityEngine": {
+    "pulid": "新画面（PuLID）",
+    "kontext": "重新布置照片（Kontext）",
+    "pulidHelp": "在面部周围绘制新图像。最适合服装和角色创作。",
+    "kontextHelp": "将您的照片转换为新场景。最适合将人物置于新地点或与其他人的旁边。使用第一张照片；请描述场景中的其他人。"
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "您的 {{family}} LoRAs。默认均为关闭状态，滑动条用于调节强度。",
+    "none": "未安装 {{family}} LoRA，而这是此编辑模型所需的类型。",
+    "add": "添加 LoRA",
+    "strengthOf": "{{name}} 的强度",
+    "max_other": "单次编辑最多可叠加 {{count}} 个 LoRAs。",
+    "forOtherModels_other": "还有 {{count}} 个 LoRAs 用于其他模型，而非 {{family}}。"
+  },
+  "backdrop": {
+    "title": "背景",
+    "transparent": "透明",
+    "white": "白色",
+    "black": "黑色",
+    "custom": "颜色",
+    "pick": "背景颜色",
+    "help": "透明模式将保存无背景的 PNG。颜色模式将填充主体背后的空间。"
+  },
+  "area": {
+    "paint": "涂抹要修改的区域",
+    "change": "重绘区域",
+    "remove": "清除区域",
+    "off": "若不选择涂抹区域，编辑可能会更改照片中的任何内容。",
+    "on": "仅涂抹区域会发生变化。照片的其他部分将保持原样。",
+    "notThisModel": "此编辑模型不使用涂抹区域，因此将编辑整张照片。Qwen-Image-Edit 支持使用该区域。",
+    "title": "涂抹要修改的区域",
+    "help": "在需要修改的部分上涂抹，并稍微超出边缘。按常规在框中说明要修改的内容。",
+    "brush": "画笔",
+    "eraser": "橡皮擦",
+    "size": "画笔大小",
+    "undo": "撤销",
+    "clear": "清除",
+    "cancel": "取消",
+    "done": "使用此区域",
+    "canvas": "待涂抹的照片",
+    "failed": "无法保存涂抹区域：{{message}}"
+  },
+  "queue": {
+    "title": "队列",
+    "active_other": "{{count}} 个正在运行",
+    "waiting": "等待中，排队第 {{position}} 位",
+    "stopping": "正在停止…",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "retry": "重试",
+    "cancel": "从队列中移除",
+    "stop": "停止此编辑",
+    "dismiss": "从列表中移除",
+    "clear": "清除失败和已取消的任务",
+    "listFailed": "无法读取编辑列表：{{message}}",
+    "cancelFailed": "无法取消：{{message}}"
+  },
+  "history": {
+    "title": "历史编辑",
+    "help": "点击查看。点击“调整并重试”可将照片、文字和设置还原到表单中。",
+    "adjust": "调整并重试",
+    "delete": "删除此编辑",
+    "deleteConfirm": "确定删除此编辑吗？其图片将从磁盘中移除。",
+    "deleteAction": "删除",
+    "scene": "场景",
+    "loaded": "该编辑的照片、文字和设置已加载到表单中。修改您喜欢的内容，然后运行。",
+    "loadFailed": "无法加载该编辑：{{message}}"
+  }
+}

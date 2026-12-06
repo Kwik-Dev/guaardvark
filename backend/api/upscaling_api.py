@@ -26,12 +26,21 @@ from backend.utils.sidecar_guard import read_internal_token
 
 logger = logging.getLogger(__name__)
 
+
+def _license_details(refusal):
+    """error.details for a Commercial-safe models refusal: the licence the
+    person can acknowledge to go ahead, when there is one."""
+    from backend.services.model_license import refusal_details
+    ack = refusal_details(refusal)
+    return {"license": ack} if ack else None
+
 upscaling_bp = Blueprint("upscaling", __name__, url_prefix="/api/upscaling")
 
 UPSCALING_URL = "http://localhost:8202"
 UPSCALING_TIMEOUT = 10  # seconds for quick endpoints
-# Model weights can be large; urlretrieve in the plugin holds the HTTP request open until done.
-UPSCALING_DOWNLOAD_READ_TIMEOUT = 1800  # seconds
+# The plugin answers a model download once it has started it in the background
+# (progress at /models/download-status), so this is only a slow-start margin.
+UPSCALING_DOWNLOAD_READ_TIMEOUT = 30  # seconds
 
 def _auth_headers() -> dict:
     """Authorization header for the upscaling service. Read on every call,
@@ -87,8 +96,23 @@ def _proxy_get(path: str, timeout: int = UPSCALING_TIMEOUT):
         return {"error": str(e)}, 500
 
 
+def _license_refusal(payload: dict) -> Optional[str]:
+    """Why Commercial-safe models refuses an upscale request, or None. May name
+    a usable installed model in ``payload`` when the request named none."""
+    from backend.services import model_license
+    if not model_license.commercial_safe_enabled():
+        return None
+    return upscale_supervisor.get_supervisor().license_refusal(payload)
+
+
 def _proxy_post(path: str, json_data: dict, timeout: int = UPSCALING_TIMEOUT):
     """Proxy a POST request to the upscaling service with auth."""
+    if path.startswith("/upscale/"):
+        # Every upscale this API sends directly passes here; queued ones are
+        # checked when the supervisor takes them.
+        blocked = _license_refusal(json_data)
+        if blocked:
+            return {"error": blocked}, 409
     try:
         resp = requests.post(
             f"{UPSCALING_URL}{path}",
@@ -104,7 +128,8 @@ def _proxy_post(path: str, json_data: dict, timeout: int = UPSCALING_TIMEOUT):
 
 
 def _proxy_post_download(path: str, json_data: dict):
-    """POST to upscaling plugin with auth; long read timeout for model downloads."""
+    """POST to upscaling plugin with auth for a model download; a reply that
+    is not JSON is passed on as its text."""
     try:
         resp = requests.post(
             f"{UPSCALING_URL}{path}",
@@ -164,34 +189,75 @@ def list_models():
     """List available upscaling models."""
     data, status = _proxy_get("/models")
     if status == 200:
-        return success_response(data=data, message="Models retrieved")
+        from backend.services.upscaling_license import with_license_fields
+        return success_response(data=with_license_fields(data), message="Models retrieved")
     return error_response(data.get("error", "Failed to list models"), status)
+
+
+# Reported to the app's shared download tracker when the service is down:
+# nothing can be downloading then, and the tracker reads this on every page load,
+# so a stopped plugin is not an error here (and is never started by it).
+_IDLE_DOWNLOAD = {
+    "is_downloading": False,
+    "status": "idle",
+    "current_model": None,
+    "progress": 0,
+    "downloaded_mb": 0,
+    "total_mb": 0,
+    "error": None,
+}
 
 
 @upscaling_bp.route("/models/download", methods=["POST"])
 def download_model():
-    """Download a registered upscaling model weight file into the plugin models dir."""
+    """Start installing a registered upscaling model (or the Face Enhancement
+    files) in the plugin. Answers once it has started; follow it at
+    GET /models/download-status. 409 while another install runs."""
     body = flask_request.get_json() or {}
     model = body.get("model")
     if not model or not isinstance(model, str):
         return error_response("model is required", 400)
 
+    from backend.services import model_license, upscaling_license
+    if model_license.commercial_safe_enabled():
+        listing, listing_status = _proxy_get("/models")
+        if listing_status != 200 or not isinstance(listing, dict):
+            return error_response(_proxy_error(listing, "Failed to list models"), listing_status)
+        blocked = upscaling_license.install_block_reason(listing, model)
+        if blocked:
+            return error_response(str(blocked), 409, "LICENSE_NOT_COMMERCIAL", details=_license_details(blocked))
+
+    # The plugin's sidecar fetches from GitHub releases or the Hub, outside
+    # this process's guard, so Network Access is asked before handing it on.
+    from backend.utils import network_access as na
+    na.require_mode(na.INTERNET, "model-install")
     data, status = _proxy_post_download("/models/download", {"model": model})
-    if status == 200:
-        return success_response(data=data, message="Model downloaded")
-    err = None
-    if isinstance(data, dict):
-        err = data.get("error") or data.get("detail")
-        if isinstance(err, list):
-            err = "; ".join(
-                str(item.get("msg", item)) if isinstance(item, dict) else str(item)
-                for item in err
-            )
-    if err is None:
-        err = str(data) if data else "Download failed"
-    elif isinstance(err, dict):
-        err = err.get("message") or str(err)
-    return error_response(str(err), status if status != 200 else 500)
+    if status in (200, 202) and isinstance(data, dict):
+        if data.get("already_installed"):
+            return success_response(data=data, message="Model already installed")
+        return success_response(data=data, message="Model download started", status_code=202)
+    return error_response(_proxy_error(data, "Download failed"), status if status not in (200, 202) else 500)
+
+
+@upscaling_bp.route("/models/download-status", methods=["GET"])
+def download_status():
+    """Progress of the plugin's model install (the idle status when the
+    service is not running)."""
+    data, status = _proxy_get("/models/download/status")
+    if status == 200 and isinstance(data, dict):
+        return success_response(data=data, message="Download status")
+    if status == 503:
+        return success_response(data={**_IDLE_DOWNLOAD, "service_running": False}, message="Download status")
+    return error_response(_proxy_error(data, "Failed to read download status"), status)
+
+
+@upscaling_bp.route("/models/download/cancel", methods=["POST"])
+def cancel_download():
+    """Stop the plugin's running model install; nothing it fetched is kept."""
+    data, status = _proxy_post("/models/download/cancel", {})
+    if status == 200 and isinstance(data, dict):
+        return success_response(data=data, message="Download cancel requested")
+    return error_response(_proxy_error(data, "Failed to cancel download"), status)
 
 
 @upscaling_bp.route("/upscale/video", methods=["POST"])
@@ -202,14 +268,36 @@ def upscale_video():
     input_path = body.get("input_path")
     if not input_path:
         return error_response("input_path is required", 400)
+    # The plugin reads this file and its result can be downloaded, so it has to
+    # be one of the install's own stored files.
+    input_path = _stored_path(input_path) if isinstance(input_path, str) else None
+    if input_path is None:
+        return error_response("input_path must be inside the uploads or outputs folder", 400)
+    try:
+        target_width = _parse_target_width(body.get("target_width"))
+    except ValueError as exc:
+        return error_response(str(exc), 400)
+
+    suffix = body.get("suffix") or _target_suffix(target_width)
+    try:
+        output_path = _video_output_path(input_path, body.get("output_path"), suffix)
+    except ValueError as exc:
+        return error_response(str(exc), 400)
 
     payload = {
         "input_path": input_path,
-        "output_path": body.get("output_path"),
+        "output_path": output_path,
         "model": body.get("model"),
         "scale": body.get("scale"),
-        "suffix": body.get("suffix", "upscaled"),
+        "target_width": target_width,
+        "suffix": suffix,
         "two_pass": body.get("two_pass", False),
+        # The options /upload takes from its form, so a request it saved for
+        # later (save_for_later) runs with the same settings.
+        "sharpen": body.get("sharpen"),
+        "denoise_strength": body.get("denoise_strength"),
+        "face_enhance": body.get("face_enhance"),
+        "double_fps": body.get("double_fps"),
     }
     # Remove None values (but keep two_pass even if False)
     payload = {k: v for k, v in payload.items() if v is not None}
@@ -320,6 +408,9 @@ def preview_upscale():
     down = _start_upscaling_for_job()
     if down:
         return down
+    blocked = _license_refusal(data)
+    if blocked:
+        return error_response(str(blocked), 409, "LICENSE_NOT_COMMERCIAL", details=_license_details(blocked))
     try:
         with _gpu_turn(data.get("model")):
             resp = requests.post(
@@ -353,8 +444,9 @@ def preview_upscale():
 
 def _get_upload_dir() -> Path:
     """Get the upload staging directory for upscaling."""
-    project_root = Path(__file__).resolve().parent.parent.parent
-    upload_dir = project_root / "data" / "outputs" / "upscaling"
+    from backend import config
+
+    upload_dir = Path(config.OUTPUT_DIR) / "upscaling"
     upload_dir.mkdir(parents=True, exist_ok=True)
     return upload_dir
 
@@ -434,13 +526,37 @@ def _stage_image(file) -> Path:
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
         raise ValueError(f"Unsupported image type: {ext or file.filename}")
     stem = os.path.splitext(safe_name)[0] or "image"
-    staged = _image_input_dir() / f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
+    staged = _image_input_dir() / f"{stem}_{_name_token()}{ext}"
     file.save(str(staged))
     return staged
 
 
+# The plugin's bounds for target_width (plugins/upscaling/service/app.py).
+TARGET_WIDTH_MIN, TARGET_WIDTH_MAX = 16, 16384
+
+
+def _parse_target_width(value) -> Optional[int]:
+    """``target_width`` from a form or JSON body: None when absent, else the
+    output's long edge in pixels. Raises ValueError on anything else."""
+    if value is None or value == "":
+        return None
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        number = float("nan")
+    if not number.is_integer():
+        raise ValueError(f"target_width must be a whole number of pixels, got {value!r}")
+    width = int(number)
+    if not TARGET_WIDTH_MIN <= width <= TARGET_WIDTH_MAX:
+        raise ValueError(f"target_width must be between {TARGET_WIDTH_MIN} and {TARGET_WIDTH_MAX}")
+    return width
+
+
 def _image_options_from_form(form) -> dict:
-    """Collect the shared upscale knobs out of a multipart form."""
+    """Collect the shared upscale knobs out of a multipart form.
+
+    Raises ValueError on a malformed ``target_width``.
+    """
     options = {}
     model = form.get("model")
     if model:
@@ -448,6 +564,9 @@ def _image_options_from_form(form) -> dict:
     scale = form.get("scale")
     if scale:
         options["scale"] = float(scale)
+    target_width = _parse_target_width(form.get("target_width"))
+    if target_width:
+        options["target_width"] = target_width
     sharpen = form.get("sharpen")
     if sharpen is not None:
         options["sharpen"] = float(sharpen)
@@ -472,6 +591,7 @@ def upscale_image():
         return error_response("No file uploaded", 400)
 
     try:
+        options = _image_options_from_form(flask_request.form)
         staged = _stage_image(flask_request.files["file"])
     except ValueError as exc:
         return error_response(str(exc), 400)
@@ -480,7 +600,7 @@ def upscale_image():
     payload = {
         "input_path": str(staged),
         "output_path": str(output_path),
-        **_image_options_from_form(flask_request.form),
+        **options,
     }
 
     down = _start_upscaling_for_job()
@@ -508,6 +628,10 @@ def upscale_images():
     files = flask_request.files.getlist("files")
     if not files:
         return error_response("No files uploaded", 400)
+    try:
+        options = _image_options_from_form(flask_request.form)
+    except ValueError as exc:
+        return error_response(str(exc), 400)
 
     staged = []
     rejected = []
@@ -524,7 +648,7 @@ def upscale_images():
         "inputs": [str(p) for p in staged],
         "output_dir": str(_image_output_dir()),
         "suffix": "upscaled",
-        **_image_options_from_form(flask_request.form),
+        **options,
     }
 
     if upscale_supervisor.enabled():
@@ -555,6 +679,110 @@ def upscale_images():
     return error_response(_proxy_error(data, "Failed to submit image batch"), status)
 
 
+# Formats the upscaler reads: OpenCV for stills, ffmpeg for video.
+DOCUMENT_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
+DOCUMENT_VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".mkv", ".avi"})
+
+
+def _free_sibling_name(document, physical_path: Path, ext: str) -> tuple[Path, str]:
+    """``<stem>_upscaled<ext>`` beside the source, ``(2)`` and up when the name is taken."""
+    from backend.models import Document as DBDocument, db
+    from backend.utils.filename_resolver import resolve_storage_filename
+
+    rel_dir = str(Path(document.path).parent)
+    rel_dir = "" if rel_dir == "." else rel_dir
+    name = resolve_storage_filename(document.folder_id, physical_path.parent, rel_dir,
+                                    f"{physical_path.stem}_upscaled{ext}", db.session, DBDocument)
+    return physical_path.parent / name, (f"{rel_dir}/{name}" if rel_dir else name)
+
+
+def _file_beside(source_id: int, out_path: Path, doc_path: str) -> dict:
+    """Add the upscaled file to the source document's folder."""
+    from backend.models import Document as DBDocument, db
+    from backend.utils.clock import utcnow
+
+    source = db.session.get(DBDocument, source_id)
+    row = DBDocument(
+        filename=out_path.name,
+        path=doc_path,
+        folder_id=source.folder_id if source else None,
+        type=out_path.suffix.lower(),
+        size=out_path.stat().st_size,
+        index_status="NOT_INDEXED",
+        uploaded_at=utcnow(),
+    )
+    db.session.add(row)
+    db.session.commit()
+    return {"document_id": row.id, "filename": row.filename, "path": row.path}
+
+
+@upscaling_bp.route("/upscale/document", methods=["POST"])
+def upscale_document():
+    """Upscale an image or video from the Files page; the result is filed beside it.
+
+    JSON: ``document_id`` plus the usual knobs (model, scale, sharpen,
+    denoise_strength, two_pass, face_enhance). An image returns the new
+    document; a video is queued and its document appears when the job completes.
+    """
+    from flask import current_app
+    from backend.models import Document as DBDocument, db
+
+    body = flask_request.get_json(silent=True) or {}
+    try:
+        doc_id = int(body.get("document_id"))
+    except (TypeError, ValueError):
+        return error_response("document_id is required", 400)
+    document = db.session.get(DBDocument, doc_id)
+    if document is None:
+        return error_response("Document not found", 404)
+    from backend.services.document_path_resolver import resolve_document_path
+    source = resolve_document_path(document)
+    if source is None:
+        return error_response("File not found on disk", 404)
+
+    ext = source.suffix.lower()
+    is_video = ext in DOCUMENT_VIDEO_EXTENSIONS
+    if not is_video and ext not in DOCUMENT_IMAGE_EXTENSIONS:
+        return error_response(f"{ext or 'This file'} cannot be upscaled; images and videos only", 400)
+
+    try:
+        options = _image_options_from_form({k: (str(v) if v is not None else None)
+                                            for k, v in body.items() if k != "document_id"})
+    except ValueError as exc:
+        return error_response(str(exc), 400)
+    out_path, doc_path = _free_sibling_name(document, source, ".mp4" if is_video else ".png")
+
+    if is_video:
+        if not upscale_supervisor.enabled():
+            return error_response("Upscaling a video from Files needs the upscale queue "
+                                  "(GUAARDVARK_UPSCALE_GPU_SESSION is off)", 409)
+        app = current_app._get_current_object()
+
+        def file_it(job, _id=doc_id, _out=out_path, _dp=doc_path):
+            with app.app_context():
+                _file_beside(_id, _out, _dp)
+
+        payload = {"input_path": str(source), "output_path": str(out_path), "suffix": "upscaled", **options}
+        job, refusal, status = upscale_supervisor.get_supervisor().submit(
+            "video", "/upscale/video", payload, source.name, on_complete=file_it)
+        if refusal:
+            return error_response(refusal, status)
+        return success_response(data={**job, "output_file": out_path.name}, message="Upscale job queued")
+
+    down = _start_upscaling_for_job()
+    if down:
+        return down
+    payload = {"input_path": str(source), "output_path": str(out_path), **options}
+    try:
+        with _gpu_turn(payload.get("model")):
+            data, status = _proxy_post("/upscale/image", payload, timeout=UPSCALING_IMAGE_TIMEOUT)
+    except upscale_supervisor.UpscaleGpuBusy as e:
+        return error_response(str(e), 409)
+    if status != 200 or not out_path.is_file():
+        return error_response(_proxy_error(data, "Failed to upscale image"), status if status != 200 else 500)
+    return success_response(data=_file_beside(doc_id, out_path, doc_path), message="Image upscaled")
+
+
 @upscaling_bp.route("/output/image/<path:filename>", methods=["GET"])
 def serve_image_output(filename):
     """Serve an upscaled still out of the plugin's image output directory."""
@@ -568,6 +796,72 @@ def serve_image_output(filename):
     mimetype = IMAGE_MIME_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
     return send_file(str(file_path), mimetype=mimetype)
 
+
+
+def _name_token() -> str:
+    """The short random part that keeps two files of the same name apart."""
+    return uuid.uuid4().hex[:8]
+
+
+def _free_output_path(path: str) -> str:
+    """``path``, or the same name with a short token before the extension when
+    a file is already there, so an earlier result is never replaced."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    return f"{root}_{_name_token()}{ext}"
+
+
+def _stored_path(path) -> Optional[str]:
+    """The real location of ``path`` (``..`` and symlinks followed) when it is
+    inside the uploads or output folders and not in a private one: where a
+    source may be read from and a result written. None otherwise."""
+    from backend.services.document_path_resolver import private_output_folder, serve_roots
+    from backend.utils.path_guard import PathEscapesRoot, contained_path
+
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError, TypeError):
+        return None
+    if private_output_folder(real) is not None:
+        return None
+    for root in serve_roots():
+        try:
+            inside = contained_path(root, real)
+        except PathEscapesRoot:
+            continue
+        if inside != str(root):
+            return inside
+    return None
+
+
+def _video_output_path(input_path: str, wanted, suffix: str) -> str:
+    """Where a video upscale writes, as a name no earlier result has.
+
+    A path the caller names must be inside the uploads or output folders
+    (ValueError otherwise). With none named the result goes beside the input.
+    """
+    if not isinstance(suffix, str) or any(c in suffix for c in "/\\\x00"):
+        raise ValueError("suffix must not contain a path separator")
+    if wanted:
+        path = _stored_path(wanted) if isinstance(wanted, str) else None
+        if path is None:
+            raise ValueError("output_path must be inside the uploads or outputs folder")
+        return _free_output_path(path)
+    name = f"{os.path.splitext(os.path.basename(input_path))[0]}_{suffix}.mp4"
+    path = _stored_path(os.path.join(os.path.dirname(input_path), name))
+    if path is None:
+        raise ValueError("input_path must be inside the uploads or outputs folder")
+    return _free_output_path(path)
+
+
+def _target_suffix(target_width: Optional[int]) -> str:
+    """Output name suffix for a video upscale: the preset it reaches, if any."""
+    if target_width and target_width >= 7680:
+        return "8k"
+    if target_width and target_width >= 3840:
+        return "4k"
+    return "upscaled"
 
 
 @upscaling_bp.route("/upload", methods=["POST"])
@@ -585,8 +879,22 @@ def upload_and_upscale():
     if ext not in ALLOWED_VIDEO_EXTENSIONS:
         return error_response(f"Unsupported file type: {ext}", 400)
 
+    try:
+        target_width = _parse_target_width(flask_request.form.get("target_width"))
+    except ValueError as exc:
+        return error_response(str(exc), 400)
+
     upload_dir = _get_upload_dir()
-    input_path = upload_dir / "input" / filename
+    suffix = _target_suffix(target_width)
+    # A second upload of a name keeps the first upload and its result: when
+    # either is on disk, this one is stored under the name plus a short token,
+    # as staged images are.
+    base_name = os.path.splitext(filename)[0] or "video"
+    if (upload_dir / "input" / f"{base_name}{ext}").exists() or (
+        upload_dir / "output" / f"{base_name}_{suffix}{ext}"
+    ).exists():
+        base_name = f"{base_name}_{_name_token()}"
+    input_path = upload_dir / "input" / f"{base_name}{ext}"
     input_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Save uploaded file
@@ -594,11 +902,8 @@ def upload_and_upscale():
     logger.info(f"Uploaded video saved: {input_path}")
 
     # Build output path
-    base_name = os.path.splitext(filename)[0]
     model = flask_request.form.get("model")
     scale = flask_request.form.get("scale")
-    target_width = flask_request.form.get("target_width")
-    suffix = "4k" if target_width and int(target_width) >= 3840 else "upscaled"
     output_path = upload_dir / "output" / f"{base_name}_{suffix}{ext}"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -612,6 +917,8 @@ def upload_and_upscale():
         payload["model"] = model
     if scale:
         payload["scale"] = float(scale)
+    if target_width:
+        payload["target_width"] = target_width
         
     sharpen = flask_request.form.get("sharpen")
     if sharpen is not None:
@@ -632,6 +939,14 @@ def upload_and_upscale():
     double_fps = flask_request.form.get("double_fps")
     if double_fps and double_fps.lower() in ("true", "1", "yes"):
         payload["double_fps"] = True
+
+    # The file is kept and nothing starts: the caller gets the request to send
+    # to /upscale/video later (a scheduled upscale).
+    if (flask_request.form.get("save_for_later") or "").lower() in ("true", "1", "yes"):
+        return success_response(
+            data={"request": payload, "filename": filename},
+            message="Upload received; nothing started",
+        )
 
     if upscale_supervisor.enabled():
         job, refusal, status = upscale_supervisor.get_supervisor().submit(

@@ -14,6 +14,7 @@ from werkzeug.utils import secure_filename
 from backend.utils.db_utils import ensure_db_session_cleanup
 from backend.utils.response_utils import success_response, error_response
 from backend.utils.path_safety import is_within
+from backend.utils.file_kinds import flags_as_code_file
 
 try:
     from llama_index.core import VectorStoreIndex
@@ -44,41 +45,8 @@ logger = logging.getLogger(__name__)
 
 
 def _is_code_file(filename: str) -> bool:
-    """Detect if a file is a code file that should be stored for discussion."""
-    code_extensions = {
-        '.js', '.jsx', '.ts', '.tsx',  # JavaScript/TypeScript
-        '.py', '.pyx', '.pyi',          # Python
-        '.java', '.class',              # Java
-        '.cpp', '.cc', '.cxx', '.c',    # C/C++
-        '.h', '.hpp', '.hxx',           # C/C++ headers
-        '.cs',                          # C#
-        '.php',                         # PHP
-        '.rb',                          # Ruby
-        '.go',                          # Go
-        '.rs',                          # Rust
-        '.swift',                       # Swift
-        '.kt', '.kts',                  # Kotlin
-        '.scala',                       # Scala
-        '.sh', '.bash', '.zsh',         # Shell scripts
-        '.sql',                         # SQL
-        '.css', '.scss', '.sass',       # Stylesheets
-        '.html', '.htm', '.xml',        # Markup
-        '.json', '.yaml', '.yml',       # Configuration
-        '.dockerfile', '.Dockerfile',    # Docker
-        '.md', '.markdown',             # Markdown (often has code)
-        '.vue',                         # Vue.js
-        '.svelte',                      # Svelte
-        '.dart',                        # Dart
-        '.r', '.R',                     # R
-        '.matlab', '.m',                # MATLAB
-        '.pl', '.pm',                   # Perl
-        '.lua',                         # Lua
-        '.vim',                         # Vim script
-    }
-    
-    # Check file extension
-    _, ext = os.path.splitext(filename.lower())
-    return ext in code_extensions
+    """Whether the upload is flagged is_code_file (source, markup, config, markdown)."""
+    return flags_as_code_file(filename)
 
 
 def _is_text_file(filename: str) -> bool:
@@ -611,10 +579,17 @@ def get_document_content_raw(doc_id):
                 }
             )
 
-        # Try to read from file system
-        if document.path and current_app.config.get("UPLOAD_FOLDER"):
-            full_path = os.path.join(current_app.config["UPLOAD_FOLDER"], document.path)
-            if os.path.exists(full_path):
+        # Try to read from file system. Like the content write and the delete,
+        # only a file inside uploads or outputs is this document's to serve.
+        upload_root = current_app.config.get("UPLOAD_FOLDER")
+        if document.path and upload_root:
+            full_path = os.path.join(upload_root, document.path)
+            storage_roots = [upload_root, current_app.config.get("OUTPUT_DIR")]
+            if not is_within(full_path, storage_roots):
+                logger.warning(
+                    f"Not serving document {doc_id}: its path resolves outside uploads and outputs"
+                )
+            elif os.path.exists(full_path):
                 file_content = _read_file_content(full_path, max_size_mb=100)
                 if file_content is not None:
                     from flask import Response
@@ -843,7 +818,15 @@ def manage_document(doc_id):
                     if not os.path.isabs(doc_path_to_delete)
                     else doc_path_to_delete
                 )
-                if os.path.exists(full_doc_path):
+                # The same limit the content write above keeps: a row's path
+                # may be absolute or hold "..", and only a file inside uploads
+                # or outputs is this document's to remove.
+                storage_roots = [upload_folder, current_app.config.get("OUTPUT_DIR")]
+                if not is_within(full_doc_path, storage_roots):
+                    logger.warning(
+                        f"Leaving the file of document {doc_id} on disk: its path resolves outside uploads and outputs"
+                    )
+                elif os.path.exists(full_doc_path):
                     os.remove(full_doc_path)
                     logger.info(f"Deleted file from disk: {full_doc_path}")
                 else:
@@ -937,6 +920,11 @@ def upload_document():
         }
         if not indexing_queued:
             payload["indexing_error"] = document.error_message
+        if getattr(document, "reused_existing", False):
+            payload["message"] = "This document is already here; the existing copy was kept"
+            payload["reused_existing"] = True
+            payload["indexing_queued"] = False
+            return jsonify(payload), 200
         return jsonify(payload), 201
 
     except ValueError as e:

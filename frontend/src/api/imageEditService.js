@@ -1,0 +1,83 @@
+// frontend/src/api/imageEditService.js
+// The Image Edit page's backend (backend/api/image_edit_api.py). A run waits in
+// the page's queue; the queue and the earlier runs are read from /runs.
+
+import { BASE_URL as API_BASE_URL, handleResponse } from "./apiClient";
+
+const BASE_URL = `${API_BASE_URL}/image-edit`;
+
+const postJson = async (path, body) => {
+  const response = await fetch(`${BASE_URL}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return handleResponse(response);
+};
+
+export const getCapabilities = async () => {
+  const response = await fetch(`${BASE_URL}/capabilities`, { method: "GET" });
+  return handleResponse(response);
+};
+
+// { url, name, width, height, consented, faces?, face_check_error? }
+export const uploadPhoto = async (file, { checkFaces = false } = {}) => {
+  const formData = new FormData();
+  formData.append("file", file);
+  if (checkFaces) formData.append("check_faces", "true");
+  const response = await fetch(`${BASE_URL}/uploads`, { method: "POST", body: formData });
+  return handleResponse(response);
+};
+
+// The strokes painted over a photo (a PNG, opaque where the edit may go) -> { url, coverage }
+export const uploadMask = async (imageUrl, strokes) => {
+  const formData = new FormData();
+  formData.append("image", imageUrl);
+  formData.append("file", strokes, "area.png");
+  const response = await fetch(`${BASE_URL}/masks`, { method: "POST", body: formData });
+  return handleResponse(response);
+};
+
+export const checkFaces = (imageUrl) => postJson("/faces", { image: imageUrl });
+
+export const recordConsent = (imageUrl) => postJson("/consent", { image: imageUrl, confirmed: true });
+
+// A picture already on the page as the page lists it; checkFaces adds the face check.
+export const photoInfo = (imageUrl, checkFaces = false) => postJson("/faces", { image: imageUrl, check_faces: checkFaces });
+
+// { mode, image, references, prompt, settings, adapters, mask, takes } -> { runs }: one queued run per take
+export const startRun = (payload) => postJson("/run", payload);
+
+// { runs }: newest first, each with what was asked (request) and what came out (result)
+export const listRuns = async () => {
+  const response = await fetch(`${BASE_URL}/runs`, { method: "GET" });
+  return handleResponse(response);
+};
+
+// Takes a waiting run out of line, or stops the one rendering.
+export const cancelRun = (runId) => postJson(`/runs/${encodeURIComponent(runId)}/cancel`, {});
+
+// Queues an earlier run again, exactly as it was asked.
+export const retryRun = (runId) => postJson(`/runs/${encodeURIComponent(runId)}/retry`, {});
+
+// Deletes a finished run and the picture it made.
+export const deleteRun = async (runId) => {
+  const response = await fetch(`${BASE_URL}/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+  return handleResponse(response);
+};
+
+// Forgets the failed and cancelled runs.
+export const clearRuns = () => postJson("/runs/clear", {});
+
+// Hands over the results an earlier version of the page listed in the browser.
+export const importRuns = (entries) => postJson("/runs/import", { entries });
+
+// A tool job's snapshot (GET /api/tools/jobs/<id>); waitS holds the answer
+// until it finishes (at most 60 s). Used by pages that start tool jobs directly.
+export const getJob = async (jobId, waitS = 0) => {
+  const query = waitS > 0 ? `?wait_s=${waitS}` : "";
+  const response = await fetch(`${API_BASE_URL}/tools/jobs/${encodeURIComponent(jobId)}${query}`, {
+    method: "GET",
+  });
+  return handleResponse(response);
+};

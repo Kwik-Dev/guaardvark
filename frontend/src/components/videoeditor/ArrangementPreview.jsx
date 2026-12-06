@@ -5,6 +5,7 @@
 
 import React from "react";
 import { Box, Stack, Chip, Typography, Select, MenuItem, TextField, FormControl, InputLabel } from "@mui/material";
+import { useUiTranslation } from "../../i18n";
 
 const fmtTime = (s) => {
   const m = Math.floor(s / 60);
@@ -83,18 +84,19 @@ const CaptionEditor = ({ clip, index, onUpdateCaption }) => {
 };
 
 const ArrangementPreview = ({ arrangement, onUpdateCaption }) => {
+  const { t } = useUiTranslation();
   if (!arrangement || !arrangement.clips || arrangement.clips.length === 0) {
     return (
-      <Typography variant="caption" color="text.secondary">
-        Hit Plan to generate an arrangement.
+      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+        {t("videoEditor.arrangement.empty")}
       </Typography>
     );
   }
 
   return (
     <Stack spacing={0.5}>
-      <Typography variant="caption" color="text.secondary">
-        Arrangement · style: {arrangement.style_recipe_name} · seed: {arrangement.seed}
+      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+        {t("videoEditor.arrangement.summary", { style: arrangement.style_recipe_name, seed: arrangement.seed })}
       </Typography>
       {arrangement.clips.map((c, i) => (
         <Box

@@ -3,7 +3,7 @@
 Memory tiers in this app are intentionally separate:
 
 - Turn context: current request text, attachments, RAG snippets, and tool state.
-- CLI working memory: structured active-file/recent-file hints from `llx`.
+- CLI working memory: structured active-file/recent-file hints from the `guaardvark` CLI.
 - Session history: `LLMSession` / `LLMMessage` chat records and summaries.
 - Durable memory: scoped `AgentMemory` rows for reusable facts/preferences/notes.
 - Lessons: validated structured procedures stored as durable memories.
@@ -743,10 +743,10 @@ def _query_memories(
         if recall_query:
             clauses = []
             for term in query_terms(recall_query)[:MAX_PREFILTER_TERMS]:
-                search_term = f"%{term}%"
+                search_term = _contains(term)
                 clauses.extend([
-                    AgentMemory.content.ilike(search_term),
-                    AgentMemory.tags.ilike(search_term),
+                    AgentMemory.content.ilike(search_term, escape="\\"),
+                    AgentMemory.tags.ilike(search_term, escape="\\"),
                 ])
             if clauses:
                 q = q.filter(or_(*clauses))

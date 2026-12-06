@@ -3,6 +3,7 @@
 # Handles file uploads with support for both folder-based and project-based uploads
 
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -15,45 +16,14 @@ from flask import current_app
 from backend.models import Folder, Document as DBDocument, Client, Project, Website, db
 from backend.utils.unified_progress_system import get_unified_progress, ProcessType
 from backend.utils.path_guard import PathEscapesRoot, contained, contained_path
+from backend.utils.file_kinds import flags_as_code_file, never_read_as_text
 
 logger = logging.getLogger(__name__)
 
 
 def _is_code_file(filename: str) -> bool:
-    """Detect if a file is a code file that should be stored for discussion."""
-    code_extensions = {
-        '.js', '.jsx', '.ts', '.tsx',  # JavaScript/TypeScript
-        '.py', '.pyx', '.pyi',          # Python
-        '.java', '.class',              # Java
-        '.cpp', '.cc', '.cxx', '.c',    # C/C++
-        '.h', '.hpp', '.hxx',           # C/C++ headers
-        '.cs',                          # C#
-        '.php',                         # PHP
-        '.rb',                          # Ruby
-        '.go',                          # Go
-        '.rs',                          # Rust
-        '.swift',                       # Swift
-        '.kt', '.kts',                  # Kotlin
-        '.scala',                       # Scala
-        '.sh', '.bash', '.zsh',         # Shell scripts
-        '.sql',                         # SQL
-        '.css', '.scss', '.sass',       # Stylesheets
-        '.html', '.htm', '.xml',        # Markup
-        '.json', '.yaml', '.yml',       # Configuration
-        '.dockerfile', '.Dockerfile',    # Docker
-        '.md', '.markdown',             # Markdown (often has code)
-        '.vue',                         # Vue.js
-        '.svelte',                      # Svelte
-        '.dart',                        # Dart
-        '.r', '.R',                     # R
-        '.matlab', '.m',                # MATLAB
-        '.pl', '.pm',                   # Perl
-        '.lua',                         # Lua
-        '.vim',                         # Vim script
-    }
-    
-    _, ext = os.path.splitext(filename.lower())
-    return ext in code_extensions
+    """Whether the upload is flagged is_code_file (source, markup, config, markdown)."""
+    return flags_as_code_file(filename)
 
 
 def _is_text_file(filename: str) -> bool:
@@ -118,6 +88,79 @@ def _read_file_content(file_path: str, max_size_mb: int = 100) -> Optional[str]:
         return None
 
 
+# Statuses of an existing copy that an identical upload may be answered with.
+# A copy whose indexing failed or never ran is not reused: the new upload is
+# the user's retry and is stored and queued as usual.
+_REUSABLE_STATUSES = {"INDEXED", "INDEXING", "PENDING", "STORED", "STORED_TRUNCATED"}
+
+
+def reuse_duplicates_enabled() -> bool:
+    """Whether an upload identical to a file already in the same place is
+    answered with that file instead of a second copy. Off by default
+    (setting upload_reuse_duplicates, or GUAARDVARK_UPLOAD_REUSE_DUPLICATES)."""
+    try:
+        from backend.utils.settings_utils import get_setting
+        return bool(get_setting("upload_reuse_duplicates", default=False, cast=bool))
+    except Exception as e:
+        logger.warning(f"Could not read upload_reuse_duplicates: {e}")
+        return False
+
+
+def file_sha256(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def find_same_content(
+    upload_folder: str,
+    new_file_path: str,
+    folder_id: Optional[int],
+    project_id: Optional[int] = None,
+    client_id: Optional[int] = None,
+    website_id: Optional[int] = None,
+) -> Optional[DBDocument]:
+    """The document already holding exactly this file's bytes in the same
+    folder and with the same project, client and website, or None.
+
+    Only rows of the same size are read from disk, so an upload with no
+    same-size sibling costs one query. The oldest match wins.
+    """
+    size = os.path.getsize(new_file_path)
+    candidates = (
+        DBDocument.query
+        .filter(
+            DBDocument.folder_id.is_(None) if folder_id is None else DBDocument.folder_id == folder_id,
+            DBDocument.size == size,
+            DBDocument.project_id.is_(None) if project_id is None else DBDocument.project_id == project_id,
+            DBDocument.client_id.is_(None) if client_id is None else DBDocument.client_id == client_id,
+            DBDocument.website_id.is_(None) if website_id is None else DBDocument.website_id == website_id,
+            DBDocument.index_status.in_(_REUSABLE_STATUSES),
+        )
+        .order_by(DBDocument.id)
+        .all()
+    )
+    if not candidates:
+        return None
+    new_real = os.path.realpath(new_file_path)
+    new_digest = None
+    for candidate in candidates:
+        try:
+            existing_path = contained_path(upload_folder, candidate.path)
+            if os.path.realpath(existing_path) == new_real or not os.path.isfile(existing_path):
+                continue
+            if os.path.getsize(existing_path) != size:
+                continue
+            new_digest = new_digest or file_sha256(new_file_path)
+            if file_sha256(existing_path) == new_digest:
+                return candidate
+        except (OSError, ValueError, PathEscapesRoot) as e:
+            logger.debug(f"Duplicate check skipped document {candidate.id}: {e}")
+    return None
+
+
 class UnifiedUploadService:
     """Unified service for handling file uploads with all features"""
     
@@ -132,6 +175,8 @@ class UnifiedUploadService:
         metadata: Optional[Dict[str, Any]] = None,
         store_content: bool = True,  # Whether to store content in DB for text/code files
         auto_index: bool = True,     # Whether to automatically trigger indexing
+        onto_existing_file: bool = False,  # the upload is the file already at that name in uploads
+        allow_reuse: bool = True,    # Whether the duplicate check may answer with an existing copy
     ) -> Tuple[DBDocument, Optional[str]]:
         """
         Upload a file with unified handling
@@ -146,6 +191,9 @@ class UnifiedUploadService:
             metadata: Optional metadata dict
             store_content: Whether to store file content in database (for text/code files)
             auto_index: Whether to automatically trigger indexing
+            allow_reuse: With the upload_reuse_duplicates setting on, return the
+                document that already holds the same bytes in the same place
+                (marked reused_existing) instead of storing a second copy
             
         Returns:
             Tuple of (document, job_id) where job_id is None if auto_index is False
@@ -184,19 +232,30 @@ class UnifiedUploadService:
         # between Document.filename (clean) and basename(Document.path)
         # (timestamped) that broke path resolution for any consumer assuming
         # the two agreed.
-        from backend.utils.filename_resolver import resolve_filename
-        original_filename = secure_filename(file.filename)
-        chosen_filename = resolve_filename(
-            folder_id, original_filename, db.session, DBDocument,
-        )
+        from backend.utils.filename_resolver import resolve_storage_filename
+        # A folder drop names each file by its path inside the dropped folder
+        # ("service/app.py"); the folder arrives as folder_path, so keep the base
+        # name. secure_filename alone would flatten it to "service_app.py".
+        original_filename = secure_filename(os.path.basename((file.filename or "").replace("\\", "/")))
+        # For database paths like '/002', remove leading slash for filesystem
+        folder_path_clean = folder_path.lstrip('/') if folder_path and folder_path != "/" else ""
+        # The file is stored under its display name, so the name must be free
+        # on disk and as a row's path too, not only among sibling names.
+        if onto_existing_file:
+            from backend.utils.filename_resolver import resolve_filename
+            chosen_filename = resolve_filename(folder_id, original_filename, db.session, DBDocument)
+        else:
+            chosen_filename = resolve_storage_filename(
+                folder_id,
+                contained_path(upload_folder, folder_path_clean) if folder_path_clean else upload_folder,
+                folder_path_clean,
+                original_filename,
+                db.session,
+                DBDocument,
+            )
 
         # Determine storage path (filesystem path under UPLOAD_FOLDER)
-        if folder_path and folder_path != "/":
-            # For database paths like '/002', remove leading slash for filesystem
-            folder_path_clean = folder_path.lstrip('/')
-            storage_path = f"{folder_path_clean}/{chosen_filename}"
-        else:
-            storage_path = chosen_filename
+        storage_path = f"{folder_path_clean}/{chosen_filename}" if folder_path_clean else chosen_filename
 
         # Construct full file path
         file_path = contained_path(upload_folder, storage_path)
@@ -208,6 +267,20 @@ class UnifiedUploadService:
         file.save(file_path)
         file_size = os.path.getsize(file_path)
         logger.info(f"Saved file to: {file_path} ({file_size} bytes)")
+
+        # A file written onto itself is its own source: removing it as a
+        # duplicate would delete the only copy.
+        if allow_reuse and not onto_existing_file and reuse_duplicates_enabled():
+            existing = find_same_content(
+                upload_folder, file_path, folder_id, project_id, client_id, website_id)
+            if existing is not None:
+                os.remove(file_path)
+                logger.info(
+                    f"Upload {original_filename!r} has the same content as document {existing.id} "
+                    f"({existing.filename}); kept the existing copy")
+                # Read by the upload routes to say so in their reply.
+                existing.reused_existing = True
+                return existing, None
 
         # Get file size for progress tracking (use actual saved size)
         total_size = file_size
@@ -256,7 +329,7 @@ class UnifiedUploadService:
             progress_system.update_process(job_id, 20, f"Uploading {chosen_filename}")
         
         # Store content in database if requested and file is text/code
-        if store_content and (is_text or is_code):
+        if store_content and (is_text or is_code) and not never_read_as_text(file_path):
             try:
                 file_content = _read_file_content(file_path)
                 if file_content:
@@ -294,6 +367,8 @@ class UnifiedUploadService:
                 from backend.celery_tasks_isolated import index_document_task
                 
                 # Submit indexing task to Celery directly (no HTTP delay)
+                if progress_system and job_id:
+                    progress_system.mark_queued(job_id)
                 task = index_document_task.apply_async((document.id, job_id), queue='indexing')
                 logger.info(f"Submitted indexing task for document {document.id}: {task.id}")
             except Exception as index_err:

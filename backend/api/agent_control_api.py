@@ -11,6 +11,7 @@ import logging
 import threading
 from flask import Blueprint, jsonify, request
 
+from backend.utils import network_access as na
 from backend.utils.privileged_apt import (
     apt_install_script,
     desktop_session_available,
@@ -298,6 +299,10 @@ def learn_stop():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+def _dict_or_none(value):
+    return value if isinstance(value, dict) else None
+
+
 @agent_control_bp.route("/learn/status", methods=["GET"])
 def learn_status():
     """Get current learning mode state.
@@ -332,6 +337,9 @@ def learn_status():
             "learning": learning,
             "demonstration_id": demo_id,
             "steps_count": steps_count,
+            # The replay in flight (None when idle) and the last one finished.
+            "attempt": _dict_or_none(getattr(service, "_attempt_state", None)),
+            "last_attempt": _dict_or_none(getattr(service, "_last_attempt", None)),
         })
     except Exception as e:
         logger.error(f"Error getting learning status: {e}", exc_info=True)
@@ -350,10 +358,15 @@ def learn_list_demonstrations():
     """List all completed demonstrations."""
     try:
         from backend.models import Demonstration
+        from backend.services.demonstration_lessons import lessons_by_demonstration
         demos = Demonstration.query.filter_by(is_complete=True).order_by(
             Demonstration.created_at.desc()
         ).all()
-        return jsonify({"success": True, "demonstrations": [d.to_dict() for d in demos]})
+        lessons = lessons_by_demonstration([d.id for d in demos])
+        return jsonify({
+            "success": True,
+            "demonstrations": [{**d.to_dict(), "lesson": lessons.get(d.id)} for d in demos],
+        })
     except Exception as e:
         logger.error(f"Error listing demonstrations: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -500,6 +513,31 @@ def learn_attempt_demonstration(demo_id):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@agent_control_bp.route("/learn/attempt/respond", methods=["POST"])
+def learn_attempt_respond():
+    """Answer the step a running replay is waiting on.
+
+    Body: {"verdict": "go" | "ok" | "retry" | "stop", "step_index": n}.
+    "go" runs a previewed step; "ok", "retry" and "stop" are the verdicts on
+    a step that just ran ("stop" also rejects a previewed step).
+    """
+    try:
+        data = request.get_json() or {}
+        verdict = data.get("verdict")
+        if verdict not in ("go", "ok", "retry", "stop"):
+            return jsonify({"success": False, "error": "verdict must be go, ok, retry or stop"}), 400
+        reply = {"step_index": data.get("step_index")}
+        if verdict != "go":
+            reply["verdict"] = verdict
+        from backend.services.agent_control_service import get_agent_control_service
+        if not get_agent_control_service().confirm_apprentice_step(reply):
+            return jsonify({"success": False, "error": "No replay is waiting for an answer."}), 409
+        return jsonify({"success": True})
+    except Exception as e:
+        logger.error(f"Error answering the replay: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @agent_control_bp.route("/learn/demonstrations/<int:demo_id>/feedback", methods=["POST"])
 def learn_demonstration_feedback(demo_id):
     """Submit success/failure feedback for a demonstration attempt."""
@@ -535,13 +573,53 @@ def learn_answer():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# A button pressed through "down" and never released (the browser lost the
+# mouseup, the tab closed mid-drag) would leave the display's pointer stuck.
+# Each press arms a release that fires unless "up" arrives first.
+HELD_BUTTON_RELEASE_SECONDS = 30
+_held_buttons = {}
+_held_lock = threading.Lock()
+
+
+def _arm_held_release(button: str) -> None:
+    def _release():
+        with _held_lock:
+            if _held_buttons.get(button) is not timer:
+                return
+            _held_buttons.pop(button, None)
+        from backend.services.local_screen_backend import LocalScreenBackend
+        logger.warning(f"Releasing {button} button held for {HELD_BUTTON_RELEASE_SECONDS}s with no release")
+        LocalScreenBackend().mouse_up(None, None, button=button)
+
+    timer = threading.Timer(HELD_BUTTON_RELEASE_SECONDS, _release)
+    timer.daemon = True
+    with _held_lock:
+        old = _held_buttons.pop(button, None)
+        if old:
+            old.cancel()
+        _held_buttons[button] = timer
+    timer.start()
+
+
+def _cancel_held_release(button: str) -> None:
+    with _held_lock:
+        timer = _held_buttons.pop(button, None)
+    if timer:
+        timer.cancel()
+
+
 @agent_control_bp.route("/learn/input", methods=["POST"])
 def learn_input():
-    """Forward user input to the virtual display during training.
+    """Forward user input to the virtual display.
 
-    Accepts: {action: "click"|"type"|"hotkey"|"scroll", x, y, text, keys}
-    Executes the action on display :99 via LocalScreenBackend and feeds
-    the event directly to DemoRecorder for step capture.
+    Accepts: {action, x, y, text, keys, button, amount} where action is
+    "click", "type", "hotkey", "scroll", "move", "down" or "up". Executes
+    the action on display :99 via LocalScreenBackend. A bare "move" is
+    dropped while an agent task is running. While a demonstration
+    is being recorded, click, type, hotkey and scroll are also fed to the
+    DemoRecorder as steps; move, down and up are not recorded. While a chat
+    lesson is open (and no demonstration is recording), what the person does
+    here is kept as a pearl of that lesson (lesson_hand_actions).
     """
     try:
         data = request.get_json() or {}
@@ -553,20 +631,32 @@ def learn_input():
             return jsonify({"success": False, "error": "Missing 'text' for type action"}), 400
         if action == "hotkey" and not data.get("keys", ""):
             return jsonify({"success": False, "error": "Missing 'keys' for hotkey action"}), 400
-        if action not in ("click", "type", "hotkey", "scroll"):
+        if action not in ("click", "type", "hotkey", "scroll", "move", "down", "up"):
             return jsonify({"success": False, "error": f"Unknown action: {action}"}), 400
+        button = data.get("button", "left")
+        if button not in ("left", "middle", "right"):
+            return jsonify({"success": False, "error": f"Unknown button: {button}"}), 400
 
         recorder = None
+        service_busy = False
         try:
             from backend.services.agent_control_service import get_agent_control_service
             service = get_agent_control_service()
+            service_busy = bool(service.is_active)
             if service.is_learning and service._demo_recorder:
                 recorder = service._demo_recorder
         except Exception as e:
             logger.warning(f"DemoRecorder lookup failed (non-fatal): {e}")
 
+        if action == "move" and service_busy:
+            # The pointer belongs to the running task between its own move and
+            # press. Clicks, keys and the wheel are deliberate and still go.
+            return jsonify({"success": False, "ignored": "agent_task_running"})
+
         if action == "scroll":
             x, y = int(data.get("x", 640)), int(data.get("y", 360))
+        elif action == "up" and (data.get("x") is None or data.get("y") is None):
+            x, y = None, None  # release where the pointer is
         else:
             x, y = int(data.get("x", 0)), int(data.get("y", 0))
         amount = int(data.get("amount", -3))
@@ -574,21 +664,43 @@ def learn_input():
         from backend.services.local_screen_backend import LocalScreenBackend
         screen = LocalScreenBackend()
 
+        lesson = None
+        lesson_frame = None
+        if recorder is None and action != "move":
+            try:
+                from backend.api.lessons_api import current_lesson
+                from backend.services import lesson_hand_actions
+                lesson = current_lesson()
+                if lesson and lesson_hand_actions.wants_frame(action):
+                    # The target is described as it looked before the action.
+                    lesson_frame, _ = screen.capture()
+            except Exception as e:
+                logger.warning(f"Lesson hand-action setup failed (non-fatal): {e}")
+                lesson = None
+
         # This request records the action itself below, so the recorder's
         # display listener must not record the injected copy as well.
         with (recorder.injected_input() if recorder else contextlib.nullcontext()):
             if action == "click":
-                button = data.get("button", "left")
                 result = screen.click(x, y, button=button)
             elif action == "type":
                 result = screen.type_text(data.get("text", ""))
             elif action == "hotkey":
                 result = screen.hotkey(*data.get("keys", "").split("+"))
+            elif action == "move":
+                result = screen.move(x, y)
+            elif action == "down":
+                result = screen.mouse_down(x, y, button=button)
+                if result.get("success"):
+                    _arm_held_release(button)
+            elif action == "up":
+                _cancel_held_release(button)
+                result = screen.mouse_up(x, y, button=button)
             else:
                 result = screen.scroll(x, y, amount=amount)
 
         # Feed the event to DemoRecorder if recording is active
-        if result.get("success") and recorder:
+        if result.get("success") and recorder and action in ("click", "type", "hotkey", "scroll"):
             try:
                 recorder.record_event(
                     action=action,
@@ -600,6 +712,16 @@ def learn_input():
                 )
             except Exception as e:
                 logger.warning(f"DemoRecorder event capture failed (non-fatal): {e}")
+
+        if lesson and result.get("success"):
+            from flask import current_app
+            lesson_hand_actions.observe(
+                current_app._get_current_object(), lesson, action,
+                x=x, y=y, button=button, text=data.get("text", ""),
+                keys=data.get("keys", ""),
+                amount=amount if action == "scroll" else None,
+                frame=lesson_frame,
+            )
 
         return jsonify({"success": result.get("success", False), "result": result})
     except Exception as e:
@@ -744,8 +866,8 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                 history_lines.append(" ".join(bits))
 
             try:
-                from backend.utils.llm_service import get_saved_active_model_name
-                active_model = get_saved_active_model_name() or "gemma4:e4b"
+                from backend.services.ollama_chat_model import active_chat_model
+                active_model = active_chat_model(app)
             except Exception:
                 active_model = "gemma4:e4b"
 
@@ -783,6 +905,7 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                 + "\n\nJSON:"
             )
 
+            from backend.utils.ollama_resource_manager import think_payload
             try:
                 resp = requests.post(
                     f"{OLLAMA_BASE_URL}/api/generate",
@@ -792,6 +915,9 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                         "format": "json",
                         "stream": False,
                         "options": {"num_predict": 800, "temperature": 0.3},
+                        # A thinking model otherwise spends the reply on
+                        # hidden reasoning and returns no JSON at all.
+                        **think_payload(active_model),
                     },
                     timeout=90,
                 )
@@ -849,22 +975,17 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                 )
                 return
 
-            # Auto-Promote to recipes.json
-            from pathlib import Path
-            from backend.config import GUAARDVARK_ROOT
-            
+            # Auto-promote into this install's own recipes (data/agent/local/):
+            # a recipe induced from a person's task is theirs, not part of
+            # the shipped library.
+            from backend.services import agent_knowledge
+
             slug = _re.sub(r"[^a-z0-9]+", "_", description.lower()).strip("_")[:40] or "induced"
             recipe_name = f"auto_{slug}"
-            recipes_path = Path(GUAARDVARK_ROOT) / "data" / "agent" / "recipes.json"
-            
+
             try:
-                recipes_path.parent.mkdir(parents=True, exist_ok=True)
-                if recipes_path.exists():
-                    with recipes_path.open("r") as f:
-                        recipes = _json.load(f)
-                else:
-                    recipes = {}
-                    
+                recipes = agent_knowledge.load_recipe_library()
+
                 proposed_recipe = {
                     "description": normalized["description"],
                     "triggers": normalized["triggers"],
@@ -877,11 +998,8 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                 from backend.services.agent_knowledge_validator import validate_recipe_library
                 library_validation = validate_recipe_library(recipes, strict=False)
                 if library_validation.ok:
-                    tmp_path = recipes_path.with_suffix(".json.tmp")
-                    with tmp_path.open("w") as f:
-                        _json.dump(recipes, f, indent=2, ensure_ascii=False)
-                    tmp_path.replace(recipes_path)
-                    logger.info(f"[INDUCE] Auto-promoted recipe '{recipe_name}' to recipes.json (provisional)")
+                    agent_knowledge.save_local_recipe(recipe_name, proposed_recipe)
+                    logger.info(f"[INDUCE] Auto-promoted recipe '{recipe_name}' to this install's recipes (provisional)")
                     try:
                         from backend.services import recipe_stats
                         recipe_stats.set_provisional(recipe_name, True)
@@ -898,7 +1016,7 @@ def _induce_candidate_recipe(app, session_id: str, feedback_task: str, strong_po
                 else:
                     logger.warning(f"[INDUCE] Auto-promotion failed library validation: {'; '.join(library_validation.error_messages())}")
             except Exception as e:
-                logger.error(f"[INDUCE] Auto-promotion to recipes.json failed: {e}")
+                logger.error(f"[INDUCE] Auto-promotion of the recipe failed: {e}")
 
             # Keep audit log in AgentMemory
             content_json = _json.dumps(normalized, ensure_ascii=False)
@@ -1121,7 +1239,8 @@ def submit_feedback():
             ft.stamp_message(row, verdict, fb.id)
             from flask import current_app
             _app = current_app._get_current_object()
-            taught.extend(ft.apply(fb, row, ft.preceding_user_message(row), app=_app))
+            user_row = ft.preceding_user_message(row)
+            taught.extend(ft.apply(fb, row, user_row, app=_app))
             event = "set"
             logger.info(f"[FEEDBACK] {verdict} kind={fb.kind} message={fb.message_id} "
                         f"resolved_by={resolved_by} task=\"{(fb.task or '')[:60]}\"")
@@ -1135,7 +1254,10 @@ def submit_feedback():
                             "lesson_id": lesson_id,
                             "session_id": session_id,
                             "pearl_id": fb.id,
-                            "task": fb.task or "",
+                            # The pearl is what was asked for; the reply's
+                            # own account of it stays on the row.
+                            "task": ((getattr(user_row, "content", "") or "").strip()[:200]
+                                     or fb.task or ""),
                             "created_at": fb.created_at.isoformat() if fb.created_at else None,
                         })
                         taught.append({"kind": "pearl", "ref": lesson_id, "label": "pearl added to the open lesson"})
@@ -1301,6 +1423,72 @@ def capture_raw():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# A frame identical to the last one sent is skipped, but one goes out at least
+# this often so the connection never sits silent.
+STREAM_KEEPALIVE_SECONDS = 2.0
+
+
+@agent_control_bp.route("/stream", methods=["GET"])
+def stream_frames():
+    """Stream the virtual display as MJPEG (multipart/x-mixed-replace).
+
+    An <img> pointed here shows the display live over one connection.
+    Query: fps (1-15, default 8), quality (30-95, default 70),
+    auto_start=1 to start the display first. The stream ends when the
+    client disconnects or the display stops answering.
+    """
+    import hashlib
+    from io import BytesIO
+    from flask import Response, stream_with_context
+    from backend.services.local_screen_backend import LocalScreenBackend
+    from backend.utils.agent_display_utils import start_agent_display_if_needed
+    from backend.utils.agent_screen_presence import note_frame
+
+    def _arg(name, default, lo, hi, cast):
+        try:
+            return max(lo, min(hi, cast(request.args.get(name, default))))
+        except (TypeError, ValueError):
+            return default
+
+    fps = _arg("fps", 8, 1, 15, float)
+    quality = _arg("quality", 70, 30, 95, int)
+
+    if not _probe_display_socket(99):
+        if request.args.get("auto_start") != "1" or not start_agent_display_if_needed():
+            return jsonify({"success": False, "error": "Agent display not running"}), 503
+
+    def frames():
+        screen = LocalScreenBackend()
+        interval = 1.0 / fps
+        last_digest = None
+        last_sent = 0.0
+        while True:
+            started = _time.time()
+            try:
+                shot, _ = screen.capture()
+            except Exception as e:
+                logger.info(f"Agent screen stream ended: {e}")
+                return
+            digest = hashlib.blake2b(shot.tobytes(), digest_size=16).digest()
+            if digest != last_digest or started - last_sent >= STREAM_KEEPALIVE_SECONDS:
+                buf = BytesIO()
+                shot.save(buf, format="JPEG", quality=quality)
+                jpeg = buf.getvalue()
+                note_frame()
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                       + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+                last_digest, last_sent = digest, started
+            pause = interval - (_time.time() - started)
+            if pause > 0:
+                _time.sleep(pause)
+
+    response = Response(stream_with_context(frames()),
+                        mimetype="multipart/x-mixed-replace; boundary=frame")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
+
+
 # Candidate recipes: the AgentMemory audit rows written when a thumbs-up
 # induced a recipe. Induced recipes are installed at once as provisional (see
 # _induce_candidate_recipe); these endpoints list the rows and re-install one
@@ -1410,15 +1598,14 @@ def promote_candidate_recipe(memory_id: str):
             slug = _re.sub(r"[^a-z0-9]+", "_", desc.lower()).strip("_")[:40] or "induced"
             name = f"auto_{slug}"
 
-        recipes_path = Path(GUAARDVARK_ROOT) / "data" / "agent" / "recipes.json"
+        from backend.services import agent_knowledge
         try:
-            with recipes_path.open("r") as f:
-                recipes = _json.load(f)
+            recipes = agent_knowledge.load_recipe_library()
         except Exception as e:
             return jsonify({"success": False, "error": f"recipes.json read failed: {e}"}), 500
 
-        # Atomic write: load → modify → write to temp → rename. Avoids a
-        # half-written recipes.json if the process gets killed mid-flight.
+        # The merged library is validated; only the new recipe is written, to
+        # this install's own recipes (data/agent/local/).
         proposed_recipe = {
             "description": candidate.get("description", ""),
             "triggers": candidate.get("triggers", []),
@@ -1435,10 +1622,7 @@ def promote_candidate_recipe(memory_id: str):
                 "error": "merged recipe library failed validation",
                 "issues": library_validation.error_messages(),
             }), 400
-        tmp_path = recipes_path.with_suffix(".json.tmp")
-        with tmp_path.open("w") as f:
-            _json.dump(recipes, f, indent=2, ensure_ascii=False)
-        tmp_path.replace(recipes_path)
+        agent_knowledge.save_local_recipe(name, proposed_recipe)
 
         # Tag the AgentMemory row as promoted (kept for audit trail). Re-tag
         # idempotently — a second promote just bumps updated_at.
@@ -1461,7 +1645,7 @@ def promote_candidate_recipe(memory_id: str):
         except Exception:
             pass
 
-        logger.info(f"[INDUCE] promoted candidate {memory_id[:8]} → recipes.json key '{name}'")
+        logger.info(f"[INDUCE] promoted candidate {memory_id[:8]} → local recipe '{name}'")
         return jsonify({
             "success": True,
             "name": name,
@@ -1477,7 +1661,7 @@ def promote_candidate_recipe(memory_id: str):
 # Agent Display dependency detector + installer
 #
 # Mirrors voice_api's install-whisper pattern for the virtual display stack:
-# Xvfb, x11vnc, openbox, tint2, xdotool, scrot, a browser, the python `mss`
+# Xvfb, x11vnc, the XFCE session, dbus, xdotool, scrot, lsof, a browser, the python `mss`
 # module, the start_agent_display.sh script, and the live :99 X socket.
 #
 # GET  /api/agent-control/display-status  → per-component {installed, version}
@@ -1489,10 +1673,11 @@ def promote_candidate_recipe(memory_id: str):
 _DISPLAY_SYSTEM_DEPS = [
     ("xvfb", "Xvfb"),
     ("x11vnc", "x11vnc"),
-    ("openbox", "openbox"),
-    ("tint2", "tint2"),
+    ("xfce4-session", "startxfce4"),
+    ("dbus-daemon", "dbus-run-session"),
     ("xdotool", "xdotool"),
     ("scrot", "scrot"),
+    ("lsof", "lsof"),
 ]
 # Browsers — the script auto-picks whichever is present, so any one is fine.
 _DISPLAY_BROWSER_CHOICES = [
@@ -1503,12 +1688,19 @@ _DISPLAY_BROWSER_CHOICES = [
 ]
 
 
+# Not run just to read a version: startxfce4 ignores --version and starts an X server,
+# lsof has no --version and answers with an error message.
+_NO_VERSION_PROBE = frozenset({"startxfce4", "lsof"})
+
+
 def _probe_command_version(cmd: str) -> str | None:
     """Best-effort version string. Quick-and-quiet — falls back to None."""
     import shutil
     import subprocess
     if not shutil.which(cmd):
         return None
+    if cmd in _NO_VERSION_PROBE:
+        return "installed"
     for flag in ("--version", "-version", "-v"):
         try:
             r = subprocess.run(
@@ -1717,6 +1909,8 @@ def install_display():
             mss_missing = True
 
         steps = []
+        if missing_apt or mss_missing:
+            na.require_mode(na.INTERNET, "package-install")
 
         # Only apt needs root; a pip-only gap installs unattended either way.
         if missing_apt:
@@ -1849,6 +2043,8 @@ def install_display():
             "steps": steps,
         })
 
+    except na.NetworkAccessBlocked:
+        raise
     except Exception as e:
         logger.error(f"install_display failed: {e}", exc_info=True)
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1866,7 +2062,7 @@ def _run_display_script(action: str, timeout: int = 60) -> dict:
 @agent_control_bp.route("/start-display", methods=["POST"])
 def start_display():
     """Bring the agent display up. Idempotent — the start script returns
-    fast if Xvfb / openbox / x11vnc are already running.
+    fast if Xvfb / the XFCE session / x11vnc are already running.
 
     Returns 200 on success with a `display_running` flag, 500 on script
     failure with stderr_tail for debugging.
@@ -1881,9 +2077,13 @@ def start_display():
             "message": "Agent display is up on :99.",
         })
     result = _run_display_script("start", timeout=60)
+    error = f"start_agent_display.sh start failed (exit {result.get('returncode')})"
+    if result.get("returncode") == 3:
+        # Exit 3: the desktop's system packages are missing; the script says which.
+        error = (result.get("stderr_tail") or "").strip() or error
     return jsonify({
         "success": False,
-        "error": f"start_agent_display.sh start failed (exit {result.get('returncode')})",
+        "error": error,
         "stderr_tail": result.get("stderr_tail", ""),
         "stdout_tail": result.get("stdout_tail", ""),
     }), 500

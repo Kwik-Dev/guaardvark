@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from backend import config as app_config
 from backend.services import mcp_policy
+from backend.utils import network_access as na
 from backend.services.mcp_config import (
     MCPConfigError,
     MCPServerConfig,
@@ -49,6 +50,10 @@ from backend.services.mcp_config import (
 )
 
 logger = logging.getLogger(__name__)
+
+# How long an on-demand connect leaves a server alone after it failed to
+# start. Unmeasured: long enough that one chat turn does not wait on it twice.
+RECONNECT_COOLDOWN_S = 60
 
 # Kept as module attributes for backwards compatibility with existing imports.
 MCP_ENABLED = app_config.MCP_ENABLED
@@ -220,10 +225,24 @@ class MCPClientService:
                 self._stop_runtime_sync(name)
             elif rt.connected:
                 self._notify("tools_changed", name)  # policy may have changed
+        # A server whose entry changed is started again with the new entry;
+        # stopped only, its tools were gone from chat until something called it.
+        restarted, failed = [], {}
+        for name in changed:
+            rt = self._runtimes.get(name)
+            if rt is None or rt.config.disabled:
+                continue
+            res = self.connect(name)
+            if res.get("success"):
+                restarted.append(name)
+            else:
+                failed[name] = res.get("error") or "could not reconnect"
         return {
             "success": True,
             "servers": sorted(self._runtimes),
-            "restarted": changed,
+            "restarted": restarted,
+            "stopped": [n for n in changed if n not in restarted],
+            "reconnect_errors": failed,
             "errors": list(self._config_errors),
         }
 
@@ -354,11 +373,18 @@ class MCPClientService:
         errlog = stack.enter_context(open(self._errlog_path(cfg.name), "a", encoding="utf-8"))
         errlog.write(f"\n--- {datetime.now().isoformat()} starting {cfg.name} ---\n")
         errlog.flush()
+        # A server is a process of its own. Below Internet its HTTP clients get
+        # child_network's closed proxy (loopback, and the LAN in Local, stay
+        # reachable); a mode change reaches it when it is next connected.
+        from backend.utils.child_network import offline_env
+
         params = StdioServerParameters(
             command=cfg.command,
             args=list(cfg.args),
-            env=build_child_env(cfg),
-            cwd=cfg.cwd or None,
+            env={**build_child_env(cfg), **offline_env()},
+            # Relative commands and paths in an entry mean "inside this
+            # install", wherever the backend process was started from.
+            cwd=cfg.cwd or str(app_config.GUAARDVARK_ROOT),
         )
         read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
         return read, write
@@ -544,6 +570,28 @@ class MCPClientService:
             return {"success": False, "error": f"Unknown server: {name}. Configured: {sorted(self._runtimes)}"}
         return None
 
+    @property
+    def _connect_failed_at(self) -> Dict[str, float]:
+        """When an on-demand connect to each server last failed."""
+        if not hasattr(self, "_connect_failures"):
+            self._connect_failures = {}
+        return self._connect_failures
+
+    @staticmethod
+    def network_refusal(cfg) -> Optional[na.NetworkAccessBlocked]:
+        """Servers are local stdio programs and start in every mode, except
+        one whose launcher downloads its package first (npx -y and the like),
+        which needs the internet for the registry."""
+        from backend.services.mcp_config import launch_fetches_package
+
+        if not launch_fetches_package(cfg):
+            return None
+        try:
+            na.require_mode(na.INTERNET, "mcp-server", action=f"download the {cfg.name} MCP server")
+        except na.NetworkAccessBlocked as exc:
+            return exc
+        return None
+
     def connect(self, name: str) -> Dict[str, Any]:
         err = self._precheck(name)
         if err:
@@ -551,6 +599,10 @@ class MCPClientService:
         rt = self._runtimes[name]
         if rt.config.disabled:
             return {"success": False, "error": f"Server '{name}' is disabled in its configuration"}
+        refused = self.network_refusal(rt.config)
+        if refused is not None:
+            return {"success": False, "server": name, "error": refused.message,
+                    "network_access": refused.to_dict()}
         t0 = time.time()
         try:
             res = self._run(self._connect_async(name), timeout=app_config.MCP_CONNECT_TIMEOUT + 15)
@@ -590,8 +642,23 @@ class MCPClientService:
         rt = self._runtimes[name]
         if rt.connected:
             return None
+        # A server that just failed to start is not tried again on every call:
+        # each attempt can wait out the whole connect timeout, in the middle
+        # of a chat turn.
+        failed_at = self._connect_failed_at.get(name)
+        if failed_at and time.time() - failed_at < RECONNECT_COOLDOWN_S:
+            wait = int(RECONNECT_COOLDOWN_S - (time.time() - failed_at)) + 1
+            return {"success": False, "server": name,
+                    "error": (f"MCP server '{name}' did not start a moment ago ({rt.last_error or 'no detail'}); "
+                              f"not retried for another {wait} s. Connect it from MCP Servers to retry now.")}
         res = self.connect(name)
-        return None if res.get("success") else res
+        if res.get("success"):
+            self._connect_failed_at.pop(name, None)
+            return None
+        if res.get("network_access"):
+            return res  # not a failed start: asked again once the mode allows it
+        self._connect_failed_at[name] = time.time()
+        return res
 
     def get_tool(self, server: str, tool: str) -> Optional[Dict[str, Any]]:
         rt = self._runtimes.get(server)
@@ -870,7 +937,9 @@ class MCPClientService:
             if rt.config.auto_connect and not rt.config.disabled and not rt.connected:
                 res = self.connect(name)
                 results[name] = res.get("success", False)
-                if not res.get("success"):
+                if res.get("network_access"):
+                    logger.info(f"MCP autoconnect '{name}' skipped: {res.get('error')}")
+                elif not res.get("success"):
                     logger.warning(f"MCP autoconnect '{name}' failed: {res.get('error')}")
         return {"success": True, "results": results}
 

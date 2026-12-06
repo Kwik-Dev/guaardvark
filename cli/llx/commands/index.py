@@ -2,7 +2,7 @@
 
 import typer
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx import output
 
@@ -12,8 +12,8 @@ index_app = typer.Typer(help="Document and entity indexing for RAG", no_args_is_
 @index_app.command("document")
 def index_document(
     doc_id: int = typer.Argument(..., help="Document ID to index"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Trigger indexing for a document."""
     server = server or get_global_server()
@@ -21,25 +21,22 @@ def index_document(
     output.set_json_mode(json_out)
     try:
         client = get_client(server)
-        data = client.post(f"/api/index/{doc_id}")
+        # The route reads a JSON body, so an empty one is sent.
+        data = client.post(f"/api/index/{doc_id}", json={})
 
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": data})
         else:
             output.print_success(f"Indexing triggered for document {doc_id}")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @index_app.command("status")
 def index_status(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show entity indexing status."""
     server = server or get_global_server()
@@ -55,20 +52,16 @@ def index_status(
         else:
             output.print_kv(counts, title="Entity Indexing Status")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @index_app.command("entity")
 def index_entity(
     entity_type: str = typer.Option(..., "--type", "-t", help="Entity type: client, project, website, task"),
     entity_id: int = typer.Option(..., "--id", help="Entity ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Index a single entity by type and ID."""
     server = server or get_global_server()
@@ -96,18 +89,14 @@ def index_entity(
                 output.print_error(data.get("error", "Indexing failed"), code="INDEXING_FAILED")
                 raise typer.Exit(1)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @index_app.command("all")
 def index_all(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Index all entities in the database."""
     server = server or get_global_server()
@@ -126,9 +115,5 @@ def index_all(
                 output.print_error(data.get("error", "Indexing failed"), code="INDEXING_FAILED")
                 raise typer.Exit(1)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

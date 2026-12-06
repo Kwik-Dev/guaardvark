@@ -32,12 +32,17 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 # Mirror of PluginManager.GPU_EXCLUSIVE_PLUGIN_IDS — avoid import cycle at module load.
 GPU_EXCLUSIVE_PLUGIN_IDS = frozenset({"ollama", "comfyui"})
+
+# Services a page change never stops, even one a page started. Ollama serves
+# chat for the Discord bot, the CLI, MCP and agents as well as the open page;
+# its GPU memory is freed by unloading the model, not by stopping the service.
+ROUTE_KEEPS_RUNNING = frozenset({"ollama"})
 
 # Frontend route → sidecar plugins required for that page.
 # In-process models (SD pipeline, whisper.cpp) stay in gpu_memory_orchestrator.
@@ -157,11 +162,26 @@ def plugins_for_route(route: str) -> List[str]:
     # Try exact first for phased sub-intents (storyboard only etc.), then normalized.
     seen: Set[str] = set()
     out: List[str] = []
+    declared = _manifest_routes()
     for key in (route, _normalize_route(route)):
-        for pid in ROUTE_PLUGIN_MAP.get(key, []):
+        for pid in ROUTE_PLUGIN_MAP.get(key, []) + declared.get(key, []):
             if pid not in seen:
                 seen.add(pid)
                 out.append(pid)
+    return out
+
+
+def _manifest_routes() -> Dict[str, List[str]]:
+    """Route -> plugin ids from the ``routes`` key of plugin manifests."""
+    try:
+        registry, _ = _registry_and_user_prefs()
+        plugins = registry.get_all_plugins()
+    except Exception:
+        return {}
+    out: Dict[str, List[str]] = {}
+    for pid, meta in plugins.items():
+        for route in getattr(meta, "routes", None) or []:
+            out.setdefault(route, []).append(pid)
     return out
 
 
@@ -209,6 +229,48 @@ def ensure_plugins_for_stage(
         get_orchestrator().prepare_for_stage(context, stage)
     except Exception:
         logger.warning("GPU prepare_for_stage failed for %s/%s (non-fatal)", context, stage)
+
+
+def _registry_and_user_prefs():
+    """The plugin registry and the person's on/off choices (user_enabled).
+
+    Uses the process's PluginManager when one exists; otherwise reads the
+    registry and the state file directly, because building a manager probes,
+    kills orphans and restores services.
+    """
+    from backend.plugins import plugin_manager as manager_module
+    manager = getattr(manager_module, "_manager", None)
+    if manager is not None:
+        return manager.registry, manager.state_store.get_user_enabled()
+    from backend.plugins.plugin_registry import get_plugin_registry
+    from backend.plugins.plugin_state_store import PluginStateStore
+    registry = get_plugin_registry()
+    store = PluginStateStore(registry.plugins_dir.parent / "data" / "plugin_state.json")
+    return registry, store.get_user_enabled()
+
+
+def job_plugin_blocker(plugin_id: str) -> Optional[Tuple[str, str]]:
+    """(reason, remedy) when a job could not get ``plugin_id`` started once it
+    reaches the stage that needs it, else None.
+
+    A plugin the person turned off on the Plugins page is never started for a
+    job (the veto in _try_start_plugin), and one that is not installed cannot
+    be. Long pipelines read this before they spend GPU time on the stages that
+    come first. Reads only; never enables anything.
+    """
+    try:
+        registry, prefs = _registry_and_user_prefs()
+        meta = registry.get_plugin(plugin_id)
+        if meta is None:
+            return (f"The {plugin_id} plugin is not installed",
+                    f"Restore plugins/{plugin_id} in this checkout")
+        name = getattr(meta, "name", None) or plugin_id
+        if prefs.get(plugin_id) is False:
+            return (f"The {name} plugin is turned off",
+                    f"Turn it on from the Plugins page (or POST /api/plugins/{plugin_id}/enable)")
+    except Exception as exc:  # noqa: BLE001 - an unreadable state store blocks nothing
+        logger.warning("plugin_bridge: could not read the state of %s: %s", plugin_id, exc)
+    return None
 
 
 def get_orchestrator_state() -> Dict[str, Any]:
@@ -334,6 +396,43 @@ def manual_stop_blocked_reason(plugin_id: str) -> Optional[str]:
     return None
 
 
+AUDIO_FOUNDRY_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
+
+
+def _audio_foundry_jobs_blocked_reason() -> Optional[str]:
+    """Why stopping Audio Foundry now would end a song or voice-over, or None.
+
+    Reads the sidecar's own job list (GET /jobs). Requests the sidecar answers
+    inline, without a job id, are reported there as ``inline_active``. A
+    sidecar that refuses the connection has nothing to protect; one that
+    answers badly or too slowly is kept, since a busy service is the likelier
+    cause.
+    """
+    import requests
+
+    base = "http://127.0.0.1:8206"
+    try:
+        pm = _plugin_manager()
+        meta = pm.registry.get_plugin("audio_foundry")
+        base = (pm._service_url(meta) if meta is not None else None) or base
+    except Exception:
+        pass
+    try:
+        resp = requests.get(f"{base.rstrip('/')}/jobs", timeout=(1.0, 5.0))
+        resp.raise_for_status()
+        payload = resp.json()
+        jobs = payload.get("jobs") or []
+        inline = int(payload.get("inline_active") or 0)
+    except requests.ConnectionError:
+        return None
+    except Exception as e:  # noqa: BLE001 - timeout, HTTP error or bad JSON
+        return f"Audio Foundry did not report its jobs ({e.__class__.__name__})"
+    active = [j for j in jobs if isinstance(j, dict) and j.get("status") in AUDIO_FOUNDRY_ACTIVE_JOB_STATES]
+    if active or inline > 0:
+        return f"{len(active) + max(inline, 0)} audio job(s) queued or running in Audio Foundry"
+    return None
+
+
 def _stop_blocked_reason(plugin_id: str) -> Optional[str]:
     """Return a human reason if an active job blocks stopping this plugin."""
     if plugin_id == "upscaling":
@@ -342,6 +441,10 @@ def _stop_blocked_reason(plugin_id: str) -> Optional[str]:
         n = _count_active_video_render_jobs()
         if n > 0:
             return f"{n} active video render job(s) in progress"
+    if plugin_id == "audio_foundry":
+        reason = _audio_foundry_jobs_blocked_reason()
+        if reason:
+            return reason
 
     try:
         from backend.services.job_operation_gate import get_gate
@@ -376,13 +479,12 @@ def _stop_blocked_reason(plugin_id: str) -> Optional[str]:
 
 
 def _is_external(plugin_id: str) -> bool:
-    """The Ollama card's "I run Ollama myself: never start or stop it" switch.
-    An external plugin is never claimed, started or stopped by the orchestrator."""
-    if plugin_id != "ollama":
-        return False
+    """The Ollama or ComfyUI card's "I run it myself: never start or stop it"
+    switch. An external plugin is never claimed, started or stopped by the
+    orchestrator."""
     try:
-        from backend.plugins.plugin_manager import ollama_is_external
-        return ollama_is_external()
+        from backend.plugins.plugin_manager import plugin_is_external
+        return plugin_is_external(plugin_id)
     except Exception:
         return False
 
@@ -427,7 +529,7 @@ def _resolve_gpu_conflict(needed: Set[str]) -> List[Dict[str, Any]]:
     actions: List[Dict[str, Any]] = []
     pm = _plugin_manager()
     for pid in GPU_EXCLUSIVE_PLUGIN_IDS:
-        if pid in needed or not _is_running(pid):
+        if pid in needed or pid in ROUTE_KEEPS_RUNNING or not _is_running(pid):
             continue
         with _state_lock:
             if pid in _user_controlled:
@@ -496,8 +598,17 @@ def service_down_message(plugin_id: str, context: Optional[str] = None, why: str
     Names the plugin and how to start it. While automatic start is off for
     this kind of job (``context``, see _start_switches) it names the setting
     that turns it on; when automatic start is on and did not help, ``why``.
+    For a ComfyUI the user runs themselves (the card's switch) it names the
+    address and the switch instead, since nothing here may start it.
     Changes no default.
     """
+    if plugin_id == "comfyui" and _is_external(plugin_id):
+        from backend.plugins.plugin_manager import external_down_message
+        try:
+            from backend.config import COMFYUI_URL as url
+        except Exception:  # noqa: BLE001 - the sentence still names the switch
+            url = "ComfyUI's address"
+        return external_down_message(plugin_id, url)
     label = SERVICE_LABELS.get(plugin_id, plugin_id)
     text = (f"{label} is not running. Start the {label} plugin on the Plugins page "
             f"(or POST /api/plugins/{plugin_id}/start)")
@@ -715,6 +826,7 @@ def prepare_plugins_for_route(route: str) -> Dict[str, Any]:
             to_release = [
                 pid for pid in _orchestrator_claims
                 if pid not in needed and pid not in _user_controlled
+                and pid not in ROUTE_KEEPS_RUNNING
             ]
         for pid in to_release:
             if pid in prev_needed or pid not in needed:
@@ -752,9 +864,11 @@ def prepare_plugins_for_route(route: str) -> Dict[str, Any]:
             })
             continue
 
+        # A plugin already running is not claimed: something else started it
+        # (start.sh, the Plugins page, a job) and may still use it, as the
+        # Discord bot, CLI and MCP use Ollama. Only what a route starts is
+        # stopped by a later route change or GPU swap.
         if _is_running(plugin_id):
-            with _state_lock:
-                _orchestrator_claims.add(plugin_id)
             actions.append({"action": "already_running", "plugin_id": plugin_id})
             continue
 
@@ -816,4 +930,99 @@ def prepare_plugins_for_route(route: str) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("plugin_bridge: stage ensure failed for %s: %s", route, exc)
     _emit_plugins_status(f"route:{route}")
+    return result
+
+
+def _lift_user_stop(plugin_id: str) -> Optional[str]:
+    """Undo a person's earlier stop or disable of ``plugin_id``, because they
+    have now asked for it. Returns why it could not be enabled, or None."""
+    if _is_external(plugin_id) or _is_running(plugin_id):
+        return None
+    with _state_lock:
+        _user_controlled.discard(plugin_id)
+    pm = _plugin_manager()
+    try:
+        disabled = (
+            pm.state_store.get_user_enabled().get(plugin_id) is False
+            or not pm.is_effectively_enabled(plugin_id)
+        )
+    except Exception:
+        disabled = False
+    if not disabled:
+        return None
+    res = pm.enable_plugin(plugin_id)
+    if not res.get("success"):
+        return f"could not enable '{plugin_id}': {res.get('error')}"
+    logger.info("plugin_bridge: enabled '%s' at a person's request", plugin_id)
+    return None
+
+
+def start_route_plugins(route: str, *, prepare=None) -> Dict[str, Any]:
+    """A person clicked Start for the plugins ``route`` needs.
+
+    The click lifts their earlier stop or disable of those plugins, then the
+    normal route path runs (``prepare``: the GPU orchestrator's
+    prepare_for_route from the API, prepare_plugins_for_route by default). A
+    plugin that path starts is claimed and stopped again when the person
+    leaves the page; one that was already running is left as it was. With the
+    auto-orchestrator off this is a plain start, kept until someone stops it.
+
+    Returns the route result plus ``success``, ``error`` and ``started`` (one
+    row per plugin: plugin_id, running, outcome, error).
+    """
+    needed = plugins_for_route(route)
+    lift_errors: Dict[str, str] = {}
+    for pid in needed:
+        err = _lift_user_stop(pid)
+        if err:
+            lift_errors[pid] = err
+
+    outcomes: Dict[str, Dict[str, Any]] = {}
+    if auto_orchestrator_enabled():
+        result = (prepare or prepare_plugins_for_route)(route)
+        bridge = result.get("plugins") if isinstance(result.get("plugins"), dict) else result
+        for action in bridge.get("actions") or []:
+            if action.get("plugin_id") in needed:
+                outcomes[action["plugin_id"]] = action
+        route_error = bridge.get("error")
+    else:
+        result = {"route": route, "plain_start": True}
+        route_error = None
+        for pid in needed:
+            if pid in lift_errors:
+                continue
+            ok, detail = _try_start_plugin(pid)
+            if ok:
+                mark_user_controlled(pid)
+            outcomes[pid] = {
+                "action": "start" if ok else "start_failed",
+                "plugin_id": pid,
+                ("detail" if ok else "error"): detail,
+            }
+
+    rows = []
+    for pid in needed:
+        running = _is_running(pid)
+        action = outcomes.get(pid, {})
+        error = None
+        if not running:
+            error = (
+                lift_errors.get(pid)
+                or action.get("error")
+                or route_error
+                or f"{SERVICE_LABELS.get(pid, pid)} did not start"
+            )
+        rows.append({
+            "plugin_id": pid,
+            "running": running,
+            "outcome": action.get("action"),
+            "error": error,
+        })
+
+    result["started"] = rows
+    result["success"] = bool(rows) and all(r["running"] for r in rows)
+    if not rows:
+        result["error"] = f"no plugin is declared for {route}"
+    else:
+        result["error"] = "; ".join(r["error"] for r in rows if r["error"]) or None
     return result

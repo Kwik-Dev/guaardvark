@@ -1,4 +1,5 @@
 """Tests for per-architecture KV sizing and non-sticky num_ctx fallback."""
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -34,6 +35,37 @@ GEMMA4_E4B_INFO = dict(
     parameter_count=7_996_157_674,
     native_context=131_072,
 )
+
+
+# qwen3.5:4b as Ollama 0.40.15 describes it: 4.21B params, a 3,170 MiB file.
+QWEN35_4B_INFO = {
+    "size_mb": 3170.0,
+    "parameter_count": 4_205_751_296,
+    "native_context": 262_144,
+    "architecture": "qwen35",
+    "families": ["qwen35"],
+    "quantization": "Q4_K_M",
+    "is_vision": False,
+    "capabilities": ["completion", "tools", "thinking"],
+}
+QWEN35_08B_INFO = dict(QWEN35_4B_INFO, size_mb=1261.0, parameter_count=752_393_024)
+QWEN35_9B_INFO = dict(QWEN35_4B_INFO, size_mb=6297.0, parameter_count=9_197_093_888)
+
+# An 8 GB machine without an NVIDIA card (7,834 MB total), with Guaardvark running.
+CPU8_RESOURCES = {
+    "gpu_free_mb": 0.0,
+    "gpu_total_mb": 0.0,
+    "ram_free_mb": 4400.0,
+    "ram_total_mb": 7834.0,
+}
+
+MIB = 1024 * 1024
+
+
+@pytest.fixture(autouse=True)
+def _nothing_loaded(monkeypatch):
+    """No model is loaded unless a test says so; sizing never reads the real /api/ps."""
+    monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [])
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +140,329 @@ class TestOverheadProfile:
                   - orm._estimate_total_overhead_mb(params, 8192, profile))
         # Observed growth 8192 -> 32768 on e4b was 278 MiB.
         assert growth >= 278
+
+
+class TestQwen35Profile:
+    """Growth figures are the 2026-11-08 measurements recorded beside the profile."""
+
+    def test_matched_by_family_and_by_name(self):
+        profile = orm.OVERHEAD_PROFILES["qwen35"]
+        assert orm.overhead_profile("anything:latest", {"architecture": "qwen35"}) is profile
+        assert orm.overhead_profile("qwen3.5:4b", {"architecture": "unknown"}) is profile
+        assert orm.overhead_profile("qwen3:8b", {"architecture": "qwen3"}) is orm.FALLBACK_OVERHEAD
+
+    def test_4b_does_not_undershoot_measured_growth(self):
+        params, profile = QWEN35_4B_INFO["parameter_count"], orm.OVERHEAD_PROFILES["qwen35"]
+        est = lambda ctx: orm._estimate_total_overhead_mb(params, ctx, profile)
+        assert est(16384) - est(2048) >= 524    # CPU: 3,004 -> 3,528 MB
+        assert est(32768) - est(2048) >= 1096   # card: 3,831 -> 4,927 MiB
+
+    def test_small_and_large_sizes_do_not_undershoot(self):
+        profile = orm.OVERHEAD_PROFILES["qwen35"]
+        for info, measured in ((QWEN35_08B_INFO, 570), (QWEN35_9B_INFO, 1126)):
+            params = info["parameter_count"]
+            growth = (orm._estimate_total_overhead_mb(params, 32768, profile)
+                      - orm._estimate_total_overhead_mb(params, 2048, profile))
+            assert growth >= measured
+
+    def test_4b_estimate_is_far_below_flat_fallback(self):
+        params = QWEN35_4B_INFO["parameter_count"]
+        qwen = orm._estimate_total_overhead_mb(params, 8192, orm.OVERHEAD_PROFILES["qwen35"])
+        assert qwen < orm._estimate_total_overhead_mb(params, 8192) / 5
+
+
+class TestRamReserve:
+    @pytest.mark.parametrize("total,reserve", [
+        (7834.0, 7834.0 * 0.25),
+        (4096.0, orm.RAM_RESERVE_MIN_MB),
+        (32768.0, 8192.0),
+        (65536.0, orm.RAM_RESERVE_MB),
+        (0.0, orm.RAM_RESERVE_MB),
+    ])
+    def test_a_quarter_of_ram_within_bounds(self, total, reserve):
+        assert orm.ram_reserve_mb(total) == pytest.approx(reserve)
+
+
+class TestNumCtxOverride:
+    """GUAARDVARK_NUM_CTX: a size set for a model replaces the sizing."""
+
+    @pytest.fixture(autouse=True)
+    def _no_override(self, monkeypatch):
+        monkeypatch.delenv(orm.NUM_CTX_ENV, raising=False)
+
+    def test_unset_leaves_the_sizing_alone(self):
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            sized = orm.decide_num_ctx("qwen3.5:4b")
+        assert orm.num_ctx_override("qwen3.5:4b") is None
+        assert sized.resolved and sized.num_ctx < orm.MAX_NUM_CTX
+
+    def test_named_model_gets_its_size_above_the_ceiling(self, monkeypatch):
+        monkeypatch.setenv(orm.NUM_CTX_ENV, "qwen3.5:4b=65536, gemma4:12b=16384")
+        with patch.object(orm, "get_model_info", side_effect=AssertionError("not sized")):
+            assert orm.decide_num_ctx("qwen3.5:4b") == orm.NumCtxDecision(65536, resolved=True)
+            assert orm.decide_num_ctx("gemma4:12b").num_ctx == 16384
+
+    def test_untagged_name_means_latest(self, monkeypatch):
+        monkeypatch.setenv(orm.NUM_CTX_ENV, "Qwen3.8=32768")
+        assert orm.num_ctx_override("qwen3.8:latest") == 32768
+        assert orm.num_ctx_override("qwen3.8") == 32768
+        assert orm.num_ctx_override("qwen3.8:27b") is None
+
+    def test_other_models_are_still_sized(self, monkeypatch):
+        monkeypatch.setenv(orm.NUM_CTX_ENV, "gemma4:12b=65536")
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx < orm.MAX_NUM_CTX
+
+    def test_pre_load_check_recommends_the_set_size(self, monkeypatch):
+        monkeypatch.setenv(orm.NUM_CTX_ENV, "qwen3.5:4b=65536")
+        with patch.object(orm, "get_model_info", return_value=None):
+            assert orm.validate_model_before_load("qwen3.5:4b")[2] == 65536
+        # 3,170 MB of weights against the 8 GB machine's 2,442 MB budget: still
+        # reported as not fitting, with the set size kept.
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            safe, _reason, num_ctx = orm.validate_model_before_load("qwen3.5:4b")
+        assert not safe and num_ctx == 65536
+
+    @pytest.mark.parametrize("raw", ["qwen3.5:4b", "qwen3.5:4b=", "qwen3.5:4b=big", "qwen3.5:4b=0", "=8192"])
+    def test_malformed_entries_are_ignored(self, monkeypatch, raw):
+        monkeypatch.setenv(orm.NUM_CTX_ENV, f"{raw},gemma4:12b=16384")
+        assert orm.num_ctx_override("qwen3.5:4b") is None
+        assert orm.num_ctx_override("gemma4:12b") == 16384
+
+
+class TestSmallMachine:
+    """The web UI's chat prompt measured 2,131-2,431 tokens (2026-11-08)."""
+
+    def _loaded(self, monkeypatch, size_mb, vram_mb, ctx=8192):
+        entry = {"name": "qwen3.5:4b", "model": "qwen3.5:4b", "context_length": ctx,
+                 "size": int(size_mb * MIB), "size_vram": int(vram_mb * MIB)}
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [entry])
+
+    def test_floor_clears_the_ui_prompt(self):
+        assert orm.MIN_NUM_CTX >= 4096
+
+    def test_loaded_model_keeps_its_window_beside_itself(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 320)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_a_model_wholly_on_the_cpu_counts_too(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 0)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_another_loaded_model_is_not_counted(self, monkeypatch):
+        entry = {"name": "nomic-embed-text:latest", "model": "nomic-embed-text:latest",
+                 "size": 414 * MIB, "size_vram": 0}
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [entry])
+        monkeypatch.setattr(orm, "model_digests", lambda name, tags=None: frozenset())
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == orm.MIN_NUM_CTX
+
+    def test_unloaded_model_on_8gb_gets_more_than_the_floor(self):
+        resources = dict(CPU8_RESOURCES, ram_free_mb=5400.0)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=resources):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == 7168
+
+    def test_its_own_memory_never_grows_a_loaded_model(self, monkeypatch):
+        """7,168 unloaded and 8,192 loaded would reload the model on every change."""
+        self._loaded(monkeypatch, 3004, 320, ctx=7168)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == 7168
+
+    def test_a_model_loaded_below_the_floor_is_raised_to_it(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 320, ctx=2048)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == orm.MIN_NUM_CTX
+
+    def test_memory_freed_elsewhere_still_grows_a_loaded_model(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 320, ctx=4096)
+        roomy = dict(CPU8_RESOURCES, ram_free_mb=6000.0)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=roomy):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_a_shrinking_budget_still_shrinks_a_loaded_model(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 320, ctx=8192)
+        tight = dict(CPU8_RESOURCES, ram_free_mb=2600.0)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=tight):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx < 8192
+
+    def test_validation_sizes_from_the_same_memory(self, monkeypatch):
+        self._loaded(monkeypatch, 3004, 320)
+        with patch.object(orm, "get_model_info", return_value=QWEN35_4B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=CPU8_RESOURCES):
+            safe, _, num_ctx = orm.validate_model_before_load("qwen3.5:4b")
+        assert safe is True
+        assert num_ctx == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_a_short_native_window_is_not_exceeded(self):
+        info = dict(QWEN35_4B_INFO, native_context=2048)
+        starved = dict(CPU8_RESOURCES, ram_free_mb=500.0)
+        with patch.object(orm, "get_model_info", return_value=info), \
+             patch.object(orm, "get_system_resources", return_value=starved):
+            assert orm.decide_num_ctx("qwen3.5:4b").num_ctx == 2048
+            assert orm.validate_model_before_load("qwen3.5:4b")[2] == 2048
+
+
+class TestLoadedOnGpu:
+    """A model sized while it is loaded on the GPU reads its own share as used:
+    gemma4:12b on a 16 GB card got 32,768 before its load and 8,192 after."""
+
+    BESIDE_ITSELF = dict(GPU16_RESOURCES, gpu_free_mb=7772.0)
+
+    def _loaded(self, monkeypatch, ctx, size=1454553168, size_vram=1454553168):
+        # size and size_vram as Ollama 0.40's llamacpp runner reports a loaded gemma4:12b.
+        entry = {"name": "gemma4:12b", "model": "gemma4:12b", "context_length": ctx,
+                 "size": size, "size_vram": size_vram}
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [entry])
+
+    def _decide(self):
+        with patch.object(orm, "get_model_info", return_value=GEMMA4_12B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=self.BESIDE_ITSELF):
+            return orm.decide_num_ctx("gemma4:12b").num_ctx
+
+    def test_it_keeps_the_window_it_is_loaded_with(self, monkeypatch):
+        self._loaded(monkeypatch, 32768)
+        assert self._decide() == 32768
+
+    def test_it_does_not_grow_past_what_the_free_memory_gives(self, monkeypatch):
+        self._loaded(monkeypatch, 8192)
+        assert self._decide() == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_an_oversized_load_is_capped(self, monkeypatch):
+        self._loaded(monkeypatch, 262144)
+        assert self._decide() == orm.MAX_NUM_CTX
+
+    def test_a_model_split_with_the_cpu_is_sized_as_before(self, monkeypatch):
+        self._loaded(monkeypatch, 32768, size=9000 * MIB, size_vram=6000 * MIB)
+        assert self._decide() == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_validation_recommends_the_same_window(self, monkeypatch):
+        self._loaded(monkeypatch, 32768)
+        with patch.object(orm, "get_model_info", return_value=GEMMA4_12B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=self.BESIDE_ITSELF):
+            safe, _, num_ctx = orm.validate_model_before_load("gemma4:12b")
+        assert safe is True and num_ctx == 32768
+
+
+
+class TestLoadInFlight:
+    """Mid-load a model holds its memory but is not in /api/ps: sized then,
+    gemma4:12b on a 16 GB card got 8,192 while a warm-up loaded it at 32,768."""
+
+    MID_LOAD = dict(GPU16_RESOURCES, gpu_free_mb=6740.0)
+
+    def _decide(self, monkeypatch):
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [])
+        with patch.object(orm, "get_model_info", return_value=GEMMA4_12B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=self.MID_LOAD):
+            return orm.decide_num_ctx("gemma4:12b").num_ctx
+
+    def test_sizing_during_a_load_returns_the_window_being_loaded(self, monkeypatch):
+        with orm.load_in_flight("gemma4:12b", 32768):
+            assert self._decide(monkeypatch) == 32768
+
+    def test_after_the_load_sizing_measures_again(self, monkeypatch):
+        with orm.load_in_flight("gemma4:12b", 32768):
+            pass
+        assert self._decide(monkeypatch) == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_another_model_is_not_affected(self, monkeypatch):
+        with orm.load_in_flight("qwen3.5:9b", 32768):
+            assert self._decide(monkeypatch) == orm.DEFAULT_TEXT_NUM_CTX
+
+    def test_the_mark_is_cleared_when_the_request_fails(self, monkeypatch):
+        try:
+            with orm.load_in_flight("gemma4:12b", 32768):
+                raise RuntimeError("load failed")
+        except RuntimeError:
+            pass
+        assert orm._window_in_flight("gemma4:12b") == 0
+
+    def test_validation_recommends_the_window_being_loaded(self, monkeypatch):
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [])
+        with orm.load_in_flight("gemma4:12b", 32768), \
+             patch.object(orm, "get_model_info", return_value=GEMMA4_12B_INFO), \
+             patch.object(orm, "get_system_resources", return_value=self.MID_LOAD):
+            safe, _, num_ctx = orm.validate_model_before_load("gemma4:12b")
+        assert safe is True and num_ctx == 32768
+
+
+class TestFollowLoadedWindow:
+    """A long-lived instance sized while another process loads the model keeps
+    that size: the Celery worker's startup LLM got 8,192 beside a 32,768 load."""
+
+    def _llm(self, ctx=8192, model="gemma4:12b"):
+        return SimpleNamespace(model=model, context_window=ctx, additional_kwargs={"num_ctx": ctx})
+
+    def _loaded(self, monkeypatch, ctx, size=1454553168, size_vram=1454553168):
+        entry = {"name": "gemma4:12b", "model": "gemma4:12b", "context_length": ctx,
+                 "size": size, "size_vram": size_vram}
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [entry])
+
+    def _follow(self, llm):
+        with patch.object(orm, "get_model_info", return_value=GEMMA4_12B_INFO):
+            return orm.follow_loaded_window(llm)
+
+    def test_it_takes_the_window_the_model_is_loaded_with(self, monkeypatch):
+        self._loaded(monkeypatch, 32768)
+        llm = self._llm(8192)
+        assert self._follow(llm) == 32768
+        assert llm.context_window == 32768
+        assert llm.additional_kwargs["num_ctx"] == 32768
+
+    def test_it_shrinks_to_a_smaller_loaded_window(self, monkeypatch):
+        self._loaded(monkeypatch, 8192)
+        llm = self._llm(32768)
+        assert self._follow(llm) == 8192
+        assert llm.additional_kwargs["num_ctx"] == 8192
+
+    def test_a_model_that_is_not_loaded_keeps_its_window(self, monkeypatch):
+        monkeypatch.setattr(orm, "resident_models", lambda ttl_s=orm.RESIDENT_TTL_S: [])
+        llm = self._llm(8192)
+        assert self._follow(llm) == 8192
+        assert llm.additional_kwargs["num_ctx"] == 8192
+
+    def test_a_model_split_with_the_cpu_keeps_its_window(self, monkeypatch):
+        self._loaded(monkeypatch, 32768, size=9_000_000_000, size_vram=6_000_000_000)
+        assert self._follow(self._llm(8192)) == 8192
+
+    def test_an_oversized_load_is_capped(self, monkeypatch):
+        self._loaded(monkeypatch, 262144)
+        assert self._follow(self._llm(8192)) == orm.MAX_NUM_CTX
+
+    def test_a_size_set_in_the_environment_wins(self, monkeypatch):
+        self._loaded(monkeypatch, 32768)
+        monkeypatch.setenv(orm.NUM_CTX_ENV, "gemma4:12b=4096")
+        assert self._follow(self._llm(4096)) == 4096
+
+    def test_an_unreadable_ollama_leaves_the_window(self, monkeypatch):
+        def boom(ttl_s=orm.RESIDENT_TTL_S):
+            raise requests.ConnectionError("down")
+        monkeypatch.setattr(orm, "resident_models", boom)
+        assert self._follow(self._llm(8192)) == 8192
+
+    def test_it_stops_being_provisional(self, monkeypatch):
+        self._loaded(monkeypatch, 32768)
+        llm = _Weakrefable(model="gemma4:12b", context_window=8192, additional_kwargs={"num_ctx": 8192})
+        orm.mark_provisional(llm, resolved=False)
+        self._follow(llm)
+        assert orm.is_provisional(llm) is False
+
+
+class _Weakrefable(SimpleNamespace):
+    pass
 
 
 class TestDecideNumCtx:

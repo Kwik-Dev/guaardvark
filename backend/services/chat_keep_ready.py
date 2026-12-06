@@ -1,5 +1,5 @@
 """Keep ready, for Settings → Models → Chat: the active chat model stays loaded
-with no idle timeout, steps aside for image, video and training work, and is
+with no idle timeout, steps aside for image, video, music and training work, and is
 loaded again once that work has released the card.
 
 The switch is ``GUAARDVARK_CHAT_KEEP_READY`` in ``.env`` and in this process's
@@ -125,6 +125,22 @@ def _ollama_url() -> str:
 def _gpu_busy_reason() -> Optional[str]:
     """Why the card is not free for the chat model now, or None."""
     try:
+        from backend.services.gpu_memory_orchestrator import get_orchestrator_if_created
+        orch = get_orchestrator_if_created()
+        holder = orch.exclusive_holder() if orch is not None else None
+        if holder:
+            # Music (ACE-Step) asks for the whole card. Loading the chat model
+            # into the gap between its eviction and its load, or beside it,
+            # leaves the next song or arrangement out of memory.
+            return f"{holder} needs the whole card"
+        cleared = orch.chat_cleared_for() if orch is not None else None
+        if cleared:
+            # The chat model was unloaded to make room for this one; loading it
+            # back while that model loads or works takes the room away again.
+            return f"{cleared} was given the chat model's memory"
+    except Exception:
+        pass
+    try:
         from backend.services.gpu_resource_coordinator import get_gpu_coordinator
         lock = get_gpu_coordinator().get_gpu_status()
         if not lock.get("available", True):
@@ -137,6 +153,10 @@ def _gpu_busy_reason() -> Optional[str]:
         gate = get_gate().snapshot()
         if gate.get("gpu_busy"):
             return "GPU work is running"
+        if gate.get("gpu_waiting"):
+            # The card is between two jobs; a model loaded now takes the memory
+            # the next one has already measured as free.
+            return "a job is waiting for the GPU"
         if gate.get("gpu_cooldown_remaining_s"):
             return "GPU work just finished"
     except Exception:
@@ -173,14 +193,62 @@ def _model_size_mb(model: str) -> Optional[int]:
     return None
 
 
-def _loaded_entry(model: str) -> Optional[dict]:
+def _loaded_entry(model: str, timeout: float = 5) -> Optional[dict]:
     """The model's /api/ps entry, None when it is not loaded. Raises when
-    Ollama does not answer."""
-    running = requests.get(f"{_ollama_url()}/api/ps", timeout=5).json().get("models", [])
+    Ollama does not answer.
+
+    Ollama 0.40 lists a model first loaded by a ``llamacpp:<digest>`` alias as
+    ``sha256-<digest>:latest``, so an entry also matches by build when the name
+    resolves to exactly one. Matching by name alone reloaded such a model on
+    every pass."""
+    running = requests.get(f"{_ollama_url()}/api/ps", timeout=timeout).json().get("models", [])
     for entry in running:
         if same_model(entry.get("name"), model):
             return entry
+    if running:
+        from backend.utils.ollama_resource_manager import _short_digest, model_digests
+        digests = model_digests(model)
+        if len(digests) == 1:
+            for entry in running:
+                if _short_digest(entry.get("digest")) in digests:
+                    return entry
     return None
+
+
+def _chat_num_ctx(model: str) -> Optional[int]:
+    """The num_ctx chat sends for ``model``, so the load here is the one chat reuses.
+
+    Ollama reloads a loaded model when a request asks for another num_ctx
+    (gemma4:e2b, 2026-11-03: about 2 s each way, 0.02 s when it matches), and a
+    load without one runs at the Modelfile's default. The window comes from the
+    instance chat calls: AgentBrain's, else the app's, else the resource
+    manager's sizing for the model.
+    """
+    from backend.services.brain_state import BrainState
+    from backend.utils.ollama_resource_manager import chat_num_ctx, resolve_num_ctx
+
+    state = BrainState.existing()
+    candidates = []
+    if state is not None:
+        candidates.append(getattr(state, "llm", None))
+        app = getattr(state, "_app", None)
+        if app is not None:
+            candidates.append(app.config.get("LLAMA_INDEX_LLM"))
+    for llm in candidates:
+        name = getattr(llm, "model", None)
+        if not name or not (same_model(name, model) or _same_build(name, model)):
+            continue
+        return chat_num_ctx(llm)
+    try:
+        return resolve_num_ctx(model)
+    except Exception:
+        return None
+
+
+def _same_build(a: str, b: str) -> bool:
+    from backend.utils.ollama_resource_manager import model_digests
+    da, db = model_digests(a), model_digests(b)
+    return len(da) == 1 and da == db
 
 
 def _pinned(entry: dict) -> bool:
@@ -194,18 +262,32 @@ def _pinned(entry: dict) -> bool:
 
 def _load(model: str) -> None:
     started = time.monotonic()
+    body = {"model": model, "prompt": "", "keep_alive": -1}
+    num_ctx = _chat_num_ctx(model)
+    if num_ctx:
+        body["options"] = {"num_ctx": num_ctx}
+    from backend.utils.ollama_resource_manager import load_in_flight
     try:
         # An empty prompt loads the model and returns; keep_alive -1 keeps it.
-        response = requests.post(
-            f"{_ollama_url()}/api/generate",
-            json={"model": model, "prompt": "", "keep_alive": -1},
-            timeout=300,
-        )
+        with load_in_flight(model, num_ctx):
+            response = requests.post(f"{_ollama_url()}/api/generate", json=body, timeout=300)
         response.raise_for_status()
         _set_status("ready", model=model)
-        logger.info("Keep ready: %s loaded in %.1f s", model, time.monotonic() - started)
+        logger.info("Keep ready: %s loaded at num_ctx %s in %.1f s", model, num_ctx, time.monotonic() - started)
     except Exception as e:
         _set_status("waiting", f"loading {model} failed: {e}", model)
+
+
+def wait_for_load(timeout_s: float = 60.0) -> None:
+    """Return once a load already under way has finished (or after ``timeout_s``).
+
+    A job that has just claimed the GPU calls this before measuring free memory:
+    a chat model halfway onto the card is not yet counted, so the job would fit
+    on paper, skip the eviction, and run out of memory when the load lands.
+    """
+    thread = _load_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout_s)
 
 
 def _warm_speech() -> None:

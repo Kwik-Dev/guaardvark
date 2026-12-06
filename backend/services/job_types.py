@@ -33,12 +33,14 @@ class JobKind(str, Enum):
     BATCH_CSV = "batch_csv"             # batch_job_rows (bare SQL)
     VIDEO_GEN = "video_gen"             # batch video generation (BatchVideoGenerator)
     MUSIC_VIDEO = "music_video"         # song-driven music video pipeline (MusicVideo row)
-    VIDEO_RENDER = "video_render"       # editor renders (lands in Phase 7 of editor plan)
+    VIDEO_RENDER = "video_render"       # editor renders, live in the progress map
+    IMAGE_BATCH = "image_batch"         # batch image generation (BatchImageGenerator)
     PRODUCTION = "production"           # ViMax-style production pipeline parent
     LORA_TRAIN = "lora_train"           # Per-Subject LoRA training (child of PRODUCTION)
     OUTREACH = "outreach"               # Social outreach Task rows and progress events
     PUBLISH = "publish"                 # Publishing an asset to a social connection
     WEBSITE = "website"                 # Website Task rows (crawl/index/code, type=website_*)
+    VIDEO_ANALYSIS = "video_analysis"   # video style analysis (backend/services/video_style/jobs.py)
     UNIFIED_PROGRESS = "unified"        # in-memory-only process
 
 
@@ -63,14 +65,27 @@ class JobStatus(str, Enum):
         return self in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
 
 
+def wire_time(value: datetime | None) -> str | None:
+    """A time as ISO 8601 with this machine's UTC offset ("2026-12-04T22:05:24.197-05:00").
+
+    Clients read a time without an offset as UTC or as their own zone, so
+    every time /api/jobs and job:event carry has one. Adapters make each
+    time aware from what its source stores; a naive value that still gets
+    here is read as local wall time, what most native rows hold.
+    """
+    if value is None:
+        return None
+    return value.astimezone().isoformat(timespec="milliseconds")
+
+
 def _json_safe(value: Any) -> Any:
     """Recursively coerce values json.dumps can't encode (enums -> .value,
-    datetimes -> isoformat) inside free-form structures like Job.metadata.
+    datetimes -> wire_time) inside free-form structures like Job.metadata.
     Keeps one collector's stray enum from 500-ing the whole /api/jobs response."""
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, datetime):
-        return value.isoformat()
+        return wire_time(value)
     if isinstance(value, dict):
         return {k: _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -106,7 +121,8 @@ class Job:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """Wire-format serialization. ISO datetimes; enum values, not enum repr.
+        """Wire-format serialization. ISO datetimes with a UTC offset
+        (wire_time); enum values, not enum repr.
 
         `metadata` is free-form, so defensively coerce any nested enum/datetime it
         carries — a single unserializable extra from one collector must not 500 the
@@ -115,10 +131,8 @@ class Job:
         d = _json_safe(asdict(self))
         d["kind"] = self.kind.value
         d["status"] = self.status.value
-        if self.started_at is not None:
-            d["started_at"] = self.started_at.isoformat()
-        if self.finished_at is not None:
-            d["finished_at"] = self.finished_at.isoformat()
+        d["started_at"] = wire_time(self.started_at)
+        d["finished_at"] = wire_time(self.finished_at)
         return d
 
 
@@ -131,6 +145,8 @@ class Job:
 _TASK_STATUS_MAP = {
     "pending": JobStatus.PENDING,
     "queued": JobStatus.PENDING,
+    # Scheduled for the night shift or a time; metadata.waiting tells it apart.
+    "waiting": JobStatus.PENDING,
     "in-progress": JobStatus.RUNNING,
     "running": JobStatus.RUNNING,        # tolerate alt casing seen in code
     "paused": JobStatus.PAUSED,
@@ -222,6 +238,7 @@ def map_status(kind: JobKind, native_status: str | None) -> JobStatus:
         JobKind.VIDEO_GEN: _GENERIC_STATUS_MAP,
         JobKind.MUSIC_VIDEO: _GENERIC_STATUS_MAP,
         JobKind.VIDEO_RENDER: _UNIFIED_PROGRESS_STATUS_MAP,
+        JobKind.IMAGE_BATCH: _GENERIC_STATUS_MAP,
         JobKind.LORA_TRAIN: _TRAINING_STATUS_MAP,
     }.get(kind, _GENERIC_STATUS_MAP)
 
@@ -241,6 +258,8 @@ class RenderErrorKind(str, Enum):
     SERVICE_DOWN = "service_down"              # another plugin the job needs (Audio Foundry, ...) is not running
     NODE_MISSING = "node_missing"              # a custom node the graph uses is not loaded
     CARD_TOO_SMALL = "card_too_small"          # the model can never fit this card
+    RAM_TOO_SMALL = "ram_too_small"            # the job needs more system RAM than this machine has
+    LICENSE_NOT_COMMERCIAL = "license_not_commercial"  # Commercial-safe models is on and the model's licence is not
     VRAM_BUSY = "vram_busy"                    # the card did not free up before the wait ran out
     OOM = "oom"                                # out of memory while rendering
     NODE_ERROR = "node_error"                  # a ComfyUI node raised or rejected its inputs
@@ -248,6 +267,7 @@ class RenderErrorKind(str, Enum):
     BLANK_OUTPUT = "blank_output"              # a black, blank or NaN-decoded video
     OUTPUT_MISSING = "output_missing"          # finished, but no video file came back
     CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"                # ComfyUI stopped the render and nothing here asked it to
     UNKNOWN = "unknown"
 
 
@@ -286,6 +306,12 @@ RENDER_ERROR_POLICY: dict[RenderErrorKind, dict[str, Any]] = {
     RenderErrorKind.CARD_TOO_SMALL: {
         "label": "Card too small", "retryable": False, "retry_after_s": [],
         "action": "Pick a lighter model or a smaller size."},
+    RenderErrorKind.RAM_TOO_SMALL: {
+        "label": "Not enough system RAM", "retryable": False, "retry_after_s": [],
+        "action": "Pick a lighter model; the message says how to give this system more RAM."},
+    RenderErrorKind.LICENSE_NOT_COMMERCIAL: {
+        "label": "Licence not commercial", "retryable": False, "retry_after_s": [],
+        "action": "Confirm the licence's conditions when asked, pick another model, or turn Commercial-safe models off in Settings."},
     RenderErrorKind.VRAM_BUSY: {
         "label": "GPU busy", "retryable": True, "retry_after_s": [60, 180],
         "action": "Another job holds the GPU; retry when it finishes."},
@@ -318,6 +344,11 @@ RENDER_ERROR_POLICY: dict[RenderErrorKind, dict[str, Any]] = {
         }},
     RenderErrorKind.CANCELLED: {
         "label": "Cancelled", "retryable": False, "retry_after_s": [], "action": ""},
+    # Not retried by the batch itself: the night shift decides (job_handoff),
+    # once, when its setting allows.
+    RenderErrorKind.INTERRUPTED: {
+        "label": "Stopped from outside", "retryable": False, "retry_after_s": [],
+        "action": "Another program or session told ComfyUI to stop. Run the job again."},
     RenderErrorKind.UNKNOWN: {
         "label": "Render failed", "retryable": False, "retry_after_s": [],
         "action": "logs/backend.log has the details.",
@@ -363,7 +394,11 @@ def describe_failure(kind: "RenderErrorKind | str | None", message: str | None,
     where the policy has one."""
     k = RenderErrorKind(kind) if kind else RenderErrorKind.UNKNOWN
     policy = RENDER_ERROR_POLICY[k]
+    # A Commercial-safe models refusal names the licence a person can
+    # acknowledge to go ahead (model_license.LicenseRefusal).
+    ack = getattr(message, "ack", None)
     return {
+        **({"license": ack} if ack else {}),
         "kind": k.value,
         "label": (policy.get("label_by_surface") or {}).get(surface, policy["label"]),
         "message": str(message or ""),
@@ -398,8 +433,17 @@ def failure_text(kind: "RenderErrorKind | str | None", message: str | None,
 
 def record_text(record: dict[str, Any]) -> str:
     """One line for a failure record describe_failure built: its own label,
-    message and next step (the record already has the job kind's wording)."""
-    text = f"{record['label']}: {record['message']}" if record.get("message") else record["label"]
+    message and next step (the record already has the job kind's wording).
+    A message that repeats the label or opens with it is not prefixed with it
+    ("Cancelled", "Cancelled by user")."""
+    label = record["label"]
+    message = str(record.get("message") or "").strip()
+    if message.casefold().startswith(label.casefold()):
+        text = label + message[len(label):]
+    elif message:
+        text = f"{label}: {message}"
+    else:
+        text = label
     if record.get("action"):
         text += f" Next: {record['action']}"
     if record.get("retryable"):

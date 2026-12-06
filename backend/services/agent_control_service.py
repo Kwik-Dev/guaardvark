@@ -145,6 +145,10 @@ class AgentControlConfig:
     # done guard's rejections, so the episode record ships and the prompt
     # line waits for evidence. The record itself is always written.
     prior_run_note_enabled: bool = False
+    # Runs whose per-step screenshots are kept under the cache directory
+    # (agent_runs/<task id>/), newest first; 0 keeps none. They are what a
+    # step row cannot say: what the screen looked like when a run went wrong.
+    step_shots_keep_runs: int = 40
 
 
 @dataclass
@@ -179,6 +183,9 @@ class AgentAction:
     # This brings general tools (web, code, media, etc.) together with screen skills/recipes for true natural language control in /agent mode.
     tool_name: str = ""
     tool_params: dict = field(default_factory=dict)
+    # Where a sighted brain sees the target it is clicking, in its own
+    # coordinate dialect (box_2d, bbox_2d or x/y), read from its decision.
+    native_point: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -233,6 +240,9 @@ class AgentResult:
     # Notes the user sent while the task ran that arrived after its last
     # step, so the model never read them. The chat reply says so.
     late_notes: List[str] = field(default_factory=list)
+    # The model's own last words on the task: its done proof or reasoning.
+    # The chat narration reads these instead of guessing from action names.
+    final_words: str = ""
 
 
 @dataclass
@@ -338,6 +348,10 @@ class BrainEye:
     unified: bool
     eye_mechanism: str   # native | sibling_vlm | none
     reason: str
+    # The brain sees the screenshot itself. Then its own look is the authority:
+    # it decides from the image, its next look judges each action, and its
+    # "done" ends the task. A lent eye only helps it aim.
+    sees: bool = False
 
 
 def _read_saved_active_model() -> str:
@@ -415,6 +429,13 @@ class AgentControlService:
         self._learning_answer_queue = queue.Queue()
         self._step_confirm_event = threading.Event()
         self._step_confirm_data = None
+        # The replay running a guided attempt, so a Confirm from the Trainer
+        # reaches the event it actually waits on.
+        self._apprentice_engine = None
+        # The replay in flight and the one that last finished, as the Trainer
+        # shows them; /learn/status hands both out.
+        self._attempt_state: Optional[Dict[str, Any]] = None
+        self._last_attempt: Optional[Dict[str, Any]] = None
         self._current_task: Optional[str] = None
         self._active_task_id: str = ""
         self._task_context: Optional[AgentTaskContext] = None
@@ -440,6 +461,9 @@ class AgentControlService:
         # Where the field being typed into was clicked; the typed text has to
         # show up near it.
         self._field_point: Optional[Tuple[int, int]] = None
+        # (step, frame the model saw, frame before the click) for a click whose
+        # effect the next screenshot will show.
+        self._pending_click: Optional[tuple] = None
         self._pending_failure_label: str = ""
         self._recovery_memory: Dict[str, Dict[str, int]] = {}
         # Rolling window of structured failure reports for prompt context.
@@ -500,6 +524,12 @@ class AgentControlService:
         # label, reasoning} shape. unified_chat_engine drains this when saving
         # the assistant message so the trail survives a page refresh.
         self._thinking_steps_buffer: List[Dict[str, Any]] = []
+        # Who will save the buffered trail: the chat session, "chat" for a
+        # chat run that gave no session id, None for a run nobody saves.
+        self._thinking_owner: Optional[str] = None
+        # What a picture attached to the task shows, in words (see
+        # describe_attachment). Empty when nothing was attached.
+        self._attachment_note = ""
         # What execute_task ran this turn: recipe hits, fallbacks and plain
         # tasks. Drained into the reply's provenance at save time, the same
         # way the thinking trail is, so feedback can reach the recipe.
@@ -516,6 +546,14 @@ class AgentControlService:
             "label": label or "",
             "reasoning": reasoning or "",
         }
+        if kind == "followup":
+            # A second line about a step already in the trail (a done that
+            # was sent back, a stop rule) joins that step, so one step number
+            # is one entry.
+            if self._merge_followup(entry):
+                self._send_thinking(iteration, label, reasoning, kind)
+                return
+            kind = ""
         if kind:
             # "note": the user's own message, shown as theirs in the trail.
             entry["kind"] = kind
@@ -524,6 +562,23 @@ class AgentControlService:
             f"[THINKING-PERSIST] emit iter={iteration} label={label!r} "
             f"buffer_len={len(self._thinking_steps_buffer)} id(self)={id(self)}"
         )
+        self._send_thinking(iteration, label, reasoning, kind)
+
+    def _merge_followup(self, entry: Dict[str, Any]) -> bool:
+        """Fold a follow-up line into the newest step with its number."""
+        for prior in reversed(self._thinking_steps_buffer):
+            if prior.get("kind") == "note":
+                continue
+            if prior.get("iteration") != entry["iteration"]:
+                return False
+            prior["label"] = entry["label"] or prior.get("label", "")
+            if entry["reasoning"]:
+                prior["reasoning"] = "\n\n".join(
+                    t for t in (prior.get("reasoning", ""), entry["reasoning"]) if t)
+            return True
+        return False
+
+    def _send_thinking(self, iteration: int, label: str, reasoning: str, kind: str = "") -> None:
         emit = self._emit_fn
         logger.debug(
             f"[EMIT-HANDOFF][ACS_EMIT] _emit_thinking iter={iteration} label={label!r} "
@@ -547,6 +602,32 @@ class AgentControlService:
             logger.debug(f"[EMIT-HANDOFF][ACS_EMIT] chat:thinking(source=agent_loop) emitted for iter={iteration}")
         except Exception as e:
             logger.debug(f"_emit_thinking failed (non-fatal): {e}")
+
+    def _emit_outcome(self, iteration: int, outcome: str) -> None:
+        """Attach what a step did to its entry in the thinking trail.
+
+        The step's own line goes out before the action runs, so where it
+        landed and whether the screen moved arrive as a second event that the
+        chat merges into the same step.
+        """
+        if not outcome:
+            return
+        for entry in reversed(self._thinking_steps_buffer):
+            if entry.get("iteration") == int(iteration) and entry.get("kind") != "note":
+                entry["outcome"] = outcome
+                break
+        emit = self._emit_fn
+        if not emit:
+            return
+        try:
+            emit("chat:thinking", {
+                "iteration": int(iteration),
+                "outcome": outcome,
+                "kind": "outcome",
+                "source": "agent_loop",
+            })
+        except Exception as e:
+            logger.debug(f"_emit_outcome failed (non-fatal): {e}")
 
     def note_recipe_usage(self, task: str, name: Optional[str] = None, fallback: bool = False) -> None:
         try:
@@ -640,6 +721,9 @@ class AgentControlService:
         """Emergency stop — immediately halt all agent operations."""
         if self._task_context is not None:
             self._task_context.killed = True
+        engine = self._apprentice_engine
+        if engine is not None:
+            engine.kill()
         self._killed = True
         self._active = False
         self._ready = False
@@ -741,6 +825,10 @@ class AgentControlService:
         ten places are not one action repeated ten times."""
         if action.action_type == "click_at":
             return tuple(action.coordinates or ())
+        if getattr(action, "native_point", None) and action.coordinates:
+            # A click the model aimed itself, then aimed again after seeing
+            # the first one miss, is a correction, not a repeat.
+            return tuple(action.coordinates)
         if action.action_type == "draw":
             return tuple(tuple(p) for p in (action.points or []))
         return ()
@@ -794,10 +882,51 @@ class AgentControlService:
         return bool(getattr(self, "_points_on", False))
 
     def _schema_full(self) -> str:
-        return self._SCHEMA_FULL_POINTS if self._points_allowed else self._SCHEMA_FULL
+        schema = self._SCHEMA_FULL_POINTS if self._points_allowed else self._SCHEMA_FULL
+        native = self._native_point_spec()
+        if native:
+            schema = schema.replace('"target_description": "...", ',
+                                    '"target_description": "...", ' + native[0], 1)
+        if getattr(self, "_brain_sees", False):
+            schema = schema.replace('"IN_PROGRESS|COMPLETE"', '"IN_PROGRESS|COMPLETE|BLOCKED"', 1)
+        return schema
 
     def _point_block(self) -> str:
-        return self._point_rule() + "\n\n" if self._points_allowed else ""
+        block = self._point_rule() + "\n\n" if self._points_allowed else ""
+        native = self._native_point_spec()
+        if native:
+            block = self._NATIVE_POINT_RULE.format(field=native[1]) + "\n\n" + block
+        return block
+
+    # The sighted brain places its own clicks: a point it gives from the frame
+    # it sees is closer than one a second vision call infers from a description.
+    _NATIVE_POINT_RULE = (
+        "You see this screenshot yourself, so you aim your own clicks: with click, "
+        "right_click or double_click give target_description and {field}. The click "
+        "lands at its centre. Look at the next screenshot to see where it landed; if "
+        "it missed, click again where you now see the target."
+    )
+
+    def _native_point_style(self) -> Optional[Tuple[str, str]]:
+        """(style, order) the brain points in, when that is known; else None and
+        its clicks go to the servo by name."""
+        try:
+            from backend.services.model_capability_resolver import coords_for
+            from backend.services.model_capability_data import DEFAULT_STYLE
+            conv = coords_for(self._brain_eye.brain, getattr(self, "_screen_size", None))
+            if not conv.order:
+                return None
+            return (conv.style or DEFAULT_STYLE, conv.order)
+        except Exception as e:
+            logger.debug(f"[AGENT] no native point dialect: {e}")
+            return None
+
+    def _native_point_spec(self) -> Optional[Tuple[str, str]]:
+        style = getattr(self, "_native_style", None)
+        if not style:
+            return None
+        from backend.services.model_capability_data import decision_point_field
+        return decision_point_field(*style)
 
     def _point_rule(self) -> str:
         size = getattr(self, "_screen_size", None)
@@ -822,6 +951,32 @@ class AgentControlService:
             "says to.\n" + "\n".join(lines) + "\n\n"
         )
 
+    _NOTE_CITED = re.compile(r"\b(?:user'?s?|your|the)\s+(?:latest\s+|last\s+|new\s+)?note\b",
+                             re.IGNORECASE)
+
+    def _done_on_note(self, decision) -> bool:
+        """True when a "done" rests on a note the person sent during the task.
+
+        The model has read the note and says the task is finished because of it:
+        its proof or reasoning quotes the note or names it. That is the person
+        speaking, which no screen check can confirm or should overrule.
+        """
+        with self._lock:
+            notes = [n["text"] for n in self._steer_notes if n["seen_at_step"] is not None]
+        if not notes:
+            return False
+        said = f"{decision.action.success_proof or ''} {decision.action.reasoning or ''}"
+
+        def _norm(t: str) -> str:
+            return " ".join(re.sub(r"[^a-z0-9]+", " ", t.lower()).split())
+
+        said_n = _norm(said)
+        for text in notes:
+            n = _norm(text)
+            if n and n[:60] in said_n:
+                return True
+        return bool(self._NOTE_CITED.search(said))
+
     def get_status(self) -> Dict[str, Any]:
         """Get current agent control status."""
         last = None
@@ -845,9 +1000,12 @@ class AgentControlService:
     def execute_task(self, task: str, screen, mouse_only: bool = False, training_mode: bool = False,
                      emit_fn: Optional[Callable] = None, chat_context: str = "", max_steps: Optional[int] = None,
                      budget: Optional[StepBudget] = None, correction_mode: Optional[str] = None,
-                     session_id: Optional[str] = None) -> AgentResult:
+                     session_id: Optional[str] = None, attachment_note: str = "") -> AgentResult:
         """
         Execute a task using the see-think-act loop.
+
+        attachment_note: what a picture the person attached to the task shows,
+                in words; it rides under the Task line of every decision prompt.
 
         session_id: the chat session that asked, when there is one; stored on the
                 task's episode row (agent_task_runs) so a run can be traced back to
@@ -899,12 +1057,25 @@ class AgentControlService:
                 if owns_notes:
                     self._notes_open = False
             result.late_notes = self._late_notes() if owns_notes else []
+            if owns_notes:
+                # One look after the last step: it settles a click still waiting
+                # on its effect, and is the run's closing frame.
+                if result.steps and screen is not None:
+                    try:
+                        if self._pending_click:
+                            time.sleep(0.6)
+                        last_frame, _ = self._capture_with_retry(screen)
+                        self._resolve_click_effect(last_frame)
+                        self._save_step_shot(task_id, "end", last_frame, training_mode)
+                    except Exception as e:
+                        logger.debug(f"[AGENT][VERIFY] closing look skipped: {e}")
+                self._pending_click = None
             # Derive `verified` from the last step's per-action verifier result.
             # The induction gate in agent_control_api uses this to filter
             # "clicked but nothing happened" runs out of candidate-recipe
             # learning (response_2026-05-19 §C). For non-success runs we
             # leave verified=False (default).
-            if result.success and result.steps:
+            if result.success and result.steps and not result.verified_reason:
                 last_step = result.steps[-1]
                 last_action_kind = getattr(last_step.action, "action_type", "")
                 if last_action_kind == "done":
@@ -919,6 +1090,10 @@ class AgentControlService:
                 else:
                     result.verified = bool(last_step.result.get("verified", False))
                     result.verified_reason = last_step.result.get("verifier", "")
+            if owns_notes and self._thinking_owner is None:
+                # No chat reply will collect this run's trail or recipe record.
+                self._thinking_steps_buffer.clear()
+                self._recipe_usage_buffer.clear()
             return self._store_and_return(result, task_id=task_id, task=task)
 
         with self._lock:
@@ -957,6 +1132,15 @@ class AgentControlService:
             self._prior_run_note = ""
             self._task_session_id = session_id
             self._task_started_at = time.time()
+            self._attachment_note = (attachment_note or "").strip()
+            # A trail and recipe record left by a run somebody else was to
+            # save are not this run's: without this they were attached to the
+            # next chat reply, and a thumb on it reached the wrong recipe.
+            owner = session_id or ("chat" if emit_fn else None)
+            if owner != self._thinking_owner:
+                self._thinking_steps_buffer.clear()
+                self._recipe_usage_buffer.clear()
+            self._thinking_owner = owner
             self._steer_notes = []
             self._notes_open = True
             # Phase 4: session state is task-scoped. Re-parse the knowledge
@@ -973,10 +1157,23 @@ class AgentControlService:
             self._banned_targets = {}
             self._obstacle_counts = {}
             self._field_point = None
+            self._pending_click = None
+            # What recovered from which failure is evidence about this task's
+            # screen. Carried over, an Escape that "worked" twice in one task
+            # was recommended to every task after it.
+            self._recovery_memory = {}
+            self._pending_failure_label = ""
 
         # Attempts per click target this task: the second try at the same
         # target asks the servo for precision (arms its correction loop).
         self._click_attempts: Dict[str, int] = {}
+        if self._attachment_note:
+            # Shown as the person's own contribution, so they can see how
+            # their picture was read before the first step acts on it.
+            self._emit_thinking(
+                iteration=1, label="your picture", kind="note",
+                reasoning=f"Your picture, as I read it: {self._attachment_note}",
+            )
         # The stuck target is per task. Left over, a Google task's "first
         # organic search result" was re-ground into every prompt of the dots
         # task that followed it.
@@ -994,6 +1191,12 @@ class AgentControlService:
             logger.error(f"[AGENT] no drivable eye: {self._brain_eye.reason}")
             return finish(AgentResult(success=False, reason=f"no_drivable_eye: {self._brain_eye.reason}",
                                       task=task))
+        # A brain that sees the screenshot is the authority on what is on it.
+        # When it is also the eye, it places its own clicks: it says where it
+        # sees the target, in its own coordinate dialect.
+        self._brain_sees = bool(getattr(self._brain_eye, "sees", False))
+        self._native_points = self._brain_sees and bool(self._brain_eye.unified)
+        self._native_style = self._native_point_style() if self._native_points else None
         logger.info(
             "[AGENT] Brain: %s (%s) | Eye: %s (%s) — %s",
             self._brain_eye.brain, "sighted" if self._brain_eye.unified else "blind",
@@ -1179,12 +1382,17 @@ class AgentControlService:
                 # 1. SEE — Capture screenshot
                 screenshot, cursor_pos = self._capture_with_retry(screen)
                 logger.debug(f"[AGENT][STEP {iteration+1}][SEE] Capturing screen, cursor at {cursor_pos}")
+                self._resolve_click_effect(screenshot)
+                step_shot = self._save_step_shot(
+                    task_id, f"step_{iteration + 1:02d}", screenshot, training_mode)
 
                 scene_desc = ""  # Will be populated by either unified or split path
 
-                # Unified when the brain can see and point for itself; otherwise
-                # the eye describes and points and the brain decides.
-                unified_model = self._brain_eye.brain if self._brain_eye.unified else ""
+                # A brain that sees decides from the screenshot itself, whether
+                # or not it also points; only a blind brain decides from the
+                # eye's description.
+                unified_model = (self._brain_eye.brain
+                                 if (self._brain_eye.unified or self._brain_sees) else "")
 
                 # Refresh DOM once per iteration, for BOTH modes, so the prompt
                 # builder and the click-time DOM-match guard see the same
@@ -1217,6 +1425,11 @@ class AgentControlService:
                         model=unified_model, num_predict=256, temperature=0.1,
                         system=persistent_system or None,
                     )
+                    # The size of the image the model actually saw: a point it
+                    # gives in absolute pixels is read against this, not the screen.
+                    mw = getattr(analyzer, "max_width", 0) or 0
+                    self._seen_size = (screenshot.size if not mw or screenshot.width <= mw
+                                       else (mw, int(screenshot.height * mw / screenshot.width)))
                     if not result.success:
                         logger.error(f"[AGENT][STEP {iteration+1}][UNIFIED] Vision+decision failed: {result.error}")
                         consecutive_failures += 1
@@ -1315,6 +1528,66 @@ class AgentControlService:
                                 steps=self._action_history,
                                 total_time_seconds=time.time() - start_time
                             ))
+
+                    # The person's word ends the task: a done that answers their
+                    # note is theirs to give. And a brain that sees the screen is
+                    # the judge of it: its done was decided on the frame it just
+                    # looked at, so nothing re-asks it. A proof check on top of
+                    # either would keep refusing a done the person asked for.
+                    on_note = self._done_on_note(decision)
+                    blocked = (not on_note and self._brain_sees and (
+                        (decision.status or "").upper() == "BLOCKED"
+                        or self._proof_denies_task(task, decision.action.success_proof or "")))
+                    if blocked:
+                        words = (decision.action.success_proof or decision.action.reasoning or "")[:400]
+                        logger.info(f"[AGENT][DONE] the model says it cannot do this: {words!r}")
+                        return finish(AgentResult(
+                            success=False, reason="blocked: the model saw it cannot be done",
+                            steps=self._action_history,
+                            total_time_seconds=time.time() - start_time,
+                            final_words=words,
+                        ))
+                    proof_now = decision.action.success_proof or ""
+                    if (not on_note and self._brain_sees and not training_mode
+                            and (not proof_now.strip() or self._HISTORY_PROOF.search(proof_now))
+                            and not any((st.result or {}).get("reason") == "done_from_history"
+                                        for st in self._action_history[-1:])):
+                        # Asked once to look; a second history-only done stands.
+                        logger.info(f"[AGENT][DONE] proof recounts steps, asking for a look: {proof_now!r}")
+                        self._emit_thinking(
+                            iteration=iteration + 1, kind="followup", label="done — say what you see",
+                            reasoning=("The proof described earlier steps, not the screen. "
+                                       "Looking again before finishing."),
+                        )
+                        self._action_history.append(ActionStep(
+                            iteration=iteration, scene_description=scene_desc or "no scene",
+                            action=AgentAction(action_type="done",
+                                               target_description=proof_now[:120] or "(no proof)"),
+                            result={"success": False, "reason": "done_from_history",
+                                    "error": "a done says what the screen shows now"},
+                            failed=True,
+                        ))
+                        continue
+                    if on_note or self._brain_sees:
+                        reason_done = "completed (on your note)" if on_note else "completed"
+                        logger.info(
+                            f"[AGENT][DONE] {reason_done} after {iteration+1} steps, "
+                            f"{time.time() - start_time:.1f}s (proof: {decision.action.success_proof!r})"
+                        )
+                        if on_note:
+                            self._emit_thinking(
+                                iteration=iteration + 1, kind="followup", label="done — on your note",
+                                reasoning="You told me the task is finished, so I stopped.",
+                            )
+                        return finish(AgentResult(
+                            success=True, reason=reason_done,
+                            steps=self._action_history,
+                            total_time_seconds=time.time() - start_time,
+                            verified=not on_note,
+                            verified_reason="your note" if on_note else "the model's own look",
+                            final_words=(decision.action.success_proof
+                                         or decision.action.reasoning or "")[:400],
+                        ))
 
                     # Detect prior servo-verified success (DPC or equivalent) on a non-trivial action.
                     # When present, the done semantic verify (on a model-provided proof) is treated
@@ -1425,7 +1698,22 @@ class AgentControlService:
                             proof, screen, timeout_s=10.0, allow_dom_fastpath=False,
                         )
                         if not bool(done_verify.get("success", False)):
+                            # A drawn mark or click_at is verified next to its own
+                            # points, so it stands as evidence. A plain click is
+                            # verified by any change where it landed, which a wrong
+                            # window opening also produces: that needs a second look.
+                            advisory_ok = False
                             if has_recent_verified and not proof_grounded:
+                                if self._latest_click_kind(self._action_history) in ("click_at", "draw"):
+                                    advisory_ok = True
+                                else:
+                                    second = self._second_look_done(task, screen)
+                                    advisory_ok = bool(second.get("success"))
+                                    logger.info(
+                                        f"[AGENT][DONE] second look on the task: "
+                                        f"{'finished' if advisory_ok else 'not finished'} ({second})"
+                                    )
+                            if advisory_ok:
                                 # Advisory path: prior servo evidence (DPC change) + user-visible
                                 # goal already confirm the achievement. Log + emit advisory note
                                 # (visible in AgentThinkingTrail), append non-failed advisory step
@@ -1440,7 +1728,7 @@ class AgentControlService:
                                 try:
                                     self._emit_thinking(
                                         iteration=iteration + 1,
-                                        label="done (advisory — prior servo verified change)",
+                                        label="done (advisory — prior servo verified change)", kind="followup",
                                         reasoning=(
                                             f"Model claimed complete ('{proof}') but the vision "
                                             f"verifier could not confirm it on screen. However, a "
@@ -1493,7 +1781,7 @@ class AgentControlService:
                                 try:
                                     self._emit_thinking(
                                         iteration=iteration + 1,
-                                        label="done rejected — proof not visible",
+                                        label="done rejected — proof not visible", kind="followup",
                                         reasoning=(
                                             f"Model claimed complete ('{proof}') but the vision "
                                             f"verifier could not confirm it on screen. Continuing "
@@ -1548,7 +1836,7 @@ class AgentControlService:
                         )
                         self._emit_thinking(
                             iteration=iteration + 1,
-                            label=f"click budget spent ({used}/{self._click_budget}) — stopping",
+                            label=f"click budget spent ({used}/{self._click_budget}) — stopping", kind="followup",
                             reasoning=(
                                 f"The task allows {self._click_budget} clicks and all of them "
                                 f"have been used. The next click "
@@ -1561,6 +1849,13 @@ class AgentControlService:
                             steps=self._action_history,
                             total_time_seconds=time.time() - start_time
                         ))
+
+                click_frames = None
+                if not refusal and decision.action.action_type in self._POINTER_ACTIONS:
+                    try:
+                        click_frames = (screenshot, self._capture_with_retry(screen)[0])
+                    except Exception as e:
+                        logger.debug(f"[AGENT][STEP {iteration+1}][VERIFY] pre-click capture failed: {e}")
 
                 if refusal:
                     # Not sent. The model reads why on its next step, as a
@@ -1618,10 +1913,22 @@ class AgentControlService:
                         attempt_key = target.strip().lower()
                         attempt = self._click_attempts.get(attempt_key, 0) + 1
                         self._click_attempts[attempt_key] = attempt
-                        servo_result = servo.click_target(
-                            target, button=button, single_attempt=training_mode,
-                            precision=(True if attempt >= 2 else None), attempt=attempt,
-                        )
+                        native_xy = None
+                        if self._native_points and decision.action.native_point:
+                            native_xy = servo.read_point(
+                                decision.action.native_point,
+                                image_size=getattr(self, "_seen_size", None) or screenshot.size,
+                            )
+                        if native_xy:
+                            servo_result = servo.click_point(
+                                native_xy[0], native_xy[1], target, button=button,
+                                screenshot=screenshot, answer=decision.action.native_point,
+                            )
+                        else:
+                            servo_result = servo.click_target(
+                                target, button=button, single_attempt=training_mode,
+                                precision=(True if attempt >= 2 else None), attempt=attempt,
+                            )
                         if servo_result.get("verified"):
                             self._click_attempts.pop(attempt_key, None)
                         decision.action.coordinates = (servo_result.get("x", 0), servo_result.get("y", 0))
@@ -1672,6 +1979,10 @@ class AgentControlService:
                                     if os.path.exists(launcher_script):
                                         cmd = [launcher_script]
                                     else:
+                                        # The launcher script writes the web access block itself; a bare
+                                        # Firefox gets it here (backend/utils/agent_web_gate.py).
+                                        from backend.utils.agent_web_gate import apply_before_launch
+                                        apply_before_launch(profile)
                                         cmd = ["firefox", "--no-remote", "--profile", profile]
                                     subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                                     _time.sleep(4)  # allow map + paint
@@ -1714,7 +2025,16 @@ class AgentControlService:
                     # starts outlast a 6s poll, but in-page clicks don't need
                     # a poll at all. Split the cases instead of disabling both.
                     expected_effect = (decision.action.expected_effect or "").strip()
-                    if not failed and not getattr(self, "_training_mode", False):
+                    if not failed and self._brain_sees:
+                        # The brain looks at the next screenshot itself; no pixel
+                        # count or second vision call is put between it and what
+                        # the click did. A small mark can be under the pixel-change
+                        # threshold and still plainly visible.
+                        if expected_effect:
+                            result["expected_effect"] = expected_effect
+                        result["post_action_effect"] = "pending_observation"
+                        result["verifier"] = "next_look"
+                    elif not failed and not getattr(self, "_training_mode", False):
                         if _looks_like_slow_effect(expected_effect):
                             # Slow path: 12s vision-asked verify for navigation /
                             # app-launch / window-open / page-load patterns.
@@ -1936,9 +2256,13 @@ class AgentControlService:
                             pre_shot, _ = self._capture_with_retry(screen)
                         except Exception as e:
                             logger.debug(f"[AGENT][STEP {iteration+1}][VERIFY] pre-action capture failed: {e}")
+                    if kind == "scroll" and not decision.action.coordinates:
+                        decision.action.coordinates = self._scroll_point(
+                            decision.action, screen, servo)
                     result = self._execute_action(decision.action, screen)
                     failed = not result.get("success", False)
                     pixel_diff_value: Optional[float] = None
+                    outcome = ""
 
                     # Post-action observation: wait for the UI to update, then
                     # take a verification screenshot so the NEXT iteration's
@@ -1965,14 +2289,53 @@ class AgentControlService:
                                 moved = change.get("near_blocks", change["changed_blocks"]) >= need
                             else:
                                 moved = change["changed_blocks"] >= self._CHANGE_MIN_BLOCKS
+                            # A key that moves the view goes to whatever has the
+                            # keyboard focus. On a button, the address bar or a
+                            # fixed header it moves nothing, where the wheel over
+                            # the content does. Not when a text field has the
+                            # focus: there the key belongs to the caret.
+                            notches = self._scroll_key_notches(decision.action) if kind == "hotkey" else 0
+                            view_key = bool(notches) and not self._dom_has_focused_field()
+                            if view_key and not moved:
+                                wx, wy = self._content_point(screen)
+                                wheel = screen.scroll(wx, wy, amount=notches)
+                                time.sleep(0.5)
+                                wheel_shot, _ = self._capture_with_retry(screen)
+                                wheel_change = self._screen_change(pre_shot, post_shot, wheel_shot)
+                                moved = bool(
+                                    wheel.get("success") and wheel_change
+                                    and wheel_change["share"] >= self._SCROLL_MIN_SHARE
+                                    and wheel_change["width_share"] >= self._SCROLL_MIN_WIDTH)
+                                result["wheel_fallback"] = {"x": wx, "y": wy, "amount": notches, "moved": moved}
+                                if moved:
+                                    decision.action.coordinates = (wx, wy)
+                                    change = wheel_change
+                                    result["screen_change"] = change
+                                    pixel_diff_value = round(change["share"] * 100, 3)
                             # A scroll that moved nothing: at the end of the page,
-                            # or the cursor is over a pane that doesn't scroll.
+                            # or the point is over a pane that doesn't scroll.
                             # Text that changed nothing near the field it was
                             # meant for went somewhere else; on a page with
                             # single-key shortcuts that is the page acting on it.
                             # Both are failed steps so the next THINK knows.
-                            ineffective = kind in ("type", "scroll") and not moved
+                            ineffective = (kind in ("type", "scroll") or view_key) and not moved
+                            where = decision.action.coordinates
+                            if kind == "scroll" and where:
+                                outcome = (f"scrolled at ({where[0]}, {where[1]}): "
+                                           + ("the page moved" if moved else "nothing moved"))
+                            elif view_key:
+                                if not moved:
+                                    outcome = "nothing moved, by the key or by the wheel"
+                                elif result.get("wheel_fallback"):
+                                    outcome = (f"the key moved nothing; the wheel at ({where[0]}, {where[1]}) "
+                                               f"moved the page")
+                                else:
+                                    outcome = "the page moved"
+                            elif kind == "hotkey":
+                                outcome = "the screen changed" if moved else "no visible change"
                             if ineffective:
+                                if view_key:
+                                    result["reason"] = "scroll_key_no_effect"
                                 if kind == "type":
                                     result["reason"] = (
                                         "typed_text_not_in_field"
@@ -1999,14 +2362,17 @@ class AgentControlService:
                                 # nudge, not a hard reroute. A fuller fix resolves the scroll
                                 # target from the DOM (or focuses the scrollable pane first)
                                 # rather than relying on the model to heed the hint.
-                                if kind == "scroll":
+                                if kind == "scroll" or view_key:
+                                    sent_at = (f"({where[0]}, {where[1]})" if where
+                                               else "the middle of the window")
                                     self._pending_world_observed = (
-                                        "OBSERVED: your last scroll moved NOTHING — the page did "
-                                        "not scroll. Do NOT scroll again. Instead, either click a "
-                                        "specific element you can see (e.g. the comment/composer "
-                                        "box), or press Page_Down / End to jump. If that does "
-                                        "nothing, click the page body once to give it keyboard "
-                                        "focus, then retry."
+                                        f"OBSERVED: your last scroll moved NOTHING. It was sent at {sent_at}, "
+                                        "so either this view is already at its "
+                                        "end in that direction, or the part you want is its own pane. "
+                                        "Do NOT repeat it, with the wheel or with Page_Down / arrow "
+                                        "keys. If a pane should move, scroll again with that pane as "
+                                        "target_description (e.g. 'the left sidebar list'); otherwise "
+                                        "act on what is visible."
                                     )
                             else:
                                 # type and scroll reach here only past their change
@@ -2018,6 +2384,7 @@ class AgentControlService:
                                 logger.debug(f"[AGENT][STEP {iteration+1}][VERIFY] "
                                              f"{kind} change={change} verified={moved}")
 
+                    self._emit_outcome(iteration + 1, outcome)
                     status_icon = "OK" if not failed else "FAIL"
                     detail_len = len(decision.action.text or "")
                     keys = decision.action.keys or []
@@ -2092,6 +2459,10 @@ class AgentControlService:
                 if notes_for_step:
                     result["user_notes"] = list(notes_for_step)
                     notes_for_step.clear()
+                if step_shot:
+                    result["shot"] = step_shot
+                if click_frames and result.get("post_action_effect") == "pending_observation":
+                    self._pending_click = (step, click_frames[0], click_frames[1])
                 self._action_history.append(step)
 
                 # A target the eye has looked for this many times without
@@ -2102,7 +2473,7 @@ class AgentControlService:
                     logger.warning(f"[AGENT][NOT_FOUND] {name!r} not on screen in {looks} looks; stopping")
                     self._emit_thinking(
                         iteration=iteration + 1,
-                        label=f"stopping — '{name[:40]}' never found",
+                        label=f"stopping — '{name[:40]}' never found", kind="followup",
                         reasoning=(f"The eye looked for '{name}' {looks} times and did not find it "
                                    f"on screen, so the run stops here instead of asking again."),
                     )
@@ -2156,6 +2527,12 @@ class AgentControlService:
                         if len(set(last3_clicks)) == 1 and last3_clicks[0] != (0, 0):
                             spatial_loop = True
 
+                    if (semantic_loop or spatial_loop) and self._pending_click:
+                        try:
+                            time.sleep(0.6)
+                            self._resolve_click_effect(self._capture_with_retry(screen)[0])
+                        except Exception as e:
+                            logger.debug(f"[AGENT][VERIFY] look after repeated click skipped: {e}")
                     if semantic_loop or spatial_loop:
                         loop_type = "Spatial" if spatial_loop else "Semantic"
                         repeat_ok, repeat_reason = self._repetition_verdict(self._action_history[-3:])
@@ -2270,10 +2647,15 @@ class AgentControlService:
         screen = LocalScreenBackend()
         analyzer = VisionAnalyzer()
 
+        from backend.config import GUAARDVARK_ROOT
         from backend.services.demo_recorder import DemoRecorder
         self._demo_recorder = DemoRecorder(
             screen=screen,
             analyzer=analyzer,
+            # One folder per demonstration: step files are numbered from 1 in
+            # every recording.
+            screenshots_dir=os.path.join(
+                GUAARDVARK_ROOT, "data", "training", "demonstrations", str(demo_id)),
         )
         self._demo_recorder.start(demo_id=str(demo_id))
         self._learning = True
@@ -2283,6 +2665,24 @@ class AgentControlService:
 
         logger.info(f"Learning mode started: demo_id={demo_id}, name={name}")
         return {"success": True, "demonstration_id": demo_id}
+
+    def confirm_apprentice_step(self, data: Optional[Dict] = None) -> bool:
+        """Hand a Trainer answer (go ahead, sign-off, retry, stop) to the replay
+        waiting on it; ApprenticeEngine.confirm_step has the shapes.
+
+        The socket handlers used to set this service's own _step_confirm_event,
+        which the replay never waits on: every guided attempt started from the
+        Trainer timed out at its first step. Returns False when no replay is
+        running.
+        """
+        engine = self._apprentice_engine
+        if engine is None:
+            return False
+        state = getattr(self, "_attempt_state", None)
+        if state is not None:
+            state["waiting"] = None
+        engine.confirm_step(data)
+        return True
 
     def stop_learning(self):
         """Stop recording and save the demonstration."""
@@ -2346,31 +2746,58 @@ class AgentControlService:
                 return {"success": False, "error": f"Demonstration {demonstration_id} not found."}
             steps = [s.to_dict() for s in demo.steps]
             level = demo.autonomy_level
+            demo_name = demo.name or ""
 
         if not steps:
             return {"success": False, "error": "Demonstration has no steps."}
 
+        from backend.services import demonstration_lessons
+        lesson_id = demonstration_lessons.new_attempt_lesson_id(demonstration_id)
+
         # Capture app reference for use in background thread
         app = current_app._get_current_object()
+
+        state = {
+            "attempt_id": lesson_id,
+            "demonstration_id": demonstration_id,
+            "name": demo_name,
+            "level": level,
+            "total_steps": len(steps),
+            "step_index": 0,
+            "description": "",
+            # "confirm" before a step, "review" after one, None while working.
+            "waiting": None,
+            "precondition_ok": True,
+            "machine_success": None,
+            "error": "",
+            "next_description": "",
+            "signed": [],
+        }
+        self._attempt_state = state
 
         def _run():
             self._active = True
             try:
                 from backend.services.local_screen_backend import LocalScreenBackend
                 from backend.utils.vision_analyzer import VisionAnalyzer
-                from backend.services.servo_controller import ServoController
                 from backend.services.training_data_collector import TrainingDataCollector
                 from backend.socketio_events import (
                     emit_learning_question, emit_step_preview,
                     emit_step_executed, emit_attempt_complete,
+                    emit_step_review, emit_step_signed, emit_lesson_saved,
                 )
                 from backend.services.apprentice_engine import ApprenticeEngine
 
                 screen = LocalScreenBackend()
-                analyzer = VisionAnalyzer()
                 collector = TrainingDataCollector()
-                from backend.services.servo_knowledge_store import get_vision_config as _gvc
-                servo = ServoController(screen=screen, analyzer=analyzer, collector=collector, vision_config=_gvc())
+                # The eye, config and measured accuracy an agent task would
+                # get on this machine, so a replay clicks as well as the agent
+                # does, not as well as the first vision model installed.
+                with app.app_context():
+                    be = self.resolve_brain_eye(screen_size=tuple(screen.screen_size()))
+                eye = be.eye or VisionAnalyzer().default_model
+                analyzer, servo = build_servo(screen, eye, collector=collector)
+                logger.info(f"Attempt of demonstration {demonstration_id}: eye {eye} ({be.reason})")
 
                 engine = ApprenticeEngine(
                     screen=screen,
@@ -2378,13 +2805,30 @@ class AgentControlService:
                     servo=servo,
                     collector=collector,
                 )
-                engine._step_confirm_event = self._step_confirm_event
                 engine._answer_queue = self._learning_answer_queue
+                self._apprentice_engine = engine
 
                 def _apprentice_emit(event: str, payload: dict) -> None:
                     """Adapt the engine's emit_fn(event, payload) contract to
                     the kwarg-style socketio emitters."""
                     try:
+                        if event in ("step_preview", "step_review"):
+                            state.update(
+                                waiting="confirm" if event == "step_preview" else "review",
+                                step_index=payload.get("step_index", 0),
+                                description=payload.get("target_description", ""),
+                                precondition_ok=payload.get("precondition_ok", True),
+                                machine_success=payload.get("machine_success"),
+                                error=payload.get("error", ""),
+                                next_description=payload.get("next_description", ""),
+                            )
+                        elif event == "step_complete":
+                            state.update(waiting=None, step_index=payload.get("step_index", 0) + 1)
+                        elif event == "step_signed":
+                            state["signed"].append({
+                                "step_index": payload.get("step_index", 0),
+                                "description": payload.get("description", ""),
+                            })
                         if event == "step_preview":
                             emit_step_preview(
                                 demonstration_id=payload.get("demonstration_id"),
@@ -2393,6 +2837,32 @@ class AgentControlService:
                                     "target_description", ""),
                                 action_type=payload.get("action_type", ""),
                                 confidence=payload.get("confidence", 1.0),
+                                precondition_ok=payload.get("precondition_ok", True),
+                            )
+                        elif event == "step_review":
+                            emit_step_review(
+                                demonstration_id=payload.get("demonstration_id"),
+                                step_index=payload.get("step_index", 0),
+                                target_description=payload.get(
+                                    "target_description", ""),
+                                machine_success=payload.get(
+                                    "machine_success", False),
+                                error=payload.get("error", ""),
+                                next_description=payload.get(
+                                    "next_description", ""),
+                            )
+                        elif event == "step_signed":
+                            # A signed-off step is a pearl of this attempt's lesson.
+                            with app.app_context():
+                                pearl = demonstration_lessons.record_step_pearl(
+                                    lesson_id, demonstration_id,
+                                    payload.get("step") or {})
+                            emit_step_signed(
+                                demonstration_id=payload.get("demonstration_id"),
+                                step_index=payload.get("step_index", 0),
+                                description=payload.get("description", ""),
+                                lesson_id=lesson_id,
+                                pearl_id=(pearl or {}).get("id"),
                             )
                         elif event in ("step_complete", "step_executed"):
                             emit_step_executed(
@@ -2420,7 +2890,27 @@ class AgentControlService:
                     autonomy_level=level,
                     demonstration_id=demonstration_id,
                     emit_fn=_apprentice_emit,
+                    review=True,
                 )
+
+                signed = [r for r in result.step_results if r.get("signed_off")]
+                teaches = result.success and len(signed) == result.total_steps
+                finished = {
+                    "attempt_id": lesson_id,
+                    "demonstration_id": demonstration_id,
+                    "name": demo_name,
+                    "level": level,
+                    "success": result.success,
+                    "steps_completed": result.steps_completed,
+                    "total_steps": result.total_steps,
+                    "failure_reason": result.failure_reason,
+                    # "saving" until the lesson is made, then "saved", "kept"
+                    # or "failed"; None for a run that teaches no lesson.
+                    "lesson_state": "saving" if teaches else None,
+                    "lesson": None,
+                }
+                self._last_attempt = finished
+                self._attempt_state = None
 
                 emit_attempt_complete(
                     demonstration_id=demonstration_id,
@@ -2434,7 +2924,14 @@ class AgentControlService:
                     demo = db.session.get(Demonstration, demonstration_id)
                     if demo:
                         demo.attempt_count += 1
-                        if result.success:
+                        # A step the person signed off although the agent's own
+                        # check failed (they did it for the agent, or overruled
+                        # the check) completes the lesson but is not the agent
+                        # succeeding: no promotion, and the streak starts over.
+                        unaided = all(r.get("machine_success") for r in result.step_results)
+                        if result.success and not unaided:
+                            demo.success_count = 0
+                        elif result.success:
                             demo.success_count += 1
                             if ApprenticeEngine._should_promote(demo.autonomy_level, demo.success_count):
                                 demo.autonomy_level = ApprenticeEngine._promote(demo.autonomy_level)
@@ -2448,9 +2945,47 @@ class AgentControlService:
                                 logger.info(f"Demo {demonstration_id} demoted to {demo.autonomy_level}")
                         db.session.commit()
 
+                # Every step signed off by a person: the pearls become the
+                # demonstration's Lesson. Runs the agent did unwatched teach
+                # nothing new, so they save none.
+                if teaches:
+                    lesson = demonstration_lessons.save_demonstration_lesson(
+                        app, demonstration_id, lesson_id)
+                    finished["lesson"] = lesson
+                    finished["lesson_state"] = (
+                        "failed" if not lesson
+                        else "kept" if lesson.get("already_saved") else "saved")
+                    emit_lesson_saved(demonstration_id=demonstration_id, lesson=lesson)
+                    if lesson:
+                        logger.info(
+                            f"Demo {demonstration_id} lesson "
+                            f"{'kept' if lesson.get('already_saved') else 'saved'}: "
+                            f"{lesson.get('title')} ({lesson.get('memory_id')})")
+                    else:
+                        logger.warning(f"Demo {demonstration_id}: signed-off attempt produced no lesson")
+
             except Exception as e:
                 logger.error(f"Attempt failed: {e}", exc_info=True)
+                last = self._last_attempt
+                if last is None or last.get("attempt_id") != lesson_id:
+                    # It never got as far as a result (display or model down).
+                    self._last_attempt = {
+                        "attempt_id": lesson_id,
+                        "demonstration_id": demonstration_id,
+                        "name": demo_name,
+                        "level": level,
+                        "success": False,
+                        "steps_completed": 0,
+                        "total_steps": len(steps),
+                        "failure_reason": str(e),
+                        "lesson_state": None,
+                        "lesson": None,
+                    }
+                elif last.get("lesson_state") == "saving":
+                    last["lesson_state"] = "failed"
             finally:
+                self._apprentice_engine = None
+                self._attempt_state = None
                 self._active = False
 
         thread = threading.Thread(target=_run, daemon=True)
@@ -2750,6 +3285,15 @@ class AgentControlService:
         from backend.app import app as _flask_app
         return _flask_app.app_context()
 
+    @staticmethod
+    def _lesson_open(session_id: str) -> bool:
+        """Whether this chat session is inside a Begin/End Lesson bracket."""
+        try:
+            from backend.api.lessons_api import get_active_lesson_id
+            return bool(get_active_lesson_id(session_id))
+        except Exception:
+            return False
+
     def _persist_task_run(self, result: AgentResult, task_id: Optional[str], task: Optional[str]) -> str:
         """Write the run and its steps. Returns the run id, or "" when skipped."""
         try:
@@ -2763,7 +3307,7 @@ class AgentControlService:
             if getattr(self, "_training_mode", False):
                 mode = "training"
             elif self._task_session_id:
-                mode = "chat"
+                mode = "lesson" if self._lesson_open(self._task_session_id) else "chat"
             else:
                 mode = "api"
             run = AgentTaskRun(
@@ -2802,7 +3346,9 @@ class AgentControlService:
                         coordinates=list(a.coordinates) if a.coordinates else None,
                         failed=bool(st.failed),
                         verified=bool(r.get("verified", False)),
-                        post_action_effect=(str(r.get("post_action_effect") or "")[:64] or None),
+                        post_action_effect=(str(
+                            (r.get("observed_effect") if r.get("post_action_effect") == "pending_observation" else "")
+                            or r.get("post_action_effect") or "")[:64] or None),
                         reason=(str(r.get("reason") or "")[:128] or None),
                         reasoning=a.reasoning or None,
                         expected_effect=a.expected_effect or None,
@@ -3041,6 +3587,126 @@ class AgentControlService:
             out["near_blocks"] = int(moved[y0:y1, x0:x1].sum())
         return out
 
+    # Pointer actions whose effect is read off the next screenshot.
+    _POINTER_ACTIONS = ("click", "right_click", "double_click", "triple_click", "click_at", "draw", "drag")
+
+    # Keys that move the view, as the wheel notches that move it about as far
+    # (negative is down). Measured in Firefox on the 1000 px
+    # agent display: a notch moves the page 138 px, so six (828 px) stay just
+    # inside one 910 px page and the last lines of the old view remain visible.
+    _SCROLL_KEYS = {
+        "down": -1, "up": 1,
+        "page_down": -6, "pagedown": -6, "next": -6,
+        "page_up": 6, "pageup": 6, "prior": 6,
+        "end": -60, "home": 60,
+    }
+
+    # Scroll targets that name the page as a whole rather than a pane in it.
+    _PAGE_WORDS = frozenset(
+        "the this a of page webpage web site document main content contents body area "
+        "view viewport window screen browser current whole entire down up further more "
+        "none section".split()
+    )
+
+    @classmethod
+    def _scroll_key_notches(cls, action) -> int:
+        """Wheel notches equal to a lone view-moving key, or 0 for anything else."""
+        keys = [str(k).strip().lower() for k in (action.keys or []) if str(k).strip()]
+        if len(keys) != 1:
+            return 0
+        return cls._SCROLL_KEYS.get(keys[0].replace(" ", "_"), 0)
+
+    @staticmethod
+    def _content_point(screen) -> Tuple[int, int]:
+        """A point inside what the focused window shows: its middle, a little
+        below centre so toolbars and fixed headers at the top are cleared."""
+        sw, sh = screen.screen_size()
+        rect = None
+        probe = getattr(screen, "active_window_rect", None)
+        if callable(probe):
+            rect = probe()
+        x, y, w, h = rect or (0, 0, sw, sh)
+        px = max(0, min(sw - 1, x + w // 2))
+        py = max(0, min(sh - 1, y + int(h * 0.6)))
+        return px, py
+
+    def _scroll_point(self, action, screen, servo) -> Tuple[int, int]:
+        """Where a scroll with no coordinates goes.
+
+        The wheel acts on what is under the pointer, and the pointer is
+        wherever the last click or the person's mouse left it: over a tab
+        strip or a fixed header the page does not move. A named pane is found
+        by the eye; "the page" and the like, or a pane the eye cannot find,
+        get the middle of the focused window.
+        """
+        target = (action.target_description or "").strip()
+        words = set(re.findall(r"[a-z]+", target.lower()))
+        if words and not words <= self._PAGE_WORDS and servo is not None:
+            try:
+                loc = servo.locate_target(target)
+                if loc.get("found"):
+                    return int(loc["x"]), int(loc["y"])
+            except Exception as e:
+                logger.debug(f"[AGENT][SCROLL] could not locate {target!r}: {e}")
+        return self._content_point(screen)
+
+    def _resolve_click_effect(self, frame) -> None:
+        """Record what the last click changed, from the first frame taken after it.
+
+        The click's own result stays "pending_observation" because nothing is
+        allowed to judge it before the model looks. This is the record of that
+        look in pixels: what moved by itself between the model's frame and the
+        click is left out, as for typing and scrolling. Any change at all
+        counts, so a small mark is a change; only a screen that stayed exactly
+        as it was is "no_visible_change".
+        """
+        pending, self._pending_click = self._pending_click, None
+        if not pending or frame is None:
+            return
+        step, seen, before = pending
+        result = step.result if isinstance(step.result, dict) else None
+        if result is None or result.get("post_action_effect") != "pending_observation":
+            return
+        change = self._screen_change(seen, before, frame)
+        if change is None:
+            return
+        effect = "changed" if change["changed_blocks"] > 0 else "no_visible_change"
+        result["observed_effect"] = effect
+        result["observed_change"] = change
+        where = step.action.coordinates
+        at = f" at ({where[0]}, {where[1]})" if where else ""
+        if effect == "changed":
+            said = f"the screen changed ({max(0.1, round(change['share'] * 100, 1))}% of it)"
+        else:
+            said = "nothing on screen changed"
+        self._emit_outcome(step.iteration + 1, f"sent{at}: {said}")
+
+    def _save_step_shot(self, task_id: str, name: str, image, training_mode: bool = False) -> str:
+        """Keep one frame of a run; returns its path under the cache directory, or ""."""
+        keep = int(self.config.step_shots_keep_runs or 0)
+        if keep <= 0 or training_mode or image is None or not task_id:
+            return ""
+        try:
+            from backend.config import CACHE_DIR
+            root = os.path.join(str(CACHE_DIR), "agent_runs")
+            run_dir = os.path.join(root, task_id)
+            if not os.path.isdir(run_dir):
+                os.makedirs(run_dir, exist_ok=True)
+                runs = sorted(
+                    (d for d in os.scandir(root) if d.is_dir()),
+                    key=lambda d: d.stat().st_mtime, reverse=True)
+                for old in runs[keep:]:
+                    for f in os.scandir(old.path):
+                        if f.is_file():
+                            os.remove(f.path)
+                    os.rmdir(old.path)
+            path = os.path.join(run_dir, f"{name}.jpg")
+            image.convert("RGB").save(path, "JPEG", quality=70)
+            return os.path.relpath(path, str(CACHE_DIR))
+        except Exception as e:
+            logger.debug(f"[AGENT][EPISODE] step frame not kept: {e}")
+            return ""
+
     def _capture_with_retry(self, screen, max_retries: int = 3) -> Tuple[Image.Image, Tuple[int, int]]:
         """Capture a healthy frame or fail before poisoning the vision loop."""
         last_error = ""
@@ -3178,6 +3844,15 @@ class AgentControlService:
                     registry = initialize_all_tools()
                     if action.tool_name not in registry.list_tools():
                         return {"success": False, "error": f"unknown tool {action.tool_name}"}
+                    # This loop reads the screen at every step and has no approval
+                    # card, so with run-level taint on it runs read-only tools only.
+                    from backend.services import run_taint
+                    if run_taint.enabled() and run_taint.changes_state(registry.get_tool(action.tool_name)):
+                        return {"success": False, "tool": action.tool_name, "error": (
+                            f"{action.tool_name} was not run. "
+                            f"{run_taint.reason_text(['the screen'])} The screen agent has no "
+                            "approval card, so finish and report what you wanted to do."
+                        )}
                     res = registry.execute_tool(action.tool_name, **(action.tool_params or {}))
                     return {"success": res.success, "tool_result": res.output if res.success else res.error, "tool": action.tool_name}
                 except Exception as e:
@@ -3481,6 +4156,10 @@ class AgentControlService:
     # Neutral on purpose. "It probably missed" sent a model that had hit all
     # five trainer dots back for a sixth click: on that page a hit changes
     # nothing at the dot, only the score in the header (2026-09-24 live run).
+    _SENT_LEGEND = (
+        "[SENT] = the click went where you aimed. Nothing has checked what it did: "
+        "look at this screenshot to see whether it landed on the target.\n"
+    )
     _NO_CHANGE_LEGEND = (
         "[NO CHANGE] = the click was sent but nothing changed where it landed. That "
         "is not proof of a miss: check the screen (a counter, a new page, a marker) "
@@ -3505,8 +4184,16 @@ class AgentControlService:
                 return "NOT ON SCREEN"
             return "FAIL"
         effect = str((step.result or {}).get("post_action_effect") or "")
+        if effect == "pending_observation":
+            # The frame after the click has been compared by now, unless this
+            # is the click just sent.
+            effect = str((step.result or {}).get("observed_effect") or effect)
         if step.action.action_type in cls._CLICK_FAMILY and effect in cls._NO_CHANGE_EFFECTS:
             return "NO CHANGE"
+        if getattr(step.action, "native_point", None) and effect in ("pending_observation", "changed"):
+            # Sent where the model aimed. Whether it hit is for its own eyes:
+            # an [OK] tag here reads as a confirmed hit, and a near miss passes.
+            return "SENT"
         return "OK"
 
     @classmethod
@@ -3523,7 +4210,8 @@ class AgentControlService:
             return False, "loop_detected_no_progress"
         for st in repeated:
             r = st.result or {}
-            if bool(r.get("verified")) or str(r.get("post_action_effect") or "") not in cls._NO_CHANGE_EFFECTS:
+            effect = str(r.get("observed_effect") or r.get("post_action_effect") or "")
+            if bool(r.get("verified")) or effect not in cls._NO_CHANGE_EFFECTS:
                 return True, "completed_with_repetition"
         return False, "loop_detected_no_progress"
 
@@ -3554,6 +4242,56 @@ class AgentControlService:
             return not st.failed and (
                 bool(r.get("verified")) or str(r.get("post_action_effect") or "") == "verified")
         return False
+
+    @classmethod
+    def _latest_click_kind(cls, history) -> Optional[str]:
+        """Action type of the click that _task_has_verified_click reads, or None."""
+        for st in reversed(history):
+            kind = st.action.action_type
+            if kind == "navigate":
+                return None
+            if kind in cls._CLICK_FAMILY + ("click_at", "draw"):
+                return kind
+        return None
+
+    def _second_look_done(self, task: str, screen) -> Dict[str, Any]:
+        """One fresh look at the whole task before an unproven "done" counts.
+
+        A click is "verified" when pixels changed where it landed, which is
+        also what happens when the wrong thing opens there: on 2026-11-07 the
+        agent opened Downloads three times for "Open the Documents folder", its
+        own proof check said the Documents window was not visible, and the
+        advisory path still reported success on the strength of that click.
+        Asking the task's eye whether the screen shows the task finished
+        separates the two cases the advisory path exists for (goal reached,
+        model's proof sentence unseen) from a click that changed the wrong thing.
+        """
+        from backend.utils.vision_analyzer import VisionAnalyzer
+
+        analyzer = VisionAnalyzer()
+        be = getattr(self, "_brain_eye", None)
+        model = (be.eye if be is not None and be.eye else None) or analyzer.default_model
+        try:
+            img, _ = screen.capture()
+            result = analyzer.analyze(
+                img,
+                prompt=(
+                    f"The task was: \"{task}\"\n"
+                    "Does this screenshot show that task finished, right now?\n"
+                    "Answer with EXACTLY one word on the first line: yes or no.\n"
+                    "Only say yes if the image itself shows it; do not guess."
+                ),
+                num_predict=8,
+                temperature=0.0,
+                model=model,
+            )
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+        if not result.success:
+            return {"success": False, "error": result.error}
+        answer = (result.description or "").strip().lower()
+        first = answer.split()[0] if answer.split() else ""
+        return {"success": first.startswith("yes"), "answer": answer[:40]}
 
     _NUMBER_WORDS = {
         "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
@@ -3616,13 +4354,17 @@ class AgentControlService:
             desc = h.action.text or h.action.target_description or str(h.action.keys or "")
             if h.action.action_type == "click_at" and h.action.coordinates:
                 desc = f"at ({h.action.coordinates[0]}, {h.action.coordinates[1]})"
+            elif getattr(h.action, "native_point", None) and h.action.coordinates:
+                desc = (f"{desc} at screen ({h.action.coordinates[0]}, "
+                        f"{h.action.coordinates[1]})")
             elif h.action.action_type == "draw" and h.action.points:
                 p0, pn = h.action.points[0], h.action.points[-1]
                 desc = f"{len(h.action.points)} points from ({p0[0]}, {p0[1]}) to ({pn[0]}, {pn[1]})"
             steps.append(f"  {h.action.action_type}: {desc} [{status}]")
-        legend = (AgentControlService._NO_CHANGE_LEGEND
-                  if any(AgentControlService._step_status(h) == "NO CHANGE" for h in history[-n:])
-                  else "")
+        shown = {AgentControlService._step_status(h) for h in history[-n:]}
+        legend = AgentControlService._NO_CHANGE_LEGEND if "NO CHANGE" in shown else ""
+        if "SENT" in shown:
+            legend += AgentControlService._SENT_LEGEND
         return header + "\n" + "\n".join(steps) + "\n" + legend
 
     @classmethod
@@ -3636,6 +4378,12 @@ class AgentControlService:
         if bool(r.get("verified")) or str(r.get("post_action_effect") or "") == "verified":
             return True
         a = step.action
+        if a.action_type in cls._CLICK_FAMILY and getattr(a, "native_point", None) and a.coordinates:
+            near = [h.action.coordinates for h in prior
+                    if h.action.action_type in cls._CLICK_FAMILY and h.action.coordinates]
+            if all(abs(a.coordinates[0] - c[0]) > 8 or abs(a.coordinates[1] - c[1]) > 8
+                   for c in near):
+                return True
         if a.action_type in cls._CLICK_FAMILY:
             key = (a.target_description or "").strip().lower()
             seen = {
@@ -3693,6 +4441,11 @@ class AgentControlService:
         # 3, so a warning at 3 never reaches the model; at 2 it gets one
         # iteration to actually pivot before the task is aborted.
         if not history or len(history) < 2:
+            return ""
+        if any(h.action.action_type == "wait_until_visible" for h in history[-2:]):
+            # Rows the done check writes when it rejects a proof. The loop
+            # breaker never sees them, so an abort warning over them is untrue
+            # and pushes the model into escape keypresses.
             return ""
         last_full = [
             (h.action.action_type, h.action.target_description, h.action.text, tuple(h.action.keys or []),
@@ -3780,7 +4533,52 @@ class AgentControlService:
 
     @staticmethod
     def _chat_context_block(chat_context: str) -> str:
-        return f"Recent conversation context:\n{chat_context}\n\n" if chat_context else ""
+        # Labelled as history: unlabelled above the Task line, a previous
+        # request reads as the goal of the next one. It still carries what
+        # "try again" refers to.
+        return (
+            "Earlier messages in this chat (already handled; use them only when the Task "
+            f"below refers back to them, e.g. \"try again\"):\n{chat_context}\n\n"
+            if chat_context else ""
+        )
+
+    # What the description of an attached picture is for: finding the same
+    # thing on the screen, so it names shape, colour, text and neighbours.
+    _ATTACHMENT_PROMPT = (
+        "Someone attached this picture to show a screen-control agent what they mean. "
+        "In one or two sentences, describe what it shows so the same thing can be found "
+        "on a screen: the kind of element, its shape and colours, any text on it, and "
+        "what sits next to it. Do not guess what it is for."
+    )
+
+    @classmethod
+    def describe_attachment(cls, image_data: Optional[str]) -> str:
+        """Words for a picture attached to a screen task, or "" when there is none.
+
+        The decision call sees one image, the screen; a second image there
+        would make a pointed coordinate ambiguous. The picture is read once,
+        here, and its description travels with the task.
+        """
+        if not image_data or not isinstance(image_data, str):
+            return ""
+        if image_data.startswith("data:"):
+            image_data = image_data.split(",", 1)[-1]
+        try:
+            from backend.utils.vision_analyzer import VisionAnalyzer
+            result = VisionAnalyzer().analyze_base64(
+                image_data, prompt=cls._ATTACHMENT_PROMPT, num_predict=160, temperature=0.1)
+        except Exception as e:
+            logger.warning(f"[AGENT] attached picture not described: {e}")
+            return ""
+        if not result.success or not (result.description or "").strip():
+            logger.warning(f"[AGENT] attached picture not described: {result.error or 'empty reply'}")
+            return ""
+        return " ".join(result.description.split())[:600]
+
+    def _attachment_block(self) -> str:
+        note = getattr(self, "_attachment_note", "")
+        return (f"\nThe person attached a picture to this task. It shows: {note}\n"
+                if note else "")
 
     def _build_unified_prompt(
         self,
@@ -3818,7 +4616,7 @@ class AgentControlService:
         chat_context_block = self._chat_context_block(chat_context)
 
         return f"""{pivot_block}{chat_context_block}Task: {task}
-
+{self._attachment_block()}
 {desktop_state}
 {world_block}
 {dom_grounding_block}{world_observed_block}{failure_block}{prior_block}{done_lines}{repeat_block}{training_override}Step {len(history) + 1}. ONE next action. After Act the system ALWAYS re-captures the screen (re-See) before your next Think. {confidence}
@@ -3831,13 +4629,60 @@ class AgentControlService:
 
 {self._SCROLL_RULE}
 
-{self._point_block()}{self._DONE_RULE}
+{self._point_block()}{self._sighted_block()}{self._DONE_RULE}
 
 Reply ONLY with JSON:
 {self._schema_full()}
 
 {self._TOOLBOX_NOTE}
 """
+
+    # A sighted model's done ends the task, so a done that means "I can't" has
+    # to be said as such; a plain done whose proof says the target is not
+    # visible is otherwise reported as success.
+    _SIGHTED_RULE = (
+        "Your done ends the task, so success_proof says what you see on this screenshot "
+        "now that shows it finished, not what earlier steps did. If you can see that the "
+        "task cannot be done here (the thing it needs is not on the screen and nothing you "
+        "can do will bring it), reply action=\"done\" with status=\"BLOCKED\" and say what "
+        "you see in success_proof."
+    )
+    # A proof that only recounts the model's own steps ("was successfully
+    # clicked in previous steps") is not something it saw on this frame.
+    _HISTORY_PROOF = re.compile(
+        r"\b(?:in|from|during)\s+(?:the\s+)?(?:previous|earlier|prior|last)\s+steps?\b|"
+        r"\b(?:previous|earlier|prior)\s+(?:steps?|clicks?|actions?|attempts?)\b|"
+        r"\b(?:was|were|has\s+been|have\s+been)\s+(?:successfully\s+)?"
+        r"(?:clicked|targeted|completed|done|sent)\b|\bhistory\b",
+        re.IGNORECASE)
+
+    def _sighted_block(self) -> str:
+        return self._SIGHTED_RULE + "\n\n" if getattr(self, "_brain_sees", False) else ""
+
+    _CANNOT = re.compile(r"\b(?:cannot|can'?t|unable to|impossible)\b", re.IGNORECASE)
+    _TASK_VERBS = {"click", "open", "find", "press", "select", "type", "go", "please", "top", "right",
+                   "left", "bottom", "each", "once", "screen", "page", "your", "agent"}
+
+    @classmethod
+    def _proof_denies_task(cls, task: str, proof: str) -> bool:
+        """The model's own proof says the task's target is not there.
+
+        Only the task's own words count: "no notification bell icon is visible"
+        for a bell task. "The popup is no longer visible" for a close-the-popup
+        task does not match, and is the success it reads as.
+        """
+        if not proof.strip():
+            return False
+        if cls._CANNOT.search(proof):
+            return True
+        words = [t for t in cls._significant_tokens(task) if t not in cls._TASK_VERBS]
+        for t in words:
+            w = re.escape(t)
+            if re.search(rf"\bno\s+(?:\w+\s+){{0,3}}{w}", proof, re.IGNORECASE):
+                return True
+            if re.search(rf"\b{w}\w*\s+(?:\w+\s+){{0,2}}(?:is|was|are|were)\s+not\b", proof, re.IGNORECASE):
+                return True
+        return False
 
     @staticmethod
     def _get_unified_model(active: str = "", screen=None) -> str:
@@ -3925,12 +4770,16 @@ Reply ONLY with JSON:
             except Exception:
                 lend = None
             if lend and _drivable(lend["tag"]):
+                # It still sees: it decides from the screenshot and judges its
+                # own results. The lent eye only places its clicks.
                 return BrainEye(
                     brain, lend["tag"], False, "sibling_vlm",
                     f"{brain} sees but points ~{lend['own_px']:.0f}px off; "
-                    f"{lend['tag']} points within ~{lend['eye_px']:.0f}px, so it looks",
+                    f"{lend['tag']} points within ~{lend['eye_px']:.0f}px, so it aims",
+                    sees=True,
                 )
-            return BrainEye(brain, brain, True, "native", "model sees and points for itself")
+            return BrainEye(brain, brain, True, "native", "model sees and points for itself",
+                            sees=True)
         loaned = None
         if brain:
             try:
@@ -3941,7 +4790,7 @@ Reply ONLY with JSON:
         if not eye:
             return BrainEye(brain, "", False, "none", "no drivable eye installed")
         if not brain:
-            return BrainEye(eye, eye, True, "native", "no saved model; best eye drives")
+            return BrainEye(eye, eye, True, "native", "no saved model; best eye drives", sees=True)
         return BrainEye(brain, eye, False, "sibling_vlm",
                         f"{brain} is blind or unprobed; {eye} looks and points")
 
@@ -3950,7 +4799,8 @@ Reply ONLY with JSON:
         """Find the best available thinking model for obstacle escalation."""
         try:
             import requests as _requests
-            response = _requests.get("http://127.0.0.1:11434/api/tags", timeout=5)
+            from backend.config import OLLAMA_BASE_URL
+            response = _requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
             if response.status_code == 200:
                 models = [m["name"] for m in response.json().get("models", [])]
                 for preferred in ["lfm2.5-thinking:1.2b-bf16", "deepseek-r1:8b"]:
@@ -3965,19 +4815,14 @@ Reply ONLY with JSON:
 
     @classmethod
     def _load_recipes(cls):
-        """Load recipe library from JSON file, auto-reloading on file change."""
-        import os, json
-        from backend.config import GUAARDVARK_ROOT
-        path = os.path.join(GUAARDVARK_ROOT, "data", "agent", "recipes.json")
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            mtime = 0.0
+        """Load the recipe library (shipped recipes plus the ones this install
+        learned, see agent_knowledge), reloading when any of its files change."""
+        from backend.services import agent_knowledge
+        mtime = agent_knowledge.recipes_mtime()
         if cls._recipe_cache is not None and mtime <= cls._recipe_mtime:
             return cls._recipe_cache
         try:
-            with open(path, "r") as f:
-                data = json.load(f)
+            data = agent_knowledge.load_recipe_library()
             # A recipe runs before any model reads the request, so one that fails
             # validation (including the safety bounds in agent_knowledge_validator)
             # is never loaded. If the validator cannot run, none are: the agent
@@ -4012,7 +4857,7 @@ Reply ONLY with JSON:
                 k: v for k, v in data.items() if not k.startswith("_") and k not in refused
             }
             cls._recipe_mtime = mtime
-            logger.info(f"Loaded {len(cls._recipe_cache)} recipes from {path}")
+            logger.info(f"Loaded {len(cls._recipe_cache)} recipes")
             return cls._recipe_cache
         except Exception as e:
             logger.warning(f"Failed to load recipes: {e}")
@@ -4041,7 +4886,9 @@ Reply ONLY with JSON:
         if not recipes:
             return ""
         # Disabled recipes are not advertised (the matcher will not run them);
-        # provisional ones, auto-induced and not yet confirmed, say so.
+        # provisional ones, auto-induced and not yet confirmed, say so, and so
+        # does one whose click target sessions keep not finding (verify_first,
+        # proposed by the lesson reconciler and applied by a person).
         try:
             from backend.services import recipe_stats
             stats = recipe_stats.load()
@@ -4054,6 +4901,9 @@ Reply ONLY with JSON:
             if not desc or st.get("disabled"):
                 continue
             suffix = " (provisional)" if st.get("provisional") else ""
+            note = str(recipe.get("verify_first") or "").strip()
+            if note:
+                suffix += f" (verify first: {note})"
             lines.append(f"- {name}: {desc}{suffix}")
         return "\n".join(lines)
 
@@ -4843,14 +5693,12 @@ Reply ONLY with JSON:
     @staticmethod
     def _load_self_knowledge() -> str:
         """Load the Guaardvark self-knowledge map for agent context."""
-        import os
-        from backend.config import GUAARDVARK_ROOT
-        path = os.path.join(GUAARDVARK_ROOT, "data", "agent", "self_knowledge.md")
+        from backend.services import agent_knowledge
         try:
-            if os.path.exists(path):
-                with open(path, "r") as f:
-                    text = f.read().strip()
-                return AgentControlService._fill_knowledge_placeholders(text) + "\n\n"
+            text = agent_knowledge.read_text("self_knowledge.md").strip()
+            return AgentControlService._fill_knowledge_placeholders(text) + "\n\n"
+        except FileNotFoundError:
+            pass
         except Exception as e:
             logger.warning(f"Failed to load self-knowledge: {e}")
         return ""
@@ -4862,13 +5710,12 @@ Reply ONLY with JSON:
         flips a vision-LLM into its CSS-selector training prior. Used in
         the system-message slot, paired with the recipe index.
         """
-        import os
-        from backend.config import GUAARDVARK_ROOT
-        path = os.path.join(GUAARDVARK_ROOT, "data", "agent", "self_knowledge_compact.md")
+        from backend.services import agent_knowledge
         try:
-            if os.path.exists(path):
-                with open(path, "r") as f:
-                    return AgentControlService._fill_knowledge_placeholders(f.read().strip())
+            return AgentControlService._fill_knowledge_placeholders(
+                agent_knowledge.read_text("self_knowledge_compact.md").strip())
+        except FileNotFoundError:
+            pass
         except Exception as e:
             logger.warning(f"Failed to load compact self-knowledge: {e}")
         return ""
@@ -5077,6 +5924,11 @@ Reply ONLY with JSON:
     def _action_recovery_key(self, action: AgentAction) -> str:
         action_type = (action.action_type or "").strip().lower()
         if action_type == "hotkey" and action.keys:
+            notches = self._scroll_key_notches(action)
+            if notches:
+                # One intent with the wheel: Page_Down after a dead scroll down
+                # is the same attempt again, not a different action.
+                return "scroll:up" if notches > 0 else "scroll:down"
             return f"hotkey:{'+'.join(action.keys[:2])}"
         if action_type in ("click", "right_click"):
             target = (action.target_description or "").strip().lower()
@@ -5362,10 +6214,8 @@ Reply ONLY with JSON:
         seen: set = set()
 
         try:
-            from backend.config import GUAARDVARK_ROOT
-            path = os.path.join(GUAARDVARK_ROOT, "data", "agent", "self_knowledge_compact.md")
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().splitlines()
+            from backend.services import agent_knowledge
+            lines = agent_knowledge.read_text("self_knowledge_compact.md").splitlines()
         except Exception as e:
             logger.warning(f"[AGENT][BELIEF] could not load self_knowledge_compact.md: {e}")
             self._session_expectations = expectations
@@ -5458,9 +6308,11 @@ Reply ONLY with JSON:
         try:
             recipe_lines: Dict[str, int] = {}
             try:
-                from pathlib import Path as _Path
-                _recipes_path = _Path(__file__).resolve().parents[2] / "data" / "agent" / "recipes.json"
-                for _idx, _raw in enumerate(_recipes_path.read_text().splitlines(), start=1):
+                from backend.services import agent_knowledge
+                # Lines of the shipped file as read here; a recipe learned on
+                # this install has no line there and is skipped below.
+                _recipes_text = agent_knowledge.read_text(agent_knowledge.RECIPES_FILE)
+                for _idx, _raw in enumerate(_recipes_text.splitlines(), start=1):
                     m = re.match(r'\s*"([^"]+)"\s*:\s*\{', _raw)
                     if m and m.group(1) not in recipe_lines:
                         recipe_lines[m.group(1)] = _idx
@@ -5742,7 +6594,9 @@ Reply ONLY with JSON:
             return
 
         action_type = (action.action_type or "").strip().lower()
-        if action_type in ("", "done", "wait"):
+        if action_type in ("", "done", "wait", "hotkey"):
+            # A hotkey is marked successful whatever the screen does, so it
+            # "recovered" from every failure it followed.
             return
         if not self._pending_failure_label:
             return
@@ -6201,7 +7055,7 @@ Reply ONLY with JSON:
         return f"""{pivot_block}{chat_context_block}{failures_block}---
 
 Task: {task}
-
+{self._attachment_block()}
 {desktop_state}
 {world_block}
 
@@ -6315,6 +7169,12 @@ Reply ONLY with JSON:
                 point = self._parse_point(data)
                 if point is not None:
                     action.coordinates = point
+            elif action_type in self._CLICK_FAMILY:
+                native = {k: data[k] for k in ("box_2d", "bbox_2d", "point") if data.get(k)}
+                if not native and data.get("x") is not None and data.get("y") is not None:
+                    native = {"x": data["x"], "y": data["y"]}
+                if native:
+                    action.native_point = native
             decision.action = action
 
         except (json.JSONDecodeError, KeyError, TypeError) as e:

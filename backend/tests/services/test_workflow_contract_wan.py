@@ -99,6 +99,19 @@ def test_loaders_name_the_files_the_registry_installs(model):
     assert loaders == {"CLIPLoader": unet["clip"], "VAELoader": unet["vae"]}
 
 
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("frames", (49, 81, 121))
+def test_tiled_decode_keeps_the_clip_in_one_temporal_piece(model, frames):
+    # The Wan VAEs decode causally; a temporal tile restarts the cache mid-clip and
+    # shows as a brightness step (vae_decode_whole_clip in FAMILY_SPECS).
+    wf = _build(model, width=832, height=480, num_frames=frames)
+    wc.assert_valid(wf)
+    _, decode = wc.one(wf, "VAEDecodeTiled")
+    assert decode["inputs"]["temporal_size"] >= frames
+    assert decode["inputs"]["temporal_size"] % 4 == 0
+    assert decode["inputs"]["tile_size"] == 480
+
+
 # ── Rendered graphs: what generate_video resolved ────────────────────────────
 
 @pytest.mark.parametrize("model", MODELS)
@@ -293,3 +306,19 @@ def test_official_sampler_profile_reaches_every_sampler(comfy, model):
     assert wf is not None, result.error
     assert {s["inputs"]["sampler_name"] for _, s in _samplers(wf)} == {profile["sampler"]}
     assert {n["inputs"]["shift"] for _, n in wc.nodes(wf, "ModelSamplingSD3")} == {profile["shift"]}
+
+
+# ── Long takes ───────────────────────────────────────────────────────────────
+
+def test_long_take_graph_pins_frames_and_windows_both_experts():
+    pins = [{"image": "k0.png", "frame": 0}, {"image": "k1.png", "frame": 80}, {"image": "k2.png", "frame": 160}]
+    wf = _build("wan22-14b-i2v", num_frames=161, pinned_frames=pins,
+                context_window={"length": 81, "overlap": 44})
+    wc.assert_valid(wf)
+    assert not wc.orphan_nodes(wf)
+    cond = wc.nodes(wf, "GuaardvarkWanKeyframesToVideo")
+    assert len(cond) == 1 and not wc.nodes(wf, "WanFirstLastFrameToVideo") and not wc.nodes(wf, "LoadImage")
+    windows = wc.nodes(wf, "WanContextWindowsManual")
+    assert len(windows) == 2
+    sampled = {tuple(wf[n]["inputs"]["model"]) for n in ("8", "9")}
+    assert sampled == {(nid, 0) for nid, _ in windows}

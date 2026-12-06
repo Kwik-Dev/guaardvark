@@ -57,7 +57,8 @@ def test_set_posts_the_canonical_body(fake_backend, cli_runner, isolated_home):
     assert result.exit_code == 0, result.output
     sent = fake_backend.calls_for("POST", "/api/settings/web_access")
     assert len(sent) == 1
-    assert json.loads(sent[0][2]) == {"web_access": True}
+    # The route reads either name; the CLI sends the field the route stores under.
+    assert json.loads(sent[0][2]) == {"allow_web_search": True}
 
 
 def test_set_refuses_a_studio_only_key_without_posting(fake_backend, cli_runner, isolated_home):

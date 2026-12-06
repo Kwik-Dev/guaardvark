@@ -1,0 +1,233 @@
+{
+  "modes": {
+    "identity": "Nieuwe scène, hetzelfde gezicht",
+    "edit": "Bewerk de foto",
+    "expand": "Uitbreiden",
+    "background": "Achtergrond verwijderen"
+  },
+  "modeHelp": {
+    "identity": "Behoudt het gezicht uit je foto's en plaatst de persoon in een scène die je beschrijft.",
+    "edit": "Verandert iets in de foto en behoudt de rest: dezelfde afbeelding, dezelfde houding.",
+    "expand": "Breidt de afbeelding voorbij de randen uit en vult het nieuwe gebied aan.",
+    "background": "Snijdt het onderwerp uit, op een transparante achtergrond of op een kleur naar keuze."
+  },
+  "unavailable": "Niet geïnstalleerd",
+  "install": "Installeren",
+  "loading": "Lezen wat deze machine kan doen…",
+  "capabilitiesFailed": "Kon niet lezen wat deze machine kan bewerken: {{message}}",
+  "photos": {
+    "faces": "Gezichtsfoto's",
+    "facesHelp": "Tot drie foto's van dezelfde persoon. PuLID middelt hun gezichten tot één gelijkenis.",
+    "source": "Foto",
+    "editSource": "Foto om te bewerken",
+    "references": "Referentiefoto's (optioneel)",
+    "referencesHelp": "Een andere persoon, object of stijl om in de bewerking op te nemen. Alleen Qwen-Image-Edit maakt gebruik van deze.",
+    "add": "Foto toevoegen",
+    "addAnother": "Nog een toevoegen",
+    "addReference": "Referentiefoto toevoegen",
+    "drop": "Sleep een foto hierheen, plak een foto of klik om te kiezen",
+    "uploading": "Uploaden…",
+    "remove": "Foto verwijderen",
+    "uploadFailed": "De foto kon niet worden toegevoegd: {{message}}",
+    "notAnImage": "Dat bestand is geen afbeelding."
+  },
+  "people": {
+    "only": "Alleen deze persoon",
+    "onlyHelp": "Eén render: iedereen in de afbeelding krijgt dit gezicht, dus beschrijf een scène met alleen deze persoon.",
+    "others": "Met andere mensen",
+    "othersHelp": "De scène wordt eerst gemaakt. Daarna klik je op het gezicht dat deze persoon moet zijn, en alleen dat gezicht verandert; de rest behoudt hun eigen gezicht.",
+    "second": "Tweede persoon (optioneel)",
+    "secondHelp": "Foto's van een andere persoon om op een ander gezicht in dezelfde scène te plaatsen. Laat leeg om de persoon te behouden die de scène genereert.",
+    "addSecond": "Voeg een foto van de tweede persoon toe"
+  },
+  "scene": {
+    "title": "Kies de gezichten",
+    "help": "Klik op het gezicht dat jouw persoon moet zijn.",
+    "helpSecond": "Klik nu op het gezicht voor de tweede persoon.",
+    "you": "Jouw persoon",
+    "second": "Tweede persoon",
+    "pickFor": "Selecteren voor:",
+    "apply": "Gezichten plaatsen",
+    "newScene": "Nieuwe scène",
+    "noFaces": "Er zijn geen gezichten gevonden in deze scène. Probeer een nieuwe scène of een closer shot in de beschrijving.",
+    "faceNumber": "Gezicht {{number}}"
+  },
+  "faces": {
+    "checking": "Controleren op een gezicht…",
+    "found": "Gezicht gevonden",
+    "foundMany": "{{count}} gezichten: het grootste wordt gebruikt",
+    "none": "Geen gezicht gevonden",
+    "noneHelp": "PuLID zou deze foto overslaan. Gebruik een foto waar het gezicht groter is, scherp is en van voren of driekwart zichtbaar is.",
+    "unavailable": "Gezichtscontrole niet beschikbaar",
+    "showBox": "Toon het gevonden gezicht"
+  },
+  "consent": {
+    "question": "Heb je het recht om het uiterlijk van deze persoon te gebruiken? Het is je eigen foto, of de persoon heeft toestemming gegeven voor dit gebruik.",
+    "confirm": "Ja, ik mag het gebruiken",
+    "confirmed": "Toestemming gegeven",
+    "failed": "Bevestiging kon niet worden opgeslagen: {{message}}"
+  },
+  "prompt": {
+    "identity": "De nieuwe scène",
+    "identityPlaceholder": "Een man die in een cabriolet uit de jaren 1950 over een boulevard in Los Angeles rijdt, zwart-wit filmfoto",
+    "identityHelp": "Houd het gezicht in beeld: een medium of close-up met het gezicht naar de camera gericht. Bij een breed of achteraanzicht heeft het uiterlijk geen plek om te verschijnen.",
+    "edit": "Wat aan te passen",
+    "editPlaceholder": "Doe een rode sjaal om zijn nek",
+    "expand": "Wat het nieuwe gebied toont (optioneel)",
+    "expandPlaceholder": "Vervolg de straat en de palmbomen",
+    "framing": "Toevoegen aan de scène:"
+  },
+  "framing": {
+    "faceToCamera": "gezicht naar de camera",
+    "mediumCloseUp": "medium close-up",
+    "threeQuarter": "driekwart aanzicht",
+    "lookingAtCamera": "kijkt naar de camera"
+  },
+  "settings": {
+    "title": "Instellingen",
+    "size": "Formaat",
+    "sizes": {
+      "portrait": "Portret 768 × 1024",
+      "square": "Vierkant 1024 × 1024",
+      "landscape": "Landschap 1024 × 768",
+      "video": "Video 16:9 1360 × 768",
+      "fullhd": "Full HD 16:9 1920 × 1088",
+      "vertical": "Verticaal Full HD 1088 × 1920"
+    },
+    "strength": "Overeenkomst sterkte",
+    "strengthHelp": "1.0 is de standaardwaarde. Hoger houdt het gezicht steviger vast en kan de scène gaan overschrijven; lager laat de scène het gezicht meer veranderen.",
+    "seed": "Seed",
+    "randomSeed": "Nieuwe seed bij elke run",
+    "engine": "Bewerkingsmodel",
+    "engineAuto": "Automatisch (beste geïnstalleerd)",
+    "steps": "Stappen",
+    "stepsHelp": "Laat leeg voor het eigen aantal van het model.",
+    "sides": "Pixels toevoegen",
+    "left": "Links",
+    "right": "Rechts",
+    "top": "Boven",
+    "bottom": "Onder",
+    "presetAll": "Alle zijden",
+    "presetWider": "Breder",
+    "presetTaller": "Hoger",
+    "insideFrame": "Alleen FLUX.1 Kontext is geïnstalleerd, dus de afbeelding behoudt zijn formaat en wordt de weergave erin breder. Qwen-Image-Edit voegt een echt canvas toe.",
+    "takes": "Aantallen",
+    "takesHelp": "Hoeveel versies er in één keer in de wachtrij worden geplaatst. Elke beurt na de eerste krijgt een nieuwe seed.",
+    "takesTwoStep": "Met andere mensen maakt het één scène tegelijk."
+  },
+  "run": {
+    "identity": "Genereer",
+    "edit": "Bewerkings aanpassen",
+    "expand": "Uitbreiden",
+    "background": "Achtergrond verwijderen",
+    "needPhoto": "Voeg eerst een foto toe.",
+    "needFace": "Elke gezichtsfoto heeft een gezicht nodig dat de check kan vinden.",
+    "needConsent": "Bevestig de overeenkomst voor elke gezichtsfoto.",
+    "needPrompt": "Beschrijf wat je wilt.",
+    "needSides": "Kies hoe ver je ten minste één zijde wilt uitbreiden.",
+    "startFailed": "Kon niet starten: {{message}}",
+    "identityScene": "Maak de scène"
+  },
+  "job": {
+    "running": "Bezig... {{seconds}} s"
+  },
+  "result": {
+    "title": "Resultaat",
+    "empty": "Het resultaat wordt hier getoond. Je foto's blijven ernaast staan zodat je ze kunt vergelijken.",
+    "before": "Je foto",
+    "beforeMany": "Je foto's",
+    "after": "Resultaat",
+    "failed": "Het Werk lukte niet",
+    "open": "Openen",
+    "download": "Downloaden",
+    "useAsPhoto": "Bewerk dit resultaat",
+    "again": "Opnieuw uitvoeren",
+    "reuseSeed": "Seed {{seed}} behouden",
+    "seed": "Seed {{seed}}",
+    "loras": "LoRAs: {{names}}",
+    "masked": "alleen het geschilderde gebied"
+  },
+  "likeness": {
+    "strong": "Gelijkenis {{score}}: sterk",
+    "partial": "Gelijkenis {{score}}: gedeeltelijk",
+    "not_taken": "Gelijkenis {{score}}: het gezicht is niet overgenomen",
+    "no_face": "Geen gezicht in het resultaat om te vergelijken",
+    "no_reference_face": "Niet gemeten: geen gezicht gevonden in je foto's",
+    "help": "Na het renderen gemeten met het gezichtsherkenningsmodel dat PuLID gebruikt: het gezicht in het resultaat vergeleken met de foto's. Waar het gezicht overkwam, scoorden renders 0.56 tot 0.78; een ander persoon 0.2 of lager.",
+    "onMany": "Dit gezicht kwam op {{count}} mensen terecht. Zet „Met andere mensen” aan om het op één van hen te zetten.",
+    "retryPulid": "Opnieuw proberen met PuLID",
+    "retryPulidHelp": "Kontext heeft het gezicht veranderd. PuLID tekent een nieuwe afbeelding rond het gezicht in je foto's."
+  },
+  "identityEngine": {
+    "pulid": "Nieuw beeld (PuLID)",
+    "kontext": "Foto opnieuw in scène zetten (Kontext)",
+    "pulidHelp": "Tekent een nieuwe afbeelding rond het gezicht. Het beste voor kostuums en personages.",
+    "kontextHelp": "Verandert je foto in een nieuwe scène. Het beste om iemand ergens anders of naast andere mensen te plaatsen. Gebruikt de eerste foto; beschrijf iedereen anders in de scène."
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "Je {{family}} LoRAs. Elke LoRA staat uit tot je hem aanzet; de schuifregelaar bepaalt de sterkte.",
+    "none": "Er is geen {{family}} LoRA geïnstalleerd, en dat is het type dat dit bewerkingsmodel gebruikt.",
+    "add": "Voeg een LoRA toe",
+    "strengthOf": "Sterkte van {{name}}",
+    "max_one": "{{count}} LoRA is het maximum dat één bewerking kan stapelen.",
+    "max_other": "{{count}} LoRAs zijn het maximum dat één bewerking kan stapelen.",
+    "forOtherModels_one": "{{count}} extra LoRA is voor een ander model, niet voor {{family}}.",
+    "forOtherModels_other": "{{count}} extra LoRAs zijn voor andere modellen, niet voor {{family}}."
+  },
+  "backdrop": {
+    "title": "Achtergrond",
+    "transparent": "Transparant",
+    "white": "Wit",
+    "black": "Zwart",
+    "custom": "Kleur",
+    "pick": "Achtergrondkleur",
+    "help": "Transparant slaat een PNG op zonder achtergrond. Een kleur vult de ruimte achter het onderwerp."
+  },
+  "area": {
+    "paint": "Schilder het gebied dat je wilt aanpassen",
+    "change": "Schilder het gebied opnieuw",
+    "remove": "Wis het gebied",
+    "off": "Zonder een geschilderd gebied kan de bewerking alles in de foto veranderen.",
+    "on": "Alleen het geschilderde gebied verandert. De rest van de foto blijft precies zoals hij is.",
+    "notThisModel": "Het geschilderde gebied wordt niet gebruikt door dit bewerkingsmodel, dus wordt de hele foto bewerkt. Qwen-Image-Edit gebruikt het wel.",
+    "title": "Schilder het gebied dat je wilt aanpassen",
+    "help": "Schilder over het deel dat de bewerking mag veranderen, iets voorbij de randen. Geef in het vakje aan wat er moet veranderen, zoals gewoonelijk.",
+    "brush": "Penseel",
+    "eraser": "Gum",
+    "size": "Penseelgrootte",
+    "undo": "Ongedaan maken",
+    "clear": "Wissen",
+    "cancel": "Annuleren",
+    "done": "Gebruik dit gebied",
+    "canvas": "De foto, om op te schilderen",
+    "failed": "Het geschilderde gebied kon niet worden opgeslagen: {{message}}"
+  },
+  "queue": {
+    "title": "Wachtrij",
+    "active_one": "{{count}} actief",
+    "active_other": "{{count}} actief",
+    "waiting": "Wachten, nummer {{position}} in de rij",
+    "stopping": "Stoppen…",
+    "failed": "Mislukt",
+    "cancelled": "Geannuleerd",
+    "retry": "Opnieuw proberen",
+    "cancel": "Verwijderen uit de wachtrij",
+    "stop": "Stop deze bewerking",
+    "dismiss": "Verwijderen uit de lijst",
+    "clear": "Wis mislukte en geannuleerde",
+    "listFailed": "De lijst met bewerkingen kon niet worden gelezen: {{message}}",
+    "cancelFailed": "Kon niet annuleren: {{message}}"
+  },
+  "history": {
+    "title": "Vorige bewerkingen",
+    "help": "Klik op één om deze te bekijken. Aanpassen & opnieuw proberen zet de foto's, woorden en instellingen terug in het formulier.",
+    "adjust": "Aanpassen & opnieuw proberen",
+    "delete": "Verwijderen van deze bewerking",
+    "deleteConfirm": "Deze bewerking verwijderen? De afbeelding wordt van de schijf verwijderd.",
+    "deleteAction": "Verwijderen",
+    "scene": "Scène",
+    "loaded": "De foto's, woorden en instellingen van die bewerking staan weer in het formulier. Verander wat je wilt en voer het dan uit.",
+    "loadFailed": "Deze bewerking kon niet worden geladen: {{message}}"
+  }
+}

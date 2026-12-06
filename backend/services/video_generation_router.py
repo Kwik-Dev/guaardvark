@@ -13,14 +13,15 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+from backend.config import COMFYUI_URL
+
 try:
     from backend.config import (
-        COMFYUI_URL, COMFYUI_DIR, COMFYUI_VENV,
+        COMFYUI_DIR, COMFYUI_VENV,
         VIDEO_GENERATION_BACKEND, COMFYUI_IDLE_TIMEOUT,
         LOG_DIR, GUAARDVARK_ROOT,
     )
 except ImportError:
-    COMFYUI_URL = os.environ.get("GUAARDVARK_COMFYUI_URL", "http://127.0.0.1:8188")
     COMFYUI_DIR = os.environ.get("GUAARDVARK_COMFYUI_DIR", os.path.join(os.environ.get("GUAARDVARK_ROOT", "."), "plugins", "comfyui", "ComfyUI"))
     COMFYUI_VENV = os.environ.get("GUAARDVARK_COMFYUI_VENV", os.path.join(os.environ.get("GUAARDVARK_ROOT", "."), "backend", "venv"))
     VIDEO_GENERATION_BACKEND = os.environ.get("GUAARDVARK_VIDEO_BACKEND", "auto")
@@ -30,6 +31,20 @@ except ImportError:
 
 # Re-export the shared dataclasses so batch_video_generator can import from here
 from backend.services.comfyui_video_generator import VideoGenerationRequest, VideoGenerationResult
+
+
+def _comfyui_external() -> bool:
+    """The ComfyUI card's "I run ComfyUI myself: never start or stop it" switch."""
+    try:
+        from backend.plugins.plugin_manager import comfyui_is_external
+        return comfyui_is_external()
+    except Exception:
+        return False
+
+
+def _comfyui_external_down() -> str:
+    from backend.plugins.plugin_manager import external_down_message
+    return external_down_message("comfyui", COMFYUI_URL)
 
 
 class VideoGenerationRouter:
@@ -55,6 +70,10 @@ class VideoGenerationRouter:
             off = self._get_offline()
             if off:
                 return True
+        # A local tree only counts because it can be started, which the
+        # "I run ComfyUI myself" switch forbids.
+        if _comfyui_external():
+            return False
         return Path(COMFYUI_DIR).exists()
 
     def _get_comfyui(self, force_refresh=False):
@@ -120,23 +139,26 @@ class VideoGenerationRouter:
                 )
                 return gen
 
+        if _comfyui_external():
+            raise RuntimeError(f"No video generation backend available. {_comfyui_external_down()}")
         raise RuntimeError(
             "No video generation backend available. "
             "ComfyUI is not running and Offline generator is not installed."
         )
 
-    def interrupt(self, prompt_id: Optional[str] = None) -> bool:
-        """Tell whichever backend is currently sampling to abort.
+    def interrupt(self, prompt_id: Optional[str] = None, owner: Optional[str] = None) -> bool:
+        """Stop our own prompts in whichever backend is sampling.
 
         Returns True if a backend acknowledged the interrupt. ComfyUI honours
         this immediately; the offline generator can only stop between items.
-        ``prompt_id`` narrows it to one ComfyUI prompt; without it every prompt
-        this process queued is stopped.
+        ``prompt_id`` names one ComfyUI prompt, ``owner`` the job whose tagged
+        prompts are stopped; with neither, the prompts this process queued.
+        See ComfyUIVideoGenerator.interrupt.
         """
         if self._check_comfyui():
             try:
                 comfy = self._get_comfyui()
-                return comfy.interrupt(prompt_id)
+                return comfy.interrupt(prompt_id, owner=owner)
             except Exception as e:
                 logger.warning(f"Router interrupt to ComfyUI failed: {e}")
                 return False
@@ -188,7 +210,7 @@ class VideoGenerationRouter:
         try:
             from backend.services.gpu_resource_policy import gpu_session
             from backend.services.job_types import JobKind
-            from backend.services.video_model_registry import vram_mb_for_model
+            from backend.services.video_model_registry import admission_vram_mb
         except Exception:  # noqa: BLE001 — policy is optional at this seam
             import contextlib
             return contextlib.nullcontext()
@@ -202,7 +224,7 @@ class VideoGenerationRouter:
             on_busy="register",
             evict_ollama=True,
             free_comfyui=False,
-            vram_estimate_mb=vram_mb_for_model(request.model),
+            vram_estimate_mb=admission_vram_mb(request.model),
         )
 
     @property
@@ -219,6 +241,10 @@ class VideoGenerationRouter:
         if self._check_comfyui():
             logger.info("ComfyUI is already running")
             return True
+
+        if _comfyui_external():
+            logger.error(f"Not starting ComfyUI from {COMFYUI_DIR}: {_comfyui_external_down()}")
+            return False
 
         comfyui_dir = Path(COMFYUI_DIR)
         if not comfyui_dir.exists():
@@ -300,6 +326,13 @@ class VideoGenerationRouter:
         if mode not in ("offline", "private", "public"):
             logger.warning(f"Invalid GUAARDVARK_COMFYUI_NETWORK_MODE='{mode}' — using offline")
             mode = "offline"
+        if mode != "offline":
+            from backend.utils import network_access as na
+
+            if na.get_mode() != na.INTERNET:
+                logger.info(f"GUAARDVARK_COMFYUI_NETWORK_MODE={mode} ignored: Network Access is not "
+                            "set to Internet, so ComfyUI-Manager stays offline")
+                mode = "offline"
 
         # Manager v3.x layout + legacy 2.x layout; the unused one is inert.
         for rel in ("user/__manager/config.ini", "user/default/ComfyUI-Manager/config.ini"):
@@ -342,7 +375,8 @@ class VideoGenerationRouter:
         try:
             log_file = open(str(log_path), "a")
             # Mirror plugins/comfyui/scripts/start.sh: loopback bind, the
-            # local-only settings, and the memory flags the #13109 patch
+            # local-only settings, Network Access's environment for nodes that
+            # download on their own, and the memory flags the #13109 patch
             # depends on.
             listen = os.environ.get("GUAARDVARK_COMFYUI_LISTEN", "127.0.0.1")
             from backend.services.comfyui_launch_flags import (
@@ -351,6 +385,7 @@ class VideoGenerationRouter:
                 model_paths_launch,
                 preview_cli_args,
             )
+            from backend.utils.child_network import offline_env
             args = [
                 str(venv_python), str(main_py), "--listen", listen, "--port", "8188",
                 *LOCAL_ONLY_CLI_ARGS,
@@ -367,7 +402,7 @@ class VideoGenerationRouter:
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env={**os.environ, **LOCAL_ONLY_ENV, **paths_env},
+                env={**os.environ, **LOCAL_ONLY_ENV, **paths_env, **offline_env()},
             )
             self._comfyui_process = proc
 
@@ -403,16 +438,30 @@ class VideoGenerationRouter:
                 return True
             # If launched via plugin, check if PID is still alive
             if self._pid_file.exists():
+                from backend.utils.proc_alive import pid_alive
+
                 try:
                     pid = int(self._pid_file.read_text().strip())
-                    os.kill(pid, 0)  # signal 0 = just check existence
-                except (ProcessLookupError, ValueError):
+                except ValueError:
+                    pid = 0
+                if not pid_alive(pid):
                     logger.error("ComfyUI process died during startup")
                     return False
-                except PermissionError:
-                    pass  # process exists but we can't signal it, that's fine
         logger.error(f"ComfyUI did not become ready within {timeout_seconds} seconds")
         return False
+
+    @staticmethod
+    def _pid_runs_comfyui(pid: int) -> bool:
+        """True when ``pid`` is a ComfyUI server (``python main.py``).
+
+        The PID file outlives a ComfyUI that crashed or a reboot, and the
+        number is then free for any other program to get.
+        """
+        try:
+            import psutil
+            return any(os.path.basename(part) == "main.py" for part in psutil.Process(pid).cmdline())
+        except Exception:  # noqa: BLE001 - gone, or not ours to inspect
+            return False
 
     def stop_comfyui(self) -> bool:
         """Stop ComfyUI server."""
@@ -432,9 +481,14 @@ class VideoGenerationRouter:
         if not stopped and self._pid_file.exists():
             try:
                 pid = int(self._pid_file.read_text().strip())
-                os.kill(pid, signal.SIGTERM)
-                stopped = True
-                logger.info(f"Stopped ComfyUI (PID file: {pid})")
+                if self._pid_runs_comfyui(pid):
+                    os.kill(pid, signal.SIGTERM)
+                    stopped = True
+                    logger.info(f"Stopped ComfyUI (PID file: {pid})")
+                else:
+                    logger.warning(
+                        f"PID file names {pid}, which is not ComfyUI any more; not signalling it"
+                    )
             except (ProcessLookupError, ValueError):
                 pass
             except Exception as e:

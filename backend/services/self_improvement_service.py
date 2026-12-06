@@ -60,7 +60,18 @@ STALE_RUN_REASON = "Interrupted: the worker running this scan stopped before it 
 
 def _test_env(**extra) -> Dict[str, str]:
     env = dict(os.environ)
-    env.update(DATABASE_URL=_UNREACHABLE_DATABASE_URL, GUAARDVARK_MODE="test", **extra)
+    # COLUMNS: pytest cuts its failure summary to the terminal width, and with
+    # no terminal that is 80 columns, which drops the error message.
+    env.update(DATABASE_URL=_UNREACHABLE_DATABASE_URL, GUAARDVARK_MODE="test", COLUMNS="240", **extra)
+    # A temp dir inside the checkout is dropped so pytest's tmp_path lands in the
+    # system one. start.sh points TMPDIR at data/piptmp while it installs
+    # dependencies, and the processes it starts keep it; a test sandbox under
+    # git-ignored data is refused by the code tools as local data.
+    checkout = Path(os.environ.get("GUAARDVARK_ROOT", ".")).resolve()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        value = env.get(var)
+        if value and Path(value).resolve().is_relative_to(checkout):
+            del env[var]
     return env
 
 
@@ -299,28 +310,51 @@ class SelfImprovementService:
         raw = f"{file}:{line}:{error_type}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
+    _NO_DETAIL = "Test failed (see output for details)"
+
+    @staticmethod
+    def _test_counts(pytest_output: str) -> Dict[str, int]:
+        """The counts on pytest's closing line ("12 passed, 4 deselected in
+        1.6s"), by name; empty when the run printed none."""
+        closing = re.findall(r"^=*\s*((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s", pytest_output, re.MULTILINE)
+        if not closing:
+            return {}
+        return {name: int(number) for number, name in re.findall(r"(\d+) ([a-z]+)", closing[-1])}
+
     def _parse_test_failures(self, pytest_output: str) -> List[Dict[str, str]]:
-        failures = []
-        # Pattern with error message: FAILED path::test - error
-        pattern = r"FAILED\s+(\S+?)::(\S+)\s*-\s*(.*)"
-        for match in re.finditer(pattern, pytest_output):
+        """Each failed test once, with the error pytest reported for it.
+
+        The summary line carries the message when it fits the terminal width;
+        when it does not, the error is read from the test's traceback section,
+        so a fix attempt always starts from the real error.
+        """
+        found: Dict[tuple, Dict[str, str]] = {}
+        for match in re.finditer(r"^FAILED\s+(\S+?)::(\S+)(?:\s+-\s+(.*))?$", pytest_output, re.MULTILINE):
             file_path, test_name, error = match.groups()
-            failures.append({
-                "file": file_path.strip(),
-                "test_name": test_name.strip(),
-                "error": error.strip(),
-            })
-        # Fallback: FAILED path::test (no dash-separated error)
-        if not failures:
-            pattern2 = r"FAILED\s+(\S+?)::(\S+)"
-            for match in re.finditer(pattern2, pytest_output):
-                file_path, test_name = match.groups()
-                failures.append({
-                    "file": file_path.strip(),
-                    "test_name": test_name.strip(),
-                    "error": "Test failed (see output for details)",
-                })
-        return failures
+            key = (file_path.strip(), test_name.strip())
+            error = (error or "").strip()
+            if key not in found or (error and found[key]["error"] == self._NO_DETAIL):
+                found[key] = {"file": key[0], "test_name": key[1], "error": error or self._NO_DETAIL}
+        for failure in found.values():
+            if failure["error"] == self._NO_DETAIL or failure["error"].endswith("..."):
+                detail = self._traceback_error(pytest_output, failure["test_name"])
+                if detail:
+                    failure["error"] = detail
+        return list(found.values())
+
+    @staticmethod
+    def _traceback_error(pytest_output: str, test_name: str) -> str:
+        """The `E` lines of one test's traceback section (--tb=short/long),
+        or "" when the output has none (--tb=no)."""
+        # Class::method node ids head their section "Class.method"; parametrised
+        # ids keep their brackets.
+        title = re.escape(test_name.replace("::", "."))
+        section = re.search(rf"^_+ {title} _+$(.*?)(?=^_+ .* _+$|^=+ .* =+$|\Z)",
+                            pytest_output, re.MULTILINE | re.DOTALL)
+        if not section:
+            return ""
+        lines = [ln[1:].strip() for ln in section.group(1).splitlines() if ln.startswith("E ")]
+        return "\n".join(lines[:8])[:1200]
 
     def _confirm_failures(self, failures: List[Dict[str, str]], root: str):
         """(failures that fail again, failures that passed when re-run).
@@ -433,11 +467,16 @@ class SelfImprovementService:
             # would change working code: only failures that repeat are acted on.
             failures, flaky = self._confirm_failures(failures, root)
 
+            counts = self._test_counts(test_output)
             run_record.test_results_before = json.dumps({
                 "total_failures": len(failures),
                 "failures": failures,
                 "flaky": flaky,
                 "return_code": result.returncode,
+                # What "success" on a clean run covers: how many tests ran, of
+                # which files, and how many were left out as model-driven.
+                **counts,
+                "test_files": [arg for arg in _HEALTH_RUN_TESTS if arg.endswith(".py")],
             })
 
             if self._cancel_requested(run_id):
@@ -450,8 +489,10 @@ class SelfImprovementService:
                 run_record.status = "success"
                 run_record.duration_seconds = time.time() - start_time
                 db.session.commit()
-                self._emit_progress("complete", "All tests passing", 1.0, status="success")
-                return {"success": True, "message": "All tests passing", "failures": 0}
+                passed = counts.get("passed")
+                message = f"All {passed} self-check tests passing" if passed else "All tests passing"
+                self._emit_progress("complete", message, 1.0, status="success")
+                return {"success": True, "message": message, "failures": 0, **counts}
 
             if not failures and flaky:
                 run_record.status = "success"
@@ -783,11 +824,22 @@ class SelfImprovementService:
         if len(self._error_tracker[fp]) >= SELF_HEALING_ERROR_THRESHOLD:
             logger.info(f"Error threshold reached for {file}:{line} ({error_type}), triggering self-healing")
             self._error_tracker[fp] = []
-            threading.Thread(
-                target=self.heal,
-                args=(file, line, error_type, traceback_str),
-                daemon=True,
-            ).start()
+            try:
+                from flask import current_app
+                app = current_app._get_current_object()
+            except RuntimeError:
+                app = None
+
+            def _heal_in_app():
+                # The thread starts without the request's app context, and
+                # every check heal() makes reads the database.
+                if app is None:
+                    self.heal(file, line, error_type, traceback_str)
+                    return
+                with app.app_context():
+                    self.heal(file, line, error_type, traceback_str)
+
+            threading.Thread(target=_heal_in_app, daemon=True).start()
 
     def heal(self, file: str, line: int, error_type: str, traceback_str: str):
         """Reactive fix for repeated errors."""
@@ -1005,8 +1057,20 @@ class SelfImprovementService:
                     (change or {}).get("fix_description") or "agent produced no answer")
             db.session.commit()
 
-            return {"success": bool(staged), "change": change,
-                    "pending_fix_ids": [f.id for f in staged]}
+            result = {"success": bool(staged), "change": change, "run_id": run_record.id,
+                      "pending_fix_ids": [f.id for f in staged]}
+            if not staged:
+                # The caller is a person or a model deciding what to do next:
+                # a bare failure reads as a broken tool and gets retried.
+                said = ((change or {}).get("fix_description") or "").strip()
+                result["reason"] = (
+                    f"Run #{run_record.id} finished without proposing a change, so nothing was "
+                    "added to the pending fixes. "
+                    + (f"What it concluded: {said}" if said else
+                       "The code agent gave no answer; the task may need a narrower description "
+                       "that names the file and what is wrong in it.")
+                    + " Sending the same task again will end the same way.")
+            return result
         except Exception as e:
             error = e
             logger.error(f"Directed improvement failed: {e}", exc_info=True)
@@ -1311,23 +1375,34 @@ class SelfImprovementService:
         "Steps taken:\n{steps}\n"
     )
 
-    _DISTILL_MARKERS = ("<!-- AUTO-DISTILLED START -->", "<!-- AUTO-DISTILLED END -->")
     _DISTILL_MAX_ENTRIES = 20
+
+    @staticmethod
+    def _distill_llm():
+        """The active chat model, bound for this one call.
+
+        The distiller runs in the Celery worker, whose app carries no shared
+        model handle; without its own the call always came back unavailable.
+        None falls back to that shared handle.
+        """
+        try:
+            from flask import current_app
+            from backend.services.ollama_chat_model import active_chat_model
+            from backend.utils.llm_service import get_llm_instance
+            model = active_chat_model(current_app._get_current_object())
+            return get_llm_instance(model=model, num_predict=200) if model else None
+        except Exception as e:
+            logger.debug(f"Distillation falls back to the shared model handle: {e}")
+            return None
 
     def distill_task_learning(self, task: str, steps: list, model_name: str = ""):
         """
-        Extract the winning strategy from a multi-step task and append to
-        self_knowledge.md under the auto-managed section.
+        Extract the winning strategy from a multi-step task and keep it with
+        this install's learned strategies (data/agent/local/), which
+        self_knowledge.md is read with.
 
         Called async via Celery after tasks that succeeded with retries.
         """
-        from backend.config import GUAARDVARK_ROOT
-
-        sk_path = os.path.join(GUAARDVARK_ROOT, "data", "agent", "self_knowledge.md")
-        if not os.path.isfile(sk_path):
-            logger.warning("self_knowledge.md not found, skipping distillation")
-            return
-
         # Format steps into a readable trace
         step_lines = []
         for i, s in enumerate(steps, 1):
@@ -1350,7 +1425,7 @@ class SelfImprovementService:
         try:
             from backend.utils.llm_service import is_llm_failure_reply, run_llm_chat_prompt
             prompt = self._DISTILL_PROMPT.format(task=task, steps=formatted_steps)
-            insight = run_llm_chat_prompt(prompt)
+            insight = run_llm_chat_prompt(prompt, llm_instance=self._distill_llm())
             if is_llm_failure_reply(insight):
                 logger.warning(f"Distillation skipped: the model call failed ({insight.strip()})")
                 return
@@ -1365,33 +1440,17 @@ class SelfImprovementService:
             logger.error(f"Distillation LLM call failed: {e}")
             return
 
-        # Read existing file and find markers
-        try:
-            with open(sk_path, "r", encoding="utf-8") as f:
-                content = f.read()
-        except Exception as e:
-            logger.error(f"Failed to read self_knowledge.md: {e}")
-            return
+        # What this install learned is its own: the strategy goes to the
+        # local layer (agent_knowledge), never into the shipped file, and is
+        # read into self_knowledge.md under its strategies marker.
+        from backend.services import agent_knowledge
 
-        start_marker, end_marker = self._DISTILL_MARKERS
-        start_idx = content.find(start_marker)
-        end_idx = content.find(end_marker)
+        learned = agent_knowledge.learned_strategies()
 
-        if start_idx == -1 or end_idx == -1:
-            logger.warning("Auto-distilled markers not found in self_knowledge.md, skipping")
-            return
-
-        # Parse existing entries
-        section_start = start_idx + len(start_marker)
-        existing_section = content[section_start:end_idx]
-        existing_entries = [
-            line.strip() for line in existing_section.strip().split("\n")
-            if line.strip().startswith("- ")
-        ]
-
-        # Deduplicate: skip if >60% word overlap with any existing entry
+        # Deduplicate: skip if >60% word overlap with any strategy the agent
+        # already reads, shipped or learned.
         insight_words = set(insight.lower().split())
-        for entry in existing_entries:
+        for entry in learned + agent_knowledge.shipped_strategies():
             entry_text = re.sub(r'^\- \*\*\[.*?\]\*\*\s*', '', entry)
             entry_words = set(entry_text.lower().split())
             if insight_words and entry_words:
@@ -1400,53 +1459,38 @@ class SelfImprovementService:
                     logger.info(f"Distillation skipped — similar entry exists: {entry[:60]}...")
                     return
 
-        # Build new entry with metadata
         today = datetime.now().strftime("%Y-%m-%d")
         model_tag = model_name or "unknown"
         new_entry = f"- **[{today}, {model_tag}]** {insight}"
+        # Newest first; the oldest fall off the end.
+        entries = [new_entry] + learned[:self._DISTILL_MAX_ENTRIES - 1]
 
-        # Prune if over max entries (remove oldest, which are at the bottom)
-        if len(existing_entries) >= self._DISTILL_MAX_ENTRIES:
-            existing_entries = existing_entries[:self._DISTILL_MAX_ENTRIES - 1]
-
-        # Rebuild the section: heading + new entry at top + existing entries
-        heading = "### Learned Strategies (auto-distilled from successful sessions)\n"
-        all_entries = [new_entry] + existing_entries
-        new_section = f"\n{heading}\n" + "\n".join(all_entries) + "\n\n"
-
-        # Write atomically
-        new_content = content[:start_idx + len(start_marker)] + new_section + content[end_idx:]
-
-        # This file is part of every agent prompt, so the inbound guard reads the
+        # The strategies ride in agent prompts, so the inbound guard reads the
         # lesson first. While enforcing, a held lesson waits in the review list.
+        target = agent_knowledge.learned_strategies_path()
+        old_content = agent_knowledge.learned_strategies_text(learned) if target.exists() else None
+        new_content = agent_knowledge.learned_strategies_text(entries)
         from backend.services import inbound_guard_service as guard
         verdict = None
         if guard.is_on():
             try:
                 verdict = guard.check_and_gate(
-                    [guard.change_for_file(sk_path, content, new_content)],
+                    [guard.change_for_file(target, old_content, new_content)],
                     source="self_knowledge",
-                    subject="distilled lesson for self_knowledge.md",
-                    payload={"kind": "write_file", "path": guard.relative(sk_path), "content": new_content},
+                    subject="distilled lesson for the agent's learned strategies",
+                    payload={"kind": "write_file", "path": guard.relative(target), "content": new_content},
                 )
             except guard.InboundRefused as refused:
                 logger.warning(f"Distilled learning not written: {refused}")
                 return
 
-        tmp_path = sk_path + ".tmp"
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-            os.replace(tmp_path, sk_path)
-            logger.info(f"Distilled learning appended to self_knowledge.md: {insight[:80]}...")
+            agent_knowledge.save_learned_strategies(entries)
+            logger.info(f"Distilled learning saved to the local layer: {insight[:80]}...")
             if verdict is not None:
-                guard.landed([sk_path], source="self_knowledge", subject="distilled lesson", verdict=verdict)
+                guard.landed([str(target)], source="self_knowledge", subject="distilled lesson", verdict=verdict)
         except Exception as e:
-            logger.error(f"Failed to write self_knowledge.md: {e}")
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            logger.error(f"Failed to save the distilled learning: {e}")
 
 
 def get_self_improvement_service() -> SelfImprovementService:

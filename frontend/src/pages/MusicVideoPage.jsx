@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import {
-  Alert,
+
   Box,
   Typography,
   Button,
@@ -27,6 +27,7 @@ import {
 import CollapsibleAlert from "../components/common/CollapsibleAlert";
 import MusicVideoIcon from "@mui/icons-material/MusicVideo";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
+import AddPhotoAlternateIcon from "@mui/icons-material/AddPhotoAlternate";
 import CloseIcon from "@mui/icons-material/Close";
 import LockIcon from "@mui/icons-material/Lock";
 import LockOpenIcon from "@mui/icons-material/LockOpen";
@@ -34,12 +35,14 @@ import EditIcon from "@mui/icons-material/Edit";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import HistoryIcon from "@mui/icons-material/History";
 import { Link as RouterLink, useSearchParams } from "react-router-dom";
+import lazyWithReload from "../utils/lazyWithReload";
 
 import { uploadFile } from "../api/documentService";
 import {
   listMusicVideos,
   getMusicVideo,
   createMusicVideo,
+  uploadMusicVideoPhoto,
   approveMusicVideo,
   deleteMusicVideo,
   clearMusicVideos,
@@ -68,6 +71,7 @@ import MusicVideoProgress from "../components/videogen/MusicVideoProgress";
 import { getAllPluginStatus } from "../api/pluginsService";
 import { getAvailableModels, getLlmProvider, getProviderModels } from "../api/modelService";
 import GpuGateBanner from "../components/common/GpuGateBanner";
+import ScheduleRequestButton from "../components/jobs/ScheduleRequestButton";
 import useJobsGate from "../hooks/useJobsGate";
 import { useUnifiedProgress } from "../contexts/UnifiedProgressContext";
 import LiveLatentPreview from "../components/videogen/LiveLatentPreview";
@@ -78,6 +82,11 @@ import { dispatchWarning } from "../api/taskQueue";
 import ChangedElsewhereNotice from "../components/common/ChangedElsewhereNotice";
 import useServerSyncedForm from "../hooks/useServerSyncedForm";
 import useUnsavedChangesGuard from "../hooks/useUnsavedChangesGuard";
+import { useUiTranslation, translate, uiLocale, Trans } from "../i18n";
+import { useOpeningSettings, useSaveSettings } from "../hooks/useSavedSettings";
+import { clearSavedSettings } from "../utils/savedSettings";
+import { CardWorkspace } from "../components/board";
+import ShareExportButton from "../components/share/ShareExportButton";
 
 const POLL_MS = 5000;
 const DEFAULT_KEYFRAME_MODEL = "flux-schnell";
@@ -104,12 +113,22 @@ const writeAutosavePref = (on) => {
   }
 };
 
-const planFieldLabel = (key) => (key === "treatment" ? "The treatment" : `Cut #${key.slice(CUT_PREFIX.length)}`);
+const planFieldLabel = (key) => (key === "treatment"
+  ? translate("musicVideo.plan.treatmentField")
+  : translate("musicVideo.plan.cutField", { index: key.slice(CUT_PREFIX.length) }));
 
 // Local presentational + interactive component for the cut plan + Director prompts.
 // Keeps the main page component from exploding in size.
 // onDirtyChange(bool) tells the page whether the plan has unsaved edits.
+const VideoModelsModal = lazyWithReload(() => import("../components/modals/VideoModelsModal"));
+
+// The model "Singer on camera" renders singing cuts with (video model registry).
+const SINGER_MODEL_ID = "wan22-s2v-14b";
+// Photos of one person a video can star (music_video_photos.MAX_PHOTOS).
+const MAX_PHOTOS = 3;
+
 function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, onRegeneratePlan, onGenerateStoryboards, onRegenStoryboard, onEditCut, onDirtyChange, onRegisterFlush, comfyReady = true, comfyDisabled = false, comfyInfo = null, gpuBlocked = false }) {
+  const { t } = useUiTranslation();
   const cutPlan = detail.cut_plan || [];
   const clips = detail.clips || [];
   const isEditable = detail.current_stage === "awaiting_approval";
@@ -122,13 +141,18 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
       start: c.start_s ?? c.start ?? 0,
       end: c.end_s ?? c.end ?? 0,
       energy: typeof c.energy === "number" ? c.energy : 0,
-      section: c.section_label || c.section || "unlabeled",
+      section: c.section_label || c.section || t("musicVideo.plan.unlabeled"),
       prompt: clip.prompt || "",
       storyboard_path: clip.storyboard_path || null,
       locked: !!clip.locked,
       seed: Number.isInteger(clip.seed) ? clip.seed : null,
+      sings: clip.kind === "performance",
+      vocalCoverage: typeof clip.vocal_coverage === "number" ? clip.vocal_coverage : null,
     };
   });
+  // Singer on camera: cuts can be switched between singing and plain only
+  // when the video was analysed with it (the vocal stem exists).
+  const canSing = !!(detail.performance_enabled && detail.vocal_stem);
 
   const totalDuration = rows.length ? Math.max(...rows.map((r) => r.end || 0)) : 0;
   // Sections in song order (a label can come back, e.g. verse → drop → verse).
@@ -244,7 +268,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
         return next;
       });
     } catch (e) {
-      const msg = formatUiError(e?.response?.data?.error) || e?.message || 'Regen failed';
+      const msg = formatUiError(e?.response?.data?.error) || e?.message || t('musicVideo.plan.regenFailed');
       setRegenErrors(prev => ({ ...prev, [index]: msg }));
       // do not re-throw; parent already surfaced global error
     }
@@ -343,9 +367,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
   }, [onRegisterFlush, flushPlanEdits]);
 
   const handleRegen = async () => {
-    if (planForm.isDirty && !window.confirm(
-      "Regenerating rewrites the treatment and every cut's prompt. Discard your unsaved plan edits?",
-    )) {
+    if (planForm.isDirty && !window.confirm(t("musicVideo.plan.regenDiscardConfirm"))) {
       return;
     }
     planForm.reset(serverPlan);
@@ -365,65 +387,72 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
 
   return (
     <Box sx={{ mb: 1 }}>
-      <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 0.5 }}>
-        <Typography variant="subtitle2">Video Plan</Typography>
-        <Chip size="small" label={`${rows.length} cuts`} />
+      <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.5 }}>
+        <Typography variant="subtitle2">{t("musicVideo.plan.title")}</Typography>
+        <Chip size="small" label={t("musicVideo.plan.cutCount", { count: rows.length })} />
         {detail.song_analysis?.tempo_bpm > 0 && (
           <Chip
             size="small"
             variant="outlined"
             label={[
-              `${Math.round(detail.song_analysis.tempo_bpm)} BPM`,
-              `${detail.song_analysis.beat_count} beats`,
-              detail.song_analysis.bar_count ? `${detail.song_analysis.bar_count} bars` : null,
+              t("musicVideo.plan.bpm", { bpm: Math.round(detail.song_analysis.tempo_bpm) }),
+              t("musicVideo.plan.beats", { count: detail.song_analysis.beat_count }),
+              detail.song_analysis.bar_count ? t("musicVideo.plan.bars", { count: detail.song_analysis.bar_count }) : null,
             ].filter(Boolean).join(" · ")}
           />
         )}
         {sections.length > 0 && (
-          <Typography variant="caption" color="text.secondary">
-            sections: {sections.join(" → ")}
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("musicVideo.plan.sections", { sections: sections.join(" → ") })}
           </Typography>
         )}
         {totalDuration > 0 && (
-          <Typography variant="caption" color="text.secondary">
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
             ~{totalDuration.toFixed(1)}s
           </Typography>
         )}
-        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5, fontSize: "0.65rem" }}>
-          Clip stretch (max_stretch / fill_method from settings) scales Director-suggested source motion into exact timeline slots — higher stretch = longer atmospheric holds or slower peaks for the visual arc.
+        <Typography
+          variant="caption"
+          sx={{ color: "text.secondary", display: "block", mt: 0.5, fontSize: "0.65rem" }}
+        >
+          {t("musicVideo.plan.stretchHint")}
         </Typography>
         {detail.planning_mode && (
-          <Chip size="small" variant="outlined" label={`dir: ${detail.planning_mode}`} />
+          <Chip size="small" variant="outlined" label={t("musicVideo.plan.dirChip", { mode: detail.planning_mode })} />
         )}
         {detail.director_model && (
           <Chip
             size="small"
             variant="outlined"
             color={isLikelyEmbeddingModel(detail.director_model) ? "warning" : "default"}
-            label={`model: ${isLikelyEmbeddingModel(detail.director_model) ? "gemma4:e4b (was bad)" : detail.director_model}`}
+            label={t("musicVideo.plan.modelChip", {
+              model: isLikelyEmbeddingModel(detail.director_model)
+                ? t("musicVideo.plan.modelWasBad", { model: "gemma4:e4b" })
+                : detail.director_model,
+            })}
           />
         )}
         {detail.director_enabled === false && (
-          <Chip size="small" color="warning" label="Director disabled" />
+          <Chip size="small" color="warning" label={t("musicVideo.plan.directorDisabled")} />
         )}
         {detail.director_diagnostics && (() => {
           const d = detail.director_diagnostics || {};
           const r = (d.reason || '').toLowerCase();
           const label = (r.includes('empty') || r.includes('no usable') || r.includes('cardinality'))
-            ? 'Director: LLM no shots (energy cues used)'
+            ? t('musicVideo.plan.diagNoShots')
             : (r.includes('llm') || r.includes('exception'))
-              ? 'Director: LLM error (cued fallback)'
-              : 'Director fallback (prompts may not be unique)';
+              ? t('musicVideo.plan.diagLlmError')
+              : t('musicVideo.plan.diagFallback');
           const rh = (d.raw_head || '').trim();
           const looksPolluted = /INFO |WARNING |backend\.|PID:|Restoring plugin|health check/.test(rh);
           const rhDisplay = !rh || looksPolluted
-            ? '(no clean model reply captured — Ollama connection failed or plugin unavailable before reply)'
+            ? t('musicVideo.plan.diagNoReply')
             : rh.slice(0, 400) + (rh.length > 400 ? '...' : '');
           const tipLines = [
-            `reason: ${d.reason || 'fallback'}`,
-            d.note ? `note: ${d.note}` : null,
-            d.error ? `error: ${d.error}` : null,
-            `raw_head (model reply or error context):\n${rhDisplay}`,
+            t('musicVideo.plan.diagReason', { reason: d.reason || 'fallback' }),
+            d.note ? t('musicVideo.plan.diagNote', { note: d.note }) : null,
+            d.error ? t('musicVideo.plan.diagError', { error: d.error }) : null,
+            t('musicVideo.plan.diagRawHead', { text: rhDisplay }),
           ].filter(Boolean).join('\n\n');
           return (
             <Tooltip
@@ -442,9 +471,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
       </Stack>
       {detail.director_diagnostics && isEditable && (
         <CollapsibleAlert severity="info" sx={{ mb: 1, py: 0.25, '& .MuiAlert-message': { fontSize: '0.75rem' } }}>
-          Director LLM did not produce distinct per-cut visual prompts (hover the chip for the raw model output head + reason, e.g. ``` or echoed style).
-          Automatic energy cue variations were injected instead of pure repeats. Edit the boxes above or use the <b>Regenerate</b> form below with more specific guidance.
-          For very long songs (75+ cuts) the small local model often struggles — shorter guidance or a stronger pulled gemma helps.
+          <Trans i18nKey="musicVideo.plan.diagAlert" components={{ bold: <b /> }} />
         </CollapsibleAlert>
       )}
       {isEditable && (
@@ -457,21 +484,20 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
         />
       )}
       {hasLocalEdits && (
-        <Typography variant="caption" color="info.main" sx={{ display: 'block', mb: 1 }}>
-          Unsaved plan edits — Save plan changes so Generate Storyboards and the video use them.
-          Regen this storyboard already uses the cut&apos;s edited prompt.
+        <Typography variant="caption" sx={{ color: "info.main", display: 'block', mb: 1 }}>
+          {t("musicVideo.plan.unsavedHint")}
         </Typography>
       )}
 
       {/* Pipeline / Model summary (the new controls) */}
       <Stack direction="row" spacing={1} sx={{ mb: 1, flexWrap: "wrap" }}>
         {detail.use_lora_consistency ? (
-          <Chip size="small" color="secondary" label="LoRA consistency ON (cast identity stills)" />
+          <Chip size="small" color="secondary" label={t("musicVideo.plan.loraOn")} />
         ) : (
-          <Chip size="small" label="LoRA consistency OFF (flexible models)" />
+          <Chip size="small" label={t("musicVideo.plan.loraOff")} />
         )}
         {detail.keyframe_model && (
-          <Chip size="small" variant="outlined" label={`keyframe: ${detail.keyframe_model}`} />
+          <Chip size="small" variant="outlined" label={t("musicVideo.plan.keyframeChip", { model: detail.keyframe_model })} />
         )}
         {detail.i2v_model && (
           <Chip size="small" variant="outlined" color="primary" label={`I2V: ${detail.i2v_model}`} />
@@ -482,8 +508,8 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
           This is treated as the screenplay. Per-cut prompts should advance this story. */}
       <Box sx={{ mb: 1.5 }}>
         <Typography variant="caption" sx={{ fontWeight: 600 }}>
-          {detail.user_treatment ? "Your story" : "Visual Treatment / Story"}{" "}
-          {isEditable ? "(edit and save to use as screenplay)" : ""}
+          {detail.user_treatment ? t("musicVideo.plan.yourStory") : t("musicVideo.plan.treatmentTitle")}{" "}
+          {isEditable ? t("musicVideo.plan.editToUse") : ""}
         </Typography>
         {isEditable ? (
           <TextField
@@ -494,12 +520,12 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
             maxRows={10}
             value={treatmentEdit}
             onChange={(e) => setTreatmentEdit(e.target.value)}
-            placeholder="Paste or edit the full narrative/treatment the Director should follow for this video..."
+            placeholder={t("musicVideo.plan.treatmentPlaceholder")}
             sx={{ mt: 0.5 }}
           />
         ) : (
           <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", mt: 0.5, fontSize: "0.875rem", opacity: 0.9 }}>
-            {detail.user_treatment || detail.director_treatment || detail.director_storyline || "(no treatment — prompts were generated from style only)"}
+            {detail.user_treatment || detail.director_treatment || detail.director_storyline || t("musicVideo.plan.noTreatment")}
           </Typography>
         )}
       </Box>
@@ -510,25 +536,25 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
       {rows.some(r => r.storyboard_path) && (
         <Box sx={{ mb: 1.5, p: 1, border: "1px solid", borderColor: "divider", borderRadius: 1 }}>
           <Typography variant="caption" sx={{ fontWeight: 600, display: "block", mb: 0.5 }}>
-            Reviewed Storyboards / Thumbnails (click Regen per cut if needed)
-            {hasLocalEdits && " — arc updated; per-cut Regen applies new prompts"}
+            {t("musicVideo.plan.reviewedStoryboards")}
+            {hasLocalEdits && ` — ${t("musicVideo.plan.arcUpdated")}`}
           </Typography>
           <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap" }}>
             {rows.filter(r => r.storyboard_path).map(r => (
               <Box key={r.index} sx={{ textAlign: "center" }}>
                 <img
                   src={`/api/music-video/${detail.id}/storyboard/${r.index}?v=${storyboardVersions[r.index] || 0}`}
-                  alt={`SB ${r.index}`}
+                  alt={t("musicVideo.plan.sbAlt", { index: r.index })}
                   style={{ width: 120, height: 68, objectFit: "cover", borderRadius: 4, border: "1px solid #444" }}
                   onError={(e) => { e.target.style.display = "none"; }}
                 />
-                <Typography variant="caption" display="block">#{r.index} {r.section}</Typography>
+                <Typography variant="caption" sx={{ display: "block" }}>#{r.index} {r.section}</Typography>
                 <Typography variant="caption" sx={{ fontSize: "0.55rem", opacity: 0.65, display: "block" }}>
-                  advances {r.section} (energy {r.energy.toFixed(1)}) of the visual treatment arc
+                  {t("musicVideo.plan.advancesArc", { section: r.section, energy: r.energy.toFixed(1) })}
                 </Typography>
                 {isEditable && onRegenStoryboard && (
                   <Button size="small" onClick={() => handleRegenStoryboard(r.index)} disabled={busy || gpuBlocked || !comfyReady} sx={{ fontSize: "0.65rem", py: 0 }}>
-                    Regen
+                    {t("musicVideo.plan.regen")}
                   </Button>
                 )}
                 {regenErrors[r.index] && (
@@ -551,7 +577,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
         && (detail.director_treatment || detail.director_storyline) !== detail.user_treatment && (
         <Box sx={{ mb: 1.5, p: 1.25, backgroundColor: "rgba(255,215,0,0.07)", borderRadius: 1, border: "1px solid rgba(255,215,0,0.25)" }}>
           <Typography variant="caption" sx={{ fontWeight: 600, color: "#ffd700", display: "block", mb: 0.5 }}>
-            {detail.user_treatment ? "THE DIRECTOR'S TREATMENT (written from your story)" : "VISUAL TREATMENT (screenwriter-style story arc)"}
+            {detail.user_treatment ? t("musicVideo.plan.directorTreatment") : t("musicVideo.plan.visualTreatment")}
           </Typography>
           <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", fontSize: "0.875rem", lineHeight: 1.4 }}>
             {detail.director_treatment || detail.director_storyline}
@@ -571,12 +597,18 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
             overflow: "hidden",
             backgroundColor: "rgba(255,255,255,0.08)",
           }}
-          title="The song left to right: one segment per cut, as wide as the cut is long, coloured by energy (cool blue = calm, warm red = loud). Matches the song analysis the Director uses."
+          title={t("musicVideo.plan.arcTitle")}
         >
           {rows.map((r, i) => (
             <Box
               key={i}
-              title={`cut ${r.index}: ${r.start.toFixed(1)}–${r.end.toFixed(1)}s, ${r.section}, energy ${(r.energy || 0).toFixed(2)}`}
+              title={t("musicVideo.plan.segmentTitle", {
+                index: r.index,
+                start: r.start.toFixed(1),
+                end: r.end.toFixed(1),
+                section: r.section,
+                energy: (r.energy || 0).toFixed(2),
+              })}
               sx={{
                 flex: Math.max(0.01, r.end - r.start),
                 height: "100%",
@@ -608,23 +640,43 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
               const timeLabel = `${row.start.toFixed(2)}s – ${row.end.toFixed(2)}s`;
               return (
                 <Box key={row.index} id={`mv-cut-${row.index}`} sx={{ pl: 0.5 }}>
-                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.25 }}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.25 }}>
                     <Chip size="small" label={`#${row.index}`} />
                     <Typography variant="caption" sx={{ fontFamily: "monospace" }}>
                       {timeLabel}
                     </Typography>
                     <Chip size="small" variant="outlined" label={row.section} />
-                    <Typography variant="caption" color="text.secondary">
-                      energy {(row.energy || 0).toFixed(2)}
+                    <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                      {t("musicVideo.plan.energy", { energy: (row.energy || 0).toFixed(2) })}
                     </Typography>
                     <Box sx={{ flex: 1 }} />
+                    {canSing && (
+                      <Tooltip title={
+                        row.vocalCoverage === null
+                          ? t("musicVideo.plan.singsTooltip")
+                          : t("musicVideo.plan.singsCoverage", { pct: Math.round(row.vocalCoverage * 100) })
+                      }>
+                        <Chip
+                          size="small"
+                          label={t("musicVideo.plan.sings")}
+                          color={row.sings ? "secondary" : "default"}
+                          variant={row.sings ? "filled" : "outlined"}
+                          disabled={busy || !(onEditCut && isEditable)}
+                          onClick={onEditCut && isEditable
+                            ? () => onEditCut(row.index, { kind: row.sings ? "visual" : "performance" })
+                            : undefined}
+                          aria-pressed={row.sings}
+                          aria-label={t("musicVideo.plan.singsAria", { index: row.index })}
+                        />
+                      </Tooltip>
+                    )}
                     {onEditCut && isEditable && (
                       <>
                         <TextField
                           size="small"
                           type="number"
-                          label="Seed"
-                          placeholder="auto"
+                          label={t("musicVideo.plan.seed")}
+                          placeholder={t("musicVideo.plan.seedAuto")}
                           defaultValue={row.seed ?? ""}
                           key={`seed-${detail.id}-${row.index}-${row.seed ?? "auto"}`}
                           onBlur={(e) => {
@@ -638,18 +690,19 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
                             if (raw !== "" && !Number.isInteger(next)) return;
                             if (next !== row.seed) onEditCut(row.index, { seed: next });
                           }}
-                          inputProps={{ min: 0, step: 1, style: { width: 82, padding: "2px 6px" } }}
-                          InputLabelProps={{ shrink: true }}
                           sx={{ "& .MuiInputBase-root": { fontSize: "0.75rem" } }}
-                        />
+                          slotProps={{
+                            htmlInput: { min: 0, step: 1, style: { width: 82, padding: "2px 6px" } },
+                            inputLabel: { shrink: true }
+                          }} />
                         <Tooltip title={row.locked
-                          ? "Locked: Regenerate Plan keeps this cut's prompt and storyboard. Click to unlock."
-                          : "Lock this cut so Regenerate Plan does not rewrite it."}
+                          ? t("musicVideo.plan.lockedTooltip")
+                          : t("musicVideo.plan.lockTooltip")}
                         >
                           <span>
                             <IconButton
                               size="small"
-                              aria-label={row.locked ? `Unlock cut ${row.index}` : `Lock cut ${row.index}`}
+                              aria-label={row.locked ? t("musicVideo.plan.unlockAria", { index: row.index }) : t("musicVideo.plan.lockAria", { index: row.index })}
                               onClick={() => onEditCut(row.index, { locked: !row.locked })}
                               disabled={busy}
                               color={row.locked ? "warning" : "default"}
@@ -672,20 +725,23 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
                       maxRows={4}
                       value={displayed}
                       onChange={(e) => handlePromptChange(row.index, e.target.value)}
-                      placeholder="Visual description for this cut (Director will have filled this)..."
+                      placeholder={t("musicVideo.plan.cutPlaceholder")}
                       sx={{ fontSize: "0.875rem" }}
                     />
                   ) : (
                     <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", opacity: 0.9, pl: 0.5 }}>
-                      {displayed || "(no prompt — global style used)"}
+                      {displayed || t("musicVideo.plan.noPrompt")}
                     </Typography>
                   )}
                   <Typography variant="caption" sx={{ fontSize: "0.55rem", opacity: 0.65, mt: 0.25, display: "block" }}>
-                    advances {row.section} (energy {row.energy.toFixed(1)}) of the visual treatment arc above
+                    {t("musicVideo.plan.advancesArcAbove", { section: row.section, energy: row.energy.toFixed(1) })}
                   </Typography>
                   {detail.director_diagnostics && displayed && (displayed.length < ((detail.style_prompt || '').length + 80)) && (
-                    <Typography variant="caption" color="warning.main" sx={{ fontSize: '0.6rem', display: 'block', mt: 0.25 }}>
-                      ⚡ energy-cued only (LLM supplied no unique scene description for this cut — edit or regenerate for richer shots)
+                    <Typography
+                      variant="caption"
+                      sx={{ color: "warning.main", fontSize: '0.6rem', display: 'block', mt: 0.25 }}
+                    >
+                      {t("musicVideo.plan.energyCuedOnly")}
                     </Typography>
                   )}
 
@@ -694,7 +750,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
                     <Box sx={{ mt: 0.75 }}>
                       <img
                         src={`/api/music-video/${detail.id}/storyboard/${row.index}?v=${storyboardVersions[row.index] || 0}`}
-                        alt={`Storyboard for cut ${row.index}`}
+                        alt={t("musicVideo.plan.storyboardAlt", { index: row.index })}
                         style={{ maxWidth: "100%", maxHeight: 110, borderRadius: 4, border: "1px solid #444", display: "block" }}
                         onError={(e) => { e.target.style.display = "none"; }}
                       />
@@ -706,7 +762,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
                           disabled={busy || gpuBlocked || !comfyReady}
                           sx={{ mt: 0.5 }}
                         >
-                          Regen this storyboard
+                          {t("musicVideo.plan.regenStoryboard")}
                         </Button>
                       )}
                       {regenErrors[row.index] && (
@@ -726,40 +782,40 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
       {/* Editing & regeneration controls — only when we can still change the plan */}
       {isEditable && (
         <Box sx={{ mt: 1.5 }}>
-          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1 }}>
             <Button
               size="small"
               variant="outlined"
               disabled={!hasLocalEdits || busy}
               onClick={() => handleSave()}
             >
-              Save plan changes
+              {t("musicVideo.plan.save")}
             </Button>
-            <Tooltip title="Save plan edits automatically a moment after you stop typing">
-              <Stack direction="row" alignItems="center" spacing={0.5}>
+            <Tooltip title={t("musicVideo.plan.autosaveTooltip")}>
+              <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
                 <input
                   type="checkbox"
                   id="mv-autosave"
                   checked={autosave}
                   onChange={(e) => setAutosave(e.target.checked)}
                 />
-                <label htmlFor="mv-autosave" style={{ fontSize: "0.75rem" }}>Autosave</label>
+                <label htmlFor="mv-autosave" style={{ fontSize: "0.75rem" }}>{t("musicVideo.plan.autosave")}</label>
               </Stack>
             </Tooltip>
-            <Typography variant="caption" color={saveState === "error" ? "error" : "text.secondary"} data-testid="mv-save-state">
+            <Typography variant="caption" sx={{ color: saveState === "error" ? "error.main" : "text.secondary" }} data-testid="mv-save-state">
               {saveState === "saving"
-                ? "Saving…"
+                ? t("musicVideo.plan.saving")
                 : saveState === "error"
-                  ? "Not saved"
+                  ? t("musicVideo.plan.notSaved")
                   : hasLocalEdits
-                    ? "Unsaved edits"
+                    ? t("musicVideo.plan.unsavedEdits")
                     : savedAt
-                      ? `Saved ${savedAt.toLocaleTimeString()}`
+                      ? t("musicVideo.plan.savedAt", { time: savedAt.toLocaleTimeString(uiLocale()) })
                       : ""}
             </Typography>
             {hasLocalEdits && (
               <Link component="button" variant="caption" onClick={() => planForm.reset(serverPlan)}>
-                discard local edits
+                {t("musicVideo.plan.discardLocal")}
               </Link>
             )}
             {onGenerateStoryboards && (
@@ -770,32 +826,32 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
                 disabled={busy || gpuBlocked || comfyDisabled}
                 onClick={onGenerateStoryboards}
               >
-                Generate Storyboards (thumbnails first)
+                {t("musicVideo.plan.generateStoryboards")}
               </Button>
             )}
             {comfyDisabled && onGenerateStoryboards && (
-              <Typography variant="caption" color="warning.main" sx={{ ml: 1 }}>
-                ComfyUI plugin must be enabled for storyboards (keyframe_model: {detail?.keyframe_model || 'flux-schnell'})
+              <Typography variant="caption" sx={{ color: "warning.main", ml: 1 }}>
+                {t("musicVideo.plan.comfyDisabled", { model: detail?.keyframe_model || 'flux-schnell' })}
               </Typography>
             )}
             {!comfyDisabled && comfyInfo && comfyInfo.status !== 'running' && onGenerateStoryboards && (
-              <Typography variant="caption" color="text.secondary" sx={{ ml: 1 }}>
-                ComfyUI will start on demand for storyboards (keyframe_model: {detail?.keyframe_model || 'flux-schnell'})
+              <Typography variant="caption" sx={{ color: "text.secondary", ml: 1 }}>
+                {t("musicVideo.plan.comfyOnDemand", { model: detail?.keyframe_model || 'flux-schnell' })}
               </Typography>
             )}
           </Stack>
 
-          <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 0.5 }}>
-            Regenerate all prompts with the Director (uses current song cut plan + your guidance)
+          <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 0.5 }}>
+            {t("musicVideo.plan.regenAllHint")}
           </Typography>
-          <Stack direction="row" spacing={1} alignItems="flex-start">
+          <Stack direction="row" spacing={1} sx={{ alignItems: "flex-start" }}>
             <TextField
               size="small"
               fullWidth
               multiline
               minRows={1}
               maxRows={3}
-              placeholder="Optional guidance (e.g. 'abstract mood arc, slow light play and textures in the intro, sharp pulsing geometry at the drop, ethereal and dissolving in the outro')"
+              placeholder={t("musicVideo.plan.guidancePlaceholder")}
               value={guidance}
               onChange={(e) => setGuidance(e.target.value)}
             />
@@ -805,10 +861,10 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
               sx={{ minWidth: 140 }}
               value={regenMode}
               onChange={(e) => setRegenMode(e.target.value)}
-              label="mode for regen"
+              label={t("musicVideo.plan.regenMode")}
             >
-              <MenuItem value="narrative">narrative</MenuItem>
-              <MenuItem value="visual">visual / mood arc</MenuItem>
+              <MenuItem value="narrative">{t("musicVideo.plan.modeNarrative")}</MenuItem>
+              <MenuItem value="visual">{t("musicVideo.plan.modeVisual")}</MenuItem>
             </TextField>
             <TextField
               select
@@ -816,13 +872,11 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
               sx={{ minWidth: 170 }}
               value={isLikelyEmbeddingModel(directorModel) ? "gemma4:e4b" : directorModel}
               onChange={(e) => setDirectorModel(e.target.value)}
-              label="director model"
+              label={t("musicVideo.plan.directorModel")}
             >
               {directorModelOptions.map((m) => (
                 <MenuItem key={m} value={m}>
-                  {m === "gemma4:e4b" ? "gemma4:e4b (default small)"
-                      : cloudModelSet.has(m) ? `${m} (cloud · .env)`
-                      : m}
+                  {m === "gemma4:e4b" ? t("musicVideo.plan.defaultSmall", { model: "gemma4:e4b" }) : m}
                 </MenuItem>
               ))}
             </TextField>
@@ -832,20 +886,18 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
               disabled={busy || gpuBlocked}
               onClick={handleRegen}
             >
-              Regenerate
+              {t("musicVideo.plan.regenerate")}
             </Button>
           </Stack>
-          <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: "block" }}>
-            Tip: Guidance shapes the VISUAL TREATMENT first (the creative story arc in your exact style), then the per-cut prompts are derived from it. Example: “a lone vampire gunslinger seeks revenge; the town awakens with undead in the drop; tragic quiet beauty in the outro”.
-            The Director uses a dedicated small/fast model (gemma4:e4b by default, overridable via director_model in settings) — separate from your main chat/brain model — for reliable structured JSON output.
-            Manual "Regen this storyboard" now adds a random variation to the seed so the same prompt usually produces a visibly different image.
+          <Typography variant="caption" sx={{ color: "text.secondary", mt: 0.5, display: "block" }}>
+            {t("musicVideo.plan.tip")}
           </Typography>
         </Box>
       )}
 
       {!isEditable && rows.length > 0 && (
-        <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: "block" }}>
-          Plan is locked (generation started or complete). The prompts above are what the Director produced and what was used for the stills + motion.
+        <Typography variant="caption" sx={{ color: "text.secondary", mt: 0.5, display: "block" }}>
+          {t("musicVideo.plan.locked")}
         </Typography>
       )}
     </Box>
@@ -855,6 +907,7 @@ function PlanViewer({ detail, busy, models = [], cloudModels = [], onSavePlan, o
 
 // Saved versions of one music video: list, save the current state, restore one.
 function VersionsDialog({ open, video, onClose, onRestored }) {
+  const { t } = useUiTranslation();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -871,7 +924,7 @@ function VersionsDialog({ open, video, onClose, onRestored }) {
       setDialogError(null);
     } catch (e) {
       setLoaded(false);
-      setDialogError(formatUiError(e?.response?.data?.error) || e.message || "Could not load versions");
+      setDialogError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.versions.loadFailed"));
     } finally {
       setLoading(false);
     }
@@ -883,11 +936,11 @@ function VersionsDialog({ open, video, onClose, onRestored }) {
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Versions of “{video?.name}”</DialogTitle>
+      <DialogTitle>{t("musicVideo.versions.title", { name: video?.name })}</DialogTitle>
       <DialogContent dividers>
         <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
           <TextField
-            size="small" fullWidth label="Name this version" value={label}
+            size="small" fullWidth label={t("musicVideo.versions.nameLabel")} value={label}
             onChange={(e) => setLabel(e.target.value)}
           />
           <Button
@@ -898,18 +951,18 @@ function VersionsDialog({ open, video, onClose, onRestored }) {
                 setLabel("");
                 await load();
               } catch (e) {
-                showError(e, "Save failed");
+                showError(e, t("musicVideo.versions.saveFailed"));
               }
             }}
           >
-            Save
+            {t("musicVideo.versions.save")}
           </Button>
         </Stack>
-        {dialogError && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setDialogError(null)}>{dialogError}</Alert>}
+        {dialogError && <CollapsibleAlert severity="error" sx={{ mb: 2 }} onClose={() => setDialogError(null)}>{dialogError}</CollapsibleAlert>}
         {loading && <LinearProgress />}
         {!loading && loaded && rows.length === 0 && (
-          <Typography variant="body2" color="text.secondary">
-            No versions yet. One is saved automatically when you approve, re-assemble, revise or restore.
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("musicVideo.versions.none")}
           </Typography>
         )}
         <List dense>
@@ -921,35 +974,40 @@ function VersionsDialog({ open, video, onClose, onRestored }) {
                   size="small"
                   disabled={busyStage || !r.cut_count}
                   onClick={async () => {
-                    if (!window.confirm("Restore this version? The current state is saved as a version first, and the video goes back to plan review. Clips whose prompt and settings still match are kept.")) return;
+                    if (!window.confirm(t("musicVideo.versions.restoreConfirm"))) return;
                     try {
                       const updated = await restoreMusicVideoRevision(video.id, r.id);
                       onRestored(updated);
                       onClose();
                     } catch (e) {
-                      showError(e, "Restore failed");
+                      showError(e, t("musicVideo.versions.restoreFailed"));
                     }
                   }}
                 >
-                  Restore
+                  {t("musicVideo.versions.restore")}
                 </Button>
               }
             >
               <ListItemText
                 primary={r.label || r.reason}
-                secondary={`${new Date(r.created_at).toLocaleString()} · ${r.reason} · ${r.cut_count} cuts · ${r.clips_done} rendered`}
+                secondary={t("musicVideo.versions.summary", {
+                  date: new Date(r.created_at).toLocaleString(uiLocale()),
+                  reason: r.reason,
+                  cuts: r.cut_count,
+                  rendered: r.clips_done,
+                })}
               />
             </ListItem>
           ))}
         </List>
         {busyStage && (
-          <Typography variant="caption" color="text.secondary">
-            Cancel the running stage to restore a version.
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("musicVideo.versions.cancelFirst")}
           </Typography>
         )}
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>Close</Button>
+        <Button onClick={onClose}>{t("musicVideo.versions.close")}</Button>
       </DialogActions>
     </Dialog>
   );
@@ -976,32 +1034,57 @@ const isRunning = (mv) =>
   ["analyzing", "generating", "assembling"].includes(mv?.current_stage)
   && !/^(failed|cancelled)/.test(mv?.status || "");
 
+// Stages and statuses with a label under musicVideo.stage.
+const STAGE_LABEL_KEYS = ["draft", "analyzing", "awaiting_approval", "generating", "assembling", "complete", "cancelled", "failed"];
+
 const stageLabel = (mv) => {
   if (!mv) return "";
-  if (needsAnalysis(mv) && mv.current_stage === "awaiting_approval") return "needs analysis";
-  if (needsAnalysis(mv) && (mv.status || "").startsWith("failed")) return "analysis failed";
+  if (needsAnalysis(mv) && mv.current_stage === "awaiting_approval") return translate("musicVideo.stage.needsAnalysis");
+  if (needsAnalysis(mv) && (mv.status || "").startsWith("failed")) return translate("musicVideo.stage.analysisFailed");
   if (needsAnalysis(mv) && ((mv.status || "").startsWith("cancelled") || mv.current_stage === "cancelled")) {
-    return "cancelled (no plan)";
+    return translate("musicVideo.stage.cancelledNoPlan");
   }
-  return mv.current_stage || mv.status || "unknown";
+  // A failed or cancelled status outranks the stage it stopped in, as in stageColor.
+  const stopped = /^(failed|cancelled)/.exec(mv.status || "")?.[1];
+  const raw = stopped || mv.current_stage || mv.status;
+  if (!raw) return translate("musicVideo.stage.unknown");
+  const key = STAGE_LABEL_KEYS.find((k) => raw === k);
+  return key ? translate(`musicVideo.stage.${key}`) : raw.replace(/_/g, " ");
+};
+
+// The new-video settings the page remembers between visits (utils/savedSettings),
+// with the value each has on a first visit and after Reset settings. An empty
+// model means none was picked: the page follows what is installed and active.
+const SAVED_SETTINGS_PAGE = "musicVideo";
+const SETTING_DEFAULTS = {
+  fillMethod: "forward",
+  maxStretch: "2",
+  i2vSteps: "",
+  interp: "2",
+  directorEnabled: true,
+  planningMode: "narrative",
+  keyframeModel: "",
+  i2vModel: "",
 };
 
 const MusicVideoPage = () => {
+  const { t, language } = useUiTranslation();
   const { gpuBusy, gpuSubmitBlocked, blockReason, blockDetail } = useJobsGate({ submitMode: "queue" });
   const { getProcessesByType, activeProcesses, getPreviewUrl } = useUnifiedProgress();
   const [videos, setVideos] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   // The open plan has edits not yet saved (reported by PlanViewer).
   const [planDirty, setPlanDirty] = useState(false);
-  const confirmDropPlanEdits = (what, dirty = planDirty) =>
-    !dirty || window.confirm(`The plan has unsaved edits. ${what} without them?`);
+  // `question` is the whole "The plan has unsaved edits. … without them?" sentence.
+  const confirmDropPlanEdits = (question, dirty = planDirty) =>
+    !dirty || window.confirm(question);
   // The plan editor's "save what is pending now", registered while it is open.
   const planFlushRef = useRef(null);
   const registerPlanFlush = useCallback((fn) => { planFlushRef.current = fn; }, []);
   // Saves pending plan edits (autosave on), then asks about any that remain.
-  const settlePlanEdits = async (what) => {
+  const settlePlanEdits = async (question) => {
     const clean = planFlushRef.current ? await planFlushRef.current() : !planDirty;
-    return confirmDropPlanEdits(what, !clean);
+    return confirmDropPlanEdits(question, !clean);
   };
   const [detail, setDetail] = useState(null);
 
@@ -1017,6 +1100,11 @@ const MusicVideoPage = () => {
   const [pluginStatus, setPluginStatus] = useState(null); // {comfyui_reachable, ...} or {status:{comfyui:'stopped',...}} or {plugins:[...]} for storyboard guards
   const [models, setModels] = useState([]); // installed Ollama models for the director-model dropdown (embedding models filtered backend-side)
   const [cloudModels, setCloudModels] = useState([]); // OpenAI-compatible (.env) models for the director dropdown
+  // Approval-panel I2V model override (persisted via updateMusicVideoPlan).
+  const [approvalI2vModel, setApprovalI2vModel] = useState("");
+  useEffect(() => {
+    if (detail?.i2v_model) setApprovalI2vModel(detail.i2v_model);
+  }, [detail?.i2v_model]);
   const fileInputRef = useRef(null);
 
   // Guaardvark Projects: file a music video under one (create form, header, list filter).
@@ -1035,7 +1123,7 @@ const MusicVideoPage = () => {
     getProjects().then((res) => {
       if (alive && Array.isArray(res)) setProjects(res);
     }).catch((e) => {
-      if (alive) setError(`Projects could not be loaded, so the project picker is empty: ${formatUiError(e?.response?.data?.error) || e.message}`);
+      if (alive) setError(t("musicVideo.page.projectsFailed", { reason: formatUiError(e?.response?.data?.error) || e.message }));
     });
     return () => { alive = false; };
   }, []);
@@ -1175,30 +1263,35 @@ const MusicVideoPage = () => {
   // Advanced render tuning (per video) — collapsed by default; defaults match the
   // backend _settings so leaving this untouched is a no-op.
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [fillMethod, setFillMethod] = useState("forward");
-  const [maxStretch, setMaxStretch] = useState("2");
-  const [i2vSteps, setI2vSteps] = useState("");
-  const [interp, setInterp] = useState("2");
+  const opening = useOpeningSettings(SAVED_SETTINGS_PAGE, SETTING_DEFAULTS);
+  const [fillMethod, setFillMethod] = useState(opening.fillMethod);
+  const [maxStretch, setMaxStretch] = useState(opening.maxStretch);
+  const [i2vSteps, setI2vSteps] = useState(opening.i2vSteps);
+  const [interp, setInterp] = useState(opening.interp);
 
   // Director / planning controls (new)
-  const [directorEnabled, setDirectorEnabled] = useState(true);
-  const [planningMode, setPlanningMode] = useState("narrative"); // "narrative" | "visual"
+  const [directorEnabled, setDirectorEnabled] = useState(opening.directorEnabled);
+  const [planningMode, setPlanningMode] = useState(opening.planningMode === "visual" ? "visual" : "narrative"); // "narrative" | "visual"
 
   // === New: Storyboard / Keyframe + I2V model selection (inspired by VideoGeneratorPage) ===
   // LoRA consistency: when true, bake cast LoRAs into keyframes via character_still_pipeline.
   // When false, more options for beautiful output (better keyframe models + top-tier I2V like Wan2.2).
   const [useLoraConsistency, setUseLoraConsistency] = useState(false);
-  const [keyframeModel, setKeyframeModel] = useState(DEFAULT_KEYFRAME_MODEL);
-  const [i2vModel, setI2vModel] = useState("wan22-5b");
-  // Approval-panel I2V model override (persisted via updateMusicVideoPlan).
-  const [approvalI2vModel, setApprovalI2vModel] = useState("");
-  useEffect(() => {
-    if (detail?.i2v_model) setApprovalI2vModel(detail.i2v_model);
-  }, [detail?.i2v_model]);
-  // Z-Image Turbo stills render offline (as on the Images page); offered when it is installed.
-  const [zimageInstalled, setZimageInstalled] = useState(false);
-  const keyframeTouched = useRef(false);
-  const defaultKeyframe = zimageInstalled ? "zimage-turbo" : DEFAULT_KEYFRAME_MODEL;
+  const [keyframeModel, setKeyframeModel] = useState(opening.keyframeModel || DEFAULT_KEYFRAME_MODEL);
+  const [i2vModel, setI2vModel] = useState(opening.i2vModel || "wan22-5b");
+  // A restored I2V model counts as picked while the registry still lists it.
+  const i2vTouched = useRef(Boolean(opening.i2vModel));
+  const activeI2v = useRef(null);
+  // Both model lists have answered (or failed); settings are saved after that.
+  const [stillsChecked, setStillsChecked] = useState(false);
+  const [i2vChecked, setI2vChecked] = useState(false);
+  // The keyframe model picked without a cast; a cast pick replaces it for one video.
+  const plainKeyframe = useRef(opening.keyframeModel);
+  // Keyframe models with whether each is installed here, and the one a new
+  // project opens on (GET /api/music-video/keyframe-models); null until it answers.
+  const [keyframeRows, setKeyframeRows] = useState(null);
+  const [defaultKeyframe, setDefaultKeyframe] = useState(DEFAULT_KEYFRAME_MODEL);
+  const keyframeTouched = useRef(Boolean(opening.keyframeModel));
 
   const keyframeModelOptions = useMemo(
     () =>
@@ -1206,24 +1299,56 @@ const MusicVideoPage = () => {
         ? [
             {
               value: "from-lora",
-              label: "Auto (character LoRA base — Z-Image / SDXL / FLUX)",
+              label: t("musicVideo.create.keyframeFromLora"),
             },
           ]
         : [
-            ...(zimageInstalled ? [{ value: "zimage-turbo", label: "Z-Image Turbo — default" }] : []),
-            { value: "flux-schnell", label: zimageInstalled ? "FLUX.1-schnell (fast stills)" : "FLUX.1-schnell (fast, beautiful stills) — default" },
+            { value: "moss-image", label: defaultKeyframe === "moss-image" ? t("musicVideo.create.keyframeMossDefault") : "MOSS-Image" },
+            { value: "zimage-turbo", label: defaultKeyframe === "zimage-turbo" ? t("musicVideo.create.keyframeZimageDefault") : "Z-Image Turbo" },
+            { value: "flux-schnell", label: defaultKeyframe === "flux-schnell" ? t("musicVideo.create.keyframeFluxDefault") : t("musicVideo.create.keyframeFluxFast") },
             { value: "flux-dev-lora", label: "FLUX-dev + LoRA" },
-            { value: "sdxl", label: "SDXL (no LoRA)" },
+            { value: "sdxl", label: t("musicVideo.create.keyframeSdxlNoLora") },
             { value: "sdxl-lora", label: "SDXL + LoRAs" },
-          ],
-    [useLoraConsistency, zimageInstalled],
+          ].map((opt) => (keyframeRows?.find((row) => row.id === opt.value)?.installed === false
+            ? { ...opt, label: t("musicVideo.create.notInstalledName", { name: opt.label }) }
+            : opt)),
+    [useLoraConsistency, keyframeRows, defaultKeyframe, t, language],
   );
+
+  if (!useLoraConsistency && keyframeTouched.current) plainKeyframe.current = keyframeModel;
+  useSaveSettings(
+    SAVED_SETTINGS_PAGE,
+    {
+      fillMethod, maxStretch, i2vSteps, interp, directorEnabled, planningMode,
+      keyframeModel: plainKeyframe.current,
+      i2vModel: i2vTouched.current ? i2vModel : "",
+    },
+    stillsChecked && i2vChecked,
+  );
+  // Reset settings: back to a first visit's values; the song, name and cast stay.
+  const resetSettings = () => {
+    clearSavedSettings(SAVED_SETTINGS_PAGE);
+    keyframeTouched.current = false;
+    i2vTouched.current = false;
+    plainKeyframe.current = "";
+    setFillMethod(SETTING_DEFAULTS.fillMethod);
+    setMaxStretch(SETTING_DEFAULTS.maxStretch);
+    setI2vSteps(SETTING_DEFAULTS.i2vSteps);
+    setInterp(SETTING_DEFAULTS.interp);
+    setDirectorEnabled(SETTING_DEFAULTS.directorEnabled);
+    setPlanningMode(SETTING_DEFAULTS.planningMode);
+    if (!useLoraConsistency) setKeyframeModel(defaultKeyframe);
+    setI2vModel(activeI2v.current || "wan22-5b");
+  };
 
   useEffect(() => {
     if (!keyframeModelOptions.some((opt) => opt.value === keyframeModel)) {
-      setKeyframeModel(keyframeModelOptions[0]?.value || DEFAULT_KEYFRAME_MODEL);
+      const fallback = keyframeModelOptions.some((opt) => opt.value === defaultKeyframe)
+        ? defaultKeyframe
+        : keyframeModelOptions[0]?.value;
+      setKeyframeModel(fallback || DEFAULT_KEYFRAME_MODEL);
     }
-  }, [keyframeModelOptions, keyframeModel]);
+  }, [keyframeModelOptions, keyframeModel, defaultKeyframe]);
 
   // Cast picker: trained character Subjects whose LoRA + bible lock identity per cut.
   const [castSubjects, setCastSubjects] = useState([]);
@@ -1244,46 +1369,112 @@ const MusicVideoPage = () => {
         setCastSubjects(trained);
       })
       .catch((e) => {
-        if (alive) setCastError(formatUiError(e) || "the request failed");
+        if (alive) setCastError(formatUiError(e) || t("musicVideo.page.requestFailed"));
       });
     return () => { alive = false; };
   }, [castReload]);
 
   // I2V-capable models. The registry decides which models animate a keyframe
   // (capabilities.supports_i2v); this static list only stands in until the
-  // API answers or when it is down.
+  // API answers or when it is down. The registry rows are kept as data and
+  // labelled when shown.
   const FALLBACK_I2V_MODEL_OPTIONS = {
     "wan22-5b": {
-      label: "Wan 2.2 5B TI2V — default",
-      description: "Text + image to video, ~5s, fits 16GB",
+      label: t("musicVideo.create.i2vWan5bLabel"),
+      description: t("musicVideo.create.i2vWan5bDescription"),
     },
     "wan22-14b-i2v": {
       label: "Wan 2.2 14B I2V (GGUF Q5)",
-      description: "Cinematic motion, ~5s clips",
+      description: t("musicVideo.create.i2vWan14bDescription"),
     },
     "cogvideox-5b-i2v": {
       label: "CogVideoX 1.5 5B I2V",
-      description: "5 s clips at 1360x768, 16fps",
+      description: t("musicVideo.create.i2vCogDescription"),
     },
     "hunyuan-i2v": {
       label: "HunyuanVideo 13B I2V (GGUF Q5)",
-      description: "Follows the keyframe closely, 24fps, ~3s clips",
+      description: t("musicVideo.create.i2vHunyuanDescription"),
     },
   };
-  const [i2vModelOptions, setI2vModelOptions] = useState(FALLBACK_I2V_MODEL_OPTIONS);
-  useEffect(() => {
-    let alive = true;
-    fetch("/api/batch-image/models")
+  const [i2vModelRows, setI2vModelRows] = useState(null);
+  // Singer on camera: off unless switched on; its model row decides whether
+  // the switch offers an Install first.
+  const [singerOn, setSingerOn] = useState(false);
+  // Photos of the person the video stars: every keyframe is made from them.
+  const [photos, setPhotos] = useState([]);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [singerPronoun, setSingerPronoun] = useState("");
+  const photoInputRef = useRef(null);
+  const addPhotos = async (picked) => {
+    const room = MAX_PHOTOS - photos.length;
+    const chosen = Array.from(picked || []).slice(0, room);
+    if (!chosen.length) return;
+    setPhotoBusy(true);
+    setError(null);
+    try {
+      const added = [];
+      for (const one of chosen) {
+        added.push(await uploadMusicVideoPhoto(one));
+      }
+      setPhotos((prev) => [...prev, ...added].slice(0, MAX_PHOTOS));
+      // A photo of someone is there to see them sing, when the singer model is installed.
+      if (singerModel?.ready) setSingerOn(true);
+    } catch (e) {
+      setError(formatUiError(e?.response?.data?.error) || e.message);
+    } finally {
+      setPhotoBusy(false);
+      if (photoInputRef.current) photoInputRef.current.value = "";
+    }
+  };
+  const [singerModel, setSingerModel] = useState(null);
+  const [videoModelsOpen, setVideoModelsOpen] = useState(false);
+  const refreshSinger = useCallback(() => {
+    fetch("/api/batch-video/models")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!alive) return;
-        const models = (data?.data || data || {}).models || [];
-        // "models" also lists downloadable ones; only weights on disk count.
-        const ready = models.some((m) => m && m.id === "zimage-turbo" && (m.availability === "ready" || m.is_downloaded));
-        setZimageInstalled(ready);
-        if (ready && !keyframeTouched.current) setKeyframeModel("zimage-turbo");
+        const rows = (data?.data || data || {}).models || [];
+        const row = rows.find((m) => m.id === SINGER_MODEL_ID);
+        setSingerModel(row ? {
+          name: row.name,
+          ready: !!row.is_ready,
+          installGb: row.install_size_gb,
+          license: row.license_info?.spdx || row.license_info?.name || null,
+        } : null);
       })
       .catch(() => {});
+  }, []);
+  useEffect(() => { refreshSinger(); }, [refreshSinger]);
+  const i2vModelOptions = i2vModelRows
+    ? Object.fromEntries(Object.entries(i2vModelRows).map(([id, m]) => [id, {
+      label: m.ready ? m.name : t("musicVideo.create.notInstalledName", { name: m.name }),
+      description: [
+        m.audioOut ? t("musicVideo.create.i2vAudioOut") : t("musicVideo.create.i2vSilent"),
+        m.seconds ? t("musicVideo.create.i2vUpTo", { seconds: m.seconds }) : null,
+        m.attribution || null,
+      ].filter(Boolean).join(" · "),
+      ready: m.ready,
+    }]))
+    : FALLBACK_I2V_MODEL_OPTIONS;
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/music-video/keyframe-models")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!alive || !Array.isArray(data?.models)) return;
+        const fallback = data.default || DEFAULT_KEYFRAME_MODEL;
+        setKeyframeRows(data.models);
+        setDefaultKeyframe(fallback);
+        // A restored pick stands while its model is installed (or its state is
+        // unknown); one that is no longer installed gives way to the default.
+        const restored = opening.keyframeModel && plainKeyframe.current === opening.keyframeModel;
+        if (restored && data.models.find((m) => m.id === opening.keyframeModel)?.installed === false) {
+          keyframeTouched.current = false;
+          plainKeyframe.current = "";
+        }
+        if (!keyframeTouched.current) setKeyframeModel(fallback);
+      })
+      .catch(() => {})
+      .finally(() => { if (alive) setStillsChecked(true); });
     return () => {
       alive = false;
     };
@@ -1303,20 +1494,21 @@ const MusicVideoPage = () => {
           const caps = m.capabilities;
           const seconds = caps.max_frames && caps.native_fps ? Math.round(caps.max_frames / caps.native_fps) : null;
           opts[m.id] = {
-            label: `${m.name}${m.is_ready ? "" : " (not installed)"}`,
-            description: [
-              caps.audio_out ? "renders each cut in one pass with the song slice as its beat anchor" : "keyframe → silent clip",
-              seconds ? `up to ~${seconds}s per clip` : null,
-              m.license?.attribution || null,
-            ].filter(Boolean).join(" · "),
+            name: m.name,
+            audioOut: !!caps.audio_out,
+            seconds,
+            attribution: m.license?.attribution || null,
             ready: !!m.is_ready,
           };
         });
-        setI2vModelOptions(opts);
+        setI2vModelRows(opts);
         const active = payload.active_i2v;
-        if (active && opts[active]) setI2vModel(active);
+        activeI2v.current = active && opts[active] ? active : null;
+        if (i2vTouched.current && !opts[opening.i2vModel]) i2vTouched.current = false;
+        if (!i2vTouched.current && active && opts[active]) setI2vModel(active);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { if (alive) setI2vChecked(true); });
     return () => { alive = false; };
   }, []);
 
@@ -1330,7 +1522,7 @@ const MusicVideoPage = () => {
       setListError(null);
     } catch (e) {
       // keep the last list; say why it is not updating
-      setListError(formatUiError(e?.response?.data) || formatUiError(e) || "the request failed");
+      setListError(formatUiError(e?.response?.data) || formatUiError(e) || t("musicVideo.page.requestFailed"));
     }
   }, []);
 
@@ -1380,7 +1572,7 @@ const MusicVideoPage = () => {
   const handleCreate = async () => {
     setError(null);
     if (!name.trim() || !stylePrompt.trim() || !file) {
-      setError("Name, a song file, and a style prompt are all required.");
+      setError(t("musicVideo.page.createRequired"));
       return;
     }
     setBusy(true);
@@ -1389,7 +1581,7 @@ const MusicVideoPage = () => {
       // {document_id, filename, job_id, ...}; tolerate a couple of shapes.
       const up = await uploadFile(file, null, "music-video-song", {});
       const songDocId = up?.document_id ?? up?.data?.id ?? up?.id;
-      if (!songDocId) throw new Error("Song upload failed (no document id returned).");
+      if (!songDocId) throw new Error(t("musicVideo.page.songUploadFailed"));
       // 2) create the music video (kicks off analysis)
       const settings = {
         fill_method: fillMethod,
@@ -1402,6 +1594,12 @@ const MusicVideoPage = () => {
         keyframe_model: keyframeModel,
         i2v_model: i2vModel,
       };
+      if (singerOn) {
+        if (!singerModel?.ready) throw new Error(t("musicVideo.create.singerNeedsInstall"));
+        settings.performance_enabled = true;
+      }
+      if (photos.length) settings.source_photos = photos.map((ph) => ph.name);
+      if (singerPronoun) settings.singer_pronoun = singerPronoun;
       if (useLoraConsistency && selectedSubjectIds.length > 0) {
         settings.subject_ids = selectedSubjectIds;
       }
@@ -1419,19 +1617,18 @@ const MusicVideoPage = () => {
       setStylePrompt("");
       setUserTreatment("");
       setFile(null);
-      setDirectorEnabled(true);
-      setPlanningMode("narrative");
+      setPhotos([]);
+      setSingerPronoun("");
+      // The cast belongs to that video; the other settings stay for the next one.
       setUseLoraConsistency(false);
       setSelectedSubjectIds([]);
-      setKeyframeModel(defaultKeyframe);
-      setI2vModel("wan22-5b");
-      // Reset any future advanced model params here too
+      if (useLoraConsistency) setKeyframeModel(plainKeyframe.current || defaultKeyframe);
       if (fileInputRef.current) fileInputRef.current.value = "";
       await refreshList();
       setSelectedId(mv.id);
       noteDispatch(mv.id, mv);
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to create music video.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.createFailed"));
     } finally {
       setBusy(false);
     }
@@ -1447,7 +1644,7 @@ const MusicVideoPage = () => {
       setDetail(updated);
       await refreshList();
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to start analysis.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.analysisStartFailed"));
     } finally {
       setBusy(false);
     }
@@ -1456,7 +1653,7 @@ const MusicVideoPage = () => {
   const handleApprove = async () => {
     if (!detail) return;
     // Approving locks the plan, so unsaved edits could never be saved after.
-    if (!(await settlePlanEdits("Approve and lock the plan"))) return;
+    if (!(await settlePlanEdits(t("musicVideo.page.dropEditsApprove")))) return;
     setBusy(true);
     setError(null);
     try {
@@ -1465,7 +1662,7 @@ const MusicVideoPage = () => {
       setDetail(updated);
       await refreshList();
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Approve failed.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.approveFailed"));
     } finally {
       setBusy(false);
     }
@@ -1495,7 +1692,7 @@ const MusicVideoPage = () => {
       setDetail(updated);
     } catch (e) {
       setError(formatUiError(e?.response?.data?.error) || e.message
-        || (action === "approve" ? "Approve failed." : "Re-render failed."));
+        || (action === "approve" ? t("musicVideo.page.approveFailed") : t("musicVideo.page.rerenderFailed")));
     } finally {
       setBusy(false);
     }
@@ -1510,7 +1707,7 @@ const MusicVideoPage = () => {
       noteDispatch(detail.id, updated);
       setDetail(updated);
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Assemble again failed.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.reassembleFailed"));
     } finally {
       setBusy(false);
     }
@@ -1541,20 +1738,20 @@ const MusicVideoPage = () => {
     const next = (renaming || "").trim();
     setRenaming(null);
     if (!next || next === detail.name) return;
-    const updated = await runUpdate(() => updateMusicVideo(detail.id, { name: next }), "Rename failed.");
+    const updated = await runUpdate(() => updateMusicVideo(detail.id, { name: next }), t("musicVideo.page.renameFailed"));
     if (updated) { setDetail(updated); await refreshList(); }
   };
 
   const handleMoveProject = async (value) => {
     const updated = await runUpdate(
       () => updateMusicVideo(detail.id, { project_id: value === "" ? null : Number(value) }),
-      "Could not file the video under that project.",
+      t("musicVideo.page.moveFailed"),
     );
     if (updated) { setDetail(updated); await refreshList(); }
   };
 
   const handleDuplicate = async () => {
-    if (!(await settlePlanEdits("Duplicate"))) return;
+    if (!(await settlePlanEdits(t("musicVideo.page.dropEditsDuplicate")))) return;
     if ((detail.clips_done || 0) > 0) {
       setDuplicateAsk(true);  // reuse the rendered clips, render fresh, or cancel
       return;
@@ -1566,19 +1763,19 @@ const MusicVideoPage = () => {
     setDuplicateAsk(false);
     const copy = await runUpdate(
       () => duplicateMusicVideo(detail.id, { keep_clips: keepClips }),
-      "Duplicate failed.",
+      t("musicVideo.page.duplicateFailed"),
     );
     if (copy) { await refreshList(); setSelectedId(copy.id); }
   };
 
   const handleRevise = async () => {
-    if (!window.confirm("Reopen this video for editing? Rendered clips are kept; after you edit, approving renders only the cuts whose prompt, seed or settings changed, then assembles again. The current state is saved as a version.")) return;
-    const updated = await runUpdate(() => reviseMusicVideo(detail.id), "Could not reopen the video.");
+    if (!window.confirm(t("musicVideo.page.reviseConfirm"))) return;
+    const updated = await runUpdate(() => reviseMusicVideo(detail.id), t("musicVideo.page.reviseFailed"));
     if (updated) { setDetail(updated); await refreshList(); }
   };
 
   const handleEditCut = async (index, data) => {
-    const updated = await runUpdate(() => editMusicVideoCut(detail.id, index, data), "Cut edit failed.");
+    const updated = await runUpdate(() => editMusicVideoCut(detail.id, index, data), t("musicVideo.page.cutEditFailed"));
     if (updated) setDetail(updated);
   };
 
@@ -1586,8 +1783,8 @@ const MusicVideoPage = () => {
     if (!detail) return;
     const analyzing = detail.current_stage === "analyzing";
     const msg = analyzing
-      ? "Cancel song analysis? You can retry later with Continue & Analyze — your song and settings are kept."
-      : "Cancel this music video generation? Any pending clips will be skipped (current clip may finish).";
+      ? t("musicVideo.page.cancelAnalysisConfirm")
+      : t("musicVideo.page.cancelGenerationConfirm");
     if (!window.confirm(msg)) return;
     setBusy(true);
     setError(null);
@@ -1596,14 +1793,14 @@ const MusicVideoPage = () => {
       setDetail(updated);
       await refreshList();
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Cancel failed.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.cancelFailed"));
     } finally {
       setBusy(false);
     }
   };
 
   const handleDelete = async (id, label) => {
-    if (!window.confirm(`Remove "${label}" from the log? The entry is cleared; any rendered output file is left on disk.`)) {
+    if (!window.confirm(t("musicVideo.page.removeConfirm", { name: label }))) {
       return;
     }
     setError(null);
@@ -1615,7 +1812,7 @@ const MusicVideoPage = () => {
       }
       await refreshList();
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Delete failed.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.deleteFailed"));
     }
   };
 
@@ -1628,7 +1825,7 @@ const MusicVideoPage = () => {
         v.current_stage === "cancelled",
     );
     if (finished.length === 0) return;
-    if (!window.confirm(`Clear ${finished.length} finished generation(s) from the log?`)) {
+    if (!window.confirm(t("musicVideo.page.clearConfirm", { count: finished.length }))) {
       return;
     }
     setError(null);
@@ -1640,7 +1837,7 @@ const MusicVideoPage = () => {
       }
       await refreshList();
     } catch (e) {
-      setError(formatUiError(e?.response?.data?.error) || e.message || "Clear failed.");
+      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.page.clearFailed"));
     }
   };
 
@@ -1664,55 +1861,64 @@ const MusicVideoPage = () => {
       !((v.status || "").startsWith("cancelled") || v.current_stage === "cancelled")
   );
 
+  // The panels were outlined boxes on the old page; in a card frame they are plain sections.
+  const cardBodySx = { p: 0.5, "& > .MuiPaper-outlined": { border: "none", backgroundColor: "transparent", backgroundImage: "none" } };
+
   return (
     <Box sx={{ p: 3, height: "100%", overflow: "auto" }}>
-      <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: 2 }}>
+      <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", mb: 2 }}>
         <MusicVideoIcon fontSize="large" />
         <Box>
-          <Typography variant="h5">Music Video</Typography>
-          <Typography variant="body2" color="text.secondary">
-            Upload a song and a visual style. The beats and energy drive the edits;
-            a unique clip is generated per cut and assembled in sync with your song.
+          <Typography variant="h5">{t("musicVideo.page.title")}</Typography>
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("musicVideo.page.subtitle")}
           </Typography>
         </Box>
       </Stack>
 
-      <Box sx={{ display: "flex", gap: 3, alignItems: "flex-start", flexWrap: "wrap" }}>
-        {/* Create + list */}
-        <Stack spacing={2} sx={{ flex: "1 1 360px", minWidth: 320 }}>
+      {/* Three cards on the shared board: start a video, the videos made, and the one that is open. */}
+      <CardWorkspace
+        boardKey="music-video"
+        cards={[
+          {
+            id: "create",
+            title: t("musicVideo.create.title"),
+            layout: { x: 0, y: 0, w: 60, h: 52 },
+            body: (
+              <Box sx={cardBodySx}>
           <Paper variant="outlined" sx={{ p: 2 }}>
-            <Typography variant="subtitle1" sx={{ mb: 1.5 }}>New music video</Typography>
+            <Typography variant="subtitle1" sx={{ mb: 1.5 }}>{t("musicVideo.create.title")}</Typography>
             {videoEditorDisabled && (
-              <Typography variant="caption" color="warning.main" sx={{ display: "block", mb: 1 }}>
-                Enable Video Editor in Plugins to assemble the final cut. Analysis and clip generation can still run.
+              <Typography variant="caption" sx={{ color: "warning.main", display: "block", mb: 1 }}>
+                {t("musicVideo.create.enableVideoEditor")}
               </Typography>
             )}
             <Stack spacing={1.5}>
               <TextField
-                label="Name" size="small" fullWidth value={name}
+                label={t("musicVideo.create.name")} size="small" fullWidth value={name}
                 onChange={(e) => setName(e.target.value)}
               />
               <TextField
-                select size="small" fullWidth label="Project (optional)"
+                select size="small" fullWidth label={t("musicVideo.create.project")}
                 value={createProjectId}
                 onChange={(e) => setCreateProjectId(e.target.value)}
-                helperText="File it under a Guaardvark project: the finished video shows in that project's Videos and Documents."
+                helperText={t("musicVideo.create.projectHelp")}
               >
-                <MenuItem value="">No project</MenuItem>
+                <MenuItem value="">{t("musicVideo.create.noProject")}</MenuItem>
                 {projects.map((p) => (
                   <MenuItem key={p.id} value={String(p.id)}>{p.name}</MenuItem>
                 ))}
               </TextField>
               <TextField
-                label="Visual style / prompt" size="small" fullWidth multiline minRows={3}
-                placeholder="animation style, deep blue colors, loss and heartache, slow movement"
+                label={t("musicVideo.create.style")} size="small" fullWidth multiline minRows={3}
+                placeholder={t("musicVideo.create.stylePlaceholder")}
                 value={stylePrompt}
                 onChange={(e) => setStylePrompt(e.target.value)}
               />
               <TextField
-                label="Visual Treatment / Short Story (optional — paste or write the full narrative the Director should follow)"
+                label={t("musicVideo.create.treatment")}
                 size="small" fullWidth multiline minRows={5}
-                placeholder="Paste a detailed story or treatment here (e.g. the 1000-word gothic western vignette). The Director will use this as the screenplay and map it to the song's energy arc and cuts. Leave blank to let the AI invent one from the style prompt."
+                placeholder={t("musicVideo.create.treatmentPlaceholder")}
                 value={userTreatment}
                 onChange={(e) => setUserTreatment(e.target.value)}
               />
@@ -1720,52 +1926,107 @@ const MusicVideoPage = () => {
                 component="label" variant="outlined" startIcon={<UploadFileIcon />}
                 sx={{ justifyContent: "flex-start" }}
               >
-                {file ? file.name : "Choose song (mp3 / wav)"}
+                {file ? file.name : t("musicVideo.create.chooseSong")}
                 <input
                   ref={fileInputRef} type="file" hidden accept="audio/*,.mp3,.wav,.flac"
                   onChange={(e) => setFile(e.target.files?.[0] || null)}
                 />
               </Button>
+              <Box>
+                <Button
+                  component="label" variant="outlined" startIcon={<AddPhotoAlternateIcon />}
+                  disabled={photoBusy || photos.length >= MAX_PHOTOS}
+                  sx={{ justifyContent: "flex-start", width: "100%" }}
+                >
+                  {photos.length ? t("musicVideo.create.addAnotherPhoto") : t("musicVideo.create.addPhoto")}
+                  <input
+                    ref={photoInputRef} type="file" hidden multiple accept="image/*"
+                    onChange={(e) => addPhotos(e.target.files)}
+                  />
+                </Button>
+                <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+                  {t("musicVideo.create.photoHelp")}
+                </Typography>
+                {photos.length > 0 && (
+                  <Stack direction="row" spacing={1} sx={{ mt: 1, alignItems: "flex-start" }}>
+                    {photos.map((ph) => (
+                      <Box key={ph.name} sx={{ position: "relative" }}>
+                        <Box
+                          component="img" src={ph.url} alt={t("musicVideo.create.photoAlt")}
+                          sx={{ height: 72, borderRadius: 1, display: "block" }}
+                        />
+                        <IconButton
+                          size="small" aria-label={t("musicVideo.create.removePhoto")}
+                          onClick={() => setPhotos((prev) => prev.filter((x) => x.name !== ph.name))}
+                          sx={{ position: "absolute", top: -8, right: -8, bgcolor: "background.paper" }}
+                        >
+                          <CloseIcon sx={{ fontSize: 14 }} />
+                        </IconButton>
+                      </Box>
+                    ))}
+                    <TextField
+                      select size="small" label={t("musicVideo.create.whoSings")}
+                      value={singerPronoun} onChange={(e) => setSingerPronoun(e.target.value)}
+                      sx={{ minWidth: 150 }}
+                    >
+                      <MenuItem value="">{t("musicVideo.create.whoSingsAuto")}</MenuItem>
+                      <MenuItem value="She">{t("musicVideo.create.whoSingsWoman")}</MenuItem>
+                      <MenuItem value="He">{t("musicVideo.create.whoSingsMan")}</MenuItem>
+                    </TextField>
+                  </Stack>
+                )}
+              </Box>
 
               <Link
                 component="button" type="button" variant="body2" underline="hover"
                 sx={{ alignSelf: "flex-start" }}
                 onClick={() => setShowAdvanced((v) => !v)}
               >
-                {showAdvanced ? "▾ Advanced render options" : "▸ Advanced render options"}
+                {showAdvanced ? `▾ ${t("musicVideo.create.advanced")}` : `▸ ${t("musicVideo.create.advanced")}`}
               </Link>
               <Collapse in={showAdvanced}>
                 <Stack spacing={1.5} sx={{ pt: 0.5 }}>
-                  <TextField
-                    select size="small" fullWidth label="Clip motion fill"
-                    value={fillMethod} onChange={(e) => setFillMethod(e.target.value)}
-                    helperText="How a clip is stretched to fill its cut. Forward = no reverse (fixes the moonwalk)."
+                  <Link
+                    component="button" type="button" variant="caption" underline="hover"
+                    sx={{ alignSelf: "flex-end" }}
+                    onClick={resetSettings}
                   >
-                    <MenuItem value="forward">Forward (no reverse) — recommended</MenuItem>
-                    <MenuItem value="boomerang">Boomerang (forward + reverse)</MenuItem>
-                    <MenuItem value="loop">Loop (forward repeat)</MenuItem>
+                    {t("layout.savedSettings.reset")}
+                  </Link>
+                  <TextField
+                    select size="small" fullWidth label={t("musicVideo.create.fill")}
+                    value={fillMethod} onChange={(e) => setFillMethod(e.target.value)}
+                    helperText={t("musicVideo.create.fillHelp")}
+                  >
+                    <MenuItem value="forward">{t("musicVideo.create.fillForward")}</MenuItem>
+                    <MenuItem value="boomerang">{t("musicVideo.create.fillBoomerang")}</MenuItem>
+                    <MenuItem value="loop">{t("musicVideo.create.fillLoop")}</MenuItem>
                   </TextField>
                   <TextField
-                    type="number" size="small" fullWidth label="Clip stretch (×)"
+                    type="number" size="small" fullWidth label={t("musicVideo.create.stretch")}
                     value={maxStretch} onChange={(e) => setMaxStretch(e.target.value)}
-                    inputProps={{ min: 1, max: 4, step: 0.5 }}
-                    helperText="Higher = fewer clips, more slow-mo. 2 = natural. Raise to trade GPU for slowdown."
+                    helperText={t("musicVideo.create.stretchHelp")}
+                    slotProps={{
+                      htmlInput: { min: 1, max: 4, step: 0.5 }
+                    }}
                   />
                   <TextField
-                    select size="small" fullWidth label="Frame interpolation (RIFE)"
+                    select size="small" fullWidth label={t("musicVideo.create.interp")}
                     value={interp} onChange={(e) => setInterp(e.target.value)}
-                    helperText="More frames for smoother slow-mo. Cheap (no extra diffusion)."
+                    helperText={t("musicVideo.create.interpHelp")}
                   >
-                    <MenuItem value="1">Off</MenuItem>
-                    <MenuItem value="2">2× (smooth)</MenuItem>
+                    <MenuItem value="1">{t("musicVideo.create.interpOff")}</MenuItem>
+                    <MenuItem value="2">{t("musicVideo.create.interpSmooth")}</MenuItem>
                     <MenuItem value="4">4×</MenuItem>
                   </TextField>
                   <TextField
-                    type="number" size="small" fullWidth label="Denoising steps (optional)"
+                    type="number" size="small" fullWidth label={t("musicVideo.create.steps")}
                     value={i2vSteps} onChange={(e) => setI2vSteps(e.target.value)}
-                    inputProps={{ min: 8, max: 60, step: 1 }}
-                    placeholder="engine default (25)"
-                    helperText="Bump a hair for crisper frames when slowing clips down more."
+                    placeholder={t("musicVideo.create.stepsPlaceholder")}
+                    helperText={t("musicVideo.create.stepsHelp")}
+                    slotProps={{
+                      htmlInput: { min: 8, max: 60, step: 1 }
+                    }}
                   />
 
                   {/* Director / storyboarding controls */}
@@ -1773,16 +2034,16 @@ const MusicVideoPage = () => {
                     select
                     size="small"
                     fullWidth
-                    label="Director planning mode"
+                    label={t("musicVideo.create.planningMode")}
                     value={planningMode}
                     onChange={(e) => setPlanningMode(e.target.value)}
-                    helperText="Narrative = consistent world + characters. Visual = abstract mood arc / energy-driven visuals (great for instrumental, ambient, soundtrack)."
+                    helperText={t("musicVideo.create.planningModeHelp")}
                   >
-                    <MenuItem value="narrative">Narrative continuity (default)</MenuItem>
-                    <MenuItem value="visual">Visual / mood arc (abstract, textures, energy poem)</MenuItem>
+                    <MenuItem value="narrative">{t("musicVideo.create.planningNarrative")}</MenuItem>
+                    <MenuItem value="visual">{t("musicVideo.create.planningVisual")}</MenuItem>
                   </TextField>
 
-                  <Stack direction="row" alignItems="center" spacing={1} sx={{ pl: 0.5 }}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", pl: 0.5 }}>
                     <input
                       type="checkbox"
                       checked={directorEnabled}
@@ -1790,17 +2051,17 @@ const MusicVideoPage = () => {
                       id="director-enabled"
                     />
                     <label htmlFor="director-enabled" style={{ fontSize: "0.875rem", color: "rgba(255,255,255,0.7)" }}>
-                      Use Director for distinct per-cut prompts (recommended)
+                      {t("musicVideo.create.useDirector")}
                     </label>
                   </Stack>
 
                   {/* === Storyboard / Keyframe + I2V Pipeline (modeled after VideoGeneratorPage) === */}
                   <Divider sx={{ my: 1 }} />
-                  <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
-                    Storyboard Keyframe &amp; Animation (I2V)
+                  <Typography variant="caption" sx={{ color: "text.secondary", fontWeight: 600 }}>
+                    {t("musicVideo.create.keyframeSection")}
                   </Typography>
 
-                  <Stack direction="row" alignItems="center" spacing={1} sx={{ pl: 0.5, mt: 0.5 }}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", pl: 0.5, mt: 0.5 }}>
                     <input
                       type="checkbox"
                       checked={useLoraConsistency}
@@ -1820,46 +2081,76 @@ const MusicVideoPage = () => {
                       id="lora-consistency"
                     />
                     <label htmlFor="lora-consistency" style={{ fontSize: "0.875rem", color: "rgba(255,255,255,0.7)" }}>
-                      Use LoRA consistency (bake cast identity into keyframes — Z-Image/SDXL/FLUX by train base; i2v does not reload face LoRAs)
+                      {t("musicVideo.create.useLora")}
                     </label>
                   </Stack>
-                  <Typography variant="caption" color="text.secondary" sx={{ pl: 2.5, display: "block" }}>
-                    Checked = lock a trained character into every cut (LoRA + identity core). Pick cast below; keyframes are generated on demand from each cut prompt. Unchecked = free stills without identity lock.
+                  <Typography variant="caption" sx={{ color: "text.secondary", pl: 2.5, display: "block" }}>
+                    {t("musicVideo.create.loraHint")}
                   </Typography>
+
+                  {singerModel && (
+                    <>
+                      <Stack direction="row" spacing={1} sx={{ alignItems: "center", pl: 0.5, mt: 0.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={singerOn}
+                          onChange={(e) => setSingerOn(e.target.checked)}
+                          id="singer-on-camera"
+                        />
+                        <label htmlFor="singer-on-camera" style={{ fontSize: "0.875rem", color: "rgba(255,255,255,0.7)" }}>
+                          {t("musicVideo.create.singer")}
+                        </label>
+                        {singerOn && !singerModel.ready && (
+                          <Button size="small" variant="outlined" onClick={() => setVideoModelsOpen(true)}>
+                            {t("musicVideo.create.singerInstall", {
+                              size: singerModel.installGb ?? "",
+                              license: singerModel.license || "",
+                            })}
+                          </Button>
+                        )}
+                      </Stack>
+                      <Typography variant="caption" sx={{ color: "text.secondary", pl: 2.5, display: "block" }}>
+                        {t("musicVideo.create.singerHint")}
+                      </Typography>
+                    </>
+                  )}
 
                   {useLoraConsistency && (
                     <TextField
                       select
                       size="small"
                       fullWidth
-                      label="Cast (trained characters to lock)"
+                      label={t("musicVideo.create.cast")}
                       value={selectedSubjectIds}
                       onChange={(e) => {
                         const v = e.target.value;
                         setSelectedSubjectIds(typeof v === "string" ? v.split(",").map(Number) : v);
                       }}
-                      SelectProps={{
-                        multiple: true,
-                        renderValue: (sel) =>
-                          castSubjects
-                            .filter((s) => sel.includes(s.id))
-                            .map((s) => s.name)
-                            .join(", ") || "Select cast…",
-                      }}
                       error={Boolean(castError)}
                       helperText={
                         castError ? (
                           <>
-                            Cast Library could not be loaded: {castError}.{" "}
-                            <Link component="button" type="button" onClick={() => setCastReload((n) => n + 1)}>
-                              Retry
-                            </Link>
+                            <Trans
+                              i18nKey="musicVideo.create.castLoadFailed"
+                              values={{ reason: castError }}
+                              components={{ retry: <Link component="button" type="button" onClick={() => setCastReload((n) => n + 1)} /> }}
+                            />
                           </>
                         ) : castSubjects.length === 0
-                          ? "No trained characters found. Train one in the Cast Library first."
-                          : "Their trigger word + appearance bible are injected into every keyframe."
+                          ? t("musicVideo.create.noCast")
+                          : t("musicVideo.create.castHelp")
                       }
                       sx={{ mt: 1 }}
+                      slotProps={{
+                        select: {
+                          multiple: true,
+                          renderValue: (sel) =>
+                            castSubjects
+                              .filter((s) => sel.includes(s.id))
+                              .map((s) => s.name)
+                              .join(", ") || t("musicVideo.create.selectCast"),
+                        }
+                      }}
                     >
                       {castSubjects.map((s) => (
                         <MenuItem key={s.id} value={s.id}>
@@ -1874,10 +2165,13 @@ const MusicVideoPage = () => {
                     select
                     size="small"
                     fullWidth
-                    label="I2V / Animation Model"
+                    label={t("musicVideo.create.i2vModel")}
                     value={i2vModel}
-                    onChange={(e) => setI2vModel(e.target.value)}
-                    helperText="Default follows the active video model. Pick any installed I2V family your card can hold."
+                    onChange={(e) => {
+                      i2vTouched.current = true;
+                      setI2vModel(e.target.value);
+                    }}
+                    helperText={t("musicVideo.create.i2vModelHelp")}
                     sx={{ mt: 1 }}
                   >
                     {Object.entries(i2vModelOptions).map(([key, cfg]) => (
@@ -1885,7 +2179,7 @@ const MusicVideoPage = () => {
                         <Box>
                           <Typography variant="body2">{cfg.label}</Typography>
                           {cfg.description && (
-                            <Typography variant="caption" color="text.secondary">{cfg.description}</Typography>
+                            <Typography variant="caption" sx={{ color: "text.secondary" }}>{cfg.description}</Typography>
                           )}
                         </Box>
                       </MenuItem>
@@ -1894,21 +2188,20 @@ const MusicVideoPage = () => {
 
                   {useLoraConsistency || keyframeModelOptions.length <= 1 ? (
                     <CollapsibleAlert severity="info" sx={{ mt: 1 }}>
-                      Keyframe still model is automatic from the cast character&apos;s training base
-                      (Z-Image / SDXL / FLUX). Storyboard frames are generated on demand from each cut prompt + LoRA.
+                      {t("musicVideo.create.keyframeAuto")}
                     </CollapsibleAlert>
                   ) : (
                     <TextField
                       select
                       size="small"
                       fullWidth
-                      label="Keyframe / Storyboard Image Model"
+                      label={t("musicVideo.create.keyframeModel")}
                       value={keyframeModel}
                       onChange={(e) => {
                         keyframeTouched.current = true;
                         setKeyframeModel(e.target.value);
                       }}
-                      helperText="Z-Image Turbo renders the stills offline with the Images page's model; FLUX-schnell and SDXL render through ComfyUI."
+                      helperText={t("musicVideo.create.keyframeModelHelp")}
                       sx={{ mt: 1 }}
                     >
                       {keyframeModelOptions.map((opt) => (
@@ -1922,52 +2215,61 @@ const MusicVideoPage = () => {
               {error && <CollapsibleAlert severity="error" onClose={() => setError(null)}>{formatUiError(error)}</CollapsibleAlert>}
               <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode />
               <Button variant="contained" onClick={handleCreate} disabled={busy || gpuSubmitBlocked}>
-                {busy ? <CircularProgress size={20} /> : (hasActiveGeneration ? "Add another to queue" : "Create & Analyze")}
+                {busy ? <CircularProgress size={20} /> : (hasActiveGeneration ? t("musicVideo.create.addToQueue") : t("musicVideo.create.submit"))}
               </Button>
               {hasActiveGeneration && (
-                <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-                  A generation is in progress — additional creations will queue (GPU work serializes automatically).
+                <Typography variant="caption" sx={{ color: "text.secondary", mt: 0.5 }}>
+                  {t("musicVideo.create.queueHint")}
                 </Typography>
               )}
             </Stack>
           </Paper>
 
+              </Box>
+            ),
+          },
+          {
+            id: "list",
+            title: t("musicVideo.list.title"),
+            layout: { x: 0, y: 52, w: 60, h: 32 },
+            body: (
+              <Box sx={cardBodySx}>
           <Paper variant="outlined" sx={{ p: 2 }}>
-            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
-              <Typography variant="subtitle1">Your music videos</Typography>
+            <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", mb: 1 }}>
+              <Typography variant="subtitle1">{t("musicVideo.list.title")}</Typography>
               {finishedCount > 0 && (
                 <Link
-                  component="button" type="button" variant="caption" underline="hover"
-                  color="text.secondary" onClick={handleClearFinished}
+                  component="button" type="button" variant="caption" underline="hover" onClick={handleClearFinished}
+                  sx={{ color: "text.secondary" }}
                 >
-                  Clear finished ({finishedCount})
+                  {t("musicVideo.list.clearFinished", { count: finishedCount })}
                 </Link>
               )}
             </Stack>
             {projects.length > 0 && (
               <TextField
-                select size="small" fullWidth label="Show" sx={{ mb: 1 }}
+                select size="small" fullWidth label={t("musicVideo.list.show")} sx={{ mb: 1 }}
                 value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}
               >
-                <MenuItem value="all">All music videos</MenuItem>
-                <MenuItem value="none">Not in a project</MenuItem>
+                <MenuItem value="all">{t("musicVideo.list.all")}</MenuItem>
+                <MenuItem value="none">{t("musicVideo.list.noProject")}</MenuItem>
                 {projects.map((p) => (
-                  <MenuItem key={p.id} value={String(p.id)}>Project: {p.name}</MenuItem>
+                  <MenuItem key={p.id} value={String(p.id)}>{t("musicVideo.list.project", { name: p.name })}</MenuItem>
                 ))}
               </TextField>
             )}
             {listError && (
-              <Alert
+              <CollapsibleAlert
                 severity="error"
                 sx={{ mb: 1 }}
-                action={<Button color="inherit" size="small" onClick={refreshList}>Retry</Button>}
+                action={<Button color="inherit" size="small" onClick={refreshList}>{t("musicVideo.list.retry")}</Button>}
               >
-                Music videos could not be loaded: {listError}
-              </Alert>
+                {t("musicVideo.list.loadFailed", { reason: listError })}
+              </CollapsibleAlert>
             )}
             {shownVideos.length === 0 && !listError && (
-              <Typography variant="body2" color="text.secondary">
-                {videos.length === 0 ? "None yet." : "None in this project."}
+              <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                {videos.length === 0 ? t("musicVideo.list.none") : t("musicVideo.list.noneInProject")}
               </Typography>
             )}
             <Stack spacing={1}>
@@ -1976,7 +2278,7 @@ const MusicVideoPage = () => {
                   key={v.id}
                   variant="outlined"
                   onClick={async () => {
-                    if (v.id !== selectedId && !(await settlePlanEdits("Open another video"))) return;
+                    if (v.id !== selectedId && !(await settlePlanEdits(t("musicVideo.page.dropEditsOpen")))) return;
                     setSelectedId(v.id);
                   }}
                   sx={{
@@ -1984,13 +2286,17 @@ const MusicVideoPage = () => {
                     borderColor: v.id === selectedId ? "primary.main" : "divider",
                   }}
                 >
-                  <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ justifyContent: "space-between", alignItems: "center" }}
+                  >
                     <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{v.name}</Typography>
                     <Chip
                       size="small" label={stageLabel(v)}
                       color={stageColor(v.current_stage, v.status, v.cut_count)}
                     />
-                    <Tooltip title="Remove from log">
+                    <Tooltip title={t("musicVideo.list.remove")}>
                       <IconButton
                         size="small"
                         onClick={(e) => { e.stopPropagation(); handleDelete(v.id, v.name); }}
@@ -2001,7 +2307,7 @@ const MusicVideoPage = () => {
                     </Tooltip>
                   </Stack>
                   {(v.project_name || isRunning(v)) && (
-                    <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 0.5 }}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 0.5 }}>
                       {v.project_name && (
                         <Chip size="small" variant="outlined" label={v.project_name} sx={{ maxWidth: 140 }} />
                       )}
@@ -2016,19 +2322,29 @@ const MusicVideoPage = () => {
               ))}
             </Stack>
           </Paper>
-        </Stack>
-
-        {/* Detail */}
-        <Box sx={{ flex: "2 1 460px", minWidth: 360 }}>
+              </Box>
+            ),
+          },
+          {
+            id: "detail",
+            title: detail?.name || t("musicVideo.page.title"),
+            layout: { x: 60, y: 0, w: 115, h: 84 },
+            body: (
+              <Box sx={cardBodySx}>
           {!detail ? (
             <Paper variant="outlined" sx={{ p: 3 }}>
-              <Typography variant="body2" color="text.secondary">
-                Select a music video to see its progress.
+              <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                {t("musicVideo.detail.selectVideo")}
               </Typography>
             </Paper>
           ) : (
             <Paper variant="outlined" sx={{ p: 2.5 }}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }} flexWrap="wrap" useFlexGap spacing={1}>
+              <Stack
+                direction="row"
+                useFlexGap
+                spacing={1}
+                sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", mb: 1 }}
+              >
                 {renaming !== null ? (
                   <TextField
                     size="small" autoFocus value={renaming}
@@ -2041,28 +2357,30 @@ const MusicVideoPage = () => {
                         setRenaming(null);
                       }
                     }}
-                    inputProps={{ "aria-label": "Music video name" }}
+                    slotProps={{
+                      htmlInput: { "aria-label": t("musicVideo.detail.nameAria") }
+                    }}
                   />
                 ) : (
-                  <Stack direction="row" alignItems="center" spacing={0.5} sx={{ minWidth: 0 }}>
+                  <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", minWidth: 0 }}>
                     <Typography variant="h6" noWrap>{detail.name}</Typography>
-                    <Tooltip title="Rename">
-                      <IconButton size="small" aria-label="Rename" onClick={() => setRenaming(detail.name)}>
+                    <Tooltip title={t("musicVideo.detail.rename")}>
+                      <IconButton size="small" aria-label={t("musicVideo.detail.rename")} onClick={() => setRenaming(detail.name)}>
                         <EditIcon fontSize="inherit" />
                       </IconButton>
                     </Tooltip>
                   </Stack>
                 )}
-                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-                  <Tooltip title="Duplicate into a new music video (same song, story, plan and settings)">
+                <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: "center", flexWrap: "wrap" }}>
+                  <Tooltip title={t("musicVideo.detail.duplicateTooltip")}>
                     <span>
-                      <IconButton size="small" aria-label="Duplicate" onClick={handleDuplicate} disabled={busy}>
+                      <IconButton size="small" aria-label={t("musicVideo.detail.duplicate")} onClick={handleDuplicate} disabled={busy}>
                         <ContentCopyIcon fontSize="small" />
                       </IconButton>
                     </span>
                   </Tooltip>
-                  <Tooltip title="Versions: save, compare and restore">
-                    <IconButton size="small" aria-label="Versions" onClick={() => setVersionsOpen(true)}>
+                  <Tooltip title={t("musicVideo.detail.versionsTooltip")}>
+                    <IconButton size="small" aria-label={t("musicVideo.detail.versions")} onClick={() => setVersionsOpen(true)}>
                       <HistoryIcon fontSize="small" />
                     </IconButton>
                   </Tooltip>
@@ -2075,14 +2393,14 @@ const MusicVideoPage = () => {
                       onClick={handleContinueAnalyze}
                       disabled={busy}
                     >
-                      {busy ? <CircularProgress size={18} /> : "Continue & Analyze"}
+                      {busy ? <CircularProgress size={18} /> : t("musicVideo.detail.continueAnalyze")}
                     </Button>
                   )}
                   {hasCutPlan(detail) && (detail.current_stage === "complete" || (detail.status || "").match(/^(failed|cancelled)/) || detail.current_stage === "cancelled") && (
-                    <Tooltip title="Back to plan review, keeping rendered clips: only cuts you change render again">
+                    <Tooltip title={t("musicVideo.detail.reviseTooltip")}>
                       <span>
                         <Button size="small" variant="contained" onClick={handleRevise} disabled={busy}>
-                          Edit & Re-render Changes
+                          {t("musicVideo.detail.revise")}
                         </Button>
                       </span>
                     </Tooltip>
@@ -2092,7 +2410,7 @@ const MusicVideoPage = () => {
                       size="small"
                       variant="outlined"
                       onClick={async () => {
-                        const msg = "Reset this video back to plan review so you can re-edit the treatment/prompts or re-render? The previous output will be cleared.";
+                        const msg = t("musicVideo.detail.replanConfirm");
                         if (!window.confirm(msg)) return;
                         try {
                           setBusy(true);
@@ -2100,14 +2418,14 @@ const MusicVideoPage = () => {
                           noteDispatch(detail.id, replanned);
                           await refreshDetail(detail.id);
                         } catch (e) {
-                          setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to re-plan");
+                          setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.detail.replanFailed"));
                         } finally {
                           setBusy(false);
                         }
                       }}
                       disabled={busy}
                     >
-                      Re-render Everything
+                      {t("musicVideo.detail.rerenderAll")}
                     </Button>
                   )}
                   {needsAnalysis(detail) && ((detail.status || "").match(/^(failed|cancelled)/) || detail.current_stage === "cancelled") && (
@@ -2117,29 +2435,29 @@ const MusicVideoPage = () => {
                       onClick={handleContinueAnalyze}
                       disabled={busy}
                     >
-                      Retry Analysis
+                      {t("musicVideo.detail.retryAnalysis")}
                     </Button>
                   )}
                 </Stack>
               </Stack>
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+              <Typography variant="body2" sx={{ color: "text.secondary", mb: 1.5 }}>
                 {detail.style_prompt}
               </Typography>
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
+              <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 2 }}>
                 <TextField
-                  select size="small" label="Project" sx={{ minWidth: 220 }}
+                  select size="small" label={t("musicVideo.detail.project")} sx={{ minWidth: 220 }}
                   value={detail.project_id ? String(detail.project_id) : ""}
                   onChange={(e) => handleMoveProject(e.target.value)}
                   disabled={busy}
                 >
-                  <MenuItem value="">No project</MenuItem>
+                  <MenuItem value="">{t("musicVideo.create.noProject")}</MenuItem>
                   {projects.map((p) => (
                     <MenuItem key={p.id} value={String(p.id)}>{p.name}</MenuItem>
                   ))}
                 </TextField>
                 {detail.project_id && (
                   <Link component={RouterLink} to={`/projects/${detail.project_id}?tab=videos`} variant="caption">
-                    Open project
+                    {t("musicVideo.detail.openProject")}
                   </Link>
                 )}
               </Stack>
@@ -2168,21 +2486,27 @@ const MusicVideoPage = () => {
                   <CollapsibleAlert severity={(detail.status || "").startsWith("failed") ? "error" : "info"}>
                     {(detail.status || "").startsWith("failed") ? (
                       <>
-                        Analysis failed
-                        {detail.error_blob?.error ? `: ${String(detail.error_blob.error)}` : ""}.
-                        {" "}Your song and settings are saved — click <b>Continue &amp; Analyze</b> to retry.
+                        <Trans
+                          i18nKey="musicVideo.detail.analysisFailed"
+                          values={{ error: detail.error_blob?.error ? `: ${String(detail.error_blob.error)}` : "" }}
+                          components={{ bold: <b /> }}
+                        />
                       </>
                     ) : (
                       <>
-                        This job was created but the song has not been analyzed yet
-                        {(detail.current_stage === "awaiting_approval") ? " (stuck at approval gate with no cut plan)" : ""}.
-                        {" "}Click <b>Continue &amp; Analyze</b> to build the beat map and Director plan — no need to re-upload.
+                        <Trans
+                          i18nKey="musicVideo.detail.notAnalyzed"
+                          values={{
+                            stuck: (detail.current_stage === "awaiting_approval") ? ` ${t("musicVideo.detail.stuckAtGate")}` : "",
+                          }}
+                          components={{ bold: <b /> }}
+                        />
                       </>
                     )}
                   </CollapsibleAlert>
                   <Box>
                     <Button variant="contained" onClick={handleContinueAnalyze} disabled={busy}>
-                      {busy ? <CircularProgress size={20} /> : "Continue & Analyze"}
+                      {busy ? <CircularProgress size={20} /> : t("musicVideo.detail.continueAnalyze")}
                     </Button>
                     {(detail.current_stage === "analyzing" || detail.current_stage === "awaiting_approval") && (
                       <Button
@@ -2193,7 +2517,7 @@ const MusicVideoPage = () => {
                         disabled={busy}
                         sx={{ ml: 1 }}
                       >
-                        Cancel
+                        {t("musicVideo.detail.cancel")}
                       </Button>
                     )}
                   </Box>
@@ -2233,7 +2557,7 @@ const MusicVideoPage = () => {
                       if (videoId === detail.id) await refreshDetail(videoId);
                       return true;
                     } catch (e) {
-                      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to save plan edits");
+                      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.detail.savePlanFailed"));
                       return false;
                     } finally {
                       if (!quiet) setBusy(false);
@@ -2250,7 +2574,7 @@ const MusicVideoPage = () => {
                         await refreshDetail(detail.id);
                       }
                     } catch (e) {
-                      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to generate storyboards");
+                      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.detail.storyboardsFailed"));
                     } finally {
                       setBusy(false);
                     }
@@ -2261,7 +2585,7 @@ const MusicVideoPage = () => {
                       await regenMusicVideoStoryboard(detail.id, index, data);
                       await refreshDetail(detail.id);
                     } catch (e) {
-                      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to regen storyboard");
+                      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.detail.regenStoryboardFailed"));
                       throw e;  // re-throw so local handler in PlanViewer can show per-cut error and still bump version for re-fetch
                     } finally {
                       setBusy(false);
@@ -2277,7 +2601,7 @@ const MusicVideoPage = () => {
                       await regenerateMusicVideoPlan(detail.id, payload);
                       await refreshDetail(detail.id);
                     } catch (e) {
-                      setError(formatUiError(e?.response?.data?.error) || e.message || "Failed to regenerate plan");
+                      setError(formatUiError(e?.response?.data?.error) || e.message || t("musicVideo.detail.regenPlanFailed"));
                     } finally {
                       setBusy(false);
                     }
@@ -2289,7 +2613,7 @@ const MusicVideoPage = () => {
 
               {isAnalysisRunning(detail) && (
                 <Stack spacing={1} sx={{ mb: 2 }}>
-                  <Typography variant="body2">Analyzing the song for beats &amp; energy…</Typography>
+                  <Typography variant="body2">{t("musicVideo.detail.analyzing")}</Typography>
                   <Button
                     size="small"
                     variant="outlined"
@@ -2298,7 +2622,7 @@ const MusicVideoPage = () => {
                     disabled={busy}
                     sx={{ alignSelf: "flex-start" }}
                   >
-                    Cancel Analysis
+                    {t("musicVideo.detail.cancelAnalysis")}
                   </Button>
                 </Stack>
               )}
@@ -2306,20 +2630,27 @@ const MusicVideoPage = () => {
               {detail.current_stage === "awaiting_approval" && hasCutPlan(detail) && detail.estimate && (
                 <Stack spacing={1.5}>
                   <CollapsibleAlert severity="warning">
-                    Plan ready for review. { (detail.clips || []).some(c => c.storyboard_path) 
-                      ? "Storyboards generated — review/regen individuals below, then Approve & Generate the full video (i2v)." 
-                      : "Use the 'Generate Storyboards' button in the plan below to create thumbnails first for review." }
-                    <br />Estimated full video time after storyboards: <b>{detail.estimate.estimated_human}</b>.
+                    {t("musicVideo.detail.planReady")}{" "}{(detail.clips || []).some(c => c.storyboard_path)
+                      ? t("musicVideo.detail.storyboardsReady")
+                      : t("musicVideo.detail.storyboardsFirst")}
+                    <br /><Trans
+                      i18nKey="musicVideo.detail.estimate"
+                      values={{ time: detail.estimate.estimated_human }}
+                      components={{ bold: <b /> }}
+                    />
                     {detail.cuts_to_render != null && detail.cuts_to_render < detail.cut_count && (
                       <>
-                        <br />Only <b>{detail.cuts_to_render}</b> of {detail.cut_count} cuts will render: the rest
-                        are already rendered with the same prompt and settings and are kept.
+                        <br /><Trans
+                          i18nKey="musicVideo.detail.onlySomeRender"
+                          values={{ count: detail.cuts_to_render, total: detail.cut_count }}
+                          components={{ bold: <b /> }}
+                        />
                       </>
                     )}
                   </CollapsibleAlert>
                   <Box>
                     <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode />
-                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                    <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap" }}>
                       <TextField
                         select
                         size="small"
@@ -2333,8 +2664,17 @@ const MusicVideoPage = () => {
                         ))}
                       </TextField>
                       <Button variant="contained" color="warning" onClick={handleApprove} disabled={busy || gpuSubmitBlocked}>
-                        {busy ? <CircularProgress size={20} /> : "Approve & Generate Video"}
+                        {busy ? <CircularProgress size={20} /> : t("musicVideo.detail.approve")}
                       </Button>
+                      <ScheduleRequestButton
+                        disabled={busy}
+                        job={() => ({
+                          type: "music_video",
+                          name: t("musicVideo.detail.scheduledName", { name: detail.name || detail.id }),
+                          path: { mv_id: detail.id },
+                          request: {},
+                        })}
+                      />
                       <Button
                         size="small"
                         variant="outlined"
@@ -2342,7 +2682,7 @@ const MusicVideoPage = () => {
                         onClick={handleCancel}
                         disabled={busy}
                       >
-                        Cancel
+                        {t("musicVideo.detail.cancel")}
                       </Button>
                     </Stack>
                   </Box>
@@ -2352,7 +2692,7 @@ const MusicVideoPage = () => {
               {detail.current_stage === "generating" && (
                 <Stack spacing={1}>
                   <Typography variant="body2">
-                    Generating clips: {detail.clips_done} / {detail.clip_count}
+                    {t("musicVideo.detail.generatingClips", { done: detail.clips_done, total: detail.clip_count })}
                   </Typography>
                   {activeClipStep && (
                     <Box>
@@ -2362,8 +2702,11 @@ const MusicVideoPage = () => {
                         value={activeClipStep.progress || 0}
                         sx={{ height: 6, borderRadius: 1 }}
                       />
-                      <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>
-                        {activeClipStep.message || "Rendering current clip…"}
+                      <Typography
+                        variant="caption"
+                        sx={{ color: "text.secondary", display: "block", mt: 0.5 }}
+                      >
+                        {activeClipStep.message || t("musicVideo.detail.renderingClip")}
                       </Typography>
                     </Box>
                   )}
@@ -2374,7 +2717,7 @@ const MusicVideoPage = () => {
                     onClick={handleCancel}
                     disabled={busy}
                   >
-                    Cancel Generation
+                    {t("musicVideo.detail.cancelGeneration")}
                   </Button>
                 </Stack>
               )}
@@ -2391,7 +2734,7 @@ const MusicVideoPage = () => {
 
               {detail.current_stage === "assembling" && !(detail.status || "").startsWith("failed") && (
                 <Stack spacing={1}>
-                  <Typography variant="body2">Assembling the final cut in sync with your song…</Typography>
+                  <Typography variant="body2">{t("musicVideo.detail.assembling")}</Typography>
                   <Button
                     size="small"
                     variant="outlined"
@@ -2399,34 +2742,36 @@ const MusicVideoPage = () => {
                     onClick={handleCancel}
                     disabled={busy}
                   >
-                    Cancel Assembly
+                    {t("musicVideo.detail.cancelAssembly")}
                   </Button>
                 </Stack>
               )}
 
               {detail.current_stage === "complete" && detail.output_document_id && (
                 <Stack spacing={1}>
-                  <Typography variant="subtitle2">Done — your music video:</Typography>
+                  <Typography variant="subtitle2">{t("musicVideo.detail.done")}:</Typography>
                   <video
                     controls
                     style={{ width: "100%", borderRadius: 8, background: "#000" }}
                     src={documentDownloadUrl(detail.output_document_id)}
                   />
+                  <Box>
+                    <ShareExportButton source={{ documentId: detail.output_document_id }} variant="outlined" />
+                  </Box>
                 </Stack>
               )}
 
               {detail.current_stage === "complete" && !detail.output_document_id && (
-                <Alert
+                <CollapsibleAlert
                   severity="warning"
                   action={
                     <Button color="inherit" size="small" onClick={handleReassemble} disabled={busy}>
-                      Assemble again
+                      {t("musicVideo.detail.reassemble")}
                     </Button>
                   }
                 >
-                  The clips are rendered but the finished video was not added to the library, so it
-                  cannot play here. Assemble again builds it from the same clips; nothing is re-rendered.
-                </Alert>
+                  {t("musicVideo.detail.notInLibrary")}
+                </CollapsibleAlert>
               )}
 
               {(detail.status || "").startsWith("failed") && (
@@ -2434,35 +2779,43 @@ const MusicVideoPage = () => {
                   severity="error"
                   action={detail.status === "failed_assembling" ? (
                     <Button color="inherit" size="small" onClick={handleReassemble} disabled={busy}>
-                      Assemble again
+                      {t("musicVideo.detail.reassemble")}
                     </Button>
                   ) : undefined}
                 >
-                  Failed at stage <b>{detail.error_blob?.stage || detail.status}</b>:{" "}
-                  {String(detail.error_blob?.error || "unknown error")}
+                  <Trans
+                    i18nKey="musicVideo.detail.failedAtStage"
+                    values={{
+                      stage: detail.error_blob?.stage || detail.status,
+                      error: String(detail.error_blob?.error || t("musicVideo.detail.unknownError")),
+                    }}
+                    components={{ bold: <b /> }}
+                  />
                 </CollapsibleAlert>
               )}
 
               <Divider sx={{ my: 2 }} />
-              <Typography variant="caption" color="text.secondary">
-                {detail.cut_count} cuts · {detail.clips_done}/{detail.clip_count} clips rendered
+              <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                {t("musicVideo.detail.footer", { cuts: detail.cut_count, done: detail.clips_done, total: detail.clip_count })}
               </Typography>
             </Paper>
           )}
-        </Box>
-      </Box>
+              </Box>
+            ),
+          },
+        ]}
+      />
       <Dialog open={duplicateAsk} onClose={() => setDuplicateAsk(false)} maxWidth="xs" fullWidth>
-        <DialogTitle>Duplicate “{detail?.name}”</DialogTitle>
+        <DialogTitle>{t("musicVideo.duplicate.title", { name: detail?.name })}</DialogTitle>
         <DialogContent>
           <Typography variant="body2">
-            The copy can reuse the clips already rendered, so only the cuts you change render again,
-            or render every cut fresh.
+            {t("musicVideo.duplicate.text")}
           </Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDuplicateAsk(false)}>Cancel</Button>
-          <Button onClick={() => runDuplicate(false)}>Render every cut fresh</Button>
-          <Button variant="contained" onClick={() => runDuplicate(true)}>Reuse rendered clips</Button>
+          <Button onClick={() => setDuplicateAsk(false)}>{t("musicVideo.duplicate.cancel")}</Button>
+          <Button onClick={() => runDuplicate(false)}>{t("musicVideo.duplicate.fresh")}</Button>
+          <Button variant="contained" onClick={() => runDuplicate(true)}>{t("musicVideo.duplicate.reuse")}</Button>
         </DialogActions>
       </Dialog>
       <VersionsDialog
@@ -2474,6 +2827,14 @@ const MusicVideoPage = () => {
           await refreshList();
         }}
       />
+      <React.Suspense fallback={null}>
+        <VideoModelsModal
+          open={videoModelsOpen}
+          onClose={() => { setVideoModelsOpen(false); refreshSinger(); }}
+          highlightModelId={SINGER_MODEL_ID}
+          showMessage={(msg, severity) => { if (severity === "error") setError(msg); }}
+        />
+      </React.Suspense>
     </Box>
   );
 };

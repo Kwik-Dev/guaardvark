@@ -181,6 +181,8 @@ class WebAnalysisTool(BaseTool):
     """
 
     name = "analyze_website"
+    open_world = True
+    reads_outside = "a web page"
     read_only = True
     description = (
         "Audit one public web page's SEO live and return a JSON report, computed without an LLM: "
@@ -191,8 +193,9 @@ class WebAnalysisTool(BaseTool):
         "block (host name, path, scheme) "
         "and an insights block (sentence stats, readability and keyword hints for article, product or "
         "landing page, from the ~2000-character extract). Use it to audit a page's title and "
-        "description; to read the page use fetch_url, to find pages web_search. Needs web access on "
-        "in Settings (off by default), and over MCP the Guaardvark backend running; private and local "
+        "description; to read the page use fetch_url, to find pages web_search. Needs Network Access set "
+        "to Internet with Web search on (Settings; off on a new install), and over MCP the Guaardvark "
+        "backend running; private and local "
         "addresses are refused, including after a redirect or a DNS change."
     )
 
@@ -239,12 +242,9 @@ class WebAnalysisTool(BaseTool):
 
     def execute(self, **kwargs) -> ToolResult:
         """Analyze website and return comprehensive report"""
-        blocked = _web_access_block_reason("analyze websites")
+        blocked = _blocked_result("analyze websites")
         if blocked:
-            return ToolResult(
-                success=False,
-                error=blocked
-            )
+            return blocked
 
         url = kwargs.get("url", "").strip()
         analysis_type = kwargs.get("analysis_type", "full")
@@ -256,6 +256,10 @@ class WebAnalysisTool(BaseTool):
                 success=False,
                 error="URL is required"
             )
+        from backend.services.web_provenance import refusal as _provenance_refusal
+        not_named = _provenance_refusal(kwargs.get("_agent_context"), url)
+        if not_named:
+            return ToolResult(success=False, error=not_named, metadata={"blocked_by": "web_provenance"})
 
         try:
             # Use existing web search API functionality
@@ -390,14 +394,40 @@ class WebAnalysisTool(BaseTool):
 
 
 def _web_access_block_reason(action: str) -> str | None:
-    """None when web access is enabled; otherwise the error the tool returns.
-    The check is the one research tasks and the outreach recon make too."""
+    """None when web search may run (Network Access set to Internet, Web search
+    on); otherwise the error the tool returns. The check is the one research
+    tasks and the outreach recon make too."""
     from backend.utils.settings_utils import web_access_block_reason
     return web_access_block_reason(action)
 
 
+# metadata["network_access"]["code"] when the mode allows web search and its
+# own switch is what is off.
+WEB_SEARCH_OFF = "web_search_off"
+
+
+def _blocked_result(action: str) -> ToolResult | None:
+    """The failed result of a web tool that may not run now, or None. Its
+    metadata says which setting is in the way, so the chat and the CLI can
+    offer to change it: the Network Access refusal when the mode is the
+    reason, else {"code": "web_search_off"}."""
+    blocked = _web_access_block_reason(action)
+    if not blocked:
+        return None
+    refusal = {"code": WEB_SEARCH_OFF, "error": blocked}
+    try:
+        from backend.utils import network_access as na
+
+        na.require_mode(na.INTERNET, "web-search", action=action)
+    except Exception as exc:
+        to_dict = getattr(exc, "to_dict", None)
+        if callable(to_dict):
+            refusal = to_dict()
+    return ToolResult(success=False, error=blocked, metadata={"network_access": refusal})
+
+
 def _is_web_access_allowed() -> bool:
-    """Check if web access is enabled in settings."""
+    """True when web search may run now."""
     return _web_access_block_reason("use the web") is None
 
 
@@ -410,6 +440,8 @@ class FetchUrlTool(BaseTool):
     """
 
     name = "fetch_url"
+    open_world = True
+    reads_outside = "a web page"
     read_only = True
     description = (
         "Read one public web page live, for ANY question about a specific webpage or domain (e.g. "
@@ -452,12 +484,9 @@ class FetchUrlTool(BaseTool):
 
     def execute(self, **kwargs) -> ToolResult:
         """Fetch the URL and return its text content."""
-        blocked = _web_access_block_reason("fetch URLs")
+        blocked = _blocked_result("fetch URLs")
         if blocked:
-            return ToolResult(
-                success=False,
-                error=blocked,
-            )
+            return blocked
 
         url = (kwargs.get("url") or "").strip()
         if not url:
@@ -465,6 +494,10 @@ class FetchUrlTool(BaseTool):
                 success=False,
                 error="url parameter is required",
             )
+        from backend.services.web_provenance import refusal as _provenance_refusal
+        not_named = _provenance_refusal(kwargs.get("_agent_context"), url)
+        if not_named:
+            return ToolResult(success=False, error=not_named, metadata={"blocked_by": "web_provenance"})
         query = (kwargs.get("query") or "").strip() or None
 
         try:
@@ -506,19 +539,22 @@ class WebSearchTool(BaseTool):
     """
 
     name = "web_search"
+    open_world = True
+    reads_outside = "web search results"
     read_only = True
     description = (
         "Search the web: returns a ranked list of titles, snippets and URLs for a query, and a "
         "source field naming the service that answered. Use this for open-ended research or when "
         "you need to discover pages about a topic. For fetching a SPECIFIC URL or domain the user "
         "already named, use fetch_url instead (it's a direct fetch, no search ranking in between). "
-        f"The query is sent to {SEARCH_ENGINE} (through the duckduckgo-search client) and nowhere "
+        f"The query is sent to {SEARCH_ENGINE} and nowhere "
         f"else. When {SEARCH_ENGINE} finds nothing, results is empty, no_results is true and summary "
-        f"says so; when {SEARCH_ENGINE} refuses the search or cannot be reached, the call fails with "
-        f"the reason. A question about the weather in a named place goes to {WEATHER_SOURCE} "
+        f"says so; when {SEARCH_ENGINE} refuses the search, cannot be reached or answers a different "
+        f"search, the call fails with the reason. A question about the weather in a named place goes to {WEATHER_SOURCE} "
         "instead; the current time and plain arithmetic are answered on this machine; a URL in the "
         "query is fetched directly, as fetch_url fetches it: private and local addresses are refused, "
-        "including after a redirect. Needs web access on in Settings (off by default)."
+        "including after a redirect. Needs Network Access set to Internet with Web search on "
+        "(Settings; off on a new install)."
     )
 
     parameters = {
@@ -550,12 +586,9 @@ class WebSearchTool(BaseTool):
 
     def execute(self, **kwargs) -> ToolResult:
         """Perform web search"""
-        blocked = _web_access_block_reason("use web search")
+        blocked = _blocked_result("use web search")
         if blocked:
-            return ToolResult(
-                success=False,
-                error=blocked
-            )
+            return blocked
 
         query = kwargs.get("query", "").strip()
 
@@ -578,6 +611,15 @@ class WebSearchTool(BaseTool):
                 ),
                 output={"query_length": len(query)},
             )
+
+        # A URL in the query is fetched directly, so it is held to the same
+        # rule as fetch_url (web_provenance).
+        from backend.services import web_provenance
+        ctx = kwargs.get("_agent_context")
+        for named in web_provenance.URL_RE.findall(query):
+            not_named = web_provenance.refusal(ctx, named)
+            if not_named:
+                return ToolResult(success=False, error=not_named, metadata={"blocked_by": "web_provenance"})
 
         try:
             from backend.api.web_search_api import enhanced_web_search, search_result_count
@@ -646,6 +688,10 @@ class WebSearchTool(BaseTool):
                     "snippet": data.get("snippet", "")
                 }]
 
+            if isinstance(ctx, dict) and ctx.get("transport") == "chat":
+                web_provenance.note_search_results(
+                    ctx.get("chat_session_id"),
+                    [r.get("url", "") for r in formatted_results["results"] if isinstance(r, dict)])
             return ToolResult(
                 success=True,
                 output=formatted_results,

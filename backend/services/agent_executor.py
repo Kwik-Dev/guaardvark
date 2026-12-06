@@ -6,11 +6,13 @@ Implements ReACT (Reasoning, Action, Observation) agent loop
 
 import logging
 import threading
+import uuid
 from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field
 import re
 
 from backend.services.agent_tools import ToolRegistry, ToolResult, tool_needs_approval_card
+from backend.services import run_taint
 from backend.services.step_budget import StepBudget
 from backend.utils.agent_output_parser import (
     parse_tool_calls_structured,
@@ -321,6 +323,7 @@ class AgentExecutor:
         self.facts_registry = FactsRegistry()
         self.original_query = ""  # Store original query for synthesis
         self._tool_context = {}
+        self._run_id = f"executor:{uuid.uuid4().hex}"
         self._native_tools_supported = False  # set in execute() after model check
         self._screen = False  # set in execute()
         self._tool_filter = None
@@ -362,6 +365,40 @@ class AgentExecutor:
         except Exception:
             pass
 
+    def _new_guard(self):
+        """The circuit breaker and duplicate-call guard for one run. A caller
+        whose tools repeat on purpose (a code agent re-runs its tests after
+        each fix) overrides this."""
+        from backend.services.tool_execution_guard import ToolExecutionGuard
+        return ToolExecutionGuard(max_failures_per_tool=2, scope="for the rest of this task")
+
+    def _memory_context(self, user_query: str, process_id: Optional[str]) -> str:
+        """Saved memories that match the task, as a block for the first
+        message; "" when there are none.
+
+        Durable AgentMemory rows, kept when memory_match_score against the
+        query is above 0.3, best first. With BrainState the system prompt
+        already carries its memory block, so this lookup only runs without it.
+        """
+        if self._brain_state_used():
+            return ""
+        try:
+            from backend.api.memory_api import search_memories
+            mems = search_memories(
+                query=user_query,
+                limit=8,
+                min_importance=0.4,
+                match_text=user_query,
+                min_match=0.3,
+                session_id=process_id or "default",
+            )
+            learnings = [(m.get('content') or '')[:200] for m in mems[:5]]
+            if learnings:
+                return "Saved memories that match this task:\n" + "\n".join(f"- {l}" for l in learnings)
+        except Exception as e:
+            logger.debug(f"Contract memory context not available (falling back empty): {e}")
+        return ""
+
     def set_tool_context(self, **kwargs):
         """Set extra kwargs that get forwarded to every tool execute() call."""
         self._tool_context.update(kwargs)
@@ -378,6 +415,14 @@ class AgentExecutor:
             return None
         if tool_name == "edit_code" and self._tool_context.get("_self_improvement_context"):
             return None
+        tainted = run_taint.approval_reason(self._run_id, tool)
+        if tainted:
+            logger.info(f"Refused {tool_name}: the run read outside content and this loop has no approval card")
+            return ToolResult(
+                success=False,
+                error=(f"{tool_name} was not run. {tainted} This run has no approval card to "
+                       "show, so the action waits for a person: tell them what you wanted to do."),
+            )
         if not tool_needs_approval_card(tool, tool_name, params, set()):
             return None
         logger.info(f"Refused {tool_name}: needs an approval card, which this loop cannot show")
@@ -408,6 +453,9 @@ class AgentExecutor:
             self.original_query = user_query  # Store for synthesis step
             self._described_tool_nudged = False
             self._tool_history = []  # Track tools called across iterations
+            # What this run reads from outside is tracked under its own id (run_taint).
+            run_taint.clear(self._run_id)
+            self._run_id = f"executor:{uuid.uuid4().hex}"
 
             effective_budget = budget
             if effective_budget is None and max_steps is not None:
@@ -438,31 +486,9 @@ class AgentExecutor:
             # Clear facts registry for new execution
             self.facts_registry.clear()
 
-            # Tool execution guard: circuit breaker + duplicate detection
-            from backend.services.tool_execution_guard import ToolExecutionGuard
-            self._guard = ToolExecutionGuard(max_failures_per_tool=2, scope="for the rest of this task")
+            self._guard = self._new_guard()
 
-            # Durable AgentMemory rows that match the task, kept when
-            # memory_match_score against the query is above 0.3, best first.
-            # With BrainState the system prompt already carries its memory
-            # block, so this lookup only runs without it.
-            memory_context = ""
-            if not self._brain_state_used():
-                try:
-                    from backend.api.memory_api import search_memories
-                    mems = search_memories(
-                        query=user_query,
-                        limit=8,
-                        min_importance=0.4,
-                        match_text=user_query,
-                        min_match=0.3,
-                        session_id=process_id or "default",
-                    )
-                    learnings = [(m.get('content') or '')[:200] for m in mems[:5]]
-                    if learnings:
-                        memory_context = "Saved memories that match this task:\n" + "\n".join(f"- {l}" for l in learnings)
-                except Exception as e:
-                    logger.debug(f"Contract memory context not available (falling back empty): {e}")
+            memory_context = self._memory_context(user_query, process_id)
 
             if memory_context:
                 session_context = f"{session_context}\n\n{memory_context}" if session_context else memory_context
@@ -519,7 +545,13 @@ class AgentExecutor:
             log_user_message("agent_executor", current_prompt)
             
             # Agent loop
+            from backend.services.agent_control_service import get_chat_stop_check
             while iteration < self.max_iterations:
+                stop = get_chat_stop_check()
+                if stop is not None and stop():
+                    logger.info(f"Agent stopped by the user before iteration {iteration + 1}")
+                    return AgentResult(final_answer="", steps=steps, iterations=iteration,
+                                       success=False, error="Stopped.")
                 iteration += 1
                 logger.info(f"Agent iteration {iteration}/{self.max_iterations}")
                 
@@ -789,6 +821,7 @@ What tool do you need to call next?"""
                 except Exception:
                     pass
             result = self.tool_registry.execute_tool(tool_call.tool_name, agent_context=self._tool_context, **normalized_params)
+            run_taint.note_tool_result(self._run_id, self.tool_registry.get_tool(tool_call.tool_name))
             self._name_available_tools_on_miss(result)
 
             # Register result as resource if coordinator available
@@ -1130,6 +1163,7 @@ Otherwise, call the next tool needed. Do NOT repeat a tool you already called wi
 
             # Execute
             result = self.tool_registry.execute_tool(sel.tool_name, agent_context=self._tool_context, **normalized_params)
+            run_taint.note_tool_result(self._run_id, self.tool_registry.get_tool(sel.tool_name))
             self._name_available_tools_on_miss(result)
 
             if self.coordinator and process_id and result.success and result.output:

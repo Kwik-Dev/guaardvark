@@ -25,6 +25,8 @@ import {
   OpenInNew as ShotcutIcon,
   RocketLaunch as QuickRenderIcon,
 } from "@mui/icons-material";
+import VerticalIcon from "@mui/icons-material/StayCurrentPortrait";
+import ShareExportDialog from "../components/share/ShareExportDialog";
 import PageLayout from "../components/layout/PageLayout";
 import GpuGateBanner from "../components/common/GpuGateBanner";
 import useJobsGate from "../hooks/useJobsGate";
@@ -57,13 +59,20 @@ import {
   saveProjectAs,
   renameProject,
 } from "../api/videoEditorService";
-import ReactGridLayout, { WidthProvider } from "react-grid-layout/legacy";
-import "react-grid-layout/css/styles.css";
-import "react-resizable/css/styles.css";
+import {
+  CardBoard,
+  TILED,
+  fitRows,
+  layoutBottom,
+  loadBoardState,
+  saveBoardState,
+  useAvailableHeight,
+  useBoardGestures,
+  useCardStacking,
+} from "../components/board";
 import DashboardCardWrapper from "../components/dashboard/DashboardCardWrapper";
 import { useLayout, useDashboardWidth } from "../contexts/LayoutContext";
-
-const GridLayout = WidthProvider(ReactGridLayout);
+import { useUiTranslation, translate, uiLocale } from "../i18n";
 
 // Bumped whenever DEFAULT_VE_LAYOUT changes shape — a saved layout from an older
 // version is discarded so everyone picks up the improved tiling once (otherwise
@@ -75,6 +84,8 @@ const LAYOUT_VERSION = 3;
 // arrangement) — the familiar NLE layout, but every card is draggable/resizable.
 // Each row's widths sum to COLS_COUNT (175) so there's no right-edge gap, and the
 // two row heights fill the ~calc(100vh-96px) canvas.
+// Padding of the box the board scrolls in.
+const BOARD_BOX_PAD_PX = 4;
 const DEFAULT_VE_LAYOUT = [
   { i: "media",       x: 0,   y: 0,  w: 32,  h: 46, minW: 16, minH: 14 },
   { i: "preview",     x: 32,  y: 0,  w: 111, h: 46, minW: 30, minH: 14 },
@@ -82,13 +93,13 @@ const DEFAULT_VE_LAYOUT = [
   { i: "bin",         x: 0,   y: 46, w: 70,  h: 46, minW: 26, minH: 12 },
   { i: "arrangement", x: 70,  y: 46, w: 105, h: 46, minW: 26, minH: 12 },
 ];
-const VE_CARD_TITLES = {
-  media: "Media Library",
-  preview: "Preview",
-  options: "Options",
-  bin: "Bin",
-  arrangement: "Arrangement",
-};
+const veCardTitles = () => ({
+  media: translate("videoEditor.cards.media"),
+  preview: translate("videoEditor.cards.preview"),
+  options: translate("videoEditor.cards.options"),
+  bin: translate("videoEditor.cards.bin"),
+  arrangement: translate("videoEditor.cards.arrangement"),
+});
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
@@ -104,6 +115,7 @@ const _emptyTimeline = () => ({
 });
 
 const VideoEditorPage = () => {
+  const { t } = useUiTranslation();
   const { gpuBlocked, blockReason, blockDetail } = useJobsGate();
   const { timeline, commitTimeline, handleUndo } = useTimelineHistory(_emptyTimeline());
   const videoElRef = useRef(null);
@@ -115,6 +127,7 @@ const VideoEditorPage = () => {
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [renderResult, setRenderResult] = useState(null);   // { mlt_path, rendered_mp4, documents }
+  const [shareOpen, setShareOpen] = useState(false);        // vertical export of the render
   // Plan pipeline state.
   const [scanMode, setScanMode] = useState("both-and");
   const [styleRecipeName, setStyleRecipeName] = useState("Default");
@@ -187,16 +200,37 @@ const VideoEditorPage = () => {
   // automatically. Cleared on completion or error.
   const [quickRenderPending, setQuickRenderPending] = useState(false);
 
-  // --- Card grid layout (resizable/draggable windows, same system as the Code
-  // Editor & Documents pages). Persisted to /api/state/video-editor. ---
+  // --- The cards sit on the shared card board (components/board), tiled edge
+  // to edge. Their arrangement is saved to /api/state/video-editor. ---
   const { gridSettings } = useLayout();
-  const { COLS_COUNT, ROW_HEIGHT_PX, CARD_MARGIN_PX, CONTAINER_PADDING_PX } = gridSettings;
   const gridWidth = useDashboardWidth();
   const [layout, setLayout] = useState(DEFAULT_VE_LAYOUT);
+  // The arrangement's rows (the default's, or a saved one's when it reaches
+  // lower) fill the room under the project bar, so every card is on screen.
+  const [boardBox, setBoardBox] = useState(null);
+  const boardHeight = useAvailableHeight(boardBox);
+  const boardFit = fitRows(
+    boardHeight - 2 * BOARD_BOX_PAD_PX,
+    Math.max(layoutBottom(DEFAULT_VE_LAYOUT), layoutBottom(layout)),
+    gridSettings.CONTAINER_PADDING_PX * TILED.paddingScale,
+    gridSettings.CARD_MARGIN_PX * TILED.marginScale,
+  );
+  const fittedGrid = useMemo(
+    () => (boardFit ? { ...gridSettings, ROW_HEIGHT_PX: boardFit.rowHeight } : gridSettings),
+    [gridSettings, boardFit?.rowHeight],
+  );
   const [cardColors, setCardColors] = useState({});
   const [minimizedCards, setMinimizedCards] = useState({});
   const layoutLoadedRef = useRef(false);
-  const MIN_ROW = Math.max(1, Math.round(48 / ROW_HEIGHT_PX));
+  const stacking = useCardStacking();
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const minimizedRef = useRef(minimizedCards);
+  minimizedRef.current = minimizedCards;
+  const gestures = useBoardGestures(
+    useCallback(() => layoutRef.current, []),
+    useCallback(() => minimizedRef.current, []),
+  );
 
   // SaveState indicator (same UX as CodeEditor/Dashboard/Documents): a "Saving…/
   // Saved" chip backed by both the layout save and the session (content) save.
@@ -207,8 +241,7 @@ const VideoEditorPage = () => {
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/state/video-editor")
-      .then((r) => (r.ok ? r.json() : null))
+    loadBoardState("video-editor")
       .then((saved) => {
         if (cancelled) return;
         if (saved && saved.version === LAYOUT_VERSION && Array.isArray(saved.layout) && saved.layout.length) {
@@ -232,16 +265,12 @@ const VideoEditorPage = () => {
     if (!layoutLoadedRef.current) return;  // don't clobber saved state on first paint
     setIsSaving(true);
     try {
-      await fetch("/api/state/video-editor", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          version: LAYOUT_VERSION,
-          layout: nextLayout,
-          cardColors: nextColors,
-          minimizedCards: nextMin,
-          lastSaved: new Date().toISOString(),
-        }),
+      await saveBoardState("video-editor", {
+        version: LAYOUT_VERSION,
+        layout: nextLayout,
+        cardColors: nextColors,
+        minimizedCards: nextMin,
+        lastSaved: new Date().toISOString(),
       });
       setLastSaveTime(new Date());
     } catch (e) {
@@ -337,7 +366,7 @@ const VideoEditorPage = () => {
 
   // --- File-menu handlers (driven by ProjectBar) --------------------------
   const confirmDiscardIfDirty = useCallback(
-    () => !isDirty || window.confirm("Discard unsaved changes in the current project?"),
+    () => !isDirty || window.confirm(t("videoEditor.page.discardConfirm")),
     [isDirty],
   );
 
@@ -350,7 +379,7 @@ const VideoEditorPage = () => {
       if (loadTokenRef.current === myToken) {
         loadProjectPayload({ ...p, _meta: { id: p.id, name: p.name, isDirty: false } });
       }
-    } catch (e) { applyServerError(e, "Could not create project"); }
+    } catch (e) { applyServerError(e, t("videoEditor.page.createFailed")); }
   }, [confirmDiscardIfDirty, loadProjectPayload, applyServerError]);
 
   const handleOpenProjectById = useCallback(async (id) => {
@@ -361,7 +390,7 @@ const VideoEditorPage = () => {
       const p = await openProject(id);
       if (loadTokenRef.current === myToken) loadProjectPayload(p);
       setOpenProjectDialog(false);
-    } catch (e) { applyServerError(e, "Could not open project"); }
+    } catch (e) { applyServerError(e, t("videoEditor.page.openFailed")); }
   }, [confirmDiscardIfDirty, loadProjectPayload, applyServerError]);
 
   const handleProjectSave = useCallback(async () => {
@@ -374,7 +403,7 @@ const VideoEditorPage = () => {
       setIsDirty(false);
       lastSavedSessionRef.current = JSON.stringify(editable);
       setLastSaveTime(new Date());
-    } catch (e) { applyServerError(e, "Could not save project"); }
+    } catch (e) { applyServerError(e, t("videoEditor.page.saveFailed")); }
     finally { setIsSaving(false); }
   }, [currentProjectId, buildEditable, projectName, applyServerError]);
 
@@ -389,7 +418,7 @@ const VideoEditorPage = () => {
       setIsDirty(false);
       lastSavedSessionRef.current = JSON.stringify(editable);
       setLastSaveTime(new Date());
-    } catch (e) { applyServerError(e, "Could not save project as"); }
+    } catch (e) { applyServerError(e, t("videoEditor.page.saveAsFailed")); }
   }, [currentProjectId, buildEditable, applyServerError]);
 
   const handleProjectRename = useCallback(async (name) => {
@@ -397,20 +426,17 @@ const VideoEditorPage = () => {
     try {
       const r = await renameProject(currentProjectId, name);
       setProjectName(r.name || name);
-    } catch (e) { applyServerError(e, "Could not rename project"); }
+    } catch (e) { applyServerError(e, t("videoEditor.page.renameFailed")); }
   }, [currentProjectId, applyServerError]);
 
-  const onLayoutChange = useCallback((next) => {
+  // A drag or resize ended: keep where the cards are now.
+  const onUserLayoutChange = useCallback((reported, fromDrag) => {
     if (!layoutLoadedRef.current) return;
-    // A minimized card reports its collapsed height — preserve its stored
-    // (expanded) height so un-minimizing restores the real size.
-    const prevById = Object.fromEntries(layout.map((l) => [l.i, l]));
-    const merged = next.map((l) =>
-      minimizedCards[l.i] && prevById[l.i] ? { ...l, h: prevById[l.i].h } : l,
-    );
-    setLayout(merged);
-    saveLayoutState(merged, cardColors, minimizedCards);
-  }, [layout, minimizedCards, cardColors, saveLayoutState]);
+    const settled = gestures.settle(reported, fromDrag);
+    if (!settled) return;
+    setLayout(settled);
+    saveLayoutState(settled, cardColors, minimizedCards);
+  }, [gestures, minimizedCards, cardColors, saveLayoutState]);
 
   const handleCardColorChange = useCallback((cardId, color) => {
     const next = { ...cardColors, [cardId]: color };
@@ -419,10 +445,11 @@ const VideoEditorPage = () => {
   }, [cardColors, layout, minimizedCards, saveLayoutState]);
 
   const handleToggleMinimize = useCallback((cardId) => {
+    gestures.beginToggle(cardId);
     const next = { ...minimizedCards, [cardId]: !minimizedCards[cardId] };
     setMinimizedCards(next);
     saveLayoutState(layout, cardColors, next);
-  }, [minimizedCards, layout, cardColors, saveLayoutState]);
+  }, [minimizedCards, layout, cardColors, saveLayoutState, gestures]);
 
   // Pull video + audio + image Documents into the media library. Three
   // tabs in the panel each render their own icon-grid.
@@ -440,7 +467,7 @@ const VideoEditorPage = () => {
       .catch((e) => {
         if (!cancelled) {
           console.error("VideoEditorPage: media list failed:", e);
-          setError("Could not load media library.");
+          setError(t("videoEditor.page.mediaLoadFailed"));
         }
       })
       .finally(() => {
@@ -773,7 +800,7 @@ const VideoEditorPage = () => {
       });
     } catch (e) {
       console.error("rescan failed:", e);
-      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, "Re-analyze failed"));
+      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, t("videoEditor.page.reanalyzeFailed")));
     } finally {
       setRescanInFlight(null);
     }
@@ -800,7 +827,7 @@ const VideoEditorPage = () => {
   const handleRender = useCallback(async () => {
     const arr = planJob.result?.arrangement;
     if (!arr || arr.clips.length === 0) {
-      setError("Hit Plan first — no arrangement to render yet.");
+      setError(t("videoEditor.page.noArrangement"));
       return;
     }
     setRendering(true);
@@ -816,7 +843,7 @@ const VideoEditorPage = () => {
       setRenderResult(res);
     } catch (e) {
       console.error("render failed:", e);
-      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, "Render failed"));
+      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, t("videoEditor.page.renderFailed")));
     } finally {
       setRendering(false);
     }
@@ -839,7 +866,7 @@ const VideoEditorPage = () => {
       await openInShotcut(renderResult.mlt_path);
     } catch (e) {
       console.error("openInShotcut failed:", e);
-      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, "Could not launch Shotcut"));
+      setError(e.videoEditorMessage || getVideoEditorErrorMessage(e, t("videoEditor.page.shotcutFailed")));
     }
   }, [renderResult]);
 
@@ -961,9 +988,9 @@ const VideoEditorPage = () => {
                   style={{ maxWidth: "100%", maxHeight: "100%", display: "block" }}
                 />
               ) : (
-                <Stack spacing={1} alignItems="center" sx={{ color: "rgba(255,255,255,0.5)" }}>
+                <Stack spacing={1} sx={{ alignItems: "center", color: "rgba(255,255,255,0.5)" }}>
                   <VideoIcon sx={{ fontSize: 48 }} />
-                  <Typography variant="caption">Drop clips into the Bin to begin</Typography>
+                  <Typography variant="caption">{t("videoEditor.page.previewEmpty")}</Typography>
                 </Stack>
               )}
 
@@ -993,14 +1020,19 @@ const VideoEditorPage = () => {
             <GpuGateBanner gpuBlocked={gpuBlocked} blockReason={blockReason} blockDetail={blockDetail} />
 
             {/* Toolbar under the preview — Plan / Render / Open in Shotcut */}
-            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ pt: 1, mt: 1, borderTop: 1, borderColor: "divider" }}>
+            <Stack
+              direction="row"
+              spacing={1}
+              useFlexGap
+              sx={{ alignItems: "center", flexWrap: "wrap", pt: 1, mt: 1, borderTop: 1, borderColor: "divider" }}
+            >
               <IconButton onClick={() => setPreviewPlaying(!previewPlaying)} size="small" className="non-draggable">
                 {previewPlaying ? <PauseIcon /> : <PlayIcon />}
               </IconButton>
               {(isSaving || lastSaveTime) && (
-                <Tooltip title={isSaving ? "Saving…" : `Last saved: ${lastSaveTime?.toLocaleTimeString?.() || ""}`}>
+                <Tooltip title={isSaving ? t("videoEditor.project.saving") : t("videoEditor.page.lastSaved", { time: lastSaveTime?.toLocaleTimeString?.(uiLocale()) || "" })}>
                   <Chip
-                    label={isSaving ? "Saving…" : "Saved"}
+                    label={isSaving ? t("videoEditor.project.saving") : t("videoEditor.project.saved")}
                     size="small"
                     color={isSaving ? "primary" : "success"}
                     className="non-draggable"
@@ -1009,7 +1041,7 @@ const VideoEditorPage = () => {
                 </Tooltip>
               )}
               <Box sx={{ flexGrow: 1 }} />
-              <Tooltip title="Run the auto-edit + Art Director pipeline. Cheap to re-run (vision is cached).">
+              <Tooltip title={t("videoEditor.page.planTooltip")}>
                 <span>
                   <Button
                     size="small"
@@ -1019,12 +1051,12 @@ const VideoEditorPage = () => {
                     disabled={!canPlan}
                   >
                     {planJob.planning && !quickRenderPending
-                      ? `Planning... ${Math.round((planJob.progress || 0) * 100)}%`
-                      : "Plan"}
+                      ? t("videoEditor.page.planning", { percent: Math.round((planJob.progress || 0) * 100) })
+                      : t("videoEditor.page.plan")}
                   </Button>
                 </span>
               </Tooltip>
-              <Tooltip title={planJob.result ? "Render the arrangement to .mlt + .mp4" : "Hit Plan first"}>
+              <Tooltip title={planJob.result ? t("videoEditor.page.renderTooltip") : t("videoEditor.page.planFirst")}>
                 <span>
                   <Button
                     size="small"
@@ -1033,11 +1065,11 @@ const VideoEditorPage = () => {
                     onClick={handleRender}
                     disabled={!planJob.result || rendering || quickRenderPending || gpuBlocked}
                   >
-                    {rendering ? "Rendering..." : "Render"}
+                    {rendering ? t("videoEditor.page.rendering") : t("videoEditor.page.render")}
                   </Button>
                 </span>
               </Tooltip>
-              <Tooltip title="Plan + Render in one click. The Batch Video Generator pattern — set it and forget it.">
+              <Tooltip title={t("videoEditor.page.quickRenderTooltip")}>
                 <span>
                   <Button
                     size="small"
@@ -1052,13 +1084,23 @@ const VideoEditorPage = () => {
                     disabled={!canPlan || rendering || quickRenderPending || gpuBlocked}
                   >
                     {quickRenderPending
-                      ? (rendering ? "Rendering..." : `Planning... ${Math.round((planJob.progress || 0) * 100)}%`)
-                      : "Quick Render"}
+                      ? (rendering ? t("videoEditor.page.rendering") : t("videoEditor.page.planning", { percent: Math.round((planJob.progress || 0) * 100) }))
+                      : t("videoEditor.page.quickRender")}
                   </Button>
                 </span>
               </Tooltip>
+              {renderResult?.rendered_mp4_doc_id && (
+                <Button
+                  size="small"
+                  variant="text"
+                  startIcon={<VerticalIcon />}
+                  onClick={() => setShareOpen(true)}
+                >
+                  {t("share.export.openShort")}
+                </Button>
+              )}
               {renderResult?.mlt_path && (
-                <Tooltip title="Open the rendered project in Shotcut for refinement">
+                <Tooltip title={t("videoEditor.page.shotcutTooltip")}>
                   <Button size="small" variant="text" startIcon={<ShotcutIcon />} onClick={handleOpenInShotcut}>
                     Shotcut
                   </Button>
@@ -1170,7 +1212,7 @@ const VideoEditorPage = () => {
   };
 
   return (
-    <PageLayout title="Video Editor" subtitle="Compose videos with overlays, audio, and text">
+    <PageLayout title={t("videoEditor.page.title")} subtitle={t("videoEditor.page.subtitle")}>
       {/* Project File menu (New/Open/Save/Save As/Rename) + dirty indicator.
           Named projects persist per-project; the card layout below stays global. */}
       <ProjectBar
@@ -1189,52 +1231,47 @@ const VideoEditorPage = () => {
         onOpenProject={handleOpenProjectById}
         currentId={currentProjectId}
       />
-      {/* Window/card system — drag by the title bar, resize from any edge,
-          double-click a header to minimize. Layout persists per-machine via
-          /api/state/video-editor. Same pattern as the Documents & Code Editor pages. */}
-      <Box sx={{ height: "calc(100vh - 136px)", overflow: "auto", p: 0.5 }}>
-        <GridLayout
-          className="layout"
-          layout={layout}
-          cols={COLS_COUNT}
-          rowHeight={ROW_HEIGHT_PX}
+      {/* Drag a card by its title bar, resize it from any edge, double-click
+          the bar to minimize. */}
+      <Box
+        ref={setBoardBox}
+        sx={{
+          height: boardHeight > 0 ? `${boardHeight}px` : "calc(100vh - 136px)",
+          overflow: "auto",
+          p: `${BOARD_BOX_PAD_PX}px`,
+        }}
+      >
+        <CardBoard
+          fitWidth
           width={gridWidth}
-          containerPadding={[CONTAINER_PADDING_PX / 10, CONTAINER_PADDING_PX / 10]}
-          margin={[CARD_MARGIN_PX / 20, CARD_MARGIN_PX / 20]}
-          isDraggable
-          isResizable
-          compactType={null}
-          preventCollision={false}
-          useCSSTransforms={false}
-          allowOverlap={true}
-          draggableHandle=".card-header-buttons"
-          draggableCancel="button, input, textarea, select, option, .non-draggable"
-          onLayoutChange={onLayoutChange}
-          resizeHandles={["s", "w", "e", "n", "sw", "nw", "se", "ne"]}
-        >
-          {layout.map((item) => {
-            const cardId = item.i;
-            const isMin = !!minimizedCards[cardId];
-            const dataGrid = isMin
-              ? { ...item, h: MIN_ROW, minH: MIN_ROW, maxH: MIN_ROW, isResizable: false }
-              : { ...item, isResizable: true };
-            return (
-              <div key={cardId} data-grid={dataGrid}>
-                <DashboardCardWrapper
-                  id={cardId}
-                  title={VE_CARD_TITLES[cardId] || cardId}
-                  cardColor={cardColors[cardId]}
-                  onCardColorChange={(c) => handleCardColorChange(cardId, c)}
-                  isMinimized={isMin}
-                  onToggleMinimize={() => handleToggleMinimize(cardId)}
-                >
-                  {renderCardBody(cardId)}
-                </DashboardCardWrapper>
-              </div>
-            );
-          })}
-        </GridLayout>
+          grid={fittedGrid}
+          spacing={TILED}
+          layout={layout}
+          minimized={minimizedCards}
+          stacking={stacking}
+          dragHandle=".card-header-buttons"
+          onDragStart={gestures.onDragStart}
+          onDragStop={(reported) => onUserLayoutChange(reported, true)}
+          onResizeStop={(reported) => onUserLayoutChange(reported, false)}
+          renderCard={(item, isMinimized) => (
+            <DashboardCardWrapper
+              id={item.i}
+              title={veCardTitles()[item.i] || item.i}
+              cardColor={cardColors[item.i]}
+              onCardColorChange={(c) => handleCardColorChange(item.i, c)}
+              isMinimized={isMinimized}
+              onToggleMinimize={() => handleToggleMinimize(item.i)}
+            >
+              {renderCardBody(item.i)}
+            </DashboardCardWrapper>
+          )}
+        />
       </Box>
+      <ShareExportDialog
+        open={shareOpen}
+        source={renderResult?.rendered_mp4_doc_id ? { documentId: renderResult.rendered_mp4_doc_id } : null}
+        onClose={() => setShareOpen(false)}
+      />
     </PageLayout>
   );
 };

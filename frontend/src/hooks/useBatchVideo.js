@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { io } from "socket.io-client";
-import { SOCKET_URL, handleResponse } from "../api/apiClient";
+import { openSocket } from "../api/sharedSocket";
+import { handleResponse } from "../api/apiClient";
 import { formatUiError } from "../utils/uiError";
+import { translate } from "../i18n";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 const ACTIVE_STATUSES = new Set(["queued", "pending", "running"]);
@@ -9,6 +10,24 @@ const TERMINAL_STATUSES = new Set(["completed", "error", "cancelled"]);
 const STATUS_POLL_MS = 2000;
 // Queue and list polls: this many misses in a row is an outage, said once.
 const POLL_FAILURES_BEFORE_NOTICE = 3;
+
+// Every poll parses into new objects. Keeping the old one when the content is the
+// same stops a poll that found nothing new from re-rendering the whole page.
+const keepIfUnchanged = (prev, next) =>
+  JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+
+/**
+ * The batch a page with nothing selected should show: the one rendering now,
+ * else the most recently started one that is still waiting or running.
+ * Takes the rows of GET /batch-video/queue; null when none is active.
+ */
+export const pickBatchToAttach = (rows) => {
+  const active = (rows || []).filter((r) => r?.batch_id && ACTIVE_STATUSES.has(r.status));
+  if (active.length === 0) return null;
+  const rendering = active.find((r) => r.is_running);
+  if (rendering) return rendering.batch_id;
+  return active.reduce((a, b) => ((b.start_time || "") > (a.start_time || "") ? b : a)).batch_id;
+};
 
 /**
  * Batch video queue state, WebSocket progress, and batch lifecycle handlers.
@@ -21,6 +40,9 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
   const [queue, setQueue] = useState([]);
 
   const pollingRef = useRef(null);
+  // Which startPollingStatus call may start the interval; a newer call or an
+  // unmount while the first snapshot is in flight makes the older one stale.
+  const pollTokenRef = useRef(0);
   const queuePollingRef = useRef(null);
   const socketRef = useRef(null);
   const activeBatchIdRef = useRef(null);
@@ -56,7 +78,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       // refresh failing is said once.
       listFailuresRef.current += 1;
       if (listFailuresRef.current === 1 || listFailuresRef.current === POLL_FAILURES_BEFORE_NOTICE) {
-        setError?.(`Video batches could not be loaded: ${formatUiError(e) || "the request failed"}.`);
+        setError?.(translate("messages.batchVideo.listFailed", { reason: formatUiError(e) || translate("messages.batchVideo.requestFailed") }));
       }
     }
   }, []);
@@ -67,13 +89,14 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const data = await handleResponse(res, { quiet: true });
       queueFailuresRef.current = 0;
       if (data.success) {
-        setQueue(data.data.queue || []);
+        const next = data.data.queue || [];
+        setQueue((prev) => keepIfUnchanged(prev, next));
       }
     } catch (e) {
       // A poll: one miss stays quiet; a failure that persists is said once.
       queueFailuresRef.current += 1;
       if (queueFailuresRef.current === POLL_FAILURES_BEFORE_NOTICE) {
-        setError?.(`The video queue is not updating: ${formatUiError(e) || "the request failed"}.`);
+        setError?.(translate("messages.batchVideo.queueFailed", { reason: formatUiError(e) || translate("messages.batchVideo.requestFailed") }));
       }
     }
   }, []);
@@ -86,12 +109,12 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const res = await fetch(`${API_BASE}/batch-video/queue/clear-finished`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        setError?.(data.error || `Clear failed: HTTP ${res.status}`);
+        setError?.(data.error || translate("messages.batchVideo.clearFailedStatus", { status: res.status }));
         return;
       }
       setQueue(data.data?.queue || []);
     } catch (e) {
-      setError?.(`Clear failed: ${e.message}`);
+      setError?.(translate("messages.batchVideo.clearFailed", { reason: e.message }));
     }
   }, [queue, setError]);
 
@@ -100,7 +123,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const res = await fetch(`${API_BASE}/batch-video/status/${batchId}`);
       const data = await res.json();
       if (data.success) {
-        setBatchStatus(data.data);
+        setBatchStatus((prev) => keepIfUnchanged(prev, data.data));
         if (TERMINAL_STATUSES.has(data.data.status)) {
           stopPolling();
           fetchBatches();
@@ -115,11 +138,13 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
 
   const startPollingStatus = useCallback((batchId) => {
     stopPolling();
+    const token = ++pollTokenRef.current;
     if (socketRef.current?.connected) {
       socketRef.current.emit("subscribe", { job_id: batchId });
     }
     // Immediate snapshot, then keep polling while active (WS is the fast path).
     fetchStatusOnce(batchId).then((snap) => {
+      if (token !== pollTokenRef.current) return;
       if (snap && ACTIVE_STATUSES.has(snap.status)) {
         pollingRef.current = setInterval(() => {
           fetchStatusOnce(batchId);
@@ -129,7 +154,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
   }, [stopPolling, fetchStatusOnce]);
 
   useEffect(() => {
-    socketRef.current = io(SOCKET_URL);
+    socketRef.current = openSocket();
     socketRef.current.on("video_batch:update", (data) => {
       // Only apply WS updates for the active batch (or unset until first poll).
       if (
@@ -139,10 +164,17 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       ) {
         return;
       }
-      setBatchStatus(data);
+      setBatchStatus((prev) => keepIfUnchanged(prev, data));
       if (TERMINAL_STATUSES.has(data.status)) {
         stopPolling();
         fetchBatches();
+      }
+    });
+    // Rooms do not survive a reconnect, and a batch can be selected before
+    // the first connect, so the room is joined again on every connect.
+    socketRef.current.on("connect", () => {
+      if (activeBatchIdRef.current) {
+        socketRef.current.emit("subscribe", { job_id: activeBatchIdRef.current });
       }
     });
     return () => {
@@ -155,10 +187,22 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
     fetchQueue();
     queuePollingRef.current = setInterval(fetchQueue, STATUS_POLL_MS);
     return () => {
+      pollTokenRef.current += 1;
       stopPolling();
       if (queuePollingRef.current) clearInterval(queuePollingRef.current);
     };
   }, [fetchBatches, fetchQueue, stopPolling]);
+
+  // A batch started before this page was opened (or from chat, or a schedule)
+  // is followed without a click. A batch that is already selected is never
+  // replaced.
+  useEffect(() => {
+    if (activeBatchId) return;
+    const batchId = pickBatchToAttach(queue);
+    if (!batchId) return;
+    setActiveBatchId(batchId);
+    startPollingStatus(batchId);
+  }, [queue, activeBatchId, startPollingStatus]);
 
   const handleDownloadBatch = useCallback(async (batchId) => {
     window.open(`${API_BASE}/batch-video/download/${batchId}`, "_blank");
@@ -177,7 +221,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
         startPollingStatus(batchId);
       }
     } catch (e) {
-      setError?.(`Combining frames failed: ${formatUiError(e) || "the request failed"}.`);
+      setError?.(translate("messages.batchVideo.combineFailed", { reason: formatUiError(e) || translate("messages.batchVideo.requestFailed") }));
     }
   }, [activeBatchId, computedParams, fetchBatches, startPollingStatus, setError]);
 
@@ -192,13 +236,13 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
           setBatchStatus(null);
           stopPolling();
         }
-        setSuccess?.("Batch deleted.");
+        setSuccess?.(translate("messages.batchVideo.deleted"));
       } else {
         const data = await res.json().catch(() => ({}));
-        setError?.(data.error || `Delete failed: HTTP ${res.status}`);
+        setError?.(data.error || translate("messages.batchVideo.deleteFailedStatus", { status: res.status }));
       }
     } catch (e) {
-      setError?.(`Delete failed: ${e.message}`);
+      setError?.(translate("messages.batchVideo.deleteFailed", { reason: e.message }));
     }
   }, [activeBatchId, fetchBatches, fetchQueue, setError, setSuccess, stopPolling]);
 
@@ -212,9 +256,28 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
         startPollingStatus(batchId);
       }
     } catch (e) {
-      setError?.(`Cancel failed: ${formatUiError(e) || "the request failed"}. The batch may still be running.`);
+      setError?.(translate("messages.batchVideo.cancelFailed", { reason: formatUiError(e) || translate("messages.batchVideo.requestFailed") }));
     }
   }, [activeBatchId, fetchBatches, fetchQueue, startPollingStatus, setError]);
+
+  // Pause holds a batch and keeps its finished clips; a running batch stops
+  // after the clip in progress. Resume sends it to the back of the queue.
+  const setBatchPaused = useCallback(async (batchId, paused) => {
+    try {
+      const res = await fetch(`${API_BASE}/batch-video/batch/${batchId}/${paused ? "pause" : "resume"}`, { method: "POST" });
+      const data = await handleResponse(res, { quiet: true });
+      const body = data?.data ?? data;
+      if (paused && body?.status === "pausing") setSuccess?.(translate("messages.batchVideo.pausing"));
+      await fetchBatches();
+      await fetchQueue();
+      if (activeBatchId === batchId) startPollingStatus(batchId);
+    } catch (e) {
+      setError?.(translate(paused ? "messages.batchVideo.pauseFailed" : "messages.batchVideo.resumeFailed",
+        { reason: formatUiError(e) || translate("messages.batchVideo.requestFailed") }));
+    }
+  }, [activeBatchId, fetchBatches, fetchQueue, startPollingStatus, setError, setSuccess]);
+  const handlePauseBatch = useCallback((batchId) => setBatchPaused(batchId, true), [setBatchPaused]);
+  const handleResumeBatch = useCallback((batchId) => setBatchPaused(batchId, false), [setBatchPaused]);
 
   const handleRetryBatch = useCallback(async (batchId) => {
     try {
@@ -222,7 +285,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const res = await fetch(`${API_BASE}/batch-video/retry/${batchId}`, { method: "POST" });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        setError?.(errData.error || `Retry failed: HTTP ${res.status}`);
+        setError?.(errData.error || translate("messages.batchVideo.retryFailedStatus", { status: res.status }));
         return;
       }
       const data = await res.json();
@@ -233,10 +296,10 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
         startPollingStatus(newBatchId);
         await fetchBatches();
         await fetchQueue();
-        setSuccess?.(`Retried as new batch ${newBatchId}. Original failed batch is preserved in history.`);
+        setSuccess?.(translate("messages.batchVideo.retried", { batchId: newBatchId }));
       }
     } catch (e) {
-      setError?.(`Retry failed: ${e.message}`);
+      setError?.(translate("messages.batchVideo.retryFailed", { reason: e.message }));
     }
   }, [fetchBatches, fetchQueue, setError, setSuccess, startPollingStatus]);
 
@@ -247,16 +310,16 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const res = await fetch(`${API_BASE}/batch-video/review/${batchId}/${itemId}/approve`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        setError?.(data.error || `Approve failed: HTTP ${res.status}`);
+        setError?.(data.error || translate("messages.batchVideo.approveFailedStatus", { status: res.status }));
         return;
       }
       setBatchStatus((prev) => (prev && prev.batch_id === batchId
         ? { ...prev, results: (prev.results || []).map((r) => (
           r.item_id === itemId ? { ...r, review: data.data?.review } : r)) }
         : prev));
-      setSuccess?.("Clip approved and added to Files.");
+      setSuccess?.(translate("messages.batchVideo.clipApproved"));
     } catch (e) {
-      setError?.(`Approve failed: ${e.message}`);
+      setError?.(translate("messages.batchVideo.approveFailed", { reason: e.message }));
     }
   }, [setError, setSuccess]);
 
@@ -267,7 +330,7 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       const res = await fetch(`${API_BASE}/batch-video/review/${batchId}/${itemId}/rerender`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success || !data.data?.batch_id) {
-        setError?.(data.error || `Re-render failed: HTTP ${res.status}`);
+        setError?.(data.error || translate("messages.batchVideo.rerenderFailedStatus", { status: res.status }));
         return;
       }
       const newBatchId = data.data.batch_id;
@@ -276,9 +339,9 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
       startPollingStatus(newBatchId);
       await fetchBatches();
       await fetchQueue();
-      setSuccess?.(`Re-rendering as ${newBatchId}. The held clip stays in ${batchId}.`);
+      setSuccess?.(translate("messages.batchVideo.rerendering", { newBatchId, batchId }));
     } catch (e) {
-      setError?.(`Re-render failed: ${e.message}`);
+      setError?.(translate("messages.batchVideo.rerenderFailed", { reason: e.message }));
     }
   }, [fetchBatches, fetchQueue, setError, setSuccess, startPollingStatus]);
 
@@ -297,6 +360,8 @@ export function useBatchVideo({ setError, setSuccess, computedParams } = {}) {
     handleCombineFrames,
     handleDeleteBatch,
     handleCancelBatch,
+    handlePauseBatch,
+    handleResumeBatch,
     handleRetryBatch,
     handleApproveClip,
     handleRerenderClip,

@@ -4,6 +4,8 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from "r
 import useNavigationCancel from "./hooks/useNavigationCancel";
 import useGpuIntent from "./hooks/useGpuIntent";
 import useKeyboardForwarding from "./hooks/useKeyboardForwarding";
+import useAgentScreenPopoutSync from "./hooks/useAgentScreenPopoutSync";
+import { AGENT_SCREEN_PATH } from "./utils/agentScreenChannel";
 import useFileDropGuard from "./hooks/useFileDropGuard";
 import {
   ThemeProvider as MuiThemeProvider,
@@ -14,6 +16,7 @@ import {
 import { themes } from "./theme";
 import { spacing } from "./theme/tokens";
 import { themeCssVars } from "./theme/cssVars";
+import { useLocalizedTheme } from "./i18n/muiLocale";
 import { useAppStore } from "./stores/useAppStore";
 import { BrandLogo } from "./components/branding";
 import brand from "./config/brand";
@@ -32,6 +35,7 @@ import NotFoundPage from "./pages/NotFoundPage";
 
 // Lazy-loaded — loaded on demand when route is visited
 const SettingsPage = lazyWithReload(() => import("./pages/SettingsPage"));
+const AgentScreenPage = lazyWithReload(() => import("./pages/AgentScreenPage"));
 const ProjectsPage = lazyWithReload(() => import("./pages/ProjectsPage"));
 const TaskPage = lazyWithReload(() => import("./pages/TaskPage"));
 const ActivityPage = lazyWithReload(() => import("./pages/ActivityPage"));
@@ -49,8 +53,10 @@ const ClientPage = lazyWithReload(() => import("./pages/ClientPage"));
 const UploadPage = lazyWithReload(() => import("./pages/UploadPage"));
 const TrainingPage = lazyWithReload(() => import("./pages/TrainingPage"));
 const ImagesPage = lazyWithReload(() => import("./pages/ImagesPage"));
+const VarkVidPage = lazyWithReload(() => import("./pages/VarkVidPage"));
 const AudioFoundryPage = lazyWithReload(() => import("./pages/AudioFoundryPage"));
 const VideoTextOverlayPage = lazyWithReload(() => import("./pages/VideoTextOverlayPage"));
+const VideoToGifPage = lazyWithReload(() => import("./pages/VideoToGifPage"));
 const VideoEditorPage = lazyWithReload(() => import("./pages/VideoEditorPage"));
 const BulkImportDocumentsPage = lazyWithReload(() => import("./pages/BulkImportDocumentsPage"));
 const CodeEditorPage = lazyWithReload(() => import("./pages/CodeEditorPage"));
@@ -78,11 +84,14 @@ const CastMemberPage = lazyWithReload(() => import("./pages/CastMemberPage"));
 import Sidebar from "./components/layout/Sidebar";
 import SoftwareNav from "./components/layout/SoftwareNav";
 import ProgressFooterBar from "./components/layout/ProgressFooterBar";
+import ModelDownloadTracker from "./components/layout/ModelDownloadTracker";
 import { StatusProvider } from "./contexts/StatusContext";
 import { HealthProvider } from "./contexts/HealthContext";
 import BackendOfflineBanner from "./components/common/BackendOfflineBanner";
 import UpdateAppliedBanner from "./components/common/UpdateAppliedBanner";
 import ApiKeyRefusalNotice from "./components/common/ApiKeyRefusalNotice";
+import NetworkAccessNotice from "./components/common/NetworkAccessNotice";
+import UpdateNotice from "./components/common/UpdateNotice";
 import { SnackbarProvider } from "./components/common/SnackbarProvider";
 import { ErrorProvider } from "./components/common/ErrorProvider";
 import ErrorBoundary, { ErrorResetContext } from "./components/common/ErrorBoundary";
@@ -90,6 +99,7 @@ import { LayoutProvider } from "./contexts/LayoutContext";
 import { UnifiedProgressProvider } from './contexts/UnifiedProgressContext';
 import { VoiceProvider } from "./contexts/VoiceContext";
 import { VoiceSessionProvider } from "./contexts/VoiceSessionContext";
+import { CameraSessionProvider } from "./contexts/CameraSessionContext";
 import FloatingChatProvider from "./components/chat/FloatingChatProvider";
 import KeyboardShortcutsOverlay from "./components/common/KeyboardShortcutsOverlay";
 import DidYouKnowTip from "./components/common/DidYouKnowTip";
@@ -108,7 +118,7 @@ const AppLayout = ({ children }) => {
   const { pathname } = useLocation();
 
   const sidebarExpanded = useAppStore((state) => state.sidebarExpanded);
-  const navChrome = useAppStore((state) => state.navChrome) || NAV_CHROME.SIDEBAR;
+  const navChrome = useAppStore((state) => state.navChrome) || NAV_CHROME.SOFTWARE;
   const isSoftware = navChrome === NAV_CHROME.SOFTWARE;
   const drawerWidth = navChromeWidth(navChrome, sidebarExpanded);
   // Layout slot: an extension may add a header bar above every page.
@@ -173,12 +183,29 @@ const GlobalTrainer = () => {
   return <TrainingFloater open={trainerOpen} onClose={() => setTrainerOpen(false)} />;
 };
 
+// The floating chat, trainer, shortcut overlay and tips, on every page except
+// the Agent Screen window: that window is the display alone, and anything
+// floating over it would sit on top of what the person is clicking.
+const AppOverlays = () => {
+  const { pathname } = useLocation();
+  if (pathname === AGENT_SCREEN_PATH) return null;
+  return (
+    <>
+      <FloatingChatProvider />
+      <GlobalTrainer />
+      <KeyboardShortcutsOverlay />
+      <DidYouKnowTip />
+    </>
+  );
+};
+
 const AppContainer = () => {
   const themeName = useAppStore((state) => state.themeName);
-  const theme =
+  const theme = useLocalizedTheme(
     themes[themeName]?.theme ||
-    themes[brand.defaultThemeKey]?.theme ||
-    themes["guaardvark"].theme;
+      themes[brand.defaultThemeKey]?.theme ||
+      themes["guaardvark"].theme,
+  );
   // A profile may land somewhere other than the dashboard (creator: /images).
   // The dashboard stays reachable at /dashboard — unlisted, not removed.
   const profile = useAppStore((state) => state.profile);
@@ -189,6 +216,8 @@ const AppContainer = () => {
   // Route keystrokes to DISPLAY=:99 when the user flips the toggle on either
   // floater. No-op when disabled.
   useKeyboardForwarding();
+  // Only one of the floating viewer and the /agent-screen window shows.
+  useAgentScreenPopoutSync();
   useFileDropGuard();
 
   React.useEffect(() => {
@@ -241,9 +270,13 @@ const AppContainer = () => {
             <LayoutProvider>
               <VoiceProvider>
               <VoiceSessionProvider>
+              <CameraSessionProvider>
                 <SnackbarProvider>
                   <UncleNotificationListener />
+                  <ModelDownloadTracker />
                   <ApiKeyRefusalNotice />
+                  <NetworkAccessNotice />
+                  <UpdateNotice />
                   <ErrorProvider>
                     <FirstRunProfileDialog />
                     <Suspense fallback={<Box sx={{ display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center", height: "100vh", gap: 2 }}><BrandLogo size={64} animate /><CircularProgress size={24} /></Box>}>
@@ -260,6 +293,15 @@ const AppContainer = () => {
                               </ErrorBoundary>
                             </AppLayout>
                           )
+                        }
+                      />
+                      {/* The Agent Screen in its own window: no sidebar or header. */}
+                      <Route
+                        path="/agent-screen"
+                        element={
+                          <ErrorBoundary>
+                            <AgentScreenPage />
+                          </ErrorBoundary>
                         }
                       />
                       <Route
@@ -437,6 +479,26 @@ const AppContainer = () => {
                         }
                       />
                       <Route
+                        path="/video-to-gif"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <VideoToGifPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
+                        path="/varkvid"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <VarkVidPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
                         path="/video-editor"
                         element={
                           <AppLayout>
@@ -448,6 +510,26 @@ const AppContainer = () => {
                       />
                       <Route
                         path="/batch-images"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <ImagesPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
+                        path="/image-edit"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <ImagesPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
+                        path="/image-to-3d"
                         element={
                           <AppLayout>
                             <ErrorBoundary>
@@ -762,12 +844,10 @@ const AppContainer = () => {
                       />
                     </Routes>
                     </Suspense>
-                    <FloatingChatProvider />
-                    <GlobalTrainer />
-                    <KeyboardShortcutsOverlay />
-                    <DidYouKnowTip />
+                    <AppOverlays />
                   </ErrorProvider>
                 </SnackbarProvider>
+              </CameraSessionProvider>
               </VoiceSessionProvider>
               </VoiceProvider>
             </LayoutProvider>

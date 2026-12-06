@@ -21,6 +21,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.services import model_license
+
 logger = logging.getLogger(__name__)
 
 # ── Profile IDs (stable API / DB values) ─────────────────────────────────────
@@ -47,6 +49,8 @@ ENV_MAX_QUALITY = "GUAARDVARK_MAX_QUALITY_MODEL"
 MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     ZIMAGE_TURBO: {
         "id": ZIMAGE_TURBO,
+        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        "license": model_license.APACHE_2,
         "name": "Z-Image Turbo",
         "description": (
             "Default stills + character LoRA base. Fast, strong prompt adherence, "
@@ -65,15 +69,57 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "train_backend": "peft_zimage",
         "train_ready": True,
         "train_status_note": (
-            "PEFT flow-matching LoRA on Z-Image Turbo (16GB-safe: cache latents, "
-            "768 default). Optional Ostris turbo adapter via ZIMAGE_TURBO_TRAIN_ADAPTER."
+            "PEFT flow-matching LoRA on Z-Image Turbo, 1024 px on a 16 GB card. "
+            "Install the Turbo training adapter on the Cast page for sharp results."
         ),
-        "vram_train_mb": 12000,
+        # What a Cast training run uses when the person set nothing. Measured
+        # 2026-11-19 on a 16 GB NVIDIA card, 31 pictures, with the training
+        # adapter fused, renders on the trigger word alone (6 prompts x 3 seeds):
+        # this recipe held the face, hair streaks, piercings and an arm sleeve;
+        # the 512 px / rank 16 / attention-only recipe it replaces held none of
+        # the marks. 1500 steps took 89 minutes (3.6 s a step).
+        "train_recipe": {
+            "resolution": 1024,
+            "rank": 32,
+            "alpha": 32,
+            "lora_targets": "attention_ffn",
+            "base_storage": "float8",
+            "steps_per_image": 80,
+            "steps_min": 400,
+            "steps_max": 1500,
+            "seconds_per_step": 3.6,
+        },
+        # Z-Image Turbo is distilled; training straight on it erodes the
+        # distillation and the LoRA renders soft (same measurement: without the
+        # adapter only hair and lip colour survived). The adapter is fused into
+        # the frozen base for training only; renders run on plain Turbo.
+        "train_adapter": {
+            "name": "Turbo training adapter",
+            "hf_repo": "ostris/zimage_turbo_training_adapter",
+            "filename": "zimage_turbo_training_adapter_v2.safetensors",
+            "size_mb": 340,
+            "license": "Apache-2.0",
+            "env": "ZIMAGE_TURBO_TRAIN_ADAPTER",
+        },
+        # Peak 12818 MB for the trainer process (nvidia-smi, 0.5 s samples),
+        # measured 2026-11-07 on a 16 GB NVIDIA card: 512 px, rank 16, bf16
+        # transformer on the card for the whole run. The fit check adds 1 GB
+        # headroom and the compositor reserve, so a 12 GB card is refused.
+        "vram_train_mb": 12900,
+        "vram_train_measured": "peak 12818 MB, 512 px, rank 16, 2026-11-07",
+        # With the frozen base stored in float8: peak 10428 MB for the trainer
+        # process (nvidia-smi, 0.5 s samples), measured 2026-11-21 on a 16 GB
+        # NVIDIA card at 1024 px, rank 32, attention and feed-forward layers,
+        # 1500 steps, memory reclaimed every 5 steps; 10288 and 10390 MB on two
+        # earlier runs.
+        "vram_train_mb_by_storage": {"float8": 10500},
         "vram_infer_mb": 11000,
         "order": 0,
     },
     FLUX_DEV: {
         "id": FLUX_DEV,
+        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        "license": model_license.FLUX_DEV_NON_COMMERCIAL,
         "name": "FLUX.1 Dev",
         "description": (
             "Max-quality stills / character path. Heavier, slower, stronger ceiling "
@@ -100,6 +146,8 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     },
     KREA2_TURBO: {
         "id": KREA2_TURBO,
+        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        "license": model_license.KREA2_COMMUNITY,
         "name": "Krea 2 Turbo",
         "description": "Optional stills model. High quality but much slower than Z-Image on this box.",
         "family": "krea2",
@@ -120,6 +168,8 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     },
     SDXL_LEGACY: {
         "id": SDXL_LEGACY,
+        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        "license": model_license.OPENRAIL_PP_M,
         "name": "SDXL (Legacy)",
         "description": (
             "Deprecated identity base. Kept only so existing SDXL LoRAs and the "
@@ -138,6 +188,7 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "train_ready": True,  # only fully wired trainer today
         "train_status_note": "Legacy. Prefer Z-Image once its train backend is ready.",
         "vram_train_mb": 12000,
+        "vram_train_measured": "not measured",
         "vram_infer_mb": 8000,
         "order": 99,
         "deprecated": True,
@@ -162,8 +213,23 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 #                                         warned about (quality slider owns them)
 #   prompt_style                          "natural" (LLM encoder, prose) or "tags"
 #   vram_mb / ram_gb                      admission price at 1 MP; *_slope_* add
-#                                         per megapixel above that; flux is priced
-#                                         for ComfyUI and has no slope
+#                                         per megapixel above that; ComfyUI
+#                                         families are priced flat, with no slope
+#   vram_mb_offload, offload_below_vram_gb  price on a card under the threshold,
+#                                         where the pipeline runs with model offload
+#   vram_mb_sequential,                   price with sequential offload, which the
+#   sequential_at_or_below_vram_gb        pipeline uses on cards up to the threshold
+#   group_offload_at_or_below_vram_gb     cards up to this size load with leaf-level
+#                                         group offload (CUDA streams) instead of
+#                                         sequential, priced at vram_mb_group when the
+#                                         family has one, else at the row's vram_mb
+#   group_offload_pin_rss_gb              peak process RAM with the pinned (fastest)
+#                                         variant; it is used only when the growth to
+#                                         that peak still leaves the render RAM stop
+#                                         (system_load_gate.render_ram_stop_gb) free,
+#                                         else the pipeline uses the low-RAM variant
+#                                         (image_render_limits.family_still_vram_mb
+#                                         reads all of these; nothing else prices a still)
 #   engine                                "offline" (Diffusers) or "comfy"
 #   starts_from_family                    the caller-side defaults are the family
 #                                         row's unless GUAARDVARK_IMAGE_STRICT_LIMITS
@@ -208,6 +274,30 @@ IMAGE_FAMILY_SPECS: dict[str, dict[str, Any]] = {
         "width": 1024, "height": 1024, "default_steps": 9, "min_steps": 2, "cfg_when_unset": 0.0,
         "prompt_style": "natural", "engine": "offline", "max_prompt_tokens": 1024,
         "vram_mb": 11000, "ram_gb": 21.0, "vram_slope_mb_per_mp": 500, "ram_slope_gb_per_mp": 1.0,
+        # vram_mb above is the model-offload price: the mode on cards over
+        # group_offload_at_or_below_vram_gb and the one an unknown card is priced
+        # for. Cards up to that size load with group offload (offline_image_generator)
+        # and are priced at vram_mb_group, from the 2026-12-01 measurement below:
+        # card 8.2 GB at 1024² and 9.8 GB at 2048², each including ~1.8 GB held by
+        # other processes, so this pipeline's own peak was ~6.4 GB at 1 MP and ~8.0 GB
+        # at 4.2 MP. 6400 plus the 500 MB/MP slope gives 8000 at 2048². That was the
+        # pinned variant; the low-RAM variant music videos used on 2026-12-03 peaked
+        # at 1165-2409 MB allocated at 1344x768, so the pinned figure covers both.
+        "vram_mb_group": 6400,
+        # Group offload, measured 2026-12-01 on a 16 GB 4070 Ti SUPER (62 GB RAM),
+        # diffusers 0.43, bf16, cuDNN attention, VAE tiling, 9 steps, per image after
+        # the first: sequential 23.3 s at 1024² (card ~4 GB, RSS 20.8 GB); group
+        # pinned 9.8 s at 1024², 19.6 s at 1920x1088, 45.9 s at 2048² (card 8.2-9.8 GB
+        # including ~1.8 GB of other processes, RSS 33.2-33.4 GB); group low-RAM
+        # 16.8 s at 1024² (RSS 22.2 GB). Outputs pixel-identical to sequential (same
+        # seed, max difference 0). Free RAM right after loading is not a guide: the
+        # weights are memory-mapped and count as free until pinning copies them, and
+        # a check made that way let the 8 GB render RAM stop abort step 0 twice.
+        # With a Cast LoRA applied the pinned peak is higher: music-video keyframes
+        # at 1344x768 with one LoRA peaked at RSS 36.5, 38.1 and 38.8 GB (2026-12-03),
+        # and 33.5 let the render RAM stop abort step 0 twice, so the row carries the
+        # LoRA peak plus a little room.
+        "group_offload_at_or_below_vram_gb": 18.0, "group_offload_pin_rss_gb": 39.5,
     },
     # Krea 2: native 2K, same canvas as Z-Image. The family row is Turbo
     # (8 steps, CFG-free); Raw overrides below. Model-offload peak ~14 GB on a
@@ -218,8 +308,8 @@ IMAGE_FAMILY_SPECS: dict[str, dict[str, Any]] = {
         "max_side": 2688, "max_pixel_area": 2048 * 2048, "min_side": 256, "dimension_alignment": 16,
         "width": 1024, "height": 1024, "default_steps": 8, "cfg_when_unset": 0.0,
         "prompt_style": "tags", "engine": "offline", "max_prompt_tokens": 512,
-        "vram_mb": 14000, "vram_mb_sequential": 10000, "ram_gb": 24.0,
-        "vram_slope_mb_per_mp": 1000, "ram_slope_gb_per_mp": 1.0,
+        "vram_mb": 14000, "vram_mb_sequential": 10000, "sequential_at_or_below_vram_gb": 18.0,
+        "ram_gb": 24.0, "vram_slope_mb_per_mp": 1000, "ram_slope_gb_per_mp": 1.0,
     },
     # FLUX.1-dev: design range ~0.1-2.0 MP (not 2048^2), through ComfyUI.
     # 28 steps / FluxGuidance 3.5 is the verified quality point.
@@ -241,6 +331,40 @@ IMAGE_FAMILY_SPECS: dict[str, dict[str, Any]] = {
         "width": 1024, "height": 1024, "default_steps": 25, "cfg_when_unset": 1.0,
         "prompt_style": "natural", "engine": "comfy",
         "vram_mb": _registry_vram_mb("qwen-image-21", 9500), "ram_gb": 16.0,
+    },
+    # MOSS-Image through ComfyUI. Canvas, steps and cfg are the official
+    # Comfy-Org template's (image_moss_image_t2i: 1024x1024, 25 steps, cfg 2.5,
+    # er_sde/simple); the model's user guide recommends 1 to 2 MP and sides in
+    # multiples of 16. vram_mb is the registry entry's figure.
+    # prompt_style "natural": a Qwen3.5 encoder reads prompts as prose.
+    "moss-image": {
+        "max_side": 2048, "max_pixel_area": 2048 * 1024, "min_side": 512, "dimension_alignment": 16,
+        "width": 1024, "height": 1024, "default_steps": 25, "cfg_when_unset": 2.5,
+        "prompt_style": "natural", "engine": "comfy",
+        "vram_mb": _registry_vram_mb("moss-image", 9500), "ram_gb": 16.0,
+    },
+    # FLUX 3 Image Klein (distilled) through ComfyUI. Steps and cfg are the
+    # official distilled template's (image_flux3_klein_distilled_t2i: 15 steps,
+    # cfg 1, er_sde/simple, 1024x1024; the docs give 4-16 steps). The template's
+    # canvas is a ResolutionSelector at 1 MP; sides in multiples of 16.
+    "flux3-klein": {
+        "max_side": 2048, "max_pixel_area": 2048 * 1024, "min_side": 512, "dimension_alignment": 16,
+        "width": 1024, "height": 1024, "default_steps": 15, "cfg_when_unset": 1.0,
+        "prompt_style": "natural", "engine": "comfy",
+        "vram_mb": _registry_vram_mb("flux3-klein", 9500), "ram_gb": 16.0,
+    },
+    # MiniMax H3 stills through ComfyUI (video_model_registry "minimax-h3-t2i",
+    # where the measurements are). No CFG; sides in multiples of 32. The area is
+    # capped at the largest canvas rendered (1024x1024; 1344x768 also measured)
+    # and the short side at the smallest measured (768) until another size is
+    # rendered. prompt_style "natural": the Qwen3-VL encoder reads prose.
+    "minimax-h3-t2i": {
+        "max_side": 1344, "max_pixel_area": 1024 * 1024, "min_side": 768, "dimension_alignment": 32,
+        "width": 1024, "height": 1024, "default_steps": 30, "min_steps": 30, "cfg_when_unset": 0.0,
+        "prompt_style": "natural", "engine": "comfy",
+        # ram_gb: ComfyUI's resident RAM peaked at 27 GB on the H3 video render
+        # that loads the same files (video_model_registry); not measured for stills.
+        "vram_mb": _registry_vram_mb("minimax-h3-t2i", 11000), "ram_gb": 27.0,
     },
     # SDXL loads whole onto cards of 10 GB and up (vram_mb 8000: ~6.9 GB of fp16
     # weights plus the working set). Below that it runs with CPU model offload,
@@ -302,6 +426,22 @@ IMAGE_MODEL_LIMITS: dict[str, dict[str, Any]] = {
     # still wins, so the range is not hard-clamped.
     "qwen-image-21": {"family": "qwen-image-21", "steps_range": (10, 50), "cfg_range": (1.0, 5.0),
                       "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1},
+    # The official settings: 50 steps at cfg 3.0 (user guide, Base), 25 at 2.5
+    # (Comfy templates). Compared 2026-10-30 at 1024x1024, seed 1984, on a
+    # lettered poster and a full-length portrait: 12, 16, 20, 25, 35 and 50 steps
+    # all render the lettering exactly and the figure clean (12 a little
+    # smoother); cfg 2.5, 3, 4.5 and 6 all render clean, higher adding contrast.
+    # Distilled: cfg is fixed at 1 ("raising it does not help", ComfyUI docs).
+    "flux3-klein": {"family": "flux3-klein", "steps_range": (4, 16), "cfg_range": (1.0, 1.0),
+                    "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1,
+                    "distilled": True},
+    "moss-image": {"family": "moss-image", "steps_range": (12, 50), "cfg_range": (2.5, 6.0),
+                   "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1},
+    # MiniMax H3 stills: 30 steps is the template's default and the only count
+    # rendered clean (the template says fewer steps lose fine texture first; the
+    # 8-step turbo LoRA garbled lettering, see video_model_registry). No CFG.
+    "minimax-h3-t2i": {"family": "minimax-h3-t2i", "steps_range": (30, 50), "cfg_range": (0.0, 0.0),
+                       "min_dimensions": (768, 768), "hard_clamp": False, "force_max_workers": 1},
     # SDXL: guidance above 9 renders black images, so its range is enforced.
     "sd-xl": {"family": "sdxl", "steps_range": (20, 40), "cfg_range": (4.0, 9.0),
               "min_dimensions": (768, 768)},
@@ -320,7 +460,7 @@ IMAGE_MODEL_LIMITS: dict[str, dict[str, Any]] = {
                     "min_dimensions": (512, 512), "hard_clamp": False, "distilled": True},
     # The 0.6B's own price (vram_mb/ram_gb override the family's 1.6B figures):
     # peak allocated 5096 MB, the Gemma encoder's stage; peak RSS 15.3 GB. That
-    # plus the 1 GB admission margin fits an idle 8 GB card; the 1.6B does not.
+    # plus the 1 GB admission margin fits an idle 8 GB card with room to spare.
     "sana-sprint-0.6b": {"family": "sana", "steps_range": (1, 4), "cfg_range": (2.5, 8.0),
                          "min_dimensions": (512, 512), "hard_clamp": False, "distilled": True,
                          "vram_mb": 5100, "ram_gb": 15.5},
@@ -497,6 +637,21 @@ def subject_base_model_id(subject) -> str:
     return get_cast_train_base_setting()
 
 
+def _license_pairs(profile: dict[str, Any]) -> list:
+    """The profile's base model and, where it has one, its training adapter."""
+    pairs = [(profile, profile["name"])]
+    if profile.get("train_adapter"):
+        pairs.append((profile["train_adapter"], profile["train_adapter"].get("name")))
+    return pairs
+
+
+def license_entries():
+    """``(entry, name)`` for every stills / LoRA-base profile and training
+    adapter, as the gates hand them to model_license."""
+    for profile in MEDIA_MODEL_REGISTRY.values():
+        yield from _license_pairs(profile)
+
+
 def assert_train_ready(base_model_id: str) -> dict[str, Any]:
     """Return profile or raise ValueError if training cannot run."""
     p = get_profile(base_model_id)
@@ -504,6 +659,11 @@ def assert_train_ready(base_model_id: str) -> dict[str, Any]:
         raise ValueError(f"Unknown train base: {base_model_id}")
     if "lora_train" not in (p.get("roles") or []):
         raise ValueError(f"{p['id']} does not support LoRA training")
+    # Commercial-safe models: the base a LoRA is trained on, and the training
+    # adapter fused into it for the run.
+    blocked = model_license.first_block_reason(_license_pairs(p))
+    if blocked:
+        raise ValueError(blocked)
     if not p.get("train_ready"):
         note = p.get("train_status_note") or "Trainer not ready for this base."
         raise ValueError(
@@ -541,6 +701,27 @@ def train_base_missing_message(profile: dict[str, Any]) -> Optional[str]:
         "the Images page or Settings > Model libraries > Image, then train again. "
         "Training never downloads a base model on its own."
     )
+
+
+def train_recipe(base_model_id: str | None) -> dict[str, Any]:
+    """The base's declared training recipe; empty for a base that declares none."""
+    return dict((get_profile(base_model_id) or {}).get("train_recipe") or {})
+
+
+def train_vram_mb(profile: dict[str, Any], base_storage: str | None = None) -> int:
+    """The training peak to claim for a base, for the storage format the run uses."""
+    by_storage = profile.get("vram_train_mb_by_storage") or {}
+    return int(by_storage.get(base_storage) or profile.get("vram_train_mb") or 12000)
+
+
+def default_train_steps(base_model_id: str | None, image_count: int) -> Optional[int]:
+    """Steps for a run that names none, from the base's recipe. None when the
+    base declares no recipe and the trainer's own rule applies."""
+    r = train_recipe(base_model_id)
+    if not r.get("steps_per_image"):
+        return None
+    steps = int(image_count) * int(r["steps_per_image"])
+    return min(int(r["steps_max"]), max(int(r["steps_min"]), steps))
 
 
 def lora_compatible_with_inference(base_model_id: str, inference_model: str | None) -> bool:

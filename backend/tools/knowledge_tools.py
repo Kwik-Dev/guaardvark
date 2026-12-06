@@ -23,6 +23,9 @@ from backend.services.agent_tools import BaseTool, ToolParameter, ToolResult
 logger = logging.getLogger(__name__)
 
 _MAX_TEXT = 1200
+# Characters of passages one read_document_section call returns (inside its
+# observation_chars with the header).
+SECTION_PAGE_CHARS = 5200
 
 # RAPTOR writes corpus-level summaries into the same table as the documents they
 # were built from (backend/services/raptor_service.py). They are retrievable
@@ -308,6 +311,7 @@ class DocumentOutlineTool(BaseTool):
     """Show the section structure of one indexed document."""
 
     name = "get_document_outline"
+    reads_outside = "an indexed document"
     read_only = True
     observation_chars = 3000  # a heading per line
     description = (
@@ -373,12 +377,81 @@ class DocumentOutlineTool(BaseTool):
                           metadata={"sections": len(rows)})
 
 
+def _without_overlap(previous: str, text: str, longest: int = 600) -> str:
+    """``text`` less the start it repeats from the end of ``previous``: the
+    indexer overlaps neighboring passages so each embeds with some context."""
+    for size in range(min(longest, len(previous), len(text)), 19, -1):
+        if previous.endswith(text[:size]):
+            return text[size:]
+    return text
+
+
+def document_text(ref: Any, limit: int) -> Tuple[Optional[str], str, Optional[str]]:
+    """The stored text of one indexed document, as ``(text, name, error)``.
+
+    ``ref`` is the document_id list_documents prints or the exact filename.
+    The passages are joined in document order, as read_document_section reads
+    them, without the overlap between neighbors. Reading stops once the text
+    passes ``limit`` characters; a caller that refuses text that long can then
+    say so.
+    """
+    ref = str(ref or "").strip()
+    if not ref:
+        return None, "", "Name the document: the number list_documents prints, or its exact filename."
+    table, err = _table()
+    if err:
+        return None, ref, err
+    key, problem = _document_key(ref) if re.fullmatch(r"(?:doc_)?\d+(?:_\w*)?", ref) else (None, None)
+    if problem:
+        return None, ref, problem
+    if key is not None:
+        where, params = f"{_DOC_KEY} = %s", (key,)
+    else:
+        key, _shown, early = _choose_document(table, ref, None)
+        if early:
+            return None, ref, early.error or early.output
+        where, params = "metadata_->>'source_filename' = %s", (ref,)
+        if key is not None:
+            where += f" AND {_DOC_KEY} = %s"
+            params += (key,)
+    parts: List[str] = []
+    name, last = ref, ""
+    used, offset, page = 0, 0, 200
+    while used <= limit:
+        rows, qerr = _query(f'SELECT text, metadata_ FROM "{table}" WHERE {where} ORDER BY id LIMIT %s OFFSET %s',
+                            params + (page, offset))
+        if qerr:
+            return None, ref, f"Query failed: {qerr}"
+        for text, meta in rows or []:
+            m = _meta(meta)
+            name = m.get("source_filename") or name
+            raw = (m.get("original_text") or text or "").strip()
+            body = _without_overlap(last, raw).strip()
+            last = raw
+            if body:
+                parts.append(body)
+                used += len(body) + 1
+            if used > limit:
+                break
+        if not rows or len(rows) < page:
+            break
+        offset += page
+    if not parts:
+        return None, ref, (f"No indexed text for document {ref}. Index it first (index_document), or "
+                           "check the name with list_documents.")
+    return "\n".join(parts).strip(), name, None
+
+
 class ReadDocumentSectionTool(BaseTool):
     """Read the indexed passages of a specific section or page."""
 
     name = "read_document_section"
+    reads_outside = "an indexed document"
     read_only = True
-    observation_chars = 2000  # a section is up to _MAX_TEXT (1200) characters plus its header
+    # A page of passages plus the header; SECTION_PAGE_CHARS keeps the page
+    # inside it, so the offset the reply gives starts at the first passage
+    # the model did not see.
+    observation_chars = 6000
     description = (
         "Read the stored text of an indexed document, without searching, in document order. Pass "
         "source_filename plus heading_path or page_label from get_document_outline to read one "
@@ -386,9 +459,9 @@ class ReadDocumentSectionTool(BaseTool):
         "'(no section)' reads the passages the outline lists under that label (no heading and no "
         "page, e.g. a plain .txt file); any other heading_path matches every section whose path "
         "contains the text (case-insensitive), so a short value can return several sections. With "
-        "neither, it reads the whole document from the start. Returns up to 25 passages per call, "
-        "each cut at 1,200 characters and labelled with its section or page as the outline names "
-        "it; the header gives the total and the offset for the next call. When several indexed "
+        "neither, it reads the whole document from the start. Returns the passages that fit in one "
+        "page (up to 25), each cut at 1,200 characters and labelled with its section or page as the "
+        "outline names it; the header gives the total and the offset for the next call. When several indexed "
         "files share the filename, the reply lists them with their document_id and no text: call "
         "again with document_id. To locate a topic first "
         "use search_knowledge_base; for a file that is not indexed, process_file."
@@ -477,10 +550,8 @@ class ReadDocumentSectionTool(BaseTool):
             head += f" · page {page_label}"
         if not heading_path and not page_label:
             head += " · whole document"
-        span = f"passages {offset + 1}-{offset + len(rows)}" + (f" of {total}" if total is not None else "")
-        lines = [f"{head} — {span}"]
-        if total is not None and offset + len(rows) < total:
-            lines.append(f"(more: call again with offset={offset + len(rows)})")
+        passages, used = [], 0
+        any_ocr = False
         for i, (text, meta) in enumerate(rows, 1):
             m = _meta(meta)
             # Chunks are stored with a contextual prefix for embedding; show the raw text.
@@ -488,14 +559,33 @@ class ReadDocumentSectionTool(BaseTool):
             if len(body) > _MAX_TEXT:
                 body = body[:_MAX_TEXT].rstrip() + "…"
             label = _section_label(m.get("heading_path"), m.get("page_label"))
-            lines.append(f"\n[{i}] {label}\n{body}")
-        return ToolResult(success=True, output="\n".join(lines), metadata={"passages": len(rows)})
+            if m.get("text_quality") == "ocr":
+                label += " · OCR"
+                any_ocr = True
+            block = f"\n[{offset + i}] {label}\n{body}"
+            if passages and used + len(block) > SECTION_PAGE_CHARS:
+                break
+            passages.append(block)
+            used += len(block)
+        shown_to = offset + len(passages)
+        span = f"passages {offset + 1}-{shown_to}" + (f" of {total}" if total is not None else "")
+        lines = [f"{head} — {span}"]
+        if total is not None and shown_to < total:
+            lines.append(f"(more: call again with offset={shown_to})")
+        if any_ocr:
+            from backend.utils.page_ocr import OCR_NOTE
+            lines.append(OCR_NOTE)
+        lines.extend(passages)
+        return ToolResult(success=True, output="\n".join(lines),
+                          metadata={"passages": len(passages), "next_offset": shown_to
+                                    if total is not None and shown_to < total else None})
 
 
 class CorpusSummaryTool(BaseTool):
     """Retrieve corpus-level summaries produced by the RAPTOR pass."""
 
     name = "summarize_corpus"
+    reads_outside = "an indexed document"
     read_only = True
     observation_chars = 3000  # the summaries are the answer
     description = (

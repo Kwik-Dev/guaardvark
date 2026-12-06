@@ -3,14 +3,16 @@ GPU Orchestrator API — REST endpoints for GPU memory management.
 
 Provides:
     GET  /api/gpu/memory/status   — VRAM usage, loaded models, tier, eviction queue
-    POST /api/gpu/memory/intent   — Frontend signals route navigation intent
+    POST /api/gpu/memory/intent   — Frontend signals route navigation intent, or a Start click (user_start)
     GET  /api/gpu/memory/tier     — Get current quality tier
     POST /api/gpu/memory/tier     — Set quality tier (speed/balanced/quality)
     POST /api/gpu/memory/evict    — Force-evict a specific model
     POST /api/gpu/memory/release-kept-image — Unload an image model kept after a batch
+    POST /api/gpu/memory/release-auxiliary — Unload reranker/docling/whisper for a worker's job
     POST /api/gpu/memory/preload  — Manually preload a model
     POST /api/gpu/memory/begin-use — Pin a registered slot while it is in use
     POST /api/gpu/memory/end-use  — Drop one pin taken with begin-use
+    GET  /api/gpu/memory/holder   — Who holds the GPU exclusively now, if anyone
 
 Auto-discovered by blueprint_discovery.py.
 Note: /api/gpu is already used by gpu_api.py (coordinator), so this uses /api/gpu/memory.
@@ -18,6 +20,8 @@ Note: /api/gpu is already used by gpu_api.py (coordinator), so this uses /api/gp
 
 import logging
 from flask import Blueprint, jsonify, request
+
+from backend.services.gpu_memory_orchestrator import GpuShortError
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +44,37 @@ def gpu_status():
         return jsonify({"error": str(e)}), 500
 
 
+@gpu_orchestrator_bp.route("/holder", methods=["GET"])
+def gpu_holder():
+    """Who holds the GPU for an exclusive job (a video render, training), if anyone.
+
+    Reads the in-process job gate and the cross-process lease file, the two
+    places a render or training run claims the card. A plugin in its own
+    process (Audio Foundry) asks before loading a model, so it waits for the
+    job instead of loading beside it and running out of memory.
+    """
+    from backend.services.gpu_resource_policy import gpu_holder_now
+    holder = gpu_holder_now()
+    return jsonify({"held": holder is not None, "holder": holder}), 200
+
+
 @gpu_orchestrator_bp.route("/intent", methods=["POST"])
 def gpu_intent():
-    """Receive navigation intent from frontend. Triggers predictive model management."""
+    """Receive navigation intent from frontend. Triggers predictive model management.
+
+    ``user_start: true`` means a person clicked Start for the route's plugins:
+    their earlier disable is lifted and the reply carries ``success``,
+    ``error`` and ``started`` (see plugin_bridge.start_route_plugins).
+    """
     data = request.get_json(silent=True) or {}
     route = data.get("route", "/")
 
     try:
-        result = _get_orch().prepare_for_route(route)
+        if data.get("user_start") is True:
+            from backend.services.plugin_bridge import start_route_plugins
+            result = start_route_plugins(route, prepare=_get_orch().prepare_for_route)
+        else:
+            result = _get_orch().prepare_for_route(route)
         return jsonify(result), 200
     except Exception as e:
         logger.error(f"GPU intent error: {e}")
@@ -110,6 +137,21 @@ def gpu_release_kept_image():
     return jsonify({"success": True, "released": released}), 200
 
 
+@gpu_orchestrator_bp.route("/release-auxiliary", methods=["POST"])
+def gpu_release_auxiliary():
+    """Unload the reranker, docling and faster-whisper from this process and empty
+    its CUDA cache. GPU jobs in worker processes call this when a booking is
+    still short after their own reclaim (gpu_resource_policy). A model in use
+    stays. Answers with the MB this process gave back."""
+    from backend.services.gpu_resource_policy import release_auxiliary_models_here
+
+    freed_mb = release_auxiliary_models_here()
+    if freed_mb:
+        # WARNING so it reaches backend.log, which keeps WARNING and up.
+        logger.warning("Reclaim: gave back ~%sMB of GPU memory for a job in another process", freed_mb)
+    return jsonify({"success": True, "freed_mb": freed_mb}), 200
+
+
 @gpu_orchestrator_bp.route("/preload", methods=["POST"])
 def gpu_preload():
     """Request preloading a model. Registers intent but actual loading is up to the caller.
@@ -138,16 +180,55 @@ def gpu_preload():
         if exclusive:
             _force_unload_ollama_models()
 
-        slot = _get_orch().request_model(
-            slot_id,
-            vram_estimate_mb=vram_mb,
-            priority=priority,
-            exclusive=exclusive,
-        )
+        def _request():
+            return _get_orch().request_model(
+                slot_id,
+                vram_estimate_mb=vram_mb,
+                priority=priority,
+                exclusive=exclusive,
+            )
+
+        try:
+            slot = _request()
+        except GpuShortError:
+            # The refusal is raised inside request_model, whose own reclaim does
+            # not reach the models ComfyUI kept from an earlier render. Free
+            # those when nothing is using them and ask once more.
+            if not (exclusive and _free_idle_comfyui_if_short(int(vram_mb))):
+                raise
+            slot = _request()
+        if exclusive:
+            _free_idle_comfyui_if_short(int(vram_mb))
         return jsonify({"success": True, "slot": slot.to_dict()}), 200
+    except GpuShortError as e:
+        # 409, not 500: the caller must not load. No slot was registered.
+        logger.info("GPU preload refused for %s: %s", slot_id, e)
+        return jsonify({"error": str(e), "refused": True}), 409
     except Exception as e:
         logger.error(f"GPU preload error: {e}")
         return jsonify({"error": str(e)}), 500
+
+
+def _free_idle_comfyui_if_short(vram_mb: int) -> bool:
+    """Unload ComfyUI's resident models when a whole-card request finds the card
+    short and no job is using them. Returns True when ComfyUI was asked.
+
+    An exclusive request evicts the registry and Ollama; models ComfyUI kept
+    from an earlier render are in neither. Never raises.
+    """
+    try:
+        from backend.services.gpu_resource_policy import free_comfyui_vram, gpu_holder_now
+        from backend.utils.gpu_check import comfyui_generating
+
+        vram = _get_orch()._get_vram_info()
+        if not vram.get("success") or vram.get("available_mb", 0) >= vram_mb:
+            return False
+        if gpu_holder_now() is not None or comfyui_generating():
+            return False
+        return free_comfyui_vram(timeout=3.0)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("idle ComfyUI free skipped: %s", e)
+        return False
 
 
 def _default_vram_mb(slot_id: str) -> int:

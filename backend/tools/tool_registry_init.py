@@ -404,7 +404,7 @@ def register_system_tools() -> List[str]:
     category = "system"
 
     try:
-        from backend.tools.system_tools import FindFilesTool, SystemCommandTool
+        from backend.tools.system_tools import FindFilesTool, ReadFileTool, SearchFilesTool, SystemCommandTool
 
         register_tool(SystemCommandTool())
         registered.append("system_command")
@@ -416,10 +416,39 @@ def register_system_tools() -> List[str]:
         _tool_categories["find_files"] = category
         logger.debug("Registered: FindFilesTool")
 
+        for tool in (SearchFilesTool(), ReadFileTool()):
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = category
+            logger.debug("Registered: %s", type(tool).__name__)
+
     except ImportError as e:
         logger.error(f"Failed to import system tools: {e}")
     except Exception as e:
         logger.error(f"Failed to register system tools: {e}")
+
+    return registered
+
+
+def register_research_tools() -> List[str]:
+    """Register the reader for tool results the chat kept in full (research_workspace)."""
+    global _tool_categories
+    registered = []
+    category = "research"
+
+    try:
+        from backend.tools.research_tools import NoteTool, ReadResultTool, ScanTool
+
+        for tool in (ReadResultTool(), NoteTool(), ScanTool()):
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = category
+        logger.debug("Registered: research tools %s", registered)
+
+    except ImportError as e:
+        logger.error(f"Failed to import research tools: {e}")
+    except Exception as e:
+        logger.error(f"Failed to register research tools: {e}")
 
     return registered
 
@@ -629,6 +658,15 @@ def register_image_tools() -> List[str]:
         logger.warning(f"Failed to register music-video tool: {e}")
 
     try:
+        from backend.tools.video_style_tools import AnalyzeVideoStyleTool
+        register_tool(AnalyzeVideoStyleTool())
+        registered.append("analyze_video_style")
+        _tool_categories["analyze_video_style"] = "image"
+        logger.debug("Registered: AnalyzeVideoStyleTool")
+    except Exception as e:
+        logger.warning(f"Failed to register video style tool: {e}")
+
+    try:
         from backend.tools.video_pipeline_tools import FilmCrewTool
         register_tool(FilmCrewTool())
         registered.append("start_film_crew")
@@ -636,6 +674,25 @@ def register_image_tools() -> List[str]:
         logger.debug("Registered: FilmCrewTool")
     except Exception as e:
         logger.warning(f"Failed to register film-crew tool: {e}")
+
+    try:
+        from backend.tools.varkvid_tools import RenderVarkVidTool, ReviseVarkVidTool, VarkVidTool
+        for tool in (VarkVidTool(), RenderVarkVidTool(), ReviseVarkVidTool()):
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = "image"
+        logger.debug("Registered: VarkVid tools")
+    except Exception as e:
+        logger.warning(f"Failed to register VarkVid tools: {e}")
+
+    try:
+        from backend.tools.gif_tools import MakeGifTool
+        register_tool(MakeGifTool())
+        registered.append("make_gif")
+        _tool_categories["make_gif"] = "image"
+        logger.debug("Registered: MakeGifTool")
+    except Exception as e:
+        logger.warning(f"Failed to register GIF tool: {e}")
 
     try:
         from backend.tools.image_tools import EditImageTool
@@ -654,6 +711,7 @@ def register_image_tools() -> List[str]:
         ("InpaintImageTool", "inpaint_image"),
         ("OutpaintImageTool", "outpaint_image"),
         ("GenerateIdentityTool", "generate_identity"),
+        ("GenerateModel3DTool", "generate_3d_model"),
     ]
     for _cls_name, _tool_name in _photo_tools:
         try:
@@ -669,18 +727,20 @@ def register_image_tools() -> List[str]:
 
 
 def register_audio_tools() -> List[str]:
-    """Register music and speech for MCP clients.
+    """Register speech everywhere and music for MCP clients.
 
-    Registered only in the MCP server process, so chat's tool choice is unchanged;
-    agents connected over MCP get the Audio Foundry that the Studio's Audio page uses.
+    Chat offers speech only when a message asks to hear something
+    (unified_chat_engine.user_wants_speech). Music is registered only in the MCP
+    server process, so chat does not make songs; agents connected over MCP get
+    the Audio Foundry that the Studio's Audio page uses.
     """
     from backend.utils.backend_http import in_mcp_process
 
     registered = []
-    if not in_mcp_process():
-        return registered
-    for _cls_name, _tool_name in (("GenerateMusicTool", "generate_music"),
-                                  ("GenerateSpeechTool", "generate_speech")):
+    tools = [("GenerateSpeechTool", "generate_speech")]
+    if in_mcp_process():
+        tools.insert(0, ("GenerateMusicTool", "generate_music"))
+    for _cls_name, _tool_name in tools:
         try:
             from backend.tools import audio_tools as _audio_tools
             register_tool(getattr(_audio_tools, _cls_name)())
@@ -724,6 +784,23 @@ def register_test_execution_tools() -> List[str]:
     return registered
 
 
+def register_schedule_tools() -> List[str]:
+    """Register the scheduling tools (chat-callable wrappers around /api/night-shift)."""
+    global _tool_categories
+    registered = []
+    try:
+        from backend.tools.schedule_tools import ScheduleJobTool, ScheduledJobsTool
+
+        for cls in (ScheduleJobTool, ScheduledJobsTool):
+            tool = cls()
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = "schedule"
+    except Exception as e:
+        logger.error(f"Failed to register schedule tools: {e}")
+    return registered
+
+
 def register_outreach_tools() -> List[str]:
     """Register social outreach tools (chat-callable wrappers around the
     /api/social-outreach/* endpoints)."""
@@ -738,7 +815,7 @@ def register_outreach_tools() -> List[str]:
             OutreachDraftPostTool,
             OutreachApproveDraftTool,
             OutreachRejectDraftTool,
-            OutreachRunPassTool,
+            OutreachPostDraftTool,
             OutreachExecuteIntentTool,
         )
 
@@ -748,7 +825,7 @@ def register_outreach_tools() -> List[str]:
             OutreachDraftPostTool,
             OutreachApproveDraftTool,
             OutreachRejectDraftTool,
-            OutreachRunPassTool,
+            OutreachPostDraftTool,
             OutreachExecuteIntentTool,
         ):
             tool = cls()
@@ -889,6 +966,7 @@ def initialize_all_tools() -> ToolRegistry:
     _registered_tools.extend(register_system_tools())
     _registered_tools.extend(register_memory_tools())
     _registered_tools.extend(register_records_tools())
+    _registered_tools.extend(register_research_tools())
     _registered_tools.extend(register_rag_tools())
     _registered_tools.extend(register_media_tools())
     _registered_tools.extend(register_image_tools())
@@ -896,6 +974,7 @@ def initialize_all_tools() -> ToolRegistry:
     _registered_tools.extend(register_test_execution_tools())
     _registered_tools.extend(register_agent_control_tools())
     _registered_tools.extend(register_outreach_tools())
+    _registered_tools.extend(register_schedule_tools())
     _registered_tools.extend(register_connection_tools())
     _registered_tools.extend(register_workstation_tools())
 

@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from service.config import SwarmConfig, load_config, check_internet
+from service.config import NO_PREFERENCE, SwarmConfig, load_config, check_internet
 from service.deps_check import collect_dependency_status
 from service.models import generate_swarm_id
 from service.orchestrator import SwarmOrchestrator
@@ -104,6 +105,9 @@ class LaunchRequest(BaseModel):
     dry_run: bool = False
     self_code: bool = False
     acknowledge_dirty_tree: bool = False
+    # The backend for tasks that name none. Unset, such a task runs on the
+    # first installed local backend and never on a hosted one.
+    default_backend: Optional[str] = None
 
 
 class MergeRequest(BaseModel):
@@ -115,6 +119,8 @@ class CleanupRequest(BaseModel):
     swarm_id: Optional[str] = None
     repo_path: Optional[str] = None
     delete_branches: bool = False
+    # Also delete branches whose commits were never merged (their only copy).
+    discard_unmerged: bool = False
     all: bool = False
 
 
@@ -147,6 +153,22 @@ async def lifespan(app):
 
 
 # --- App ---
+
+# The backend and the Studio poll /health and the status endpoints every few
+# seconds, which buried everything else in this service's log. Successful reads
+# are not logged; writes (the requests that did something) and every error are.
+class _QuietReadsFilter(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            try:
+                return not (args[1] in ("GET", "HEAD") and int(args[4]) < 400)
+            except (TypeError, ValueError):
+                return True
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietReadsFilter())
 
 app = FastAPI(title="Swarm Orchestrator", version="0.1.0", lifespan=lifespan)
 
@@ -312,6 +334,23 @@ def launch_swarm(req: LaunchRequest):
             "warning_count": len(warnings),
         }
 
+    default_backend = (req.default_backend or "").strip().lower()
+    if default_backend in NO_PREFERENCE:
+        default_backend = None
+    elif default_backend not in _config.backends:
+        raise HTTPException(
+            400, f"Unknown backend: {default_backend} (configured: {', '.join(_config.backends) or 'none'})")
+
+    # A plan no installed backend would run is refused once, here, instead of
+    # starting and failing task by task.
+    try:
+        cannot_run = _config.plan_cannot_run(
+            parse_plan(plan_path), online=_online(req.flight_mode), default=default_backend)
+    except ValueError:
+        cannot_run = ""  # a plan that does not parse is reported by the launch below
+    if cannot_run:
+        raise HTTPException(409, cannot_run)
+
     orch = SwarmOrchestrator(repo_path, _config)
 
     try:
@@ -320,6 +359,7 @@ def launch_swarm(req: LaunchRequest):
             flight_mode=req.flight_mode,
             max_agents=req.max_agents,
             auto_merge=auto_merge,
+            default_backend=default_backend,
         )
     except ValueError as e:
         # plan parse failed — don't register a broken swarm
@@ -334,6 +374,12 @@ def launch_swarm(req: LaunchRequest):
         "swarm_id": swarm_id,
         "message": f"Swarm launched: {swarm_id}",
     }
+
+
+def _online(flight_mode: Optional[bool] = None) -> bool:
+    """Whether a swarm launched now would run online, as the orchestrator decides it."""
+    flight = _config.flight_mode if flight_mode is None else flight_mode
+    return not flight and check_internet(_config.offline_ping_target, _config.offline_ping_timeout)
 
 
 # --- Status ---
@@ -547,7 +593,13 @@ def merge_swarm(req: MergeRequest):
 @app.post("/swarm/cleanup")
 def cleanup_swarm(req: CleanupRequest):
     """Remove worktrees and branches for a swarm."""
-    repo_path = Path(req.repo_path) if req.repo_path else _get_default_repo()
+    # A swarm launched on another repository has its worktrees there.
+    with _lock:
+        tracked = _active_orchestrators.get(req.swarm_id) if req.swarm_id else None
+    if req.repo_path:
+        repo_path = Path(req.repo_path)
+    else:
+        repo_path = tracked.repo_path if tracked else _get_default_repo()
     if not repo_path:
         raise HTTPException(400, "No repo path available")
 
@@ -569,97 +621,176 @@ def cleanup_swarm(req: CleanupRequest):
     if not req.swarm_id:
         raise HTTPException(400, "Specify swarm_id or use all=true")
 
+    # cleanup_all removes the swarm's folder: it must be one below the base.
+    try:
+        swarm_dir = _contained(repo_path / worktree_base, req.swarm_id)
+    except ValueError:
+        raise HTTPException(400, "invalid swarm_id")
+    if swarm_dir.parent != Path(os.path.abspath(repo_path / worktree_base)):
+        raise HTTPException(400, "invalid swarm_id")
+
     mgr = WorktreeManager.load_existing(repo_path, req.swarm_id, worktree_base)
     if not mgr:
         raise HTTPException(404, f"Swarm not found: {req.swarm_id}")
 
-    count = mgr.cleanup_all(delete_branches=req.delete_branches)
+    count = mgr.cleanup_all(delete_branches=req.delete_branches, discard_unmerged=req.discard_unmerged)
 
     with _lock:
         _active_orchestrators.pop(req.swarm_id, None)
 
+    message = f"Cleaned up {count} worktrees for {req.swarm_id}"
+    if mgr.kept_branches:
+        message += (f". Kept {len(mgr.kept_branches)} branch(es) with work that was never merged: "
+                    f"{', '.join(mgr.kept_branches)}")
     return {
         "success": True,
-        "message": f"Cleaned up {count} worktrees for {req.swarm_id}",
+        "message": message,
         "worktrees_removed": count,
+        "branches_kept": mgr.kept_branches,
     }
 
 
 # --- Templates ---
 
+_SHIPPED_PLANS = "plugins/swarm/templates"
+# Plans a person writes are their data, kept out of the checkout: a saved plan
+# under the tracked templates folder made the tree dirty, and a self-code
+# swarm refuses to start on a dirty tree.
+_SAVED_PLANS = "data/outputs/swarm_plans"
+
+
+def _plan_dirs() -> list[tuple[Path, str, bool]]:
+    """(folder, its path relative to the install root, saved by a person),
+    saved plans first so a saved copy of a shipped template wins."""
+    shipped = Path(__file__).parent.parent / "templates"
+    root = Path(os.environ.get("GUAARDVARK_ROOT") or shipped.parents[2])
+    return [(root / _SAVED_PLANS, _SAVED_PLANS, True), (shipped, _SHIPPED_PLANS, False)]
+
+
 @app.get("/swarm/templates")
 def list_templates():
-    """List available swarm plan templates."""
-    template_dir = Path(__file__).parent.parent / "templates"
-    if not template_dir.exists():
-        return {"success": True, "templates": []}
-
+    """List the plan templates: the shipped ones and the ones saved here."""
     templates = []
-    for f in sorted(template_dir.glob("*.md")):
-        lines = f.read_text().split("\n")
-        title = lines[0].lstrip("# ").strip() if lines else f.stem
-        desc = ""
-        for line in lines[1:]:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                desc = line
-                break
+    seen = set()
+    for folder, relative, saved in _plan_dirs():
+        if not folder.exists():
+            continue
+        for f in sorted(folder.glob("*.md")):
+            if f.name in seen or (saved and f.name.startswith("plan_")):
+                # plan_<timestamp>.md files are one-off launches, not templates.
+                continue
+            seen.add(f.name)
+            task_count = _task_count(f)
+            if not task_count:
+                # A file with no tasks cannot be launched, so it is not offered.
+                continue
+            text = f.read_text()
+            title, desc = _plan_title_and_summary(text, f.stem)
 
-        # count tasks by counting ## headings
-        task_count = sum(1 for line in lines if line.startswith("## ") and not line.startswith("### "))
+            templates.append({
+                "filename": f.name,
+                # What the launch takes as plan_path.
+                "plan_path": f"{relative}/{f.name}",
+                "saved": saved,
+                "title": title,
+                "description": desc,
+                "task_count": task_count,
+                # {NAMES} the feature that owns this plan fills in before it
+                # launches it; launched as it is, agents get the bare names.
+                "placeholders": sorted(set(_PLACEHOLDER_RE.findall(text))),
+            })
 
-        templates.append({
-            "filename": f.name,
-            "path": str(f),
-            "title": title,
-            "description": desc,
-            "task_count": task_count,
-        })
-
+    templates.sort(key=lambda t: t["filename"])
     return {"success": True, "templates": templates, "count": len(templates)}
+
+
+_PLACEHOLDER_RE = re.compile(r"\{([A-Z][A-Z0-9_]+)\}")
+_PLAN_FIELD_RE = re.compile(r"^(?:-\s*)?(?:files?|depends?(?:_?on)?|deps|backend|assign\s+to|description)\s*:",
+                            re.IGNORECASE)
+
+
+def _plan_title_and_summary(text: str, fallback_title: str) -> tuple[str, str]:
+    """A plan's name and one-sentence summary, as a template card shows them.
+
+    The name is the "# " heading without its "Swarm Plan:" prefix; a plan with
+    none is named after its file. The summary is the first sentence of the
+    prose under that heading, and empty when the plan goes straight to tasks.
+    """
+    lines = text.split("\n")
+    title = ""
+    start = 0
+    for i, line in enumerate(lines):
+        if line.startswith("# "):
+            title = re.sub(r"^swarm\s+plan\s*:\s*", "", line[2:].strip(), flags=re.IGNORECASE)
+            start = i + 1
+            break
+        if line.startswith("#"):
+            break
+    title = title or fallback_title.replace("_", " ").replace("-", " ").strip().capitalize()
+
+    paragraph: list[str] = []
+    for line in lines[start:]:
+        line = line.strip()
+        if line.startswith(("#", "```")) or _PLAN_FIELD_RE.match(line):
+            break
+        if line:
+            paragraph.append(line)
+        elif paragraph:
+            break
+    summary = " ".join(paragraph)
+    sentence = re.match(r"(.+?[.!?])(?:\s|$)", summary)
+    return title, (sentence.group(1) if sentence else summary)
+
+
+def _task_count(plan_file: Path) -> int:
+    """How many tasks the launch would run: the parser's count, so a heading
+    that is not a task is not counted as one."""
+    try:
+        return len(parse_plan(str(plan_file)))
+    except Exception:  # noqa: BLE001 - a plan that does not parse has no tasks to run
+        return 0
 
 
 @app.get("/swarm/templates/{filename}")
 def get_template(filename: str):
     """Get the raw content of a template."""
-    template_dir = Path(__file__).parent.parent / "templates"
-    try:
-        template_path = _contained(template_dir, filename)
-    except ValueError:
-        raise HTTPException(404, f"Template not found: {filename}")
-
-    if not template_path.exists() or not template_path.suffix == ".md":
-        raise HTTPException(404, f"Template not found: {filename}")
-
-    return {
-        "success": True,
-        "filename": filename,
-        "content": template_path.read_text(),
-    }
+    for folder, relative, _saved in _plan_dirs():
+        try:
+            template_path = _contained(folder, filename)
+        except ValueError:
+            continue
+        if template_path.exists() and template_path.suffix == ".md":
+            return {
+                "success": True,
+                "filename": filename,
+                "plan_path": f"{relative}/{filename}",
+                "content": template_path.read_text(),
+            }
+    raise HTTPException(404, f"Template not found: {filename}")
 
 
 @app.post("/swarm/templates/save")
 def save_template(req: SavePlanRequest):
-    """Save a new or existing plan template."""
-    template_dir = Path(__file__).parent.parent / "templates"
-    template_dir.mkdir(parents=True, exist_ok=True)
-    
+    """Save a plan a person wrote, beside the shipped templates in the list."""
+    folder, relative, _saved = _plan_dirs()[0]
+    folder.mkdir(parents=True, exist_ok=True)
+
     filename = req.filename
     if not filename.endswith(".md"):
         filename += ".md"
-        
+
     # sanitize filename
-    import re
     filename = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)
-    
+
     try:
-        template_path = _contained(template_dir, filename)
+        template_path = _contained(folder, filename)
     except ValueError:
         raise HTTPException(400, f"invalid template filename: {filename}")
-    
+
     try:
         template_path.write_text(req.content)
-        return {"success": True, "message": f"Template saved: {filename}", "filename": filename}
+        return {"success": True, "message": f"Plan saved: {filename}", "filename": filename,
+                "plan_path": f"{relative}/{filename}"}
     except Exception as e:
         raise HTTPException(500, f"Failed to save template: {e}")
 
@@ -703,20 +834,19 @@ def check_connectivity():
 @app.get("/swarm/history")
 def swarm_history(limit: int = 20):
     """List past swarm runs from saved results on disk."""
-    repo_path = _get_default_repo()
-    if not repo_path:
-        return {"success": True, "swarms": [], "count": 0}
-
+    # The default repository, and any other repository a tracked swarm ran on.
+    repos = [_get_default_repo()]
+    with _lock:
+        repos += [o.repo_path for o in _active_orchestrators.values()]
     worktree_base = _config.worktree_base if _config else ".swarm-worktrees"
-    swarm_base = repo_path / worktree_base
-
-    if not swarm_base.exists():
-        return {"success": True, "swarms": [], "count": 0}
+    swarm_dirs = []
+    for repo_path in dict.fromkeys(r for r in repos if r):
+        swarm_base = repo_path / worktree_base
+        if swarm_base.exists():
+            swarm_dirs += [d for d in swarm_base.iterdir() if d.is_dir()]
 
     swarms = []
-    for d in sorted(swarm_base.iterdir(), key=lambda x: x.name, reverse=True):
-        if not d.is_dir():
-            continue
+    for d in sorted(swarm_dirs, key=lambda x: x.name, reverse=True):
         result_file = d / "result.json"
         if result_file.exists():
             with open(result_file) as f:
@@ -728,6 +858,7 @@ def swarm_history(limit: int = 20):
                 "flight_mode": data.get("flight_mode", False),
                 "total_cost_usd": data.get("total_cost_usd", 0),
                 "total_tokens": data.get("total_tokens", 0),
+                "usage_reported": bool(data.get("usage_reported")),
                 "started_at": data.get("started_at"),
                 "completed_at": data.get("completed_at"),
                 "task_count": len(data.get("tasks", [])),

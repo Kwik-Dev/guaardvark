@@ -9,11 +9,18 @@ set -uo pipefail
 HEALTH_URL="http://127.0.0.1:11434/"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$PROJECT_ROOT/scripts/lib/proc_owner.sh"   # proc_alive
 PIDS_DIR="$PROJECT_ROOT/pids"
 LOGS_DIR="$PROJECT_ROOT/logs"
 PID_FILE="$PIDS_DIR/ollama.pid"
 
 mkdir -p "$PIDS_DIR" "$LOGS_DIR"
+
+# No Ollama cloud models or Ollama web search (remote inference on ollama.com):
+# chat runs on this machine. A value set in the environment wins. Reaches the
+# `ollama serve` started below; a systemd Ollama reads start.sh's drop-in instead.
+export OLLAMA_NO_CLOUD="${OLLAMA_NO_CLOUD:-1}"
 
 # Step 1: Check if already running
 if curl -sf --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
@@ -75,7 +82,7 @@ echo "Warning: Ollama may not have started (health check timed out after 20s)"
 # Clean up PID file if process didn't respond
 if [ -f "$PID_FILE" ]; then
     pid=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && ! proc_alive "$pid"; then
         rm -f "$PID_FILE"
     fi
 fi

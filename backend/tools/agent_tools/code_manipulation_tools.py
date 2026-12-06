@@ -14,11 +14,12 @@ These tools enable Claude Code-like behavior:
 import logging
 import os
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 from backend.services.agent_tools import BaseTool, ToolParameter, ToolResult, register_tool
 from backend.tools.llama_code_tools import (
     read_code,
+    rooted_at,
     search_code,
     list_files,
     verify_change
@@ -28,6 +29,7 @@ from backend.utils.backend_http import is_mcp_transport
 from backend.utils.display_paths import display_text
 import json
 import ast
+from contextlib import contextmanager
 from datetime import datetime
 from backend.services.guarded_code_service import (
     GuardedCodeError,
@@ -143,6 +145,10 @@ def _is_edit_forbidden(filepath: str) -> tuple[bool, str | None]:
 # to 5.3 characters per token, so 60,000 characters is at most about 17,000
 # tokens. 43 of its 1,964 tracked source files are longer and come back in pages.
 READ_CODE_PAGE_CHARS = 60_000
+# What a read_code page in Guaardvark's own chat leaves for everything around
+# the file text: the header (path, counts, SHA-256, mtime), the "Showing
+# lines" line, the next-page footer and the chat's observation wrapper.
+READ_CODE_CHAT_RESERVE = 1_500
 
 _CONTENT_START = "========== FILE CONTENT START ==========\n"
 _CONTENT_END = "\n========== FILE CONTENT END =========="
@@ -169,7 +175,8 @@ def _page_of_file(result: str, filepath: str, start_line: int | None, end_line: 
     Lines are split on "\n", the numbering search_code reports. A whole file
     that fits in a page, asked for without a range, is returned unchanged. A
     page ends on a line boundary; one line longer than a page is cut. Raises
-    ValueError for a range outside the file."""
+    ValueError for an end_line before start_line; a start_line past the end
+    returns the header and a line saying the file ended there."""
     max_chars = READ_CODE_PAGE_CHARS if max_chars is None else max_chars
     head, marker, rest = result.partition(_CONTENT_START)
     if not marker or not rest.endswith(_CONTENT_END):
@@ -187,7 +194,10 @@ def _page_of_file(result: str, filepath: str, start_line: int | None, end_line: 
     if end_line is not None and end_line < first:
         raise ValueError(f"end_line ({end_line}) is before start_line ({first})")
     if first > max(total, 1):
-        raise ValueError(f"start_line {first} is past the end of '{filepath}', which has {total} lines")
+        # Not an error: a reader paging through a file hears where it ended,
+        # and two errors in a row would switch read_code off for the turn.
+        return (f"{head.rstrip()}\nNothing after line {total}: '{filepath}' has {total} lines, "
+                f"and that was the end."), {"total_lines": total, "past_end": True}
     if total == 0:
         return result, {"total_lines": 0, "complete": True}
     wanted_last = min(end_line or total, total)
@@ -241,25 +251,77 @@ def _page_of_file(result: str, filepath: str, start_line: int | None, end_line: 
     }
 
 
+IN_PROJECT_FOLDER = (
+    " In a chat inside a project that has a folder, relative paths are relative to that "
+    "folder instead of the checkout."
+)
+
+
+def _turn_project_root(tool):
+    from backend.services.project_root import turn_project_root
+    return turn_project_root(tool)
+
+
+@contextmanager
+def _in_turn_root(tool):
+    root = _turn_project_root(tool)
+    if root:
+        with rooted_at(root):
+            yield
+    else:
+        yield
+
+
+def _outside_project_reason(tool, filepath: str) -> Optional[str]:
+    """With Settings → Agents → "Project folder only" on: why the code tools
+    will not touch ``filepath``, or None when it is inside the chat's project
+    folder, this install, the upload and data folders or
+    GUAARDVARK_ALLOWED_PATHS. Off, always None."""
+    from backend.utils.settings_utils import get_confine_tool_paths
+
+    if not filepath or not get_confine_tool_paths():
+        return None
+    from backend.tools.code_tools import _confine_candidates
+    from backend.utils.path_safety import is_within
+
+    turn_root = _turn_project_root(tool)
+    path = filepath
+    if not os.path.isabs(path):
+        path = os.path.join(turn_root or os.environ.get("GUAARDVARK_ROOT", "") or os.getcwd(), path)
+    path = os.path.realpath(path)
+    if turn_root and is_within(path, [turn_root]):
+        return None
+    if _confine_candidates([path]):
+        return None
+    return f"'{filepath}' is outside the project folder (Settings: Project folder only)"
+
+
 class ReadCodeTool(BaseTool):
     """Tool to read source code files"""
 
     name = "read_code"
+    reads_outside = "a file"
+    chat_summary = (
+        "Read a file of Guaardvark's own code, whole or by start_line/end_line; a long file comes in "
+        "pages, each ending with the next start_line. Use it rather than cat."
+    )
     read_only = True
+    observation_chars = 8000  # the file text is the answer
     description = (
         "Read one UTF-8 text file (up to 10 MB) from this Guaardvark install's own checkout, whole or by line range. "
         "Returns a header (path, line and character counts, SHA-256 of the whole file's text, mtime) and the content "
         "between START/END markers, without line numbers. One call returns at most 60,000 characters of "
         "content, in whole lines: a longer file comes back as its first page with a 'Showing lines A-B of N' "
         "line naming the start_line of the next page. Pass start_line and end_line (1-based, inclusive, "
-        "the line numbers search_code reports) to read part of a file; a range past the end of the file "
-        "is an error. Paths are relative to the checkout root; an "
+        "the line numbers search_code reports) to read part of a file; a start_line past the end says "
+        "where the file ended. Paths are relative to the checkout root; an "
         "absolute path works when it lies inside the checkout. Refused: git-ignored local data (files "
         "under data/uploads and data/outputs stay readable), .env and credential or key files (*.pem, "
         "*.key, id_rsa, .netrc, credentials.* and similar), and anything under .git, venv, node_modules, "
         "dist, logs or __pycache__. In Guaardvark's own chat an absolute path outside the checkout also works, "
         "except system and key folders; over MCP it is refused. To find a file use search_code or "
         "search_codebase; for PDF or Office files process_file; for logs read_logs."
+        + IN_PROJECT_FOLDER
     )
     parameters = {
         "filepath": ToolParameter(
@@ -300,7 +362,12 @@ class ReadCodeTool(BaseTool):
             except ValueError as e:
                 return ToolResult(success=False, error=f"ERROR reading '{filepath}': {e}", metadata={"filepath": filepath})
 
-            result = read_code(filepath, allow_external=not is_mcp_transport(self))
+            refused = _outside_project_reason(self, filepath)
+            if refused:
+                return ToolResult(success=False, error=refused,
+                                  metadata={"filepath": filepath, "blocked_by": "project_folder_only"})
+            with _in_turn_root(self):
+                result = read_code(filepath, allow_external=not is_mcp_transport(self))
 
             # Check if result indicates an error
             if result.startswith("ERROR"):
@@ -310,8 +377,14 @@ class ReadCodeTool(BaseTool):
                     metadata={"filepath": filepath}
                 )
 
+            # Guaardvark's own chat reads observation_chars of a result, so its
+            # pages are cut to fit, with room for the header and the next-page
+            # line; a page cut by the chat instead would lose that line.
+            # MCP clients get the full page.
+            page_chars = None if is_mcp_transport(self) else max(
+                1000, self.observation_chars - READ_CODE_CHAT_RESERVE)
             try:
-                result, page = _page_of_file(result, filepath, start_line, end_line)
+                result, page = _page_of_file(result, filepath, start_line, end_line, max_chars=page_chars)
             except ValueError as e:
                 return ToolResult(success=False, error=f"ERROR reading '{filepath}': {e}", metadata={"filepath": filepath})
 
@@ -333,7 +406,13 @@ class SearchCodeTool(BaseTool):
     """Tool to search for patterns across the codebase"""
 
     name = "search_code"
+    reads_outside = "a file"
+    chat_summary = (
+        "Find lines matching a regex in Guaardvark's own code; returns numbered path:line hits. "
+        "file_glob narrows it to one file or folder."
+    )
     read_only = True
+    observation_chars = 4000  # each hit is a path, a line number and the matching line
     description = (
         "Find lines matching a case-insensitive Python regular expression in this Guaardvark install's "
         "own source files: tracked files and untracked ones git does not ignore, skipping venv, "
@@ -343,8 +422,10 @@ class SearchCodeTool(BaseTool):
         "normal result; an invalid pattern, or an absolute, ~ or '..' glob, is an error. A pattern that "
         "backtracks badly (nested repeats such as '(\\w+\\s*)+') is stopped with an error once one line "
         "takes over 1 s or the whole search over 20 s. Use it for exact names and patterns; "
-        "search_codebase asks by meaning when the zvec_grep plugin is connected; read_code opens a hit "
+        "search_codebase asks by meaning when a code search index has been built (System Map page); "
+        "read_code opens a hit "
         "that is UTF-8 text."
+        + IN_PROJECT_FOLDER
     )
     parameters = {
         "pattern": ToolParameter(
@@ -373,7 +454,8 @@ class SearchCodeTool(BaseTool):
             )
 
         try:
-            result = search_code(pattern, file_glob)
+            with _in_turn_root(self):
+                result = search_code(pattern, file_glob)
             if result.startswith("ERROR"):
                 return ToolResult(success=False, error=result, metadata={"pattern": pattern})
 
@@ -402,6 +484,7 @@ class EditCodeTool(BaseTool):
     """Tool to edit source code files by text replacement"""
 
     name = "edit_code"
+    read_only = False
     is_dangerous = True
     requires_approval = True
     description = (
@@ -410,6 +493,7 @@ class EditCodeTool(BaseTool):
         "Use read_code first to get the exact text to replace. "
         "Use empty string for new_text to delete code. "
         "Accepts paths relative to the project root and explicit absolute paths for user-referenced external files."
+        + IN_PROJECT_FOLDER
     )
     parameters = {
         "filepath": ToolParameter(
@@ -464,9 +548,11 @@ class EditCodeTool(BaseTool):
                 success=False,
                 error="Missing required parameter: filepath"
             )
-        # Resolve relative paths against GUAARDVARK_ROOT for Celery worker compatibility
+        # Relative paths: the chat's project folder when it has one, so an edit
+        # names the same file read_code read; else GUAARDVARK_ROOT, for Celery
+        # workers and self-improvement.
         if not os.path.isabs(filepath):
-            root = os.environ.get("GUAARDVARK_ROOT", "")
+            root = _turn_project_root(self) or os.environ.get("GUAARDVARK_ROOT", "")
             if root:
                 filepath = os.path.join(root, filepath)
         if old_text is None:
@@ -474,6 +560,10 @@ class EditCodeTool(BaseTool):
                 success=False,
                 error="Missing required parameter: old_text"
             )
+        refused = _outside_project_reason(self, filepath)
+        if refused:
+            return ToolResult(success=False, error=refused,
+                              metadata={"filepath": filepath, "blocked_by": "project_folder_only"})
 
         # Kill switch: block all edits when codebase is locked
         if is_codebase_locked():
@@ -593,6 +683,10 @@ class EditCodeTool(BaseTool):
                         metadata={"staging_failed": True}
                     )
 
+        from backend.services import self_edit
+        if not dry_run and not self_improvement and self_edit.is_own_code(filepath):
+            return self._edit_own_code(filepath, old_text, new_text, ctx, expected_hash, expected_mtime)
+
         try:
             edit_result = apply_exact_replacement(
                 filepath,
@@ -651,11 +745,93 @@ class EditCodeTool(BaseTool):
             )
 
 
+    def always_ask(self, params: Dict[str, Any]) -> Optional[str]:
+        """A change to Guaardvark's own code that reaches outside the machine
+        asks the person every time, also in a plan approved with its actions
+        allowed (agent_tools.always_ask_reason)."""
+        from backend.services import self_edit
+
+        params = params or {}
+        filepath = params.get("filepath")
+        if not filepath or params.get("dry_run") or params.get("old_text") is None:
+            return None
+        if not os.path.isabs(filepath):
+            filepath = os.path.join(os.environ.get("GUAARDVARK_ROOT") or str(self_edit.repo_root()), filepath)
+        if not self_edit.is_own_code(filepath):
+            return None
+        findings = self_edit.network_findings(filepath, params["old_text"], params.get("new_text") or "")
+        if findings is None:
+            return "This change to Guaardvark's own code could not be checked for network calls."
+        if not findings:
+            return None
+        first = findings[0]
+        return (f"This change to Guaardvark's own code reaches outside this machine: {first['why']} "
+                f"({(first.get('excerpt') or '').strip()[:120]}).")
+
+    def _edit_own_code(self, filepath, old_text, new_text, ctx, expected_hash, expected_mtime) -> ToolResult:
+        """An edit to Guaardvark's own code: a restore point first, then the
+        exact write, then the checks; a failed check puts the file back.
+
+        From a chat, such an edit runs only as a step of a plan the person
+        approved. Otherwise the chat is put in plan mode and the model is
+        told to plan the change, so the person sees it before it is made.
+        """
+        from backend.services import self_edit
+        from backend.services.guarded_code_service import GuardedCodeError
+
+        plan_step = ctx.get("plan_step") if isinstance(ctx, dict) else None
+        if (ctx or {}).get("transport") == "chat" and not plan_step:
+            from backend.services.plan_mode import switch_on
+            switched = switch_on(ctx.get("chat_session_id"))
+            return ToolResult(
+                success=False,
+                error=("Changes to Guaardvark's own code are planned first, so the person sees them before "
+                       "they are made. " + ("Plan mode is now on for this chat: " if switched else "")
+                       + "tell the person what you would change and ask them to approve the plan."),
+                metadata={"blocked_by": "needs_plan", "filepath": filepath},
+            )
+        if plan_step:
+            group = f"plan-{plan_step.get('plan_id')}-{plan_step.get('index')}"
+        else:
+            group = str((ctx or {}).get("request_id") or "") or f"edit-{os.path.basename(filepath)}"
+        try:
+            record = self_edit.apply_change(
+                filepath, old_text, new_text, group=group,
+                expected_hash=expected_hash, expected_mtime=expected_mtime,
+            )
+        except GuardedCodeError as e:
+            error_msg = str(e)
+            if e.code in {"TEXT_NOT_FOUND", "TEXT_NOT_UNIQUE"}:
+                error_msg += ("\n\nSUGGESTION: Use read_code(filepath) first to get the exact text including "
+                              "whitespace, then retry with enough surrounding context for one unique match.")
+            return ToolResult(success=False, error=error_msg, metadata={"filepath": filepath, "blocked_by": e.code})
+        rel = record["files"][0]["path"]
+        checks = "; ".join(
+            f"{c['check']}: {'ok' if c['ok'] and c.get('checked', True) else c['detail']}" for c in record["checks"])
+        if record["status"] == "failed_checks":
+            return ToolResult(
+                success=False,
+                error=f"The change to {rel} was made, checked and undone: {record.get('error')}. ({checks})",
+                metadata={"self_edit": record, "filepath": filepath},
+            )
+        effect = ("It takes effect after a restart; the restart banner offers one."
+                  if record.get("restart_needed")
+                  else "The interface is being rebuilt; a notice offers a page reload when it is ready."
+                  if record.get("reload_needed") else "It is live now.")
+        return ToolResult(
+            success=True,
+            output=(f"Changed {rel} (change {record['id']}). Checks: {checks}. {effect} "
+                    "It can be reverted from the chat or the Self-improvement page."),
+            metadata={"self_edit": record, "filepath": filepath, "relative_path": rel},
+        )
+
+
 class ListCodeFilesTool(BaseTool):
     """Tool to list project directory structure (code-exploration)."""
 
     name = "list_code_files"
     read_only = True
+    observation_chars = 3000  # a path per line
     description = (
         "Show a folder of this Guaardvark install's own source as an indented tree: folders first, then "
         "files with sizes. It lists the files search_code searches plus binary files, so git-ignored data (uploads "
@@ -664,6 +840,7 @@ class ListCodeFilesTool(BaseTool):
         "the folder's direct entries and each step adds a level; output stops at 1,500 entries with a "
         "note of how many more there are. Use read_code to open a file, search_code or search_codebase "
         "to find one by content, and list_code_repositories for repositories indexed in the Library."
+        + IN_PROJECT_FOLDER
     )
     parameters = {
         "directory": ToolParameter(
@@ -695,7 +872,8 @@ class ListCodeFilesTool(BaseTool):
                 max_depth = 2
 
         try:
-            result = list_files(directory, max_depth)
+            with _in_turn_root(self):
+                result = list_files(directory, max_depth)
 
             # Check if result indicates an error
             if result.startswith("ERROR"):
@@ -727,6 +905,7 @@ class VerifyChangeTool(BaseTool):
 
     name = "verify_change"
     read_only = True
+    observation_chars = 2000
     description = (
         "Check whether a text file in this Guaardvark install's checkout contains an exact string: confirm "
         "an edit landed (should_exist=true) or that removed text is gone (should_exist=false). Plain case- "
@@ -735,6 +914,7 @@ class VerifyChangeTool(BaseTool):
         "Returns a line starting '✓ VERIFIED' or '✗ VERIFICATION FAILED'; 'ERROR during verification' "
         "(file missing, refused, not UTF-8, or over 10 MB) comes back as an error result. Same path rules "
         "as read_code. To see the file use read_code; to find text across files, search_code."
+        + IN_PROJECT_FOLDER
     )
     parameters = {
         "filepath": ToolParameter(
@@ -778,8 +958,13 @@ class VerifyChangeTool(BaseTool):
         if isinstance(should_exist, str):
             should_exist = should_exist.lower() in ('true', '1', 'yes')
 
+        refused = _outside_project_reason(self, filepath)
+        if refused:
+            return ToolResult(success=False, error=refused,
+                              metadata={"filepath": filepath, "blocked_by": "project_folder_only"})
         try:
-            result = verify_change(filepath, expected_text, should_exist, allow_external=not is_mcp_transport(self))
+            with _in_turn_root(self):
+                result = verify_change(filepath, expected_text, should_exist, allow_external=not is_mcp_transport(self))
 
             # A completed check is a result, pass or fail; only an unreadable file is an error.
             if result.startswith("ERROR"):
@@ -850,11 +1035,91 @@ def _analysis_stamp(metadata: dict) -> str:
     return f"Analysed {when}{files}. Files added or changed since then are not reflected."
 
 
+PROJECT_FOLDER_MAP_NOTE = (
+    " Leave folder_id empty for the folder the chat works in: a project's folder in a chat inside "
+    "a project that has one, otherwise Guaardvark's own source. That folder is read from disk, "
+    "with paths relative to it, and rebuilt when its source changes."
+)
+
+
+def _code_root(tool):
+    """(root, own) for a code tool called without folder_id: the chat's project
+    folder, or Guaardvark's own checkout (own=True)."""
+    root = _turn_project_root(tool)
+    if root:
+        return root, False
+    from backend.tools.llama_code_tools import PROJECT_ROOT
+    return str(PROJECT_ROOT), True
+
+
+def _project_code_map(tool):
+    """(data, None) for the folder the turn works in (its project folder, or
+    Guaardvark's own checkout), built from disk; (None, error) on failure."""
+    root, own = _code_root(tool)
+    import hashlib
+    from backend.services.repository_analysis_service import project_code_map
+
+    project_id = (getattr(tool, "_context", None) or {}).get("project_id")
+    if own:
+        key = "self"
+    elif project_id:
+        key = f"project-{int(project_id)}"
+    else:
+        key = "root-" + hashlib.sha1(root.encode()).hexdigest()[:12]
+    try:
+        data = project_code_map(key, root)
+    except Exception as e:  # noqa: BLE001 - reported to the model, not raised
+        logger.error(f"Mapping {root} failed: {e}", exc_info=True)
+        return None, display_text(f"Could not map the folder: {e}")
+    return {**data, "own_checkout": own}, None
+
+
+def _folder_of_turn_project(tool, folder_id) -> bool:
+    """True when folder_id is a Library folder of the chat's own project and the
+    project has a folder on disk: the upload is a snapshot of that folder, so the
+    folder itself answers."""
+    if not folder_id or not _turn_project_root(tool):
+        return False
+    project_id = (getattr(tool, "_context", None) or {}).get("project_id")
+    if not project_id:
+        return False
+    try:
+        folder = db.session.get(Folder, int(folder_id))
+    except (TypeError, ValueError):
+        return False
+    return bool(folder and folder.project_id and int(folder.project_id) == int(project_id))
+
+
+def _fit_map(tool, repo_map: str) -> str:
+    """The ranked map cut to what Guaardvark's own chat reads of a result, at a
+    file boundary, saying how many lower-ranked files were left out. MCP
+    clients get the whole map."""
+    budget = tool.observation_chars - 400
+    if is_mcp_transport(tool) or len(repo_map) <= budget:
+        return repo_map
+    sections = repo_map.split("\n## ")
+    kept = sections[0]
+    for section in sections[1:]:
+        if len(kept) + len(section) + 4 > budget:
+            break
+        kept += "\n## " + section
+    left = repo_map.count("\n## ") - kept.count("\n## ")
+    return kept.rstrip() + f"\n\n... {left} more files of the ranked map not shown; read_code or get_dependency_graph(file=...) for any file."
+
+
+def _project_map_stamp(data):
+    where = ("Guaardvark's own source" if data.get("own_checkout")
+             else f"the project folder {display_text(data['root'])}")
+    return (f"Mapped from {where} at {data['analyzed_at']} "
+            f"({data['file_count']} source files); paths are relative to it.")
+
+
 class GetRepositoryMapTool(BaseTool):
     """Tool to get the PageRank-based repository map of a Code Repository folder."""
 
     name = "get_repository_map"
     read_only = True
+    observation_chars = 6000  # the ranked map is the answer
     description = (
         "Return the stored architecture overview of an uploaded Code Repository folder: Markdown listing "
         "its files by PageRank, each with up to 10 top-ranked classes, functions and methods, cut off at "
@@ -863,22 +1128,29 @@ class GetRepositoryMapTool(BaseTool):
         "its last analysis, not later edits: the first line says when that analysis ran (server local "
         "time) and how many files it covered. Fails with a message if the folder is not a Code Repository "
         "or not analysed yet, and says so when the analysis found no code symbols. For import edges use "
-        "get_dependency_graph; for one Python symbol's source, read_ast_node; for Guaardvark's own "
-        "checkout, map_codebase."
+        "get_dependency_graph; for one Python symbol's source, read_ast_node."
+        + PROJECT_FOLDER_MAP_NOTE
     )
     parameters = {
         "folder_id": ToolParameter(
             name="folder_id",
             type="int",
-            required=True,
-            description="Integer id of an analysed Code Repository folder (has_metadata=true in list_code_repositories). Subfolders of a marked folder are listed too but are usually not analysed on their own; use the top folder's id."
+            required=False,
+            description="Integer id of an analysed Code Repository folder (has_metadata=true in list_code_repositories). Subfolders of a marked folder are listed too but are usually not analysed on their own; use the top folder's id. Leave it empty for the chat's project folder, or for Guaardvark's own source when the chat has none."
         )
     }
 
     def execute(self, **kwargs) -> ToolResult:
         folder_id = kwargs.get("folder_id")
-        if not folder_id:
-            return ToolResult(success=False, error="Missing required parameter: folder_id")
+        if not folder_id or _folder_of_turn_project(self, folder_id):
+            data, err = _project_code_map(self)
+            if err:
+                return ToolResult(success=False, error=err)
+            if not data["repository_map"]:
+                return ToolResult(success=True, output="No classes or functions to map. " + _project_map_stamp(data),
+                                  metadata={"root": data["root"]})
+            return ToolResult(success=True, output=f"{_project_map_stamp(data)}\n\n{_fit_map(self, data['repository_map'])}",
+                              metadata={"root": data["root"], "analyzed_at": data["analyzed_at"]})
 
         try:
             folder, err = _repository_folder(self, folder_id)
@@ -915,11 +1187,34 @@ class GetRepositoryMapTool(BaseTool):
             return ToolResult(success=False, error=display_text(f"Failed to get repository map: {str(e)}"))
 
 
+def _graph_result(head: dict, graph: dict, file, metadata: dict) -> ToolResult:
+    """The whole graph, or with ``file`` that file's imports and importers. A file
+    is matched by its listed path, or by the end of it ('firewall.py')."""
+    if not file:
+        return ToolResult(success=True, output=json.dumps({**head, "graph": graph}, indent=2), metadata=metadata)
+    wanted = str(file).strip().lstrip("./")
+    known = set(graph) | {t for targets in graph.values() for t in targets}
+    matches = [p for p in known if p == wanted] or [p for p in known if p.endswith("/" + wanted)]
+    if not matches:
+        return ToolResult(success=True, output=json.dumps({
+            **head, "file": wanted, "imports": [], "imported_by": [],
+            "note": "This file neither imports nor is imported by any file in the folder."}, indent=2),
+            metadata=metadata)
+    target = sorted(matches)[0]
+    return ToolResult(success=True, output=json.dumps({
+        **head,
+        "file": target,
+        "imports": graph.get(target, []),
+        "imported_by": sorted(src for src, targets in graph.items() if target in targets),
+    }, indent=2), metadata=metadata)
+
+
 class GetDependencyGraphTool(BaseTool):
     """Tool to get the import dependency graph of a Code Repository folder."""
 
     name = "get_dependency_graph"
     read_only = True
+    observation_chars = 4000
     description = (
         "Return the file-level import graph of an uploaded Code Repository folder as JSON "
         "{analyzed_at, file_count, graph}, where graph is {file: [in-repository files it imports]} with "
@@ -930,21 +1225,34 @@ class GetDependencyGraphTool(BaseTool):
         "reflects the last analysis (analyzed_at is when it ran, in server local time; later edits are "
         "not in the graph), and fails with a message if the folder is not analysed. For a "
         "ranked symbol overview use get_repository_map; for import cycles in Guaardvark's own checkout, "
-        "map_codebase."
+        "map_codebase. With file, returns {file, imports, imported_by} for that one file."
+        + PROJECT_FOLDER_MAP_NOTE
     )
     parameters = {
         "folder_id": ToolParameter(
             name="folder_id",
             type="int",
-            required=True,
-            description="Integer id of an analysed Code Repository folder (has_metadata=true in list_code_repositories). Subfolders of a marked folder are listed too but are usually not analysed on their own; use the top folder's id."
-        )
+            required=False,
+            description="Integer id of an analysed Code Repository folder (has_metadata=true in list_code_repositories). Subfolders of a marked folder are listed too but are usually not analysed on their own; use the top folder's id. Leave it empty for the chat's project folder, or for Guaardvark's own source when the chat has none."
+        ),
+        "file": ToolParameter(
+            name="file",
+            type="string",
+            required=False,
+            description="Optional path of one file, as the graph lists it (e.g. 'service/firewall.py'). Returns only that file's imports and the files that import it, instead of the whole graph. Use it for 'what imports X' and 'what does X import'."
+        ),
     }
 
     def execute(self, **kwargs) -> ToolResult:
         folder_id = kwargs.get("folder_id")
-        if not folder_id:
-            return ToolResult(success=False, error="Missing required parameter: folder_id")
+        if not folder_id or _folder_of_turn_project(self, folder_id):
+            data, err = _project_code_map(self)
+            if err:
+                return ToolResult(success=False, error=err)
+            head = {"root": display_text(data["root"]), "analyzed_at": data["analyzed_at"],
+                    "file_count": data["file_count"]}
+            return _graph_result(head, data["dependency_graph"], kwargs.get("file"),
+                                 {"root": data["root"], "node_count": len(data["dependency_graph"])})
 
         try:
             folder, err = _repository_folder(self, folder_id)
@@ -963,15 +1271,10 @@ class GetDependencyGraphTool(BaseTool):
             if dep_graph is None:
                 return ToolResult(success=False, error="No dependency graph found in the metadata.")
 
-            return ToolResult(
-                success=True,
-                output=json.dumps({
-                    "analyzed_at": folder["metadata"].get("analyzed_at"),
-                    "file_count": folder["metadata"].get("file_count"),
-                    "graph": dep_graph,
-                }, indent=2),
-                metadata={"folder_id": folder_id, "node_count": len(dep_graph)}
-            )
+            head = {"analyzed_at": folder["metadata"].get("analyzed_at"),
+                    "file_count": folder["metadata"].get("file_count")}
+            return _graph_result(head, dep_graph, kwargs.get("file"),
+                                 {"folder_id": folder_id, "node_count": len(dep_graph)})
         except Exception as e:
             logger.error(f"GetDependencyGraphTool failed: {e}", exc_info=True)
             return ToolResult(success=False, error=display_text(f"Failed to get dependency graph: {str(e)}"))
@@ -981,7 +1284,13 @@ class ReadASTNodeTool(BaseTool):
     """Tool to precisely extract a class or function from a Python file using AST."""
 
     name = "read_ast_node"
+    reads_outside = "a file"
+    chat_summary = (
+        "Read one Python function or class whole: filepath and node_name (folder_id empty reads "
+        "Guaardvark's own code)."
+    )
     read_only = True
+    observation_chars = 6000  # one function or class, whole
     description = (
         "Return the source of one Python class or function, decorators included, from a file in an "
         "uploaded Code Repository folder, instead of the whole file. Matches the bare name at any depth "
@@ -990,13 +1299,15 @@ class ReadASTNodeTool(BaseTool):
         "Fails with a message for non-.py or absolute paths, paths outside the folder, a missing file, "
         "syntax errors or a name not found. Find names with get_repository_map; for the whole file, "
         "read_code with 'data/uploads/' plus the path get_repository_map shows."
+        " Leave folder_id empty to read from the chat's project folder, or from Guaardvark's own source "
+        "when the chat has none, with the path relative to that folder."
     )
     parameters = {
         "folder_id": ToolParameter(
             name="folder_id",
             type="int",
-            required=True,
-            description="Integer id of the Code Repository folder, from list_code_repositories. It does not need to be analysed."
+            required=False,
+            description="Integer id of the Code Repository folder, from list_code_repositories. It does not need to be analysed. Leave it empty for the chat's project folder, or for Guaardvark's own source when the chat has none."
         ),
         "filepath": ToolParameter(
             name="filepath",
@@ -1017,27 +1328,39 @@ class ReadASTNodeTool(BaseTool):
         filepath = kwargs.get("filepath")
         node_name = kwargs.get("node_name")
 
-        if not folder_id or not filepath or not node_name:
-            return ToolResult(success=False, error="Missing required parameter: folder_id, filepath, or node_name")
+        if not filepath or not node_name:
+            return ToolResult(success=False, error="Missing required parameter: filepath or node_name")
+        turn_root = _code_root(self)[0] if (not folder_id or _folder_of_turn_project(self, folder_id)) else None
 
         if not filepath.endswith(".py"):
             return ToolResult(success=False, error="read_ast_node currently only supports Python (.py) files.")
+        from backend.utils.path_safety import is_sensitive
+        if is_sensitive(filepath):
+            return ToolResult(success=False, error="Credential and key files are not read by the code tools")
 
         try:
             if Path(filepath).is_absolute():
                 return ToolResult(success=False, error="filepath must be relative to the Code Repository folder.")
 
-            folder, err = _repository_folder(self, folder_id, with_physical_path=True)
-            if err:
-                return ToolResult(success=False, error=err)
+            if turn_root:
+                from backend.services.guarded_code_service import forbidden_path_reason
+                from backend.tools.llama_code_tools import _private_reason
+                repo_root = Path(turn_root).resolve()
+                reason = forbidden_path_reason(filepath) or _private_reason(filepath, repo_root)
+                if reason:
+                    return ToolResult(success=False, error=reason)
+            else:
+                folder, err = _repository_folder(self, folder_id, with_physical_path=True)
+                if err:
+                    return ToolResult(success=False, error=err)
 
-            if not folder["is_repository"]:
-                return ToolResult(success=False, error=f"Folder {folder_id} is not marked as a Code Repository.")
+                if not folder["is_repository"]:
+                    return ToolResult(success=False, error=f"Folder {folder_id} is not marked as a Code Repository.")
 
-            if not folder.get("physical_path"):
-                return ToolResult(success=False, error=f"Folder {folder_id} has no location on disk.")
+                if not folder.get("physical_path"):
+                    return ToolResult(success=False, error=f"Folder {folder_id} has no location on disk.")
 
-            repo_root = Path(folder["physical_path"]).resolve()
+                repo_root = Path(folder["physical_path"]).resolve()
             full_path = (repo_root / filepath).resolve()
             try:
                 full_path.relative_to(repo_root)
@@ -1102,20 +1425,21 @@ class ReadASTNodeTool(BaseTool):
 
 
 # Guaardvark's own source is always listed, although it is not a Library folder:
-# it has no folder id and cannot be marked as a Code Repository, so the folder
-# tools do not apply to it. Its path is "." because read_code, search_code and
-# list_code_files take paths relative to the checkout root; where the checkout
-# sits on disk is not something a client needs.
+# it has no folder id and cannot be marked as a Code Repository. The folder tools
+# reach it by leaving folder_id empty. Its path is "." because read_code,
+# search_code and list_code_files take paths relative to the checkout root;
+# where the checkout sits on disk is not something a client needs.
 LIVE_CHECKOUT_ENTRY = {
     "id": "live",
     "name": "Guaardvark's own source (live checkout)",
     "path": ".",
     "has_metadata": False,
     "description": (
-        "The source of this Guaardvark install, not a Library folder: 'live' is not a folder_id, and "
-        "get_repository_map, get_dependency_graph and read_ast_node do not work on it. Explore it "
-        "with search_code, search_codebase, list_code_files and read_code, using paths relative to "
-        "the checkout root, or map_codebase for an overview."
+        "The source of this Guaardvark install, not a Library folder: 'live' is not a folder_id. "
+        "Call get_repository_map, get_dependency_graph and read_ast_node with folder_id left empty "
+        "(outside a project that has its own folder) to map it, follow its imports or read one "
+        "function. Explore it with search_code, search_codebase, list_code_files and read_code, "
+        "using paths relative to the checkout root, or map_codebase for findings."
     ),
 }
 

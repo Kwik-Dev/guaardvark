@@ -17,6 +17,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 
 import requests
 from celery import Celery
@@ -34,7 +35,10 @@ from backend.services.music_video_service import (
     fill_clip_to_duration,
     held_cuts,
     probe_duration,
+    stills_keyframe_model,
 )
+from backend.services.music_video_performance import keyframe_prompt as perf_keyframe_prompt
+from backend.services import music_video_photos as mv_photos
 from backend.services.plugin_bridge import ensure_plugin_running, PluginUnavailable
 
 log = logging.getLogger(__name__)
@@ -64,6 +68,10 @@ PLUGIN_URL = "http://127.0.0.1:8207"   # video_editor plugin (analyze + assemble
 GPU_COOLDOWN_RETRY_S = 12
 # Longest a single clip may keep deferring on GPU-busy / plugin-unavailable before the stage fails.
 CLIP_DEFER_MAX_S = int(os.environ.get("GUAARDVARK_MV_CLIP_DEFER_MAX_S", str(3 * 3600)))
+# i2v render size when a video's settings name none (see _settings).
+DEFAULT_I2V_WIDTH, DEFAULT_I2V_HEIGHT = 832, 480
+# Keyframe still size when a video's settings name none (see _settings).
+DEFAULT_STILL_WIDTH, DEFAULT_STILL_HEIGHT = 1344, 768
 
 
 def _settings(mv: MusicVideo) -> dict:
@@ -79,15 +87,15 @@ def _settings(mv: MusicVideo) -> dict:
     # ~1.05MP training res). The old 1024x576 (0.59MP) was well under native and made
     # SDXL render soft/blurry — a sharp, high-res identity anchor also gives the i2v a
     # far better frame to animate (it cover-scales down to i2v_width/height anyway).
-    s.setdefault("still_width", 1344)
-    s.setdefault("still_height", 768)
+    s.setdefault("still_width", DEFAULT_STILL_WIDTH)
+    s.setdefault("still_height", DEFAULT_STILL_HEIGHT)
     # i2v RENDER dims — 16:9 landscape (832x480 = WAN's standard 480p, low OOM risk,
     # divisible-by-16). WITHOUT this the request defaults to 512x512 and every clip
     # renders SQUARE, then the fill cover-crops it (the "square video" bug). The
     # fill step cover-scales this to the final width/height (1920x1080), and since
     # it's already 16:9 there's no crop. Bump to 1280x720 for more detail if VRAM allows.
-    s.setdefault("i2v_width", 832)
-    s.setdefault("i2v_height", 480)
+    s.setdefault("i2v_width", DEFAULT_I2V_WIDTH)
+    s.setdefault("i2v_height", DEFAULT_I2V_HEIGHT)
     # i2v model selection. Prefer explicit "i2v_model" (e.g. "wan22-14b-i2v") for full
     # flexibility like the main VideoGeneratorPage. Falls back to the legacy i2v_engine
     # mapping for backward compat.
@@ -124,10 +132,7 @@ def _settings(mv: MusicVideo) -> dict:
                     read_lora_sidecar,
                     resolve_inference_for_loras,
                 )
-                paths = []
-                for p in (s.get("loras") or s.get("lora_paths") or []):
-                    if isinstance(p, str) and p.strip():
-                        paths.append(p.strip())
+                paths = _explicit_loras(s)
                 if not paths and s.get("subject_ids"):
                     from backend.models import Subject
                     for sid in s["subject_ids"]:
@@ -184,6 +189,10 @@ def _settings(mv: MusicVideo) -> dict:
     # Passed to ComfyUIImageGenerator so per-MV choice of GGUF/clip/vae files is possible.
     for k in ("flux_unet", "flux_t5", "flux_clip", "flux_vae"):
         s.setdefault(k, None)
+    # Singer on camera (music_video_performance): off unless the video asks.
+    from backend.services.music_video_performance import PERFORMANCE_DEFAULTS
+    for k, v in PERFORMANCE_DEFAULTS.items():
+        s.setdefault(k, v)
     return s
 
 
@@ -246,10 +255,71 @@ def _cut_length_bounds(s: dict) -> tuple[float, float]:
     return min_cut_s, max_cut_s
 
 
-try:
-    from backend.config import COMFYUI_URL
-except Exception:
-    COMFYUI_URL = "http://127.0.0.1:8188"
+from backend.config import COMFYUI_URL
+
+
+def _fast_profile(model: str, s: dict) -> Optional[str]:
+    """The Lightning speed profile for ``model`` when the video renders fast
+    and the profile's LoRAs are installed; None (the model's standard steps)
+    otherwise. A missing LoRA is logged, not fatal: the cut renders slower."""
+    from backend.services import music_video_performance as perf
+    if perf.render_speed(s) != "fast":
+        return None
+    from backend.services.video_model_registry import speed_profile_for
+    prof = speed_profile_for(model, perf.FAST_PROFILE)
+    if prof is None:
+        return None
+    if not prof.get("lora_installed"):
+        log.info("Music video: %s Lightning LoRA not installed; rendering at standard steps. "
+                    "Install it from Manage Video Models for fast renders.", model)
+        return None
+    return perf.FAST_PROFILE
+
+
+def _singing_request(mv: MusicVideo, s: dict, clip: dict, shot_prompt: str) -> dict:
+    """The request fields that make a cut sing: the S2V model, its voice slice
+    of the vocal stem, the singer prompt, and the pre-roll the conform cuts
+    away (``_trim_s``, not a request field)."""
+    from backend.services import music_video_performance as perf
+    from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+    model = s.get("performance_model") or perf.PERFORMANCE_MODEL
+    entry = VIDEO_MODEL_REGISTRY.get(model) or {}
+    fps = int(entry.get("native_fps") or 16)
+    a, b, frames, trim = perf.cut_audio_window(
+        float(clip["start"]), float(clip["end"]),
+        preroll_s=float(s.get("performance_preroll_s") or 0.5),
+        postroll_s=float(s.get("performance_postroll_s") or 0.3),
+        fps=fps, max_frames=_singer_max_frames(s, entry),
+    )
+    # A continuous take reads the voice one whole pass at a time.
+    from backend.services.comfyui_video_workflows import S2V_PASS_AUDIO_FRAMES
+    voice_frames = frames
+    if frames > int(entry.get("max_frames") or 81):
+        voice_frames = -(-frames // S2V_PASS_AUDIO_FRAMES) * S2V_PASS_AUDIO_FRAMES
+    heard = (s.get("sung_words") or {}).get("words")
+    if heard:
+        from backend.services.music_video_lyrics import words_between
+        words = words_between(heard, float(clip["start"]), float(clip["end"]))
+    else:
+        words = perf.lyric_words_for(float(clip["start"]), float(clip["end"]), s.get("vocal_spans") or [],
+                                     perf.lyric_lines(_song_lyrics(mv)))
+    profile = _fast_profile(model, s)
+    return {
+        "model": model,
+        "speed_profile": profile,
+        "prompt": perf.performance_prompt(shot_prompt, words, pronoun=perf.singer_pronoun(s), fast=bool(profile)),
+        "negative_prompt": perf.PERFORMANCE_NEGATIVE,
+        "duration_frames": frames,
+        "fps": fps,
+        "width": int(s.get("performance_width") or 832),
+        "height": int(s.get("performance_height") or 480),
+        "num_inference_steps": int(s.get("performance_steps") or 20),
+        "interpolation_multiplier": int(s.get("interpolation_multiplier") or 2),
+        "h3_intent": None,
+        "guides": [{"kind": "audio", "path": s["vocal_stem"]["path"], "frame_idx": 0,
+                    "seek_s": a, "duration_s": voice_frames / float(fps) + 0.1}],
+        "_trim_s": trim,
+    }
 
 
 def _comfyui_free_vram():
@@ -278,22 +348,27 @@ def _clip_dir(mv_id: int) -> Path:
     return d
 
 
-def _song_lyrics_guidance(mv: MusicVideo) -> str | None:
-    """The song's lyrics as thematic direction for the director, when the
-    song was generated here and its Document carries them (ACE-Step and
-    MiniMax Music 3 write the same keys). The shots must never quote them:
-    the model would render the words as text."""
+def _song_lyrics(mv: MusicVideo) -> str:
+    """The lyrics stored on the song's Document (ACE-Step and MiniMax Music 3
+    write them), line breaks kept; "" when there are none."""
     if not mv.song_document_id:
-        return None
+        return ""
     try:
         doc = db.session.get(Document, mv.song_document_id)
         meta = doc.file_metadata if doc else None
         if isinstance(meta, str):
             meta = json.loads(meta)
-        lyrics = (meta or {}).get("lyrics") or ""
+        return str((meta or {}).get("lyrics") or "")
     except Exception:  # noqa: BLE001 — lyrics are a bonus, never a blocker
-        return None
-    lyrics = " ".join(str(lyrics).split())
+        return ""
+
+
+def _song_lyrics_guidance(mv: MusicVideo) -> str | None:
+    """The song's lyrics as thematic direction for the director, when the
+    song was generated here and its Document carries them (ACE-Step and
+    MiniMax Music 3 write the same keys). The shots must never quote them:
+    the model would render the words as text."""
+    lyrics = " ".join(_song_lyrics(mv).split())
     if not lyrics:
         return None
     return (
@@ -322,8 +397,23 @@ def _resolve_song_path(mv: MusicVideo) -> str | None:
     return None
 
 
+def _explicit_loras(s: dict) -> list[str]:
+    """The video's explicit ``loras`` / ``lora_paths``, stripped. Raises ValueError
+    with a sentence for the person when one lies outside Guaardvark's model and
+    Cast Library folders (a row saved before the API checked them)."""
+    from backend.services.music_video_service import explicit_lora_problem
+
+    problem = explicit_lora_problem(s)
+    if problem:
+        raise ValueError(problem)
+    explicit = s.get("loras") or s.get("lora_paths") or []
+    if not isinstance(explicit, (list, tuple)):
+        return []
+    return [p.strip() for p in explicit if isinstance(p, str) and p.strip()]
+
+
 def _keyframe_cast_context(
-    mv: MusicVideo, s: dict, base_prompt: str
+    mv: MusicVideo, s: dict, base_prompt: str, cut: dict | None = None
 ) -> tuple[list[str], list[int], str]:
     """Resolve cast for music-video keyframes.
 
@@ -332,7 +422,9 @@ def _keyframe_cast_context(
     bible-clause anchors). Scene prompt is returned raw.
 
     Settings: ``use_lora_consistency`` + ``subject_ids`` and/or explicit
-    ``loras`` / ``lora_paths``. Empty paths when consistency is off.
+    ``loras`` / ``lora_paths``. Empty paths when consistency is off. A cut with
+    its own ``subject_ids`` list casts only those subjects (an empty list casts
+    none), so a studio shot need not carry the car and the city.
     """
     if not s.get("use_lora_consistency"):
         return [], [], base_prompt
@@ -340,13 +432,11 @@ def _keyframe_cast_context(
     lora_paths: list[str] = []
     subject_ids: list[int] = []
 
-    explicit = s.get("loras") or s.get("lora_paths") or []
-    if isinstance(explicit, (list, tuple)):
-        for p in explicit:
-            if isinstance(p, str) and p.strip():
-                lora_paths.append(p.strip())
+    lora_paths.extend(_explicit_loras(s))
 
     raw_ids = s.get("subject_ids") or []
+    if cut is not None and isinstance(cut.get("subject_ids"), list):
+        raw_ids = cut["subject_ids"]
     if isinstance(raw_ids, (list, tuple)) and raw_ids:
         from backend.models import Subject
         from backend.services.cast_lock import subjects_to_lock
@@ -404,6 +494,61 @@ def _zimage_keyframes(s: dict) -> bool:
     return (s.get("keyframe_model") or "").strip().lower() in ("zimage-turbo", "zimage", "z-image-turbo")
 
 
+def _render_stills_keyframe(mv: MusicVideo, s: dict, prompt: str, *, output_path: str, seed: int) -> str:
+    """Render one keyframe without a cast on a keyframe model declared
+    ``"renders": "stills"`` (music_video_service.KEYFRAME_MODELS), the way the
+    Images page renders that model through ComfyUI: steps and guidance from its
+    registry row, the video's still size held to the model's canvas limits, and
+    the model's own negative. A keyframe_steps set on the video wins. Size and
+    steps are read from the video's own settings so the storyboard batch, the
+    single-cut redo and the clip render agree. Runs inside the caller's
+    gpu_session; returns the image path."""
+    from backend.services.comfyui_image_generator import ComfyUIImageGenerator
+    from backend.services.image_render_limits import resolve_canvas
+    from backend.services.stills_defaults import resolve_stills_defaults
+
+    model = stills_keyframe_model(s.get("keyframe_model"))
+    if not model:
+        raise ValueError(f"keyframe model {s.get('keyframe_model')!r} does not render as an Images page still")
+    raw = mv.settings_json or {}
+    typed_steps = raw.get("keyframe_steps") or None
+    width, height, _ = resolve_canvas(
+        int(raw.get("still_width") or DEFAULT_STILL_WIDTH),
+        int(raw.get("still_height") or DEFAULT_STILL_HEIGHT),
+        model,
+    )
+    sampling = resolve_stills_defaults(
+        model, width=width, height=height, steps=typed_steps, steps_explicit=typed_steps is not None,
+    )
+    return ComfyUIImageGenerator().generate_image(
+        prompt=prompt,
+        output_path=output_path,
+        width=width,
+        height=height,
+        seed=seed,
+        steps=sampling["steps"],
+        steps_explicit=typed_steps is not None,
+        cfg=sampling["guidance"],
+        model=model,
+    )
+
+
+def _keyframe_vram_mb(s: dict, ceiling_mb: int) -> int:
+    """VRAM a storyboard session books for the chosen keyframe model: its
+    registry price on this card at the still canvas, at most ``ceiling_mb``
+    (also what a model without a price is booked at)."""
+    if mv_photos.source_photos(s):
+        return mv_photos.vram_mb(s)
+    from backend.services.image_render_limits import still_vram_mb
+    price = still_vram_mb(
+        s.get("keyframe_model"),
+        default=ceiling_mb,
+        width=s.get("still_width", 1024),
+        height=s.get("still_height", 576),
+    )
+    return min(price, ceiling_mb)
+
+
 def _keyframe_lora_strength(s: dict) -> float:
     """Model-aware default keyframe LoRA strength, shared by the clip path AND both
     storyboard endpoints so review thumbnails match the final render. Delegates to the shared
@@ -419,7 +564,7 @@ def _keyframe_lora_strength(s: dict) -> float:
     if model in ("", "from-lora", "auto", "from_lora"):
         model = "zimage-turbo"
         try:
-            paths = list(s.get("loras") or s.get("lora_paths") or [])
+            paths = _explicit_loras(s)
             sids = s.get("subject_ids") or []
             if sids and not paths:
                 from backend.models import Subject
@@ -577,6 +722,180 @@ def run_analyzer(mv_id: int):
         stage_job.done("Plan ready for your approval")
 
 
+def _singer_slot_s(s: dict) -> float:
+    """Longest cut the video's singer model covers in one pass."""
+    from backend.services import music_video_performance as perf
+    from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+    entry = VIDEO_MODEL_REGISTRY.get(s.get("performance_model") or perf.PERFORMANCE_MODEL) or {}
+    return perf.max_slot_s(max_frames=_singer_max_frames(s, entry), fps=int(entry.get("native_fps") or 16),
+                           preroll_s=float(s.get("performance_preroll_s") or 0.5))
+
+
+def _singer_max_frames(s: dict, entry: dict) -> int:
+    """Most frames one singing cut may ask for: one pass of the singer model,
+    or the continuous take its registry row declares when the video sings
+    long takes (``performance_long_takes``)."""
+    single = int(entry.get("max_frames") or 81)
+    spec = entry.get("long_take") or {}
+    if s.get("performance_long_takes") and spec.get("extend"):
+        return max(single, int(spec.get("max_frames") or single))
+    return single
+
+
+def _mark_singing_cuts(mv: MusicVideo, s: dict, song: str, plan: list, stage_job,
+                       structure: dict | None = None) -> dict | None:
+    """Separate the vocal (cached per song file), find where it is sung and
+    mark that share of the cuts as singing cuts. None when the singer model is
+    not installed: the video then renders every cut as before, and says so.
+
+    A cut too long to sing whole is first split on the song's bar grid
+    (``structure``'s downbeats and beats) wherever a part of it is sung, so
+    slow intros with long cuts can sing too."""
+    from backend.services import music_video_performance as perf
+    from backend.services.gpu_resource_policy import gpu_session
+    from backend.services.job_types import JobKind
+    from backend.services.video_model_registry import is_plan_installed
+
+    model = s.get("performance_model") or perf.PERFORMANCE_MODEL
+    if not is_plan_installed(model):
+        log.warning("music_video %s: Singer on camera is on but %s is not installed; "
+                    "rendering every cut as image-to-video", mv.id, model)
+        return None
+    stage_job.step("stems")
+    with gpu_session(JobKind.VIDEO_RENDER, f"mv_{mv.id}_stems", evict_ollama=True, free_comfyui=True,
+                     vram_estimate_mb=3000, cross_process=True, slot_id=f"video_render:mv_{mv.id}_stems",
+                     lease_seconds=900):
+        stem = perf.ensure_vocal_stem(mv.id, song, mv.settings_json or {})
+    spans = perf.vocal_activity(perf.read_mono(stem["path"]))
+    longest = _singer_slot_s(s)
+    from backend.services.music_video_service import MIN_BAR_CUT_S
+    structure = structure or {}
+    plan, parents = perf.split_sung_cuts(plan, spans, downbeat_times=structure.get("downbeat_times"),
+                                         beat_times=structure.get("beat_times"), max_slot=longest,
+                                         min_cut_s=MIN_BAR_CUT_S)
+    marked = perf.mark_performance_cuts(plan, spans, share=s.get("performance_share"), max_slot=longest)
+    marked, parents = perf.rejoin_unsung_parts(marked, parents, spans)
+    if len(parents) != len(set(parents)):
+        log.info("music_video %s: split long sung cuts %s for the singer", mv.id,
+                 sorted({p for p in parents if parents.count(p) > 1}))
+    indices = perf.performance_cut_indices(marked)
+    log.info("music_video %s: vocal separated in %ss, %d sung spans, singing cuts %s",
+             mv.id, stem.get("seconds"), len(spans), indices)
+    note = perf.director_note(indices, perf.voiced_visual_indices(marked))
+    # The words and when they are sung, so shots can follow the lyrics.
+    sung = None
+    try:
+        from backend.services import music_video_lyrics as mv_lyrics
+        stage_job.step("stems", message="Listening to the words")
+        sung = mv_lyrics.transcribe(stem["path"], spans)
+        if sung and sung["words"]:
+            marked = mv_lyrics.with_sung_words(marked, sung["words"])
+            note = f"{note}\n{mv_lyrics.NOTE}" if note else mv_lyrics.NOTE
+            log.info("music_video %s: %d sung words heard with %s", mv.id, len(sung["words"]), sung["model"])
+    except Exception:  # noqa: BLE001 - the words are a help; the video is made without them
+        log.warning("music_video %s: the sung words could not be transcribed", mv.id, exc_info=True)
+        sung = None
+    return {"plan": marked, "stem": stem, "spans": spans, "sung": sung, "note": note}
+
+
+def _song_grid(song: str) -> dict:
+    """The song's beats and bar starts, read by the analyzer the planner uses."""
+    from backend.services.plugin_bridge import ensure_plugins_for_stage
+    ensure_plugins_for_stage("music-video", "analyzing")
+    resp = requests.post(
+        f"{PLUGIN_URL}/analyze",
+        json={"audio_path": song, "section_count": None if _music_pacing_enabled() else 4},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def split_sung_cuts_of(mv: MusicVideo, grid: dict | None = None, share=None) -> dict:
+    """Split a saved video's long sung cuts so their sung parts can sing.
+
+    For a video made with Singer on camera whose plan has cuts too long for
+    the singer. Each such cut that is partly sung becomes bar-aligned parts
+    (music_video_performance.split_sung_cuts); the parts take singing under the
+    video's share, the others stay visual with the cut's own prompt, and a
+    part that sings gets the singer's framing in the cut's setting. Every
+    other cut is kept as it is (prompt, kind, render, input hash), only
+    renumbered, so approving renders just the new parts. Locked cuts are not
+    split, nor are cuts a person already made to sing. ``share`` overrides the
+    video's singing share for this split. Changes ``mv.cut_plan`` and
+    ``mv.clips`` (not committed) and returns {"split": [old indices], "cuts":
+    [new indices], "singing": [new indices that sing]}."""
+    import copy
+    import shutil
+    from backend.services import music_video_performance as perf
+    from backend.services.music_video_service import MIN_BAR_CUT_S
+
+    s = _settings(mv)
+    spans = s.get("vocal_spans") or []
+    plan = copy.deepcopy(mv.cut_plan or [])
+    by_index = {c.get("index"): c for c in copy.deepcopy(mv.clips or [])}
+    if grid is None:
+        song = _resolve_song_path(mv)
+        if not song:
+            raise RuntimeError("song file not found on disk")
+        grid = _song_grid(song)
+    longest = _singer_slot_s(s)
+    # A cut a person locked or made to sing stays as they left it.
+    held = {i for i, c in by_index.items() if c.get("locked") or c.get("kind") == perf.PERFORMANCE_KIND}
+    new_plan, parents = perf.split_sung_cuts(
+        plan, spans, downbeat_times=grid.get("downbeat_times"), beat_times=grid.get("beat_times"),
+        max_slot=longest, min_cut_s=MIN_BAR_CUT_S, skip=held)
+    split = {p for p in parents if parents.count(p) > 1}
+    keep = {n: by_index.get(p, {}).get("kind") for n, p in enumerate(parents) if p not in split}
+    marked = perf.mark_performance_cuts(new_plan, spans, share=share or s.get("performance_share"),
+                                        max_slot=longest, keep=keep)
+    marked, parents = perf.rejoin_unsung_parts(marked, parents, spans)
+    split = sorted({p for p in parents if parents.count(p) > 1})
+    if not split:
+        return {"split": [], "cuts": [], "singing": []}
+    clips, new_cuts = [], []
+    for n, (cut, p) in enumerate(zip(marked, parents)):
+        old = by_index.get(p) or {}
+        if p not in split:
+            clip = copy.deepcopy(old)
+            clip["index"] = n
+            # A storyboard is written as storyboard_<index>.png, so a cut that
+            # moved would have its file overwritten by the cut now at its old
+            # number. A copy with the same size and time keeps its input hash.
+            sb = clip.get("storyboard_path")
+            if sb and n != p and os.path.basename(sb) == f"storyboard_{p}.png" and os.path.exists(sb):
+                moved = os.path.join(os.path.dirname(sb), f"storyboard_{p}_now_{n}.png")
+                shutil.copy2(sb, moved)
+                clip["storyboard_path"] = moved
+            clips.append(clip)
+            continue
+        new_cuts.append(n)
+        last_part = n + 1 == len(parents) or parents[n + 1] != p
+        prompt = old.get("prompt") or mv.style_prompt or ""
+        clip = {
+            "index": n,
+            "start": cut["start_s"],
+            "end": cut["end_s"],
+            "clip_path": None,
+            "status": "pending",
+            "prompt": perf.singing_prompt_from(prompt) if cut.get("kind") == perf.PERFORMANCE_KIND else prompt,
+            "duration_seconds": None,
+            "transition_to_next": old.get("transition_to_next") if last_part else "hard-cut",
+            "filter_preset": old.get("filter_preset"),
+            "vocal_coverage": cut["vocal_coverage"],
+        }
+        if cut.get("kind"):
+            clip["kind"] = cut["kind"]
+        if "subject_ids" in old:
+            clip["subject_ids"] = old["subject_ids"]
+        clips.append(clip)
+    mv.cut_plan = marked
+    mv.clips = clips
+    singing = [n for n in new_cuts if marked[n].get("kind") == perf.PERFORMANCE_KIND]
+    log.info("music_video %s: split sung cuts %s into %s (singing %s)", mv.id, split, new_cuts, singing)
+    return {"split": split, "cuts": new_cuts, "singing": singing}
+
+
 def _analyze(mv_id: int, mv: MusicVideo, stage_job: "_StageProcess"):
     """run_analyzer's body (inside the stage guard), reporting each step."""
     from backend.services.plugin_bridge import ensure_plugins_for_stage
@@ -636,6 +955,21 @@ def _analyze(mv_id: int, mv: MusicVideo, stage_job: "_StageProcess"):
             slow_pace=True,
         )
 
+    # A video from a photo: have the vision model say who is in it, once, so
+    # the Director and the singer prompt name them correctly.
+    photo_record = None
+    if mv_photos.source_photos(s) and not s.get("photo_person"):
+        stage_job.step("audio", message="Looking at the photo")
+        photo_record = mv_photos.describe(mv_photos.source_photos(s)[0])
+        s["photo_person"] = photo_record["person"]
+        s["photo_description"] = photo_record["description"]
+        s.setdefault("singer_pronoun", photo_record["pronoun"])
+
+    # Singer on camera: separate the lead vocal and mark the cuts it sings.
+    perf_record = _mark_singing_cuts(mv, s, song, plan, stage_job, structure) if s.get("performance_enabled") else None
+    if perf_record:
+        plan = perf_record["plan"]
+
     # Director: now generates an actual VISUAL STORYLINE (narrative arc mapped to
     # the song sections + energy) first, then distinct per-cut prompts that advance
     # that storyline. This prevents the "every cut is just the global style repeated"
@@ -667,6 +1001,11 @@ def _analyze(mv_id: int, mv: MusicVideo, stage_job: "_StageProcess"):
         _lyrics_note = _song_lyrics_guidance(mv)
         if _lyrics_note:
             _dir_guidance = f"{_dir_guidance}\n{_lyrics_note}" if _dir_guidance else _lyrics_note
+        if perf_record and perf_record.get("note"):
+            _dir_guidance = f"{_dir_guidance}\n{perf_record['note']}" if _dir_guidance else perf_record["note"]
+        _photo_note = mv_photos.director_note(s)
+        if _photo_note:
+            _dir_guidance = f"{_dir_guidance}\n{_photo_note}" if _dir_guidance else _photo_note
         _res = director_plan(DirectorBrief(
             mode=DirectorMode.SONG_CUTPLAN,
             style=mv.style_prompt,
@@ -734,6 +1073,15 @@ def _analyze(mv_id: int, mv: MusicVideo, stage_job: "_StageProcess"):
         "sections": structure.get("sections") or [],
         "pacing": "bars" if music_pacing and structure.get("downbeat_times") else "energy_quarters",
     }
+    if photo_record:
+        stored["photo_person"] = photo_record["person"]
+        stored["photo_description"] = photo_record["description"]
+        stored.setdefault("singer_pronoun", photo_record["pronoun"])
+    if perf_record:
+        stored["vocal_stem"] = perf_record["stem"]
+        stored["vocal_spans"] = perf_record["spans"]
+        if perf_record.get("sung"):
+            stored["sung_words"] = perf_record["sung"]
     mv.settings_json = stored
     mv.cut_plan = plan
     mv.clips = []
@@ -762,6 +1110,10 @@ def _analyze(mv_id: int, mv: MusicVideo, stage_job: "_StageProcess"):
             "transition_to_next": sp.get("transition_to_next"),
             "filter_preset": sp.get("filter_preset"),
         }
+        if "vocal_coverage" in c:
+            clip["vocal_coverage"] = c["vocal_coverage"]
+        if c.get("kind"):
+            clip["kind"] = c["kind"]
         mv.clips.append(clip)
     db.session.commit()
     log.info("music_video %s analyzed: %d cuts over %.1fs (director=%s, has_treatment=%s)",
@@ -789,7 +1141,28 @@ def run_clip_generator(mv_id: int):
     raw_settings = mv.settings_json or {}
     # A done clip whose prompt/seed/settings changed since it was rendered
     # (revise, restore, per-cut edit) is rendered again; the rest are kept.
-    target = next((c for c in clips if clip_needs_render(c, raw_settings, mv.style_prompt)), None)
+    pending = [c for c in clips if clip_needs_render(c, raw_settings, mv.style_prompt)]
+    # A video from photos draws its missing keyframes first, a batch at a
+    # time, so the edit model loads once instead of before every clip.
+    if pending and mv_photos.source_photos(raw_settings):
+        from backend.celery_app import celery as _celery
+        from backend.services.job_operation_gate import GpuBusyError as _GpuBusy
+        try:
+            if _photo_keyframe_batch(mv, pending):
+                _celery.send_task("music_video.run_clip_generator", args=[mv_id], countdown=GPU_COOLDOWN_RETRY_S)
+                return
+        except (_GpuBusy, PluginUnavailable) as e:
+            log.info("music_video %s photo keyframes deferred (transient): %s", mv_id, e)
+            _celery.send_task("music_video.run_clip_generator", args=[mv_id], countdown=GPU_COOLDOWN_RETRY_S)
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("music_video %s photo keyframes failed", mv_id)
+            MusicVideoService(db.session).fail_stage(mv_id, stage="generating", error=str(e), kind=_render_kind(e))
+            return
+    # Singing cuts first, then the rest, so each 14B model family loads once
+    # per video rather than at every change of kind.
+    target = (next((c for c in pending if _is_singing_cut(c, raw_settings)), None)
+              or next(iter(pending), None))
 
     if target is None:
         # A cut a quality check held waits for a person: the video is not
@@ -835,7 +1208,16 @@ def run_clip_generator(mv_id: int):
         return
     except Exception as e:  # noqa: BLE001
         err = str(e)
-        if "execution_interrupted" in err.lower() and not (mv.status or "").startswith("cancelled"):
+        from backend.services.job_types import RenderErrorKind
+        # An interrupt arrives as a CANCELLED render failure; older ComfyUI
+        # paths put the event name in the text.
+        if (_render_kind(e) in (RenderErrorKind.CANCELLED, RenderErrorKind.INTERRUPTED)
+                or "execution_interrupted" in err.lower()):
+            # The cancel is committed by the web process while this clip renders.
+            db.session.refresh(mv)
+            if (mv.status or "").startswith("cancelled"):
+                log.info("music_video %s cancelled while clip %s rendered", mv_id, target.get("index"))
+                return
             log.warning("music_video %s clip %s interrupted; marking clip failed and continuing",
                         mv_id, target.get("index"))
             _update_clip(mv, target.get("index"), status="failed", error=err)
@@ -849,6 +1231,44 @@ def run_clip_generator(mv_id: int):
     # the next clip doesn't immediately trip "GPU cooling down". Re-queues at the
     # back, so other work interleaves between clips rather than starving.
     celery.send_task("music_video.run_clip_generator", args=[mv_id], countdown=GPU_COOLDOWN_RETRY_S)
+
+
+PHOTO_KEYFRAME_BATCH = 8
+
+
+def _photo_keyframe_batch(mv: MusicVideo, pending: list) -> int:
+    """Draw the keyframes of up to PHOTO_KEYFRAME_BATCH pending cuts that have
+    none, from the video's photos, in one GPU session; returns how many."""
+    from backend.services.gpu_resource_policy import gpu_session
+    from backend.services.job_types import JobKind
+    from backend.services.plugin_bridge import ensure_plugins_for_stage
+    todo = [c for c in pending
+            if not (c.get("storyboard_path") and os.path.exists(c["storyboard_path"]))][:PHOTO_KEYFRAME_BATCH]
+    if not todo:
+        return 0
+    ensure_plugins_for_stage("music-video", "generating")
+    s = _settings(mv)
+    out_dir = _clip_dir(mv.id)
+    with gpu_session(JobKind.VIDEO_RENDER, f"mv_{mv.id}_photo_keyframes", evict_ollama=True, free_comfyui=True,
+                     vram_estimate_mb=mv_photos.vram_mb(s), require_fit=True, cross_process=True,
+                     slot_id=f"video_render:mv_{mv.id}_photo_keyframes", lease_seconds=3600):
+        for n, c in enumerate(todo):
+            idx = c["index"]
+            _set_progress(mv.id, "generating", clip_index=idx, substage="keyframe", clip_started_at=time.time())
+            seed = int(c["seed"]) if isinstance(c.get("seed"), int) else 1000 + idx
+            path = mv_photos.keyframe(
+                s, c, c.get("prompt") or mv.style_prompt, str(out_dir / f"storyboard_{idx}.png"), seed=seed,
+                width=s["still_width"], height=s["still_height"],
+            )
+            _update_clip(mv, idx, storyboard_path=path, storyboard_variation=None)
+            log.info("music_video %s: keyframe %d/%d from the photo (cut %s)", mv.id, n + 1, len(todo), idx)
+        _comfyui_free_vram()
+    return len(todo)
+
+
+def _is_singing_cut(clip: dict, settings: dict) -> bool:
+    """A cut marked to sing, in a video with Singer on camera on."""
+    return clip.get("kind") == "performance" and bool((settings or {}).get("performance_enabled"))
 
 
 def _update_clip(mv: MusicVideo, idx, **fields) -> None:
@@ -990,6 +1410,9 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
     # Wan 2.2 I2V is preferred for quality when the user has the GPU budget.
     prof = _clip_profile(s)
     i2v_model = prof["model"]
+    singing = _is_singing_cut(clip, s) and bool((s.get("vocal_stem") or {}).get("path"))
+    if singing:
+        i2v_model = s.get("performance_model") or "wan22-s2v-14b"
     # The model's own rate: Wan 2.2 14B is a 16fps model, CogVideoX 7fps, a
     # registry model whatever it declares. Tagging frames at the wrong rate
     # played motion sped-up or slowed against the Video Generator page.
@@ -1021,8 +1444,8 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
     # _comfyui_free_vram() below stays explicit (the FLUX→i2v evict is mid-block).
     # vram_estimate_mb makes this keyframe+i2v render visible to the GPU orchestrator's
     # budget so it evicts competing in-process models instead of both fighting for 16GB.
-    from backend.services.video_model_registry import vram_mb_for_model
-    mv_vram_mb = vram_mb_for_model(i2v_model, default=14000)
+    from backend.services.video_model_registry import admission_vram_mb
+    mv_vram_mb = admission_vram_mb(i2v_model, default=14000)
     try:
         with gpu_session(
             JobKind.VIDEO_RENDER,
@@ -1042,9 +1465,15 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                     f"Clip {idx + 1}/{clip_count}: generating keyframe still…",
                 )
                 kf_steps = s.get("keyframe_steps") or 45
-                kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, clip_prompt)
+                kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, clip_prompt, cut=clip)
+                kf_prompt = perf_keyframe_prompt(kf_prompt, clip, s)
                 kf_lora_strength = _keyframe_lora_strength(s)
-                if kf_loras or _zimage_keyframes(s):
+                if mv_photos.source_photos(s):
+                    img = mv_photos.keyframe(
+                        s, clip, clip_prompt, still_path, seed=still_seed,
+                        width=s["still_width"], height=s["still_height"],
+                    )
+                elif kf_loras or _zimage_keyframes(s):
                     from backend.services.character_still_pipeline import render_character_still
                     still = render_character_still(
                         kf_prompt,
@@ -1057,7 +1486,7 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                         steps=kf_steps if kf_loras else s.get("keyframe_steps"),
                         seed=still_seed,
                         output_path=still_path,
-                        lora_strength=kf_lora_strength,
+                        lora_strength=s.get("keyframe_lora_strength"),  # unset: shared out when stacked
                         keep_pipeline=False,
                     )
                     if not still.success:
@@ -1072,18 +1501,23 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                             vg.service_available = False
                     if not getattr(vg, "service_available", True):
                         raise RuntimeError(_comfyui_unavailable("music-video keyframe/i2v"))
-                    img = ComfyUIImageGenerator(
-                        lora_strength=kf_lora_strength,
-                        flux_unet=s.get("flux_unet"),
-                        flux_t5=s.get("flux_t5"),
-                        flux_clip=s.get("flux_clip"),
-                        flux_vae=s.get("flux_vae"),
-                    ).generate_image(
-                        prompt=kf_prompt, loras=kf_loras, output_path=still_path,
-                        width=s["still_width"], height=s["still_height"], seed=still_seed,
-                        steps=kf_steps,
-                        model=s.get("keyframe_model"),
-                    )
+                    if stills_keyframe_model(s.get("keyframe_model")):
+                        img = _render_stills_keyframe(
+                            mv, s, kf_prompt, output_path=still_path, seed=still_seed,
+                        )
+                    else:
+                        img = ComfyUIImageGenerator(
+                            lora_strength=kf_lora_strength,
+                            flux_unet=s.get("flux_unet"),
+                            flux_t5=s.get("flux_t5"),
+                            flux_clip=s.get("flux_clip"),
+                            flux_vae=s.get("flux_vae"),
+                        ).generate_image(
+                            prompt=kf_prompt, loras=kf_loras, output_path=still_path,
+                            width=s["still_width"], height=s["still_height"], seed=still_seed,
+                            steps=kf_steps,
+                            model=s.get("keyframe_model"),
+                        )
                 _comfyui_free_vram()
             else:
                 _comfyui_free_vram()
@@ -1094,6 +1528,7 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                 f"Clip {idx + 1}/{clip_count}: animating (I2V)…",
             )
 
+            from backend.services.comfyui_prompt_owner import job_owner
             req_kwargs = dict(
                 model=i2v_model,
                 prompt=clip_prompt,
@@ -1108,6 +1543,7 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                     "item_id": process_id,
                     "music_video_id": mv.id,
                     "clip_index": idx,
+                    "comfy_owner": job_owner("music_video", mv.id),
                 },
                 interpolation_multiplier=int(s["interpolation_multiplier"]),
             )
@@ -1133,11 +1569,15 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                         "kind": "audio", "path": song_path, "frame_idx": 0,
                         "seek_s": float(clip["start"]), "duration_s": base_slot_s,
                     }]
-            if s.get("i2v_steps"):
-                req_kwargs["num_inference_steps"] = int(s["i2v_steps"])
+            if singing:
+                req_kwargs.update(_singing_request(mv, s, clip, clip_prompt))
+            else:
+                if s.get("i2v_steps"):
+                    req_kwargs["num_inference_steps"] = int(s["i2v_steps"])
+                req_kwargs["speed_profile"] = _fast_profile(i2v_model, s)
             if chosen_seed is not None:
                 req_kwargs["seed"] = chosen_seed
-            req = VideoGenerationRequest(**req_kwargs)
+            req = VideoGenerationRequest(**{k: v for k, v in req_kwargs.items() if not k.startswith("_")})
             vg = get_video_generator()
             if not getattr(vg, "service_available", True):
                 try:
@@ -1162,11 +1602,20 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
     # method=forward keeps motion forward (no moonwalk); max_stretch caps slowdown.
     # fill_target_s (the full slot) guarantees the written clip_*.mp4 duration matches
     # the source_out + timeline slot the assembler will declare for the .mlt.
-        fill_clip_to_duration(
-            str(wan_abs), fill_target_s, final_path,
-            fps=out_fps, width=s["width"], height=s["height"],
-            method=s["fill_method"], max_stretch=float(s["max_stretch"]),
-        )
+        if singing:
+            # Lips follow the voice frame by frame: never slow a singing clip,
+            # and cut away the pre-roll so frame 0 is the cut's first sung frame.
+            fill_clip_to_duration(
+                str(wan_abs), fill_target_s, final_path,
+                fps=out_fps, width=s["width"], height=s["height"],
+                method="forward", max_stretch=1.0, trim_start_s=req_kwargs["_trim_s"],
+            )
+        else:
+            fill_clip_to_duration(
+                str(wan_abs), fill_target_s, final_path,
+                fps=out_fps, width=s["width"], height=s["height"],
+                method=s["fill_method"], max_stretch=float(s["max_stretch"]),
+            )
 
         _substage("quality")
         progress.update_process(process_id, 92, f"Clip {idx + 1}/{clip_count}: checking quality…")
@@ -1187,6 +1636,10 @@ def _generate_one_clip(mv: MusicVideo, clip: dict):
                 c["review"] = review
                 c["input_hash"] = render_hash
                 c["elapsed_s"] = round(time.time() - clip_started, 1)
+                if singing:
+                    c["source"] = f"{i2v_model} (vocal stem)"
+                else:
+                    c.pop("source", None)
                 c.pop("deferred_since", None)
                 break
         mv.clips = clips
@@ -1359,8 +1812,22 @@ def _set_storyboard_generating(mv_id: int, *, generating: bool, error: str | Non
     db.session.commit()
 
 
-def _set_storyboard_progress(mv_id: int, done: int, total: int) -> None:
-    """settings_json["storyboard_progress"] for the progress meter. Never raises."""
+STORYBOARD_GPU_WAIT_ENV = "GUAARDVARK_STORYBOARD_GPU_WAIT_S"
+# How long a storyboard run waits for the GPU before it reports busy: the same
+# ten minutes an infographic waits (infographic_generator.GPU_WAIT_S).
+STORYBOARD_GPU_WAIT_DEFAULT_S = 600.0
+
+
+def _storyboard_gpu_wait_s() -> float:
+    try:
+        return max(0.0, float(os.environ.get(STORYBOARD_GPU_WAIT_ENV, STORYBOARD_GPU_WAIT_DEFAULT_S)))
+    except ValueError:
+        return STORYBOARD_GPU_WAIT_DEFAULT_S
+
+
+def _set_storyboard_progress(mv_id: int, done: int, total: int, waiting: str | None = None) -> None:
+    """settings_json["storyboard_progress"] for the progress meter; ``waiting``
+    is why the run has not started yet (the GPU is held). Never raises."""
     try:
         db.session.commit()
         mv = db.session.get(MusicVideo, mv_id)
@@ -1369,6 +1836,8 @@ def _set_storyboard_progress(mv_id: int, done: int, total: int) -> None:
         db.session.refresh(mv, ["settings_json"])
         s = dict(mv.settings_json or {})
         s["storyboard_progress"] = {"done": int(done), "total": int(total)}
+        if waiting:
+            s["storyboard_progress"]["waiting"] = str(waiting)[:300]
         mv.settings_json = s
         db.session.commit()
     except Exception as e:  # noqa: BLE001
@@ -1395,7 +1864,7 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
     from backend.services.plugin_bridge import ensure_plugins_for_stage, prepare_plugins_for_route
     from backend.services.comfyui_image_generator import ComfyUIImageGenerator
     from backend.services.comfyui_video_generator import get_video_generator
-    from backend.services.gpu_resource_policy import gpu_session, free_comfyui_vram
+    from backend.services.gpu_resource_policy import gpu_session_when_free, free_comfyui_vram
     from backend.services.job_types import JobKind
     from backend.services.job_operation_gate import GpuBusyError
     import copy
@@ -1427,9 +1896,18 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
     _set_storyboard_progress(mv_id, 0, len(todo))
 
     error_msg = None
+    last_still_error = None
     try:
-        with gpu_session(JobKind.VIDEO_RENDER, f"mv_storyboards_{mv_id}", evict_ollama=True,
-                         free_comfyui=True, vram_estimate_mb=10000, require_fit=True):
+        # Waits its turn (bounded) when another job or process holds the GPU,
+        # with the reason on the progress record the page polls.
+        with gpu_session_when_free(
+                JobKind.VIDEO_RENDER, f"mv_storyboards_{mv_id}",
+                wait_s=_storyboard_gpu_wait_s(),
+                on_wait=lambda reason: _set_storyboard_progress(mv_id, 0, len(todo), waiting=reason),
+                evict_ollama=True, free_comfyui=True,
+                vram_estimate_mb=_keyframe_vram_mb(s, 10000),
+                require_fit=True, cross_process=True):
+            _set_storyboard_progress(mv_id, 0, len(todo))
             for c in clips:
                 has_existing = bool(c.get("storyboard_path") and os.path.exists(c.get("storyboard_path")))
                 if has_existing and not force:
@@ -1438,8 +1916,14 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
                 idx = c["index"]
                 still_path = str(out_dir / f"storyboard_{idx}.png")
                 try:
-                    kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, prompt)
-                    if kf_loras or _zimage_keyframes(s):
+                    kf_loras, kf_sids, kf_prompt = _keyframe_cast_context(mv, s, prompt, cut=c)
+                    kf_prompt = perf_keyframe_prompt(kf_prompt, c, s)
+                    if mv_photos.source_photos(s):
+                        mv_photos.keyframe(
+                            s, c, prompt, still_path, seed=2000 + idx,
+                            width=s.get("still_width", 1024), height=s.get("still_height", 576),
+                        )
+                    elif kf_loras or _zimage_keyframes(s):
                         from backend.services.character_still_pipeline import render_character_still
                         still = render_character_still(
                             kf_prompt,
@@ -1452,11 +1936,13 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
                             steps=(s.get("keyframe_steps") or 20) if kf_loras else s.get("keyframe_steps"),
                             seed=2000 + idx,
                             output_path=still_path,
-                            lora_strength=kf_lora_strength,
+                            lora_strength=s.get("keyframe_lora_strength"),  # unset: shared out when stacked
                             keep_pipeline=True,
                         )
                         if not still.success:
                             raise RuntimeError(still.error or "storyboard still failed")
+                    elif stills_keyframe_model(s.get("keyframe_model")):
+                        _render_stills_keyframe(mv, s, kf_prompt, output_path=still_path, seed=2000 + idx)
                     else:
                         gen = ComfyUIImageGenerator(
                             lora_strength=kf_lora_strength,
@@ -1479,8 +1965,10 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
                     c["storyboard_variation"] = None
                     done_indices.add(idx)
                 except RuntimeError as e:
+                    last_still_error = str(e)
                     log.error("run_storyboard_generator ComfyUI failure for mv %s cut %s: %s", mv_id, idx, e)
                 except Exception as e:
+                    last_still_error = str(e)
                     log.warning("storyboard still failed for mv %s cut %s: %s", mv_id, idx, e)
                 sb_done += 1
                 _set_storyboard_progress(mv_id, sb_done, len(todo))
@@ -1508,6 +1996,9 @@ def run_storyboard_generator(mv_id: int, force: bool = False):
                     c["storyboard_path"], c["storyboard_variation"] = made[c["index"]]
             mv.clips = fresh
             db.session.commit()
+        if todo and not done_indices and last_still_error:
+            # Every still failed: say why instead of ending with no pictures and no reason.
+            error_msg = f"No storyboard picture could be made: {last_still_error}"
 
     _set_storyboard_generating(mv_id, generating=False, error=error_msg)
 

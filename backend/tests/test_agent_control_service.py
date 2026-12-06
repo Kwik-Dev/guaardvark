@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import patch, MagicMock
 from dataclasses import dataclass
 
+from PIL import Image
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 os.environ["GUAARDVARK_MODE"] = "test"
 
@@ -383,6 +385,150 @@ class TestRepetitionVerdict(unittest.TestCase):
         self.assertEqual(self._verdict(steps), (False, "loop_detected_no_progress"))
 
 
+class TestScrollLandsOnThePage(unittest.TestCase):
+    """A scroll goes to a point over the content, and a key that moves the
+    view is the same attempt as the wheel. From a 2026-11-28 run where the
+    wheel fell on the tab strip and Page_Down on a focused toolbar button."""
+
+    def setUp(self):
+        from backend.services.agent_control_service import AgentControlService
+        self.A = AgentControlService
+        self.svc = AgentControlService()
+
+    def _action(self, kind, target="", keys=None, amount=0):
+        from backend.services.agent_control_service import AgentAction
+        return AgentAction(action_type=kind, target_description=target,
+                           keys=keys or [], scroll_amount=amount)
+
+    def _screen(self, rect=(0, 0, 1000, 1000)):
+        screen = MagicMock()
+        screen.screen_size.return_value = (1000, 1000)
+        screen.active_window_rect.return_value = rect
+        return screen
+
+    def test_a_page_scroll_goes_to_the_middle_of_the_focused_window(self):
+        servo = MagicMock()
+        for target in ("", "page content", "the page body", "main content area"):
+            point = self.svc._scroll_point(self._action("scroll", target), self._screen(), servo)
+            self.assertEqual(point, (500, 600))
+        servo.locate_target.assert_not_called()
+
+    def test_a_small_window_gets_its_own_middle(self):
+        point = self.svc._scroll_point(self._action("scroll", "page"),
+                                       self._screen((200, 100, 400, 500)), MagicMock())
+        self.assertEqual(point, (400, 400))
+
+    def test_a_named_pane_is_found_by_the_eye(self):
+        servo = MagicMock()
+        servo.locate_target.return_value = {"found": True, "x": 110, "y": 420}
+        point = self.svc._scroll_point(self._action("scroll", "left sidebar list"), self._screen(), servo)
+        self.assertEqual(point, (110, 420))
+
+    def test_a_pane_the_eye_cannot_find_falls_back_to_the_window(self):
+        servo = MagicMock()
+        servo.locate_target.return_value = {"found": False}
+        point = self.svc._scroll_point(self._action("scroll", "comments list"), self._screen(), servo)
+        self.assertEqual(point, (500, 600))
+
+    def test_only_a_lone_view_key_counts_as_a_scroll(self):
+        notches = self.A._scroll_key_notches
+        self.assertLess(notches(self._action("hotkey", keys=["Page_Down"])), 0)
+        self.assertLess(notches(self._action("hotkey", keys=["down"])), 0)
+        self.assertGreater(notches(self._action("hotkey", keys=["Home"])), 0)
+        self.assertEqual(notches(self._action("hotkey", keys=["ctrl", "End"])), 0)
+        self.assertEqual(notches(self._action("hotkey", keys=["Return"])), 0)
+        self.assertEqual(notches(self._action("hotkey", keys=["space"])), 0)
+
+    def test_page_down_after_a_dead_scroll_is_the_same_attempt(self):
+        key = self.svc._action_recovery_key
+        self.assertEqual(key(self._action("scroll", amount=-5)), "scroll:down")
+        self.assertEqual(key(self._action("hotkey", keys=["page_down"])), "scroll:down")
+        self.assertEqual(key(self._action("hotkey", keys=["Page_Up"])), "scroll:up")
+        self.assertEqual(key(self._action("hotkey", keys=["ctrl", "l"])), "hotkey:ctrl+l")
+
+
+class TestClickEffectIsRecorded(unittest.TestCase):
+    """A click's result stays pending until the next frame; that frame is
+    compared and the record says whether the screen changed."""
+
+    def setUp(self):
+        from backend.services.agent_control_service import AgentControlService
+        self.svc = AgentControlService()
+        self.blank = Image.new("RGB", (64, 64), "white")
+
+    def _pending(self):
+        step = _stepped("menu icon", effect="pending_observation")
+        step.action.coordinates = (10, 10)
+        self.svc._pending_click = (step, self.blank, self.blank)
+        return step
+
+    def test_an_unchanged_screen_is_no_visible_change(self):
+        step = self._pending()
+        self.svc._resolve_click_effect(self.blank.copy())
+        self.assertEqual(step.result["observed_effect"], "no_visible_change")
+        self.assertEqual(self.svc._step_status(step), "NO CHANGE")
+        self.assertIsNone(self.svc._pending_click)
+
+    def test_any_change_counts(self):
+        step = self._pending()
+        after = self.blank.copy()
+        after.paste("black", (20, 20, 24, 24))
+        self.svc._resolve_click_effect(after)
+        self.assertEqual(step.result["observed_effect"], "changed")
+        self.assertEqual(self.svc._step_status(step), "OK")
+
+    def test_three_clicks_that_changed_nothing_are_not_a_success(self):
+        steps = []
+        for _ in range(3):
+            step = self._pending()
+            self.svc._resolve_click_effect(self.blank.copy())
+            steps.append(step)
+        self.assertEqual(self.svc._repetition_verdict(steps), (False, "loop_detected_no_progress"))
+
+    def test_the_outcome_joins_the_step_in_the_trail(self):
+        self.svc._thinking_steps_buffer = [{"iteration": 1, "label": "click — menu icon", "reasoning": "r"}]
+        self._pending()
+        self.svc._resolve_click_effect(self.blank.copy())
+        self.assertIn("nothing on screen changed", self.svc._thinking_steps_buffer[0]["outcome"])
+
+
+class TestThinkingTrail(unittest.TestCase):
+    """One step number is one entry, and a trail reaches only the reply it
+    belongs to (2026-11-28: "Step 2 — done" twice in one run; steps from API
+    runs attached to the next chat reply)."""
+
+    def setUp(self):
+        from backend.services.agent_control_service import AgentControlService
+        self.svc = AgentControlService()
+
+    def test_a_followup_joins_the_step_with_its_number(self):
+        self.svc._emit_thinking(1, "hotkey — down", "press it")
+        self.svc._emit_thinking(2, "done", "the page moved")
+        self.svc._emit_thinking(2, "done — say what you see", "Looking again.", kind="followup")
+        steps = self.svc.drain_thinking_steps()
+        self.assertEqual([s["iteration"] for s in steps], [1, 2])
+        self.assertEqual(steps[1]["label"], "done — say what you see")
+        self.assertEqual(steps[1]["reasoning"], "the page moved\n\nLooking again.")
+        self.assertNotIn("kind", steps[1])
+
+    def test_a_followup_with_no_step_to_join_stands_alone(self):
+        self.svc._emit_thinking(1, "click — icon", "r")
+        self.svc._emit_thinking(2, "stopping — 'icon' never found", "r2", kind="followup")
+        self.assertEqual([s["iteration"] for s in self.svc.drain_thinking_steps()], [1, 2])
+
+    def test_a_followup_reaches_the_chat_marked_as_one(self):
+        sent = []
+        self.svc._emit_fn = lambda name, payload: sent.append(payload)
+        self.svc._emit_thinking(2, "done", "r")
+        self.svc._emit_thinking(2, "done — on your note", "r2", kind="followup")
+        self.assertEqual([p.get("kind") for p in sent], [None, "followup"])
+
+    def test_the_attachment_block_is_empty_without_a_picture(self):
+        self.assertEqual(self.svc._attachment_block(), "")
+        self.svc._attachment_note = "three stacked horizontal grey lines"
+        self.assertIn("It shows: three stacked horizontal grey lines", self.svc._attachment_block())
+
+
 class TestHonestActions(unittest.TestCase):
     """What the loop sends and what it tells the model, from the 2026-10-02
     YouTube comment run (episode 5e877afc): scrolls with no amount sent no
@@ -748,6 +894,60 @@ class TestLatestClickVerified(unittest.TestCase):
         history = [_stepped("Post button", verified=True, effect="verified"),
                    _stepped("", action_type="navigate")]
         self.assertFalse(self._has(history))
+
+
+class TestLatestClickKind(unittest.TestCase):
+    """Which kind of click the advisory "done" would lean on: a drawn mark
+    stands on its own, a plain click gets a second look."""
+
+    def _kind(self, history):
+        from backend.services.agent_control_service import AgentControlService
+        return AgentControlService._latest_click_kind(history)
+
+    def test_plain_click_after_a_draw_is_a_click(self):
+        history = [_stepped("smiley", action_type="draw", verified=True),
+                   _stepped("Documents folder icon", verified=True, effect="verified")]
+        self.assertEqual(self._kind(history), "click")
+
+    def test_draw_last_is_a_draw(self):
+        history = [_stepped("Documents folder icon", verified=True),
+                   _stepped("smiley", action_type="draw", verified=True), _stepped("", action_type="wait")]
+        self.assertEqual(self._kind(history), "draw")
+
+    def test_navigate_clears_it(self):
+        history = [_stepped("Post button", verified=True), _stepped("", action_type="navigate")]
+        self.assertIsNone(self._kind(history))
+
+
+class TestSecondLookDone(unittest.TestCase):
+    """The second look answers whether the screen shows the task finished;
+    anything but a plain yes, including a failed read, is "not finished"."""
+
+    def _look(self, description, success=True, error=None):
+        from backend.services.agent_control_service import AgentControlService
+        svc = AgentControlService.__new__(AgentControlService)
+        screen = MagicMock()
+        screen.capture.return_value = ("img", None)
+        result = MagicMock(success=success, description=description, error=error)
+        with patch("backend.utils.vision_analyzer.VisionAnalyzer") as va:
+            va.return_value.analyze.return_value = result
+            va.return_value.default_model = "eye"
+            out = svc._second_look_done("Open the Documents folder on the desktop.", screen)
+            prompt = va.return_value.analyze.call_args.kwargs["prompt"]
+        return out, prompt
+
+    def test_yes_is_finished_and_the_prompt_names_the_task(self):
+        out, prompt = self._look("Yes")
+        self.assertTrue(out["success"])
+        self.assertIn("Open the Documents folder on the desktop.", prompt)
+
+    def test_no_is_not_finished(self):
+        out, _ = self._look("no, the Downloads folder is open")
+        self.assertFalse(out["success"])
+
+    def test_a_failed_read_is_not_finished(self):
+        out, _ = self._look("", success=False, error="model unreachable")
+        self.assertFalse(out["success"])
 
 
 class TestFailedToolsSayWhy(unittest.TestCase):

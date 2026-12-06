@@ -45,6 +45,12 @@ def _rules():
     return guard.engine().RuleSet.load()
 
 
+def _now_iso() -> str:
+    from datetime import datetime
+
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def _fingerprint(finding, sha: str) -> str:
     """Line findings are known by what they quote; file-level ones by the content they judged.
 
@@ -201,7 +207,7 @@ def sweep(paths: Optional[Iterable[str]] = None) -> Dict:
     if _git_busy():
         # Shown in Settings, so a lock git left behind is noticed rather than silently stopping sweeps.
         skipped = {"skipped": "a git operation is in progress; the next sweep reads it",
-                   "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                   "at": _now_iso()}
         _last_summary.clear()
         _last_summary.update(skipped)
         return skipped
@@ -313,6 +319,9 @@ def _sweep(paths: Optional[Iterable[str]]) -> Dict:
             verdict.findings = fresh
             verdict.verdict = guard.engine().policy.decide(fresh, rules.policy, "watch")
             scan_id = guard.record(verdict, payload=None)
+            if was_held and scan_id:
+                guard.mark(row.scan_id, "clear", by="source watch",
+                           note=f"the file changed again; hold #{scan_id} covers what it holds now")
             row.status, row.scan_id = "held", scan_id
             summary["held"] += 1
             guard._emit({"kind": "verdict", "verdict": verdict.to_dict(), "scan_id": scan_id})
@@ -346,7 +355,7 @@ def _sweep(paths: Optional[Iterable[str]]) -> Dict:
             logger.warning("source watch: posture checks failed: %s", exc)
     summary["seconds"] = round(time.monotonic() - started, 2)
     _last_summary.clear()
-    _last_summary.update(summary, at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    _last_summary.update(summary, at=_now_iso())
     return summary
 
 

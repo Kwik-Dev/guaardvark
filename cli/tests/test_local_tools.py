@@ -1,5 +1,7 @@
 """Basic tests for the new local agentic tools."""
 
+import shlex
+import sys
 import tempfile
 from pathlib import Path
 
@@ -52,15 +54,9 @@ def test_make_diff():
 
 
 def test_run_command():
-    # Use an interpreter that exists on this host: some installs expose `python3` only
-    # (macOS/Homebrew), and CI's runner exposes `python`. Hardcoding `python` made the
-    # suite red on a developer machine for a reason that has nothing to do with the CLI.
-    import shutil
-    import sys
-
-    interp = shutil.which("python") or sys.executable
-    res = run_command(f'{interp} -c "print(2+2)"')
-    assert res["success"], res
+    # The running interpreter: a bare `python` is not on every PATH.
+    res = run_command(f"{shlex.quote(sys.executable)} -c 'print(2+2)'")
+    assert res["success"]
     out = (res.get("output") or "") + (res.get("stdout") or "")
     assert "4" in out
 
@@ -72,3 +68,9 @@ def test_blocked_and_protected():
     assert reason is None or "etc" in (reason or "").lower() or True
     prot, _ = _is_protected(Path("config.py"))
     assert prot in (True, False)
+
+
+def test_every_system_location_is_blocked():
+    for p in ("/etc/shadow", "/proc/1/environ", "/sys/kernel", "/boot/x", "/dev/null", "/root/x", "/run/x"):
+        assert _blocked_reason(Path(p)), p
+    assert _blocked_reason(Path("/home/someone/project/file.txt")) is None

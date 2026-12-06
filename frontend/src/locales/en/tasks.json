@@ -1,0 +1,183 @@
+{
+  "filter": {
+    "status": "Status",
+    "all": "All",
+    "active": "Active",
+    "completed": "Completed",
+    "failed": "Failed",
+    "project": "Project: {{name}}",
+    "client": "Client: {{name}}",
+    "website": "Website: {{url}}"
+  },
+  "lookup": {
+    "projectsFailed": "Projects could not be loaded: {{error}}",
+    "modelsFailed": "Models could not be loaded: {{error}}",
+    "requestFailed": "the request failed"
+  },
+  "video": {
+    "loadFailed": "Failed to load video batch jobs",
+    "cancelled": "Video batch job cancelled",
+    "cancelRefused": "Could not cancel VideoGen job",
+    "cancelFailed": "Cancel failed",
+    "title": "Video Batch Jobs",
+    "intro": "Queued, running and paused batches from Video and Batch Video.",
+    "cancelTitle": "Cancel {{label}}",
+    "cancelDescription": "This batch stops. A clip that is rendering now is interrupted.",
+    "cancelKeeps": "clips already written",
+    "refresh": "Refresh Video Batch jobs",
+    "empty": "No pending video batch jobs.",
+    "label": "Label",
+    "status": "Status",
+    "progress": "Progress",
+    "actions": "Actions",
+    "cancel": "Cancel",
+    "pause": "Pause",
+    "resume": "Resume",
+    "keepGoing": "Keep going",
+    "paused": "Video batch paused",
+    "pausing": "The batch pauses after the clip in progress",
+    "resumed": "Video batch resumed. It is at the back of the queue.",
+    "pauseRefused": "This batch could not be paused or resumed",
+    "pauseHelp": "Gives up its place in the queue until you resume it. Nothing is lost.",
+    "pauseRunningHelp": "Stops after the clip in progress and frees the GPU. The finished clips are kept.",
+    "resumeHelp": "Goes to the back of the queue and renders the clips it has not finished.",
+    "keepGoingHelp": "Calls off the pause; the batch carries on."
+  },
+  "media": {
+    "title": "Media jobs",
+    "intro": "Video batches, music videos, image batches, and an editor render while it is running. Finished batches stay in this list.",
+    "refresh": "Refresh media jobs",
+    "empty": "No media jobs yet.",
+    "emptyFiltered": "No media jobs match.",
+    "showAll": "Show all",
+    "kind": "Kind",
+    "kinds": {
+      "all": "All",
+      "video": "Video",
+      "musicVideo": "Music video",
+      "render": "Render",
+      "image": "Image batch"
+    },
+    "state": {
+      "label": "State",
+      "all": "All",
+      "active": "Active",
+      "finished": "Finished"
+    },
+    "label": "Label",
+    "status": "Status",
+    "progress": "Progress",
+    "actions": "Actions",
+    "cancel": "Cancel",
+    "cancelTitle": "Cancel {{label}}",
+    "cancelDescription": "This job stops. A picture or clip that is rendering now is interrupted.",
+    "keeps": {
+      "clips": "clips already written",
+      "images": "images already written"
+    },
+    "cancelled": "Media job cancelled",
+    "cancelRefused": "Could not cancel this job",
+    "cancelFailed": "Cancel failed",
+    "loadFailed": "Media jobs could not be loaded"
+  },
+  "notFound": "Job {{id}} was not found",
+  "queue": {
+    "started": "Job queue processing started",
+    "failed": "Failed to process the job queue: {{error}}"
+  },
+  "created": "Job created",
+  "updated": "Job updated",
+  "saveFailed": "Failed to save job: {{error}}",
+  "deleted": "Job deleted",
+  "duplicatedWithId": "Job duplicated (ID: {{id}})",
+  "duplicated": "Job duplicated",
+  "duplicateFailed": "Failed to duplicate job: {{error}}",
+  "delete": {
+    "title": "Delete this job",
+    "description": "\"{{name}}\" is deleted.",
+    "thisTask": "this job",
+    "confirm": "Delete job",
+    "keeps": "the output file already written"
+  },
+  "deleteFailed": "Failed to delete job: {{error}}",
+  "start": {
+    "invalid": "Invalid job data",
+    "starting": "Starting job: {{name}}",
+    "unnamed": "Unnamed job",
+    "failed": "Failed to start job: {{error}}",
+    "started": "Job \"{{name}}\" started"
+  },
+  "clear": {
+    "none": "No jobs to clear",
+    "title": "Delete all jobs",
+    "description": "Every job is deleted, including ones a filter is hiding.",
+    "keeps": "output files already written",
+    "tasksFact": "Jobs",
+    "onScreen": "On screen",
+    "confirm": "Delete all",
+    "clearing": "Deleting all jobs...",
+    "done": "Deleted {{count}} jobs",
+    "failed": "Failed to delete jobs: {{error}}"
+  },
+  "title": "Jobs",
+  "counts": {
+    "pending": "{{count}} Pending",
+    "queued": "{{count}} Queued",
+    "running": "{{count}} Running"
+  },
+  "runQueue_one": "Run {{count}} job",
+  "runQueue_other": "Run {{count}} jobs",
+  "clearAll": "Clear All",
+  "newJob": "New Job",
+  "newMenu": {
+    "text": "Text",
+    "code": "Code file",
+    "csv": "CSV file",
+    "content": "Content Generation",
+    "analysis": "Data Analysis",
+    "custom": "Custom Job"
+  },
+  "typeFilter": {
+    "label": "Type",
+    "all": "All Types",
+    "code": "Code file",
+    "csv": "CSV file",
+    "content": "Text",
+    "analysis": "Analysis",
+    "bulk": "Bulk content",
+    "website": "Website",
+    "custom": "Custom"
+  },
+  "types": {
+    "file_generation": "CSV file",
+    "code_generation": "Code file",
+    "content_generation": "Text",
+    "bulk_content_generation": "Bulk content",
+    "data_analysis": "Analysis",
+    "website_analysis": "Website",
+    "custom": "Custom"
+  },
+  "loading": "Loading jobs...",
+  "emptyTitle": "No jobs yet",
+  "emptyDescription": "Use New Job to add one.",
+  "emptyFilteredTitle": "No jobs match",
+  "emptyFilteredDescription": "The status or type filter is hiding them.",
+  "clearFilters": "Show all",
+  "stop": {
+    "noJob": "This job has not started, so there is nothing to cancel.",
+    "stopped": "Stopped \"{{name}}\".",
+    "failed": "Could not stop the job: {{error}}"
+  },
+  "menu": {
+    "start": "Start",
+    "cancel": "Cancel",
+    "edit": "Edit",
+    "duplicate": "Duplicate",
+    "newCode": "New code file job",
+    "newCsv": "New CSV file job",
+    "newContent": "New Content Generation",
+    "newAnalysis": "New Data Analysis",
+    "newCustom": "New Custom Job",
+    "newText": "New text job"
+  }
+}

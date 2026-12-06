@@ -2,9 +2,13 @@
 
 Both tools call the backend's Audio Foundry routes, the same ones the Studio's
 Audio page uses, so a song or a voice line made from an agent lands in the
-library like any other. Voice cloning is not offered here: it needs a consent
-record for the reference clip, which only the Audio Studio's consent step
-writes, after the person confirms they have the right to clone that voice.
+library like any other.
+
+No clip is cloned from here: cloning needs a consent record for the reference
+clip, which only the Audio Studio's consent step writes, after the person
+confirms they have the right to clone that voice. A voice already saved there
+(a consented clip, id ``clone:<clip file>``) can be spoken by id like a
+built-in voice; Audio Foundry checks its consent again on every request.
 """
 
 from __future__ import annotations
@@ -46,6 +50,28 @@ AUDIO_FOUNDRY_NOT_RUNNING = (
 def _kokoro_voice_ids() -> list[str]:
     from backend.services.audio_foundry_models import kokoro_voice_ids
     return kokoro_voice_ids()
+
+
+def _saved_voices() -> list[dict]:
+    """The saved cloned voices as ``{id, label, ...}``."""
+    from backend.services.audio_foundry_models import saved_voice_choices
+    return saved_voice_choices()
+
+
+def _is_saved_voice(voice: str) -> bool:
+    from backend.services.audio_foundry_models import is_saved_voice_id
+    return is_saved_voice_id(voice)
+
+
+def _system_voice() -> str:
+    """The system voice (backend/services/system_voice.py), or '' when none is
+    set or it is gone. Asked of the backend, which holds the setting: the MCP
+    server runs these tools in a process with no database."""
+    body, err = _call("GET", "/api/audio-foundry/system-voice", read_timeout=5)
+    if err:
+        logger.info("generate_speech: system voice not read (%s)", err)
+        return ""
+    return str((body or {}).get("voice") or "")
 
 
 def plugin_stopped(error) -> bool:
@@ -146,10 +172,13 @@ class GenerateMusicTool(BaseTool):
         "minutes. Poll get_generation_status with that job_id; when it reports complete it gives the "
         "file name, its library document id and a download link. The song is also listed on the "
         "Studio's Audio page. Needs the Audio Foundry plugin running (it answers that it is not "
-        "running otherwise). model 'ace-step-1.5' uses ACE-Step 1.5 instead of v1 when it has "
-        "been installed in Audio Studio → Manage models; it is refused otherwise, never "
-        "downloaded. For a spoken line use generate_speech; for a music video set to a "
-        "song, generate_music_video."
+        "running otherwise). With no model named it uses the installed one, ACE-Step 1.5 ahead "
+        "of v1. A named model that is not installed (Audio Studio → Manage models) is refused, "
+        "never downloaded. ACE-Step 1.5 expands a plain-language style into a caption, lyrics, "
+        "tempo, key and meter with the planner loaded beside it, and keeps a bpm or key "
+        "written in the style. With Verbatim Prompts on in Settings it skips the planner and "
+        "renders the style and lyrics as written. For a spoken line use generate_speech; for a music video "
+        "set to a song, generate_music_video."
     )
     parameters = {
         "style": ToolParameter(
@@ -175,10 +204,13 @@ class GenerateMusicTool(BaseTool):
             description="Repeat a take exactly with the same seed and inputs. Omit for a new one.",
         ),
         "model": ToolParameter(
-            name="model", type="string", required=False, default="ace-step",
+            name="model", type="string", required=False,
             enum=list(MUSIC_MODELS),
-            description="'ace-step' (default): ACE-Step v1. 'ace-step-1.5': ACE-Step 1.5, a newer "
-                        "MIT-licensed model, available once installed in Audio Studio → Manage models.",
+            description="Omit to use the installed model (ACE-Step 1.5 ahead of v1). 'ace-step': ACE-Step v1, "
+                        "tag-style prompts. 'ace-step-1.5': ACE-Step 1.5, "
+                        "available once installed in Audio Studio → Manage models. 1.5 expands a sentence "
+                        "into the caption it renders and keeps a stated bpm or key, unless Verbatim "
+                        "Prompts is on, when it renders the text as written.",
         ),
     }
 
@@ -194,8 +226,8 @@ class GenerateMusicTool(BaseTool):
             return ToolResult(success=False, error="seconds must be a number from 5 to 240")
         if not 5 <= seconds <= 240:
             return ToolResult(success=False, error="seconds must be from 5 to 240")
-        model = (model or MUSIC_MODELS[0]).strip().lower()
-        if model not in MUSIC_MODELS:
+        model = (model or "").strip().lower()
+        if model and model not in MUSIC_MODELS:
             return ToolResult(success=False, error=f"model must be one of {', '.join(MUSIC_MODELS)}")
 
         # No lyrics means an instrumental, as the lyrics parameter promises. Sent as
@@ -209,7 +241,8 @@ class GenerateMusicTool(BaseTool):
             payload["lyrics"] = lyrics
         if seed is not None:
             payload["seed"] = int(seed)
-        if model != MUSIC_MODELS[0]:
+        # Unnamed, the backend picks the installed default.
+        if model:
             payload["model"] = model
 
         body, err = _post("/api/audio-foundry/generate/music", payload, read_timeout=60)
@@ -235,7 +268,7 @@ class GenerateMusicTool(BaseTool):
 
 
 class GenerateSpeechTool(BaseTool):
-    """Speak a line of text with a stock voice (Kokoro or Chatterbox)."""
+    """Speak a line of text with a built-in voice (Kokoro or Chatterbox) or a saved voice."""
 
     name = "generate_speech"
     read_only = False
@@ -249,15 +282,21 @@ class GenerateSpeechTool(BaseTool):
         "download link. A longer read, such as a script near the 3000-character limit or a "
         "cold start, answers with a job_id instead: poll get_generation_status with it, and do not "
         "call again, since the file lands in the library either way. Up to 3000 characters per "
-        "call; split longer scripts. Voices: naming a voice (a Kokoro id "
-        "such as 'af_heart' or 'bm_george') always speaks with Kokoro; with no voice, engine 'auto' "
+        "call; split longer scripts. Voices: naming a Kokoro id "
+        "such as 'af_heart' or 'bm_george' always speaks with Kokoro. A saved voice, one the person "
+        "recorded or imported in Audio Studio and confirmed consent for, is named by its id "
+        "'clone:<clip file>' and is cloned by Chatterbox; an unknown voice is refused with the "
+        "list of ids, saved voices by name. With no voice, the system voice chosen in Settings → "
+        "Voice speaks when one is set; otherwise engine 'auto' "
         "uses Chatterbox's single stock voice when Chatterbox is installed and Kokoro's default "
-        "voice otherwise. Chatterbox has no voice ids, so engine 'chatterbox' with a voice is "
-        "refused. A model or voice pack that is not installed is refused with a pointer to Audio "
+        "voice otherwise. Chatterbox has no voice ids of its own, so engine 'chatterbox' with a "
+        "Kokoro voice is refused, as is engine 'kokoro' with a saved voice. A model or voice pack "
+        "that is not installed is refused with a pointer to Audio "
         "Studio → Manage models; nothing is downloaded. Needs the Audio Foundry plugin running. "
-        "Cloning a real person's voice (a Chatterbox reference clip) is not available here; it "
-        "needs the person to confirm in Audio Studio that they have the right to clone that "
-        "voice. For a song use generate_music."
+        "This tool cannot clone a voice from a clip or file you give it: a voice becomes a saved "
+        "voice only in Audio Studio, where the person confirms they have the right to clone it, "
+        "and a saved voice whose clip was deleted or consent withdrawn is refused. "
+        "For a song use generate_music."
     )
     parameters = {
         "text": ToolParameter(
@@ -266,17 +305,25 @@ class GenerateSpeechTool(BaseTool):
         ),
         "voice": ToolParameter(
             name="voice", type="string", required=False,
-            description="A Kokoro voice id: accent and gender prefix plus a name, e.g. 'af_heart' "
+            description="A Kokoro voice id: language and gender prefix plus a name, e.g. 'af_heart' "
                         "(American female, the default), 'am_michael', 'bf_emma', 'bm_george', "
-                        "'ef_dora' (Spanish). Naming one selects Kokoro. An unknown id is refused "
-                        "with the full list. Omit for the engine's default voice.",
+                        "'ef_dora' (Spanish), 'ff_siwis' (French), 'if_sara' (Italian), 'pf_dora' "
+                        "(Brazilian Portuguese), 'hf_alpha' (Hindi), 'jf_alpha' (Japanese), "
+                        "'zf_xiaoxiao' (Mandarin). The text is read in the voice's language, so "
+                        "write it in that language. Naming one selects Kokoro. Or a saved voice "
+                        "id, 'clone:<clip file>' (e.g. 'clone:my-voice.wav'), which Chatterbox "
+                        "clones. An unknown id is refused with the full list. Omit for the system "
+                        "voice when one is set, else the engine's default voice.",
         ),
         "engine": ToolParameter(
             name="engine", type="string", required=False, default="auto",
             enum=["auto", "kokoro", "chatterbox"],
-            description="'auto' (default): Kokoro when voice is set; otherwise Chatterbox when it is "
-                        "installed, falling back to Kokoro. 'kokoro': the named voice or af_heart. "
-                        "'chatterbox': its one stock voice; do not combine with voice.",
+            description="'auto' (default): Kokoro when voice is set to a Kokoro id, Chatterbox for "
+                        "a saved voice; with no voice and no system voice, Chatterbox when it is "
+                        "installed, falling back to Kokoro. 'kokoro': the named Kokoro voice, else "
+                        "the system voice when it is a Kokoro voice, else af_heart. 'chatterbox': "
+                        "a saved voice, else the system voice when it is a saved voice, else its "
+                        "one stock voice; do not combine with a Kokoro voice.",
         ),
     }
 
@@ -295,20 +342,36 @@ class GenerateSpeechTool(BaseTool):
         if voice:
             # Validated here as well as in the plugin: Kokoro reads a value
             # ending in .pt as a file path and a comma as a blend of voices.
-            valid = _kokoro_voice_ids()
-            if voice not in valid:
+            kokoro = _kokoro_voice_ids()
+            saved = _saved_voices()
+            if voice not in kokoro and voice not in [v["id"] for v in saved]:
+                mine = ("Saved voices: " + ", ".join(f"{v['id']} ({v['label']})" for v in saved) + ". "
+                        if saved else "")
                 return ToolResult(success=False, error=(
-                    f"Unknown voice {voice!r}. Kokoro voices: {', '.join(valid)}. "
+                    f"Unknown voice {voice!r}. {mine}Kokoro voices: {', '.join(kokoro)}. "
                     "Omit voice for the default."))
-            if engine == "chatterbox":
+            if _is_saved_voice(voice):
+                if engine == "kokoro":
+                    return ToolResult(success=False, error=(
+                        f"{voice!r} is a saved voice, which Chatterbox clones; Kokoro cannot speak "
+                        "it. Use engine 'auto' or 'chatterbox' for that voice."))
+            elif engine == "chatterbox":
                 return ToolResult(success=False, error=(
                     f"Chatterbox has no built-in voices, so voice {voice!r} cannot be used with "
                     "engine 'chatterbox'. Use engine 'kokoro' (or 'auto') for that voice, or omit "
                     "voice to hear Chatterbox's stock voice."))
-            # A named voice is Kokoro's (Chatterbox has none); Audio Foundry's
-            # auto mode routes it there too, but naming the engine keeps the
-            # request unambiguous.
-            engine = "kokoro"
+        else:
+            # No voice named: the system voice speaks, unless the caller asked
+            # for the engine that cannot speak it.
+            chosen = _system_voice()
+            other = "kokoro" if _is_saved_voice(chosen) else "chatterbox"
+            if chosen and engine != other:
+                voice = chosen
+        if voice:
+            # A saved voice is Chatterbox's and a built-in one Kokoro's. Audio
+            # Foundry routes both that way itself, but naming the engine keeps
+            # the request unambiguous.
+            engine = "chatterbox" if _is_saved_voice(voice) else "kokoro"
         # Always an Audio Foundry job (``queue``), so a long or cold read that
         # outlasts the wait still has an id to poll instead of an error while
         # the file is made anyway.
@@ -321,7 +384,7 @@ class GenerateSpeechTool(BaseTool):
         if err:
             return _refused(err)
         if body.get("path"):
-            return self._finished(body)
+            return self._finished(body, voice=voice)
         job_id = body.get("job_id")
         if not job_id:
             return ToolResult(success=False, error=body.get("error") or body.get("detail") or "No audio came back")
@@ -341,7 +404,7 @@ class GenerateSpeechTool(BaseTool):
             job = polled
             status = job.get("status")
             if status == "done":
-                return self._finished(job.get("result") or {}, job_id=job_id)
+                return self._finished(job.get("result") or {}, job_id=job_id, voice=voice)
             if status in ("error", "cancelled"):
                 kind = job.get("error_kind") or ("cancelled" if status == "cancelled" else None)
                 return ToolResult(success=False, error=(
@@ -364,14 +427,18 @@ class GenerateSpeechTool(BaseTool):
         return ToolResult(success=True, output=output, metadata={"job_id": job_id})
 
     @staticmethod
-    def _finished(result: dict, job_id: Optional[str] = None) -> ToolResult:
+    def _finished(result: dict, job_id: Optional[str] = None, voice: str = "") -> ToolResult:
         if not result.get("path"):
             return ToolResult(success=False, error="Audio Foundry finished without a file",
                               metadata={"error_kind": "output_missing"})
         meta = result.get("meta") or {}
         output = {"status": "complete", **_file_entry(result),
                   "engine": meta.get("backend") or meta.get("engine"),
-                  "voice": meta.get("voice") or meta.get("voice_id")}
+                  # Chatterbox's meta names no voice; a saved voice is the id that was sent.
+                  "voice": meta.get("voice") or meta.get("voice_id")
+                  or (voice if voice and _is_saved_voice(voice) else None)}
         if job_id:
             output["job_id"] = job_id
-        return ToolResult(success=True, output=output)
+        # audio_url lets chat play the file in the reply (chat:audio).
+        metadata = {"audio_url": output["url"]} if output.get("url") else None
+        return ToolResult(success=True, output=output, metadata=metadata)

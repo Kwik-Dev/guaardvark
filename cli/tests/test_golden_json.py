@@ -423,8 +423,10 @@ CASES = [
         _r("GET", "/api/entity-indexing/status", {"entity_counts": {"characters": 4, "props": 2}}),
     ]),
     Case("jobs.list", ["jobs", "list"], [
-        _r("GET", "/api/meta/active_jobs", {"active_jobs": [
-            {"task_id": "t1", "name": "Render", "type": "video", "status": "running"},
+        # The unified job registry (upstream 3.7+): every id it lists resolves at
+        # /api/jobs/<id>, which is what `jobs status` reads.
+        _r("GET", "/api/jobs/active", {"jobs": [
+            {"id": "t1", "label": "Render", "kind": "video", "status": "running", "progress": 40},
         ]}),
     ]),
     Case("lessons.list", ["lessons", "list", "--session", "s1"], [

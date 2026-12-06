@@ -1,8 +1,8 @@
 // frontend/src/api/swarmService.js
 // API service for the Swarm Orchestrator plugin
 
-import { BASE_URL as API_BASE_URL, SOCKET_URL, handleResponse } from "./apiClient";
-import { io } from "socket.io-client";
+import { BASE_URL as API_BASE_URL, handleResponse } from "./apiClient";
+import { openSocket } from "./sharedSocket";
 
 const BASE_URL = `${API_BASE_URL}/swarm`;
 
@@ -26,6 +26,7 @@ export const launchSwarm = async ({
   dryRun = false,
   selfCode = false,
   acknowledgeDirtyTree = false,
+  defaultBackend,
 }) => {
   const response = await fetch(`${BASE_URL}/launch`, {
     method: "POST",
@@ -39,6 +40,8 @@ export const launchSwarm = async ({
       dry_run: dryRun,
       self_code: selfCode,
       acknowledge_dirty_tree: acknowledgeDirtyTree,
+      // The backend for tasks that name none; unset leaves it to the service.
+      default_backend: defaultBackend || undefined,
     }),
   });
   return handleResponse(response);
@@ -145,6 +148,18 @@ export const getTemplateContent = async (filename) => {
 /**
  * Save a new or existing plan template
  */
+/**
+ * Draft a plan for a goal with the chat model. Nothing is saved or launched.
+ */
+export const draftPlan = async (goal) => {
+  const response = await fetch(`${BASE_URL}/draft-plan`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ goal }),
+  });
+  return handleResponse(response);
+};
+
 export const saveTemplate = async (filename, content) => {
   const response = await fetch(`${BASE_URL}/templates/save`, {
     method: "POST",
@@ -182,13 +197,9 @@ class SwarmService {
   }
 
   connect() {
-    if (this.socket?.connected) return this.socket;
+    if (this.socket) return this.socket;
 
-    this.socket = io(SOCKET_URL, {
-      path: "/socket.io",
-      transports: ["polling", "websocket"],
-      reconnectionAttempts: 5,
-    });
+    this.socket = openSocket();
 
     this.socket.on("connect", () => {
       console.log("SwarmService connected to Socket.IO");

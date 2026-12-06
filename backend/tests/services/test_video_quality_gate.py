@@ -156,7 +156,10 @@ def _run_one(tmp_path, monkeypatch, source, **request_fields):
     gen.video_generator = _Renderer(source)
     gen.cancel_events = {"b1": threading.Event()}
     gen.batch_lock = threading.Lock()
+    gen._pause_requested = set()
     gen.active_batches = {}
+    # Clip registration asks _get_batch_dir where the batch is, which reads this.
+    gen.base_output_dir = tmp_path
     batch_dir = tmp_path / "batch"
     request = bvg.BatchVideoRequest(
         batch_id="b1", items=[bvg.BatchVideoItem(id="item1", prompt="a fox")], output_dir=str(batch_dir),
@@ -214,7 +217,7 @@ def test_status_text_names_the_flags(monkeypatch):
 
     monkeypatch.setattr(image_tools, "_http_json", fake_http)
     tool = image_tools.GenerationStatusTool()
-    tool._context = {"transport": "mcp"}
+    tool.set_context({"transport": "mcp"})
     out = tool.execute(batch_id="VideoBatch_x")
     assert out.success
     assert "Quality: flagged — black frames: 3 of 9 sampled frames" in out.output
@@ -283,7 +286,7 @@ def test_status_text_says_when_a_clip_was_not_reviewed(monkeypatch):
 
     monkeypatch.setattr(image_tools, "_http_json", fake_http)
     tool = image_tools.GenerationStatusTool()
-    tool._context = {"transport": "mcp"}
+    tool.set_context({"transport": "mcp"})
     out = tool.execute(batch_id="VideoBatch_x")
     assert "Vision review: not reviewed — the review model minicpm-v4.5:latest is not installed" in out.output
 
@@ -403,6 +406,7 @@ def registered(monkeypatch):
     """What reached the Documents registration seam, patched where it is read."""
     calls = []
     monkeypatch.setattr("backend.services.output_registration.ensure_subfolder", lambda *a, **k: None)
+    monkeypatch.setattr("backend.services.output_registration.ensure_folder_for_dir", lambda *a, **k: None)
     monkeypatch.setattr("backend.services.output_registration.register_file",
                         lambda **kw: calls.append(Path(kw["physical_path"]).resolve()))
     return calls
@@ -458,6 +462,7 @@ def _held_batch(tmp_path, made):
     shutil.copyfile(made["washed_out"], clip)
     gen = bvg.BatchVideoGenerator.__new__(bvg.BatchVideoGenerator)
     gen.batch_lock = threading.Lock()
+    gen._pause_requested = set()
     gen.base_output_dir = tmp_path
     result = bvg.BatchVideoResult(
         item_id="item1", success=True, video_path="item1/videos/clip.mp4",
@@ -534,6 +539,6 @@ def test_status_text_says_a_held_clip_waits_for_a_person(monkeypatch):
 
     monkeypatch.setattr(image_tools, "_http_json", fake_http)
     tool = image_tools.GenerationStatusTool()
-    tool._context = {"transport": "mcp"}
+    tool.set_context({"transport": "mcp"})
     out = tool.execute(batch_id="VideoBatch_x")
     assert "Review: needs review — held until a person approves or re-renders it" in out.output

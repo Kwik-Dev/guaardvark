@@ -1,8 +1,10 @@
 """Content generation commands — CSV, image."""
 
+from pathlib import Path
+
 import typer
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 from llx import output
@@ -18,8 +20,8 @@ def generate_csv(
     client_name: str = typer.Option(None, "--client", "-c", help="Client name"),
     project_name: str = typer.Option(None, "--project", "-p", help="Project name"),
     word_count: int = typer.Option(500, "--words", "-w", help="Target word count"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Generate CSV content from a prompt."""
     server = server or get_global_server()
@@ -49,42 +51,22 @@ def generate_csv(
             if stats:
                 console.print(f"  [llx.dim]Items: {stats.get('generated_items', '?')} | Time: {stats.get('generation_time', '?')}s[/llx.dim]")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @generate_app.command("image")
 def generate_image(
     prompt: str = typer.Argument(..., help="Image description"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    wait: bool = typer.Option(False, "--wait", "-w", help="Wait for the image, showing progress"),
+    save: Path = typer.Option(None, "--save", help="With --wait: download the image to this file"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
-    """Generate an image from a prompt."""
-    server = server or get_global_server()
-    json_out = json_out or get_global_json()
-    output.set_json_mode(json_out)
-    try:
-        api_client = get_client(server)
-        data = api_client.post("/api/batch-image/generate/prompts", json={
-            "prompts": [prompt],
-            "batch_size": 1,
-        })
-        result = data.get("data", data)
+    """Generate an image from a prompt (short form of `images generate`)."""
+    from llx.commands.images import images_generate
 
-        if json_out or output.is_pipe():
-            output.print_json({"status": "success", "data": result})
-        else:
-            job_id = result.get("job_id", "")
-            output.print_success(f"Image generation started (job: {job_id})")
-            console.print(f"  Track with: [llx.accent]guaardvark jobs watch {job_id}[/llx.accent]")
-
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
-    except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+    images_generate(
+        prompt=prompt, from_file=None, count=1, model=None, width=None, height=None, steps=None,
+        seed=None, negative=None, wait=wait, save=save, server=server, json_out=json_out,
+    )

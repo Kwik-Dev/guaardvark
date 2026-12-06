@@ -12,7 +12,7 @@ import urllib.parse
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 
 import requests
@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 
 from backend.services.user_video_models import resolve_text_encoder
 
+from backend.config import COMFYUI_URL
+
 try:
-    from backend.config import CACHE_DIR, COMFYUI_URL, COMFYUI_OUTPUT_DIR, COMFYUI_DIR
+    from backend.config import CACHE_DIR, COMFYUI_OUTPUT_DIR, COMFYUI_DIR
     config_available = True
 except ImportError:
     config_available = False
@@ -59,6 +61,7 @@ from backend.services.comfyui_video_workflows import ComfyUIVideoWorkflowMixin
 from backend.services import video_render_limits as render_limits
 from backend.services.video_render_limits import family_frame_count
 from backend.services.job_types import RenderErrorKind, RenderFailure, failure_kind, render_failed
+from backend.utils.model_file_integrity import file_complete
 
 # How long a render waits for the orchestrator to free the registry estimate
 # before it gives up instead of queuing into a starved card. Same budget the
@@ -73,6 +76,26 @@ VRAM_WAIT_DEFAULT_S = 600.0
 # on an RTX 5080 / 30 GB RAM box), and the 22B LTX loads were falsely failed
 # at 5. Thirty tolerates about two minutes of silence.
 DEAD_PROBE_LIMIT = 30
+
+
+# Connect, then the longest silence allowed while ComfyUI sends a result file.
+VIEW_DOWNLOAD_TIMEOUT = (5, 300)
+
+
+def download_comfyui_view(view_url: str, params: dict, destination) -> None:
+    """Save one file from ComfyUI's /view to ``destination``. Raises on an HTTP
+    error or a stalled transfer; a partial file is never left at ``destination``."""
+    destination = Path(destination)
+    part = destination.with_name(destination.name + ".part")
+    with requests.get(view_url, params=params, stream=True, timeout=VIEW_DOWNLOAD_TIMEOUT) as resp:
+        resp.raise_for_status()
+        try:
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1 << 20):
+                    fh.write(chunk)
+            os.replace(part, destination)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 def _looks_like_blank_video(video_path) -> Optional[str]:
@@ -251,15 +274,20 @@ class VideoGenerationRequest:
     metadata: Dict[str, str] = field(default_factory=dict)
     interpolation_multiplier: int = 2  # 1 = no interpolation, 2 = double fps, 4 = quad fps
     prompt_style: str = "cinematic"   # Enhancement style: cinematic, realistic, artistic, anime, none
-    enhance_prompt: bool = True       # Whether to run prompt through the enhancer
-    fidelity_mode: bool = False       # Light enhancement only (Exact text / preserve fidelity mode)
+    enhance_prompt: bool = True       # False: the prompt is sent as typed
+    # prompt_enhancer.VIDEO_ENHANCE_LEVELS: "picks" adds the Prompt style and
+    # Motion words only; "full" also the fixed quality and motion terms.
+    enhance_level: str = "picks"
+    fidelity_mode: bool = False       # Exact text: leaves the style words out
     wan_sampler_profile: Optional[str] = None  # Wan 5B: "adaptive" | "official" (see WAN5B_SAMPLER_PROFILES)
     # Deprecated, ignored: FreeU patches UNet skip connections and every routed
     # model is a transformer. Kept so older callers passing freeu= still construct.
     freeu: bool = False
     face_restore: bool = False
     lora_name: Optional[str] = None
-    lora_strength: float = 1.0
+    # None: the LoRA's own strength (its catalog entry's, else
+    # DEFAULT_ADAPTER_STRENGTH), as an adapter picked without one gets.
+    lora_strength: Optional[float] = None
     # User-catalog LoRAs: [{"id": "user-...", "strength": 0.7}]
     adapters: List[Dict] = field(default_factory=list)
     # User-catalog text encoder id that replaces the model's shipped CLIPLoader file.
@@ -271,6 +299,12 @@ class VideoGenerationRequest:
     style_embedding: Optional[str] = None     # id from the model's style_embeddings
     first_frame_path: Optional[str] = None    # alias of metadata["image_path"]
     last_frame_path: Optional[str] = None     # l2v / flf2v on models with those modes
+    # Long takes, on models that declare ``long_take``: pictures pinned at any
+    # frames ([{"path": str, "frame": int}], frame 0 required) and the context
+    # windows for a take longer than one clip (True: the model's declared
+    # window; a dict overrides its keys). See backend/services/long_shot.py.
+    pinned_frames: List[Dict] = field(default_factory=list)
+    context_window: Optional[Any] = None
     # Anchors for models with audio_in: [{"kind": "audio"|"image", "path": str,
     # "frame_idx": int, "seek_s": float, "duration_s": float}]
     guides: List[Dict] = field(default_factory=list)
@@ -317,8 +351,8 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
     # Prompt ids this process has queued, newest last. Class-level because
     # generate and cancel do not always hold the same generator: the batch
     # runner uses the module singleton, the router keeps its own instance and
-    # replaces it on every get_active_generator(). Bounded, and a stale id
-    # costs nothing — ComfyUI matches it against what is actually running.
+    # replaces it on every get_active_generator(). Bounded. Every waiter forgets
+    # its id when its prompt ends.
     _queued_prompts: deque = deque(maxlen=16)
     _queued_prompts_lock = threading.Lock()
 
@@ -343,7 +377,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
     def __init__(self):
         project_root = Path(__file__).parent.parent.parent
 
-        self.comfy_url = COMFYUI_URL if config_available else os.environ.get("GUAARDVARK_COMFYUI_URL", "http://127.0.0.1:8188")
+        self.comfy_url = COMFYUI_URL
 
         self.templates_dir = project_root / "data" / "templates"
         self.templates_dir.mkdir(parents=True, exist_ok=True)
@@ -367,7 +401,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         self._project_root = project_root
 
         if self.service_available:
-            logger.info(f"ComfyUI video generator connected to {self.comfy_url}")
+            logger.debug(f"ComfyUI video generator connected to {self.comfy_url}")
         else:
             logger.warning(f"ComfyUI not available at {self.comfy_url}. Video generation will fail unless ComfyUI is started.")
 
@@ -576,6 +610,10 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         cls._ensure_minimax_models()
         if model in cls.MINIMAX_MODELS or str(model).startswith("minimax"):
             return "minimax"
+        if cls._registry_type(model) == "pan2":
+            return "pan2"
+        if cls._registry_type(model) == "wan_s2v":
+            return "wan_s2v"
         if model in cls.HUNYUAN_MODELS or str(model).startswith("hunyuan"):
             return "hunyuan"
         if model in cls.LTX_MODELS or str(model).startswith("ltx"):
@@ -585,6 +623,11 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         if model in cls.COGVIDEOX_MODELS:
             return "cogvideox"
         return "cogvideox"  # SVD retired; unknown models default to the cogvideox family
+
+    @staticmethod
+    def _registry_type(model: str) -> Optional[str]:
+        from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+        return (VIDEO_MODEL_REGISTRY.get(model or "") or {}).get("type")
 
     @staticmethod
     def _hunyuan_frame_count(num_frames: int) -> int:
@@ -738,6 +781,8 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         """
         from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY, is_model_installed
         from backend.services.user_video_models import DEFAULT_ADAPTER_STRENGTH
+        # Same reading as the image path: ``scale`` is an alias, ``strength`` wins.
+        from backend.services.user_image_models import _adapter_strength
 
         out = []
         raws = list(request.adapters or [])
@@ -755,7 +800,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                 aid, strength = raw, None
             elif isinstance(raw, dict):
                 aid = (raw.get("id") or "").strip()
-                strength = raw.get("strength")
+                strength = _adapter_strength(raw)
             else:
                 continue
             if not aid:
@@ -1007,6 +1052,82 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         )
         return workflow, None
 
+    def _build_s2v_request(self, request: "VideoGenerationRequest", model_key: str, image_path: Optional[str],
+                           seed: int, interpolation: int, explicit_steps: bool, family: str) -> tuple:
+        """(workflow, None) for a singer render, or (None, why). A singer needs
+        one still (whose face sings) and exactly one audio guide (the voice);
+        the guide is cut to its window here, so its first sample is frame 0."""
+        from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+        name = (VIDEO_MODEL_REGISTRY.get(model_key) or {}).get("name") or model_key
+        for node in ("UnetLoaderGGUF", "WanSoundImageToVideo", "AudioEncoderEncode"):
+            if not self.comfy_node_available(node):
+                return None, RenderFailure(RenderErrorKind.NODE_MISSING, f"{name} needs the ComfyUI node {node}, which the running ComfyUI does not have. "
+                              "Update ComfyUI from its plugin card (and run plugins/comfyui/scripts/install_deps.sh "
+                              "for ComfyUI-GGUF), then retry.")
+        if not image_path or not Path(image_path).exists():
+            return None, f"{name} needs a start image: the picture of the person who sings."
+        audio = [g for g in (request.guides or []) if (g or {}).get("kind") == "audio"]
+        if len(audio) != 1 or not audio[0].get("path") or not Path(audio[0]["path"]).exists():
+            return None, f"{name} needs exactly one voice track (an audio guide with a file on this machine)."
+        if any((g or {}).get("kind") != "audio" for g in request.guides or []):
+            return None, f"{name} takes only a voice track as a guide."
+        profile, profile_err = self._resolve_wan_profile(request, model_key)
+        if profile_err:
+            return None, profile_err
+        try:
+            voice = self._prepare_guide_audio(
+                audio[0]["path"], float(audio[0].get("seek_s") or 0), float(audio[0].get("duration_s") or 0))
+        except RuntimeError as e:
+            return None, str(e)
+        img_name = self._upload_image_to_comfyui(image_path)
+        if not img_name:
+            return None, self._upload_failure("image")
+        audio_name = self._upload_input_file(voice, "audio")
+        if not audio_name:
+            return None, self._upload_failure("voice track")
+        pass_frames, chunks = self._s2v_passes(model_key, int(request.duration_frames or 0))
+        workflow = self._create_wan22_s2v_workflow(
+            prompt=request.prompt,
+            negative_prompt=request.negative_prompt,
+            image_filename=img_name,
+            audio_filename=audio_name,
+            model_key=model_key,
+            num_frames=pass_frames,
+            chunks=chunks,
+            num_inference_steps=render_limits.resolve_steps(
+                model_key, request.num_inference_steps, explicit=explicit_steps, profile=profile, family=family),
+            guidance_scale=(float(profile["cfg"]) if profile and profile.get("cfg") is not None
+                            else render_limits.resolve_cfg(
+                                model_key, request.guidance_scale if request.cfg_explicit else None, family)),
+            width=request.width,
+            height=request.height,
+            seed=seed,
+            fps=request.fps,
+            interpolation_multiplier=interpolation,
+            lora_file=(profile or {}).get("lora_file"),
+            lora_strength=float((profile or {}).get("strength") or 1.0),
+            speed_profile=(profile or {}).get("id"),
+        )
+        return workflow, None
+
+    @staticmethod
+    def _s2v_passes(model_key: str, frames: int) -> tuple:
+        """(frames per pass, passes) for a singer request of ``frames``.
+
+        A request the model covers in one pass renders as it always has. A
+        longer one becomes a continuous take of as many passes as its length
+        needs, held to the ``long_take`` the registry row declares; a model
+        that declares none renders one pass."""
+        from backend.services.comfyui_video_workflows import S2V_PASS_AUDIO_FRAMES
+        from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+        entry = VIDEO_MODEL_REGISTRY.get(model_key) or {}
+        spec = entry.get("long_take") or {}
+        single = int(entry.get("max_frames") or 81)
+        if frames <= single or not spec.get("extend"):
+            return frames, 1
+        frames = min(frames, int(spec.get("max_frames") or frames))
+        return int(spec.get("pass_frames") or 77), max(2, -(-frames // S2V_PASS_AUDIO_FRAMES))
+
     def _build_minimax_request(
         self, request: VideoGenerationRequest, model_key: str,
         image_path: Optional[str], seed: int, interpolation: int,
@@ -1161,7 +1282,8 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                 except Exception:
                     mps_ok = False
                 if not mps_ok:
-                    return "GPU required for video generation: no NVIDIA GPU detected on this host."
+                    from backend.services.video_model_registry import NO_VIDEO_GPU_MESSAGE
+                    return NO_VIDEO_GPU_MESSAGE
                 # Fall through and let the MPS path run.
             else:
                 logger.warning("VRAM preflight: probe unavailable (%s); proceeding", reason)
@@ -1261,6 +1383,15 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         if explicit_reserve_vram_gb(launch_env(self._project_root)) is not None:
             logger.debug("%s set explicitly; %s keeps the running ComfyUI reserve", "GUAARDVARK_COMFYUI_RESERVE_VRAM", model)
             return None
+        try:
+            from backend.plugins.plugin_manager import comfyui_is_external
+            external = comfyui_is_external()
+        except Exception:  # noqa: BLE001
+            external = False
+        if external:
+            # The user's own ComfyUI is never relaunched; it keeps its own flags.
+            logger.info("%s runs on the ComfyUI you run yourself, with its own --reserve-vram", model)
+            return None
         running = self._running_reserve_vram_gb()
         if running is None or abs(running - needed) < 1e-6:
             return None
@@ -1312,11 +1443,11 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         """
         try:
             from backend.services.gpu_memory_orchestrator import get_orchestrator
-            from backend.services.video_model_registry import vram_mb_for_model
+            from backend.services.video_model_registry import admission_vram_mb
         except Exception as e:  # noqa: BLE001
             logger.warning("VRAM admission unavailable (%s); queuing without it", e)
             return None
-        estimate_mb = vram_mb_for_model(model)
+        estimate_mb = admission_vram_mb(model)
         slot_id = f"video:comfyui:{op_id}"
         try:
             budget_s = max(0.0, float(os.environ.get(VRAM_WAIT_ENV, VRAM_WAIT_DEFAULT_S)))
@@ -1372,63 +1503,51 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         except Exception as e:  # noqa: BLE001
             logger.debug("drop_booking(%s) failed: %s", slot_id, e)
 
-    def interrupt(self, prompt_id: Optional[str] = None) -> bool:
-        """Stop the named prompt, or every prompt this process queued.
+    def interrupt(self, prompt_id: Optional[str] = None, owner: Optional[str] = None) -> bool:
+        """Stop prompts this install queued, and never anyone else's.
 
-        ComfyUI is a shared sidecar: a bare ``/interrupt`` stops whatever is
-        sampling no matter who queued it, and ``/queue {"clear": true}`` drops
-        other clients' pending work with it. Both are scoped here — ComfyUI
-        matches the id against what is actually running and no-ops otherwise,
-        so a stale id is free.
-
-        Falls back to the unscoped interrupt when this process queued nothing
-        it knows of, which is how a cancel raised in Flask still reaches a clip
-        queued by the Celery worker. The fallback skips the queue clear, and
-        goes away once cancellation is a flag both processes can see.
+        ``prompt_id`` names one prompt. ``owner`` names a job: every prompt
+        ComfyUI holds under that owner tag (see comfyui_prompt_owner) is
+        stopped, whichever process queued it. With neither, the prompts this
+        process queued are stopped. Each is deleted from the pending queue and
+        interrupted only if it is the one running. With nothing to target, no
+        request is sent: an unscoped ``/interrupt`` would stop whatever ComfyUI
+        is rendering for someone else.
         """
-        targets = [prompt_id] if prompt_id else self._known_prompts()
+        from backend.services.comfyui_prompt_owner import owned_prompt_ids, stop_prompts
+
+        if prompt_id:
+            targets = [prompt_id]
+        elif owner:
+            targets = owned_prompt_ids(self.comfy_url, owner)
+        else:
+            targets = self._known_prompts()
         if not targets:
-            return self._interrupt_unscoped()
-
-        acked = False
-        for pid in targets:
-            try:
-                requests.post(
-                    f"{self.comfy_url}/interrupt",
-                    json={"prompt_id": pid},
-                    timeout=5,
-                )
-                acked = True
-            except Exception as e:
-                logger.warning(f"Failed to interrupt ComfyUI prompt {pid}: {e}")
-                continue
-            try:
-                requests.post(
-                    f"{self.comfy_url}/queue",
-                    json={"delete": [pid]},
-                    timeout=5,
-                )
-            except Exception as delete_err:
-                logger.debug(f"Queue delete for {pid} failed (non-fatal): {delete_err}")
-            self._forget_prompt(pid)
-
-        if acked:
-            logger.info(f"Sent scoped interrupt to ComfyUI for {len(targets)} prompt(s)")
-        return acked
-
-    def _interrupt_unscoped(self) -> bool:
-        """Stop whatever ComfyUI is sampling, whoever queued it."""
-        try:
-            requests.post(f"{self.comfy_url}/interrupt", timeout=5)
-            logger.info("Sent unscoped interrupt to ComfyUI (no prompt of ours tracked)")
-            return True
-        except Exception as e:
-            logger.warning(f"Failed to interrupt ComfyUI: {e}")
+            logger.info(
+                "ComfyUI interrupt skipped: no prompt of ours to stop (owner=%s); "
+                "other work in ComfyUI is left running", owner or "this process")
             return False
+
+        acked = stop_prompts(self.comfy_url, targets)
+        for pid in acked:
+            self._forget_prompt(pid)
+        if acked:
+            logger.info(f"Sent scoped interrupt to ComfyUI for {len(acked)} prompt(s)")
+        return bool(acked)
 
     def _queue_prompt(
         self, workflow: dict, client_id: Optional[str] = None, *, live_preview: bool = True,
+        owner: Optional[str] = None,
     ) -> Optional[str]:
+        # Commercial-safe models: the last check, on the files the finished graph loads.
+        from backend.services.video_model_registry import graph_block_reason
+        blocked = graph_block_reason(workflow)
+        if blocked:
+            from backend.services.model_license import render_failure
+            self._last_queue_error = render_failure(blocked)
+            self._last_queue_error_kind = RenderErrorKind.LICENSE_NOT_COMMERCIAL
+            logger.warning("Workflow not queued: %s", blocked)
+            return None
         try:
             payload = {"prompt": workflow}
             # client_id scopes ComfyUI's /ws progress messages back to us so the
@@ -1439,6 +1558,8 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                 # Per-prompt override; ComfyUI restores its launch default after
                 # this prompt (execution.py set_preview_method).
                 payload["extra_data"] = {"preview_method": "none"}
+            from backend.services.comfyui_prompt_owner import tag_payload
+            tag_payload(payload, owner)
             self._last_queue_error = None
             self._last_queue_error_kind = None
             response = requests.post(
@@ -1525,7 +1646,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         missing = []
         for key, subdir in self._LTX25_MODEL_SUBDIRS.items():
             name = files.get(key)
-            if name and not (models_root / subdir / name).exists():
+            if name and not file_complete(models_root / subdir / name):
                 missing.append(f"{subdir}/{name}")
         return missing
 
@@ -1564,8 +1685,8 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         missing: List[str] = []
         loader_path = models_root / self._COG_I2V_LOADER_SUBDIR / files["unet"]
         canonical = models_root / self._COG_I2V_CANONICAL_SUBDIR / files["unet"]
-        if not loader_path.exists():
-            if canonical.exists() and canonical.stat().st_size > 0:
+        if not file_complete(loader_path):
+            if file_complete(canonical) and not os.path.lexists(loader_path):
                 loader_path.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     os.link(str(canonical), str(loader_path))
@@ -1575,7 +1696,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             else:
                 missing.append(f"{self._COG_I2V_CANONICAL_SUBDIR}/{files['unet']}")
         vae_path = models_root / "vae" / files["vae"]
-        if not vae_path.exists():
+        if not file_complete(vae_path):
             missing.append(f"vae/{files['vae']}")
         return missing
 
@@ -1636,6 +1757,21 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         if not self._check_comfyui_connection():
             return RenderFailure(RenderErrorKind.COMFYUI_DOWN, f"Failed to upload the {what} to ComfyUI: it is not reachable")
         return RenderFailure(RenderErrorKind.INVALID_REQUEST, f"Failed to upload the {what} to ComfyUI")
+
+    @staticmethod
+    def _interrupt_origin(prompt_id: str, failure: Optional[RenderFailure]) -> Optional[RenderFailure]:
+        """A render ComfyUI reports as interrupted is a cancel only when this
+        install asked for it (backend.services.interrupt_requests); otherwise
+        something else stopped it, and the failure says so."""
+        if failure is None or failure.kind != RenderErrorKind.CANCELLED:
+            return failure
+        from backend.services import interrupt_requests
+        if interrupt_requests.requested(prompt_id):
+            return failure
+        return RenderFailure(
+            RenderErrorKind.INTERRUPTED,
+            "ComfyUI's render was stopped from outside this job; it was not cancelled here",
+        )
 
     @staticmethod
     def _history_failure(entry: dict) -> Optional[RenderFailure]:
@@ -1803,8 +1939,9 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                     exec_err = self._history_execution_error(entry)
                     if exec_err:
                         logger.error("Generation failed for %s: %s", prompt_id, exec_err)
-                        self._last_wait_failure = self._history_failure(entry) or RenderFailure(
-                            RenderErrorKind.NODE_ERROR, exec_err)
+                        self._last_wait_failure = self._interrupt_origin(
+                            prompt_id, self._history_failure(entry)
+                        ) or RenderFailure(RenderErrorKind.NODE_ERROR, exec_err)
                         return None
                     outputs = entry.get("outputs") or {}
                     if outputs:
@@ -1866,7 +2003,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                         )
                         return None
 
-            if now - last_log_time > 10:
+            if now - last_log_time > 60:
                 snap = self._gpu_activity_snapshot()
                 logger.info(
                     "Waiting for generation... (%ds elapsed, prompt_id=%s, "
@@ -1916,14 +2053,11 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             if subfolder:
                 params["subfolder"] = subfolder
 
-            query = urllib.parse.urlencode(params)
-            url = f"{self.comfy_url}/view?{query}"
-
             destination_path = destination_dir / filename
             destination_path.parent.mkdir(parents=True, exist_ok=True)
 
-            logger.info(f"Downloading from ComfyUI: {url}")
-            urllib.request.urlretrieve(url, destination_path)
+            logger.info(f"Downloading from ComfyUI: {self.comfy_url}/view?{urllib.parse.urlencode(params)}")
+            download_comfyui_view(f"{self.comfy_url}/view", params, destination_path)
 
             return [str(destination_path)]
 
@@ -1961,6 +2095,94 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             return False
 
 
+    @staticmethod
+    def _embed_recipe(video_file: Path, request: VideoGenerationRequest, prompt: str,
+                      negative_prompt: str, model: str, seed: int) -> None:
+        """Write what this clip was made with into the file, so dropping it
+        back onto Video Gen loads the settings (backend/utils/embedded_recipe.py).
+        ``prompt`` and ``negative_prompt`` are the request's own, before the
+        enhancer rewrote them."""
+        from backend.utils.settings_utils import embed_recipe
+
+        meta = request.metadata or {}
+        start_image = request.first_frame_path or meta.get("image_path")
+        if request.ref_images or request.ref_videos:
+            mode = "ref2v"
+        elif request.last_frame_path:
+            mode = "flf2v"
+        else:
+            mode = "i2v" if start_image else "t2v"
+        loras = []
+        if request.lora_name:
+            loras.append({"name": request.lora_name, "strength": request.lora_strength})
+        loras += [{"name": a.get("id"), "strength": a.get("strength")}
+                  for a in request.adapters or [] if isinstance(a, dict) and a.get("id")]
+        embed_recipe(
+            video_file, "video",
+            mode=mode,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            model=model,
+            seed=seed,
+            steps=request.num_inference_steps,
+            steps_typed=str(meta.get("steps_explicit", "")).lower() in ("1", "true"),
+            guidance=request.guidance_scale,
+            width=request.width,
+            height=request.height,
+            frames=request.duration_frames,
+            fps=request.fps,
+            motion_strength=request.motion_strength,
+            prompt_style=request.prompt_style,
+            speed_profile=request.speed_profile,
+            start_image=str(start_image) if start_image else None,
+            end_image=str(request.last_frame_path) if request.last_frame_path else None,
+            loras=loras,
+        )
+
+    @staticmethod
+    def _long_take_settings(model: str, request: VideoGenerationRequest) -> tuple:
+        """(settings, error) for a request with pinned frames or a context window.
+
+        settings: {"frames", "window" (None when the take fits one clip),
+        "pinned" ([{"path", "frame"}] with frames counted from the start),
+        "start" (the picture at frame 0)}. The take is snapped to the model's
+        frame rule and held to the long_take max_frames it declares."""
+        from backend.services.video_model_registry import model_capabilities, snap_frames
+        caps = model_capabilities(model)
+        spec = caps.get("long_take")
+        if not spec:
+            return None, f"{model} does not render long takes or pinned frames."
+        if request.pinned_frames and not spec.get("pin_frames"):
+            return None, f"{model} takes no pictures pinned inside the clip."
+        frames = snap_frames(model, int(request.duration_frames or 0))
+        frames = min(frames, snap_frames(model, int(spec.get("max_frames") or frames)))
+        window = None
+        clip_max = int(caps.get("max_frames") or frames)
+        if frames > clip_max or isinstance(request.context_window, dict):
+            window = dict(spec.get("window") or {})
+            if isinstance(request.context_window, dict):
+                window.update(request.context_window)
+        pinned = []
+        for pin in request.pinned_frames or []:
+            path, frame = pin.get("path"), int(pin.get("frame"))
+            if frame < 0:
+                frame += frames
+            if not 0 <= frame < frames:
+                return None, f"pinned frame {pin.get('frame')} is outside the {frames}-frame take."
+            if not path or not Path(path).exists():
+                return None, f"Picture for frame {frame} not found: {path}"
+            pinned.append({"path": str(path), "frame": frame})
+        if len({p["frame"] for p in pinned}) != len(pinned):
+            return None, "Two pictures are pinned to the same frame."
+        start = next((p["path"] for p in pinned if p["frame"] == 0), None)
+        start = start or request.first_frame_path or (request.metadata or {}).get("image_path")
+        if not start:
+            return None, "A long take starts on a picture: pin one at frame 0."
+        if not any(p["frame"] == 0 for p in pinned):
+            pinned.insert(0, {"path": str(start), "frame": 0})
+        return {"frames": frames, "window": window, "pinned": sorted(pinned, key=lambda p: p["frame"]),
+                "start": str(start)}, None
+
     def generate_video(self, request: VideoGenerationRequest) -> VideoGenerationResult:
         # Re-check live connection if the cached flag says unavailable.
         # ComfyUI may have been started on-demand by the router since init.
@@ -1969,7 +2191,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
         if not self.service_available:
             return VideoGenerationResult(
                 success=False,
-                error="ComfyUI service not available. Please start ComfyUI at http://127.0.0.1:8188",
+                error=f"ComfyUI service not available. Please start ComfyUI at {self.comfy_url}",
                 error_kind=RenderErrorKind.COMFYUI_DOWN.value,
                 prompt_used=request.prompt,
             )
@@ -1994,6 +2216,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             ) if self._check_comfyui_connection() else self._comfyui_down_result(request)
 
         # ── Prompt enhancement ───────────────────────────────────────
+        user_prompt = request.prompt
         user_negative = request.negative_prompt
         # Settings → Verbatim Prompts (or VERBATIM_PROMPTS=1) means exact user text.
         _verbatim_video = False
@@ -2022,6 +2245,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                     model_family=mf,
                     fidelity_mode=getattr(request, "fidelity_mode", False),
                     motion_strength=request.motion_strength,
+                    level=request.enhance_level,
                     # Context a family compiler needs (ignored by the suffix path).
                     duration_s=(request.duration_frames or 0) / float(request.fps or 24),
                     first_frame=bool(request.first_frame_path or (request.metadata or {}).get("image_path")),
@@ -2030,7 +2254,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                     h3_intent=request.h3_intent,
                 )
                 _enhanced = True
-                logger.info(f"Prompt enhanced (style={request.prompt_style}, family={mf}): {request.prompt[:120]}...")
+                logger.info(f"Prompt words added ({request.enhance_level}, style={request.prompt_style}, family={mf}): {request.prompt[:120]}...")
             except Exception as e:
                 logger.warning(f"Prompt enhancement failed, using original prompt: {e}")
         elif _verbatim_video:
@@ -2117,7 +2341,17 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             request.width, request.height = render_limits.resolve_canvas(
                 model, request.width, request.height, request.duration_frames, family
             )
-            request.duration_frames = render_limits.resolve_frames(model, request.duration_frames, family)
+            long_take = None
+            if request.pinned_frames or request.context_window:
+                long_take, long_take_error = self._long_take_settings(model, request)
+                if long_take_error:
+                    return result.fail(RenderErrorKind.INVALID_REQUEST, long_take_error)
+                request.duration_frames = long_take["frames"]
+                image_path = long_take["start"]
+                result.metadata["long_take"] = {"frames": long_take["frames"], "window": long_take["window"],
+                                                "pinned": [p["frame"] for p in long_take["pinned"]]}
+            else:
+                request.duration_frames = render_limits.resolve_frames(model, request.duration_frames, family)
             request.fps = render_limits.resolve_fps(model, request.fps, family)
             if not request.cfg_explicit:
                 unset_cfg = render_limits.cfg_when_unset(model, family)
@@ -2213,7 +2447,16 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                     if not uploaded_image:
                         return result.fail(RenderErrorKind.INVALID_REQUEST, self._upload_failure("image"))
                     end_image = None
-                    if request.last_frame_path:
+                    pinned = None
+                    if long_take:
+                        pinned = []
+                        for pin in long_take["pinned"]:
+                            name = self._upload_image_to_comfyui(pin["path"])
+                            if not name:
+                                return result.fail(RenderErrorKind.INVALID_REQUEST,
+                                                   self._upload_failure(f"picture for frame {pin['frame']}"))
+                            pinned.append({"image": name, "frame": pin["frame"]})
+                    elif request.last_frame_path:
                         if "flf2v" not in (render_limits.limits_for(model_key, family).get("modes") or []):
                             return result.fail(RenderErrorKind.INVALID_REQUEST, f"{model_key} takes no end frame.")
                         if not Path(request.last_frame_path).exists():
@@ -2244,8 +2487,11 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                         extra_loras=extra_loras,
                         text_encoder=te_file,
                         end_image_filename=end_image,
+                        pinned_frames=pinned,
+                        context_window=long_take["window"] if long_take else None,
                     )
-                    logger.info(f"Using Wan 2.2 image-to-video ({model_key}{', first+last frame' if end_image else ''}) via ComfyUI GGUF")
+                    logger.info(f"Using Wan 2.2 image-to-video ({model_key}{', first+last frame' if end_image else ''}"
+                                f"{f', long take {request.duration_frames} frames, {len(pinned)} pinned' if pinned else ''}) via ComfyUI GGUF")
                 else:
                     workflow = self._create_wan22_t2v_workflow(
                         speed_profile=request.speed_profile,
@@ -2541,6 +2787,58 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
                     result.has_audio = True
                     result.metadata["has_audio"] = "1"
 
+            elif self._registry_type(model) == "wan_s2v":
+                workflow, s2v_error = self._build_s2v_request(
+                    request, model, image_path, seed, interpolation, explicit_steps, family)
+                if s2v_error:
+                    return result.fail(RenderErrorKind.INVALID_REQUEST, s2v_error)
+                logger.info("Using Wan 2.2 S2V (%s) via ComfyUI GGUF", model)
+
+            elif self._registry_type(model) == "pan2":
+                model_key = model
+                clip_types = (((self._get_object_info() or {}).get("CLIPLoader") or {})
+                              .get("input", {}).get("required", {}).get("type") or [[]])[0]
+                if "pan2" not in clip_types:
+                    from backend.services.comfyui_version import min_comfyui
+                    floor = min_comfyui(model) or (0, 45)
+                    return result.fail(RenderErrorKind.NODE_MISSING, (
+                        f"PAN 2 needs ComfyUI {floor[0]}.{floor[1]} or newer, and the running ComfyUI "
+                        "does not know the PAN 2 text encoder. Update ComfyUI from its plugin card, then retry."
+                    ))
+                image_path, mode_error = render_limits.start_image(model_key, image_path, family)
+                if mode_error:
+                    return result.fail(RenderErrorKind.INVALID_REQUEST, mode_error)
+                img_name = None
+                if image_path:
+                    img_name = self._upload_image_to_comfyui(image_path)
+                    if not img_name:
+                        return result.fail(RenderErrorKind.INVALID_REQUEST, self._upload_failure("image"))
+                from backend.services.pan2_prompt_compiler import caption_text, negative_text
+                caption = caption_text(
+                    request.prompt, duration_s=request.duration_frames / float(request.fps or 24),
+                    width=request.width, height=request.height, first_frame=bool(img_name),
+                    motion_strength=request.motion_strength,
+                )
+                request.prompt = caption
+                result.prompt_used = caption
+                workflow = self._create_pan2_workflow(
+                    caption=caption,
+                    negative_caption=negative_text(user_negative),
+                    model_key=model_key,
+                    image_filename=img_name,
+                    num_frames=request.duration_frames,
+                    num_inference_steps=render_limits.resolve_steps(
+                        model_key, request.num_inference_steps, explicit=explicit_steps, family=family),
+                    guidance_scale=render_limits.resolve_cfg(model_key, request.guidance_scale, family),
+                    width=request.width,
+                    height=request.height,
+                    seed=seed,
+                    fps=request.fps,
+                    interpolation_multiplier=interpolation,
+                    speed_profile=request.speed_profile,
+                )
+                logger.info("Using PAN 2 %s (%s) via ComfyUI", "i2v" if img_name else "t2v", model_key)
+
             else:
                 # SVD retired 2026-05-29. Supported: wan22-*, cogvideox-*, ltx23-*, ltx25-*, minimax-*.
                 return result.fail(RenderErrorKind.INVALID_REQUEST, (
@@ -2663,11 +2961,14 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             from backend.services.video_model_registry import live_preview_for_model
             prompt_id = self._queue_prompt(
                 workflow, client_id=client_id, live_preview=live_preview_for_model(model),
+                owner=(request.metadata or {}).get("comfy_owner"),
             )
 
             if not prompt_id:
                 progress_bridge.stop()
                 queue_detail = getattr(self, "_last_queue_error", None)
+                if getattr(self, "_last_queue_error_kind", None) == RenderErrorKind.LICENSE_NOT_COMMERCIAL:
+                    return result.fail(RenderErrorKind.LICENSE_NOT_COMMERCIAL, queue_detail)
                 return result.fail(getattr(self, "_last_queue_error_kind", None) or RenderErrorKind.NODE_ERROR, (
                     f"Failed to queue workflow in ComfyUI: {queue_detail}"
                     if queue_detail else "Failed to queue workflow in ComfyUI"
@@ -2696,15 +2997,23 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             else:
                 gen_timeout = max(600, int(base * scale * 0.8))
             hard_ceiling = max(gen_timeout * 2, 10800)  # ≥3h for maxed Wan
+            if request.context_window:
+                # Overlapping windows sample most frames more than once.
+                hard_ceiling = max(hard_ceiling, 86400)
             logger.info(
                 f"Waiting for ComfyUI to complete generation (prompt_id: {prompt_id}, "
                 f"soft_timeout: {gen_timeout}s, hard_ceiling: {hard_ceiling}s, "
                 f"steps: {steps}, upscale: {has_upscale}, high_res: {is_high_res}, fpb={fpb})..."
             )
-            outputs = self._wait_for_completion(
-                prompt_id, timeout=gen_timeout, hard_ceiling_s=hard_ceiling
-            )
-            self._forget_prompt(prompt_id)
+            try:
+                outputs = self._wait_for_completion(
+                    prompt_id, timeout=gen_timeout, hard_ceiling_s=hard_ceiling
+                )
+            except BaseException:
+                progress_bridge.finish(False)
+                raise
+            finally:
+                self._forget_prompt(prompt_id)
             # The /history poll decides the outcome; the bridge closes its job with it.
             progress_bridge.finish(bool(outputs))
 
@@ -2747,6 +3056,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             _fp_source = frame_files if frame_files else (video_files or downloaded_files)
             result.frame_paths = [str(Path(f).relative_to(batch_dir)) for f in _fp_source]
             result.success = True
+            self._embed_recipe(Path(primary), request, user_prompt, user_negative, model, seed)
 
             # Extract thumbnail from the primary video file
             video_file = Path(primary)
@@ -2763,9 +3073,12 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             is_batch_controlled = (request.metadata or {}).get("batch_controlled", False)
             if not is_batch_controlled and result.success:
                 try:
-                    from backend.services.output_registration import register_file, ensure_subfolder
+                    from backend.services.output_registration import (
+                        ensure_folder_for_dir, ensure_subfolder, register_file,
+                    )
                     batch_folder_name = batch_dir.name
-                    ensure_subfolder("Videos", batch_folder_name)
+                    if ensure_folder_for_dir(batch_dir) is None:
+                        ensure_subfolder("Videos", batch_folder_name)
                     for vid_file in videos_dir.glob("*.mp4"):
                         register_file(
                             physical_path=str(vid_file),
@@ -2846,6 +3159,8 @@ class SvdI2VGenerator:
     satisfy the protocol but intentionally ignored: the frame carries identity.
     """
 
+    MODEL = "cogvideox-5b-i2v"
+
     def __init__(self, fps: int = 7):
         self.fps = fps
 
@@ -2860,7 +3175,7 @@ class SvdI2VGenerator:
         out_dir.mkdir(parents=True, exist_ok=True)
         gen = get_video_generator()
         req = VideoGenerationRequest(
-            model="cogvideox-5b-i2v",
+            model=self.MODEL,
             duration_frames=frames,
             fps=self.fps,
             enhance_prompt=False,
@@ -2999,11 +3314,9 @@ class Wan22I2VGenerator:
         # (width, height) for every clip; None keeps the request's default.
         self.canvas = canvas
 
-    def i2v_from_image(
-        self, *, image_path: str, prompt: str, loras: list[str],
-        duration_seconds: float, output_path: str,
-    ) -> str:
-        # Clamp to a short clip — long Wan I2V drifts the face and blows 16 GB.
+    def clip_frames(self, duration_seconds: float) -> int:
+        """Frames asked of the model for a shot of this length."""
+        # Clamp to a short clip — long I2V drifts the face and blows 16 GB.
         # Snap to the model's declared frame rule (Wan/Hunyuan 4n+1, LTX 8n+1).
         # Frame cap / resolution / steps / interpolation are tunable via env vars
         # (GUAARDVARK_FILM_I2V_*) to trade render time vs. quality.
@@ -3016,6 +3329,17 @@ class Wan22I2VGenerator:
         if frames < 17:
             # Snapping down left too short a clip; take the next grid point up.
             frames = snap_frames(self.model, 17, up=True)
+        return frames
+
+    def i2v_from_image(
+        self, *, image_path: str, prompt: str, loras: list[str],
+        duration_seconds: float, output_path: str,
+    ) -> str:
+        frames = self.clip_frames(duration_seconds)
+        # clip_frames owns the frame-rule import; the render knobs are this method's.
+        from backend.config import (
+            FILM_I2V_RESOLUTION, FILM_I2V_STEPS, FILM_I2V_INTERPOLATION,
+        )
         out_dir = Path(output_path).parent
         out_dir.mkdir(parents=True, exist_ok=True)
         gen = get_video_generator()

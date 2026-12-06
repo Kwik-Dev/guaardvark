@@ -102,7 +102,12 @@ def _probe_live_cpu_percent() -> int:
 
 def _probe_services_running() -> dict:
     import shutil
-    candidates = {"ollama": 11434, "comfyui": 8188, "whisper": None, "piper": None,
+    from urllib.parse import urlsplit
+
+    from backend.config import COMFYUI_URL
+    comfy = urlsplit(COMFYUI_URL)
+    comfy_port = comfy.port or (443 if comfy.scheme == "https" else 80)
+    candidates = {"ollama": 11434, "comfyui": comfy_port, "whisper": None, "piper": None,
                   "celery": None, "postgres": 5432, "redis": 6379}
     out = {}
     for name, port in candidates.items():
@@ -127,7 +132,8 @@ def _probe_loaded_models() -> list:
     try:
         import urllib.request
         import urllib.error
-        req = urllib.request.Request("http://127.0.0.1:11434/api/ps")
+        from backend.config import OLLAMA_BASE_URL
+        req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/ps")
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             data = json.loads(resp.read())
             return [m.get("name") for m in data.get("models", []) if m.get("name")]

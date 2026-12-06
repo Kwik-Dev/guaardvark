@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import sys
 import threading
 from pathlib import Path
@@ -58,15 +59,18 @@ class InboundRefused(Exception):
     """
 
     def __init__(self, message: str, *, held: bool, verdict: Any = None, scan_id: Optional[int] = None,
-                 pending_fix_id: Optional[int] = None):
+                 pending_fix_id: Optional[int] = None, own_decision: bool = False):
         super().__init__(message)
         self.held = held
         self.verdict = verdict
         self.scan_id = scan_id
         self.pending_fix_id = pending_fix_id
+        self.own_decision = own_decision
 
     @property
     def code(self) -> str:
+        if self.own_decision:
+            return "INBOUND_OWN_DECISION"
         return "INBOUND_HELD" if self.held else "INBOUND_BLOCKED"
 
 
@@ -243,15 +247,22 @@ def gate(verdict, *, human_approved: bool = False) -> None:
     """Raise InboundRefused when an enforced verdict says the change may not land.
 
     A hold passes when a person already approved this change elsewhere — a fix
-    approved in the fixes dialog is that approval. A block passes only on an
-    approval recorded for exactly this change.
+    approved in the fixes dialog is that approval — unless it touches a way off
+    the machine (``own_decision_findings``): that, like a block, passes only on
+    an approval recorded for exactly this change, which for such a hold carries
+    the person's own note.
     """
     if verdict is None or verdict.mode != "enforce" or verdict.verdict == "allow":
         return
     if is_approved(verdict.digest):
         return
     if verdict.verdict == "hold" and human_approved:
-        return
+        own = needs_own_words(verdict)
+        if not own:
+            return
+        scan_id = getattr(verdict, "scan_id", None)
+        raise InboundRefused(own_words_refusal(own, scan_id, applies=False), held=True, verdict=verdict,
+                             scan_id=scan_id, own_decision=True)
     worst = verdict.findings[0] if verdict.findings else None
     detail = f"{worst.severity} {worst.rule}: {worst.why}" if worst else verdict.verdict
     held = verdict.verdict == "hold"
@@ -383,8 +394,706 @@ def git_ledger(limit: int = 50) -> List[dict]:
         return []
 
 
-def approve_git(digest: str, by: str, note: str) -> None:
-    _git_ledger_append({"kind": "approval", "digest": digest, "by": by, "note": note})
+LEDGER_MAX_RECORDS = 50000
+_ledger_cache: Dict[str, Any] = {}
+
+
+def _ledger_records() -> List[dict]:
+    """Every ledger record, oldest first (the newest LEDGER_MAX_RECORDS), re-read only when the files change."""
+    path = _git_ledger_path()
+    files = (path.with_suffix(".jsonl.1"), path)
+    stamp = (str(path), tuple((f.stat().st_size, f.stat().st_mtime_ns) if f.exists() else None for f in files))
+    if _ledger_cache.get("stamp") != stamp:
+        from collections import deque
+
+        from scripts.inbound_guard import ledger
+
+        _ledger_cache.update(stamp=stamp, records=list(deque(ledger.records(path), maxlen=LEDGER_MAX_RECORDS)))
+    return _ledger_cache["records"]
+
+
+def approve_git(digest: str, by: str, note: str, *, override_block: bool = False,
+                bulk: Optional[str] = None) -> dict:
+    """Record an approval for one git verdict, refusing a block without ``override_block`` as the CLI does.
+
+    ``bulk`` is the batch id when a bulk action approves it: the record carries
+    it, and an own-decision change is refused whatever the note says.
+    """
+    with _land_lock:
+        last = None
+        for item in _ledger_records():
+            if item.get("kind") == "verdict" and item.get("digest") == digest:
+                last = item
+        if last is None:
+            raise LookupError("No verdict is recorded for that digest")
+        if last.get("verdict") == "block" and not override_block:
+            raise ValueError("That change was blocked, not held. Read the findings; approving it needs override_block.")
+        if (bulk or not note.strip()) and own_decision_findings(last.get("findings")):
+            raise OwnDecisionRequired(OWN_WORDS_NEEDED)
+        entry = {"kind": "approval", "digest": digest, "by": by, "note": note,
+                 "subject": last.get("subject"), "verdict": last.get("verdict")}
+        if bulk:
+            entry["bulk"] = bulk
+        _git_ledger_append(entry)
+        return entry
+
+
+# -- findings a person decides one at a time --------------------------------------------------------
+
+OWN_WORDS_NEEDED = ("This change touches a way off the machine (network, hosted service, key or secret). "
+                    "It is approved one at a time, with a note in your own words saying why.")
+LEFT_FOR_YOU = "touches a way off the machine; left for you to open and approve on its own, with a note"
+
+
+class OwnDecisionRequired(ValueError):
+    """An own-decision change reached a bulk approval, or a single one without a note."""
+
+
+def own_decision_findings(findings: Optional[List[dict]]) -> List[dict]:
+    """The findings that keep a change out of batch approval: the packs and rules listed under ``review`` in the rules."""
+    review = rules().data.get("review", {})
+    packs = set(review.get("own_decision_packs", []))
+    ids = set(review.get("own_decision_rules", []))
+    return [f for f in findings or [] if f.get("pack") in packs or f.get("rule") in ids]
+
+
+def needs_own_words(verdict) -> List[dict]:
+    """The findings on a verdict that only an approval with the person's own note answers, until one is recorded."""
+    if verdict is None or verdict.verdict == "allow":
+        return []
+    found = own_decision_findings([f.to_dict() if hasattr(f, "to_dict") else f for f in verdict.findings])
+    if not found or is_approved(verdict.digest):
+        return []
+    return found
+
+
+def own_words_refusal(found: List[dict], scan_id: Optional[int] = None, *, applies: bool = True) -> str:
+    """Why approving a fix did not apply it, and where it is approved instead."""
+    worst = found[0]
+    item = f"item #{scan_id}" if scan_id else "the item"
+    return (f"Not applied: this edit touches a way off the machine ({worst.get('rule')}: {worst.get('why')}). "
+            "Approving the fix does not cover that. Open " + item + " under Settings → Agents → Inbound guard "
+            "and approve it there with a note in your own words"
+            + ("; that applies it." if applies else ", then apply it again."))
+
+
+def own_decision_refusal_for_fix(fix, path: Path, current: str) -> Optional[InboundRefused]:
+    """Refuse applying an approved pending fix whose edit holds on findings only a noted approval answers.
+
+    Judged as the apply would judge it. The refusal names the open review item
+    for the fix, recording one linked to the fix when none is open, so
+    approving it in the review applies the fix.
+    """
+    if get_mode() != "enforce" or fix.original_content is None or fix.proposed_new_content is None:
+        return None
+    change = change_for_replacement(path, current, fix.original_content, fix.proposed_new_content)
+    verdict = engine().scan([change], source="approved_fix", subject=f"approved_fix: {relative(path)}",
+                            mode="enforce", repo=REPO_ROOT, scanners=scanners())
+    if verdict.verdict != "hold":
+        return None
+    found = needs_own_words(verdict)
+    if not found:
+        return None
+    from backend.models import InboundScan, db
+
+    open_rows = (db.session.query(InboundScan).filter_by(pending_fix_id=fix.id, status="open")
+                 .order_by(InboundScan.id.desc()).all())
+    row = next((r for r in open_rows if own_decision_findings(json.loads(r.findings or "[]"))), None)
+    scan_id = row.id if row is not None else record(verdict, pending_fix_id=fix.id)
+    return InboundRefused(own_words_refusal(found, scan_id), held=True, verdict=verdict, scan_id=scan_id,
+                          pending_fix_id=fix.id, own_decision=True)
+
+
+def _own_decision_fields(findings: Optional[List[dict]]) -> dict:
+    found = own_decision_findings(findings)
+    return {"own_decision": bool(found), "own_decision_rules": sorted({f.get("rule") for f in found if f.get("rule")})}
+
+
+# -- what a person's decision does, per item ------------------------------------------------------
+
+APPROVE_EFFECTS = {
+    "apply": "apply the held change",
+    "accept": "accept the file as it is",
+    "record": "record an approval only (the change already landed)",
+    "merge_hook": "lets this exact change through the merge hook",
+    "allow_again": "record an approval only; nothing is applied now, and exactly this change passes the guard "
+                   "if it is made again",
+}
+# Recorded after the fact: settings and inventories the posture checks diff, and
+# the first sweep's read of code that was already in place.
+_RECORDED_AFTER = ("posture", "watch-audit")
+# Ledger sources that only read a range (a manual or CI scan): nothing was applied or refused.
+_SCAN_ONLY = ("cli", "ci", "check")
+# Written by the reference-transaction hook after the ref had already moved.
+_REF_MOVED = ("fetch", "branch-update")
+
+
+def scan_effect(row, fix_status: Optional[str] = None) -> str:
+    """What approving one database verdict does; ``approve_and_land`` acts on exactly this."""
+    if row.source == "watch":
+        return "accept"
+    if row.source in _RECORDED_AFTER:
+        return "record"
+    if row.pending_fix_id:
+        return "record" if fix_status == "applied" else "apply"
+    if row.mode != "enforce":
+        return "record"  # observing: nothing held it, so it landed when it was made
+    return "apply" if row.payload else "allow_again"
+
+
+def git_effect(records: List[dict]) -> str:
+    """What approving a git verdict does, from every ledger record of that one change."""
+    for item in records:
+        source, mode = item.get("source"), item.get("mode")
+        if source in _REF_MOVED:
+            return "record"
+        if source == "git-merge" and (mode != "enforce" or item.get("approved")):
+            return "record"
+        if source not in _SCAN_ONLY and source != "git-merge" and mode != "enforce":
+            return "record"
+    if any(item.get("source") == "git-merge" for item in records):
+        return "merge_hook"
+    return "allow_again"
+
+
+def git_effect_for(digest: str) -> str:
+    return git_effect([r for r in _ledger_records() if r.get("kind") == "verdict" and r.get("digest") == digest])
+
+
+def _scan_notes(row, effect: str, fix_status: Optional[str], mode_now: str) -> Dict[str, Optional[str]]:
+    """The plain-words consequence of approving and of rejecting one database verdict."""
+    if row.source == "posture":
+        why = "Posture checks compare settings and inventories after they change; nothing is held."
+    elif row.source == "watch-audit":
+        why = "The first sweep read code that was already here; nothing is held."
+    elif effect == "accept":
+        why = "Already on disk: the sweep found it after it was written."
+    elif effect == "record" and fix_status == "applied":
+        why = "Its pending fix was already applied."
+    elif effect == "record":
+        why = "Recorded while the guard observed, so nothing held it: it landed when it was made."
+    elif effect == "allow_again":
+        why = "Refused when it was made, and its text was not kept, so there is nothing to apply."
+    elif row.pending_fix_id:
+        why = f"Waiting as pending fix #{row.pending_fix_id}; nothing is written until it is approved."
+    else:
+        why = "Held before it was written; nothing is written until it is approved."
+    if effect == "apply":
+        reject = ("reject it and its pending fix; nothing is written" if row.pending_fix_id
+                  else "discard it; nothing is written")
+    elif effect == "accept":
+        reject = "close it; the file stays on disk" + (
+            " and is not served to other machines until it changes" if mode_now == "enforce" else "")
+    elif effect == "allow_again":
+        reject = "close it; nothing was written and nothing is"
+    else:
+        reject = "close it; nothing is undone"
+    return {"approve_note": why, "what_reject_does": reject}
+
+
+def _finding_with_origin(finding: dict, providers: List[str]) -> dict:
+    """A finding as a person reads it: plus ``origin`` (core, extension, posture, or unknown for rows recorded
+    before findings named their scanner), and with home-folder paths in the quoted line shortened. The stored
+    finding, which an approval is checked against, keeps the line as it was scanned."""
+    from backend.utils.display_paths import display_text
+
+    provider = finding.get("provider")
+    if provider and provider != "core":
+        origin = "extension"
+    elif provider == "core":
+        origin = "core"
+    elif finding.get("pack") == "posture":
+        origin = "posture"
+    else:
+        origin = "unknown" if providers else "core"
+    shown = {**finding, "origin": origin}
+    if isinstance(shown.get("excerpt"), str):
+        shown["excerpt"] = display_text(shown["excerpt"])
+    return shown
+
+
+def scanners_run(source: Optional[str], providers: List[str]) -> List[dict]:
+    """The checks that produced an item's findings: Guaardvark's own, then each extension scanner that ran."""
+    own = ({"name": "posture checks", "by": "Guaardvark"} if source == "posture"
+           else {"name": "core rules", "by": "Guaardvark"})
+    return [own] + [{"name": name, "by": f"extension {name.split('.', 1)[0]}"} for name in providers]
+
+
+def describe_scans(rows: List[Any]) -> List[dict]:
+    """API dicts for verdict rows, with when they were flagged and what approving or rejecting each does."""
+    from backend.models import InboundBaseline, PendingFix, db
+    from backend.utils.clock import iso_epoch, iso_local
+
+    fix_ids = [r.pending_fix_id for r in rows if r.pending_fix_id]
+    fixes = ({f.id: f for f in db.session.query(PendingFix).filter(PendingFix.id.in_(fix_ids)).all()}
+             if fix_ids else {})
+    watch_ids = [r.id for r in rows if r.source == "watch"]
+    baselines: Dict[int, Any] = {}
+    if watch_ids:
+        for base in db.session.query(InboundBaseline).filter(InboundBaseline.scan_id.in_(watch_ids)).all():
+            baselines.setdefault(base.scan_id, base)
+    mode_now = get_mode()
+    out = []
+    for row in rows:
+        fix = fixes.get(row.pending_fix_id)
+        fix_status = fix.status if fix is not None else None
+        effect = scan_effect(row, fix_status)
+        base = baselines.get(row.id)
+        data = row.to_dict()
+        data.update(
+            kind="scan",
+            flagged_at=data["created_at"],
+            mode_at_record=row.mode or None,
+            approve_effect=effect,
+            what_approve_does=APPROVE_EFFECTS[effect],
+            can_reject=True,
+            landed=effect in ("record", "accept"),
+            file_path=base.path if base is not None else None,
+            file_mtime=iso_epoch(base.mtime) if base is not None and base.mtime else None,
+            fix_status=fix_status,
+            fix_created_at=iso_local(fix.created_at) if fix is not None and fix.created_at else None,
+            scanners_run=scanners_run(row.source, data["providers"]),
+            findings=[_finding_with_origin(f, data["providers"]) for f in data["findings"]],
+            **_own_decision_fields(data["findings"]),
+            **_scan_notes(row, effect, fix_status, mode_now),
+        )
+        out.append(data)
+    return out
+
+
+def open_summary() -> Dict[str, int]:
+    """Open database verdicts by what they are: waiting, landed (recorded only), on disk, blocked."""
+    from types import SimpleNamespace
+
+    from backend.models import InboundScan, PendingFix, db
+
+    rows = (db.session.query(InboundScan.source, InboundScan.mode, InboundScan.verdict, InboundScan.pending_fix_id,
+                             InboundScan.payload.isnot(None), PendingFix.status)
+            .outerjoin(PendingFix, PendingFix.id == InboundScan.pending_fix_id)
+            .filter(InboundScan.status == "open").all())
+    counts = {"waiting": 0, "landed": 0, "on_disk": 0, "blocked": 0}
+    for source, mode, verdict, fix_id, has_payload, fix_status in rows:
+        effect = scan_effect(SimpleNamespace(source=source, mode=mode, pending_fix_id=fix_id, payload=has_payload),
+                             fix_status)
+        counts[{"accept": "on_disk", "record": "landed"}.get(effect, "waiting")] += 1
+        if verdict == "block":
+            counts["blocked"] += 1
+    return counts
+
+
+# -- git ledger items --------------------------------------------------------------------------------
+
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+_RANGE_IN_SUBJECT = re.compile(r"\b([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})\b")
+COMMITS_MAX = 500
+_commit_cache: Dict[tuple, dict] = {}
+
+
+def _record_shas(item: dict) -> tuple:
+    """(old, new) commits of one ledger record: the stored fields, else a range in the subject."""
+    old, new = item.get("old_sha"), item.get("new_sha")
+    if old and new:
+        return old, new
+    match = _RANGE_IN_SUBJECT.search(item.get("subject") or "")
+    return (match.group(1), match.group(2)) if match else (None, None)
+
+
+def commit_dates(old_sha: Optional[str], new_sha: Optional[str], repo: Optional[Path] = None) -> Optional[dict]:
+    """The commits ``old..new`` brought in: how many, and the oldest and newest committer dates.
+
+    None when either commit is unknown to this clone (pruned, or never fetched here).
+    """
+    if not (old_sha and new_sha and _SHA.match(old_sha) and _SHA.match(new_sha)):
+        return None
+    key = (str(repo or REPO_ROOT), old_sha, new_sha)
+    if key in _commit_cache:
+        return _commit_cache[key]
+    engine()
+    from datetime import datetime
+
+    from scripts.inbound_guard.sources import GitError, git
+
+    try:
+        out = git(repo or REPO_ROOT, "log", "--format=%H %cI", f"-n{COMMITS_MAX}", f"{old_sha}..{new_sha}", "--")
+    except GitError:
+        return None
+    dates = [line.split(" ", 1)[1] for line in out.decode("utf-8", "replace").splitlines() if " " in line]
+    parsed = sorted(dates, key=datetime.fromisoformat)
+    result = {
+        "range": f"{old_sha[:9]}..{new_sha[:9]}",
+        "count": len(dates),
+        "capped": len(dates) >= COMMITS_MAX,
+        "oldest_at": parsed[0] if parsed else None,
+        "newest_at": parsed[-1] if parsed else None,
+    }
+    if len(_commit_cache) > 2048:
+        _commit_cache.clear()
+    _commit_cache[key] = result
+    return result
+
+
+def _git_note(records: List[dict], effect: str, hooks_mode: str) -> str:
+    """Why a git item is in the state it is, and what approving it changes, in plain words."""
+    sources = {r.get("source") for r in records}
+    ref = next((r.get("ref") for r in reversed(records) if r.get("ref")), None) or "the branch"
+    if effect == "merge_hook" and hooks_mode != "enforce":
+        return ("The merge hook refused this merge commit while it enforced. It refuses nothing now, so approving "
+                "matters only if it enforces again. Approving merges nothing.")
+    if effect == "merge_hook":
+        return "The merge hook refused this merge commit. Approving merges nothing: run the merge again after."
+    if effect == "record" and "git-merge" in sources:
+        if any(r.get("source") == "git-merge" and r.get("approved") for r in records):
+            return "An approval for exactly this change already existed, so the merge went ahead."
+        return "Recorded while the guard observed, so nothing refused it: the merge went ahead."
+    if effect == "record" and "fetch" in sources:
+        return (f"Recorded after the fetch: the commits are in {ref}, not merged into a local branch by it. "
+                "The guard never refuses a fetch.")
+    if effect == "record" and "branch-update" in sources:
+        return (f"Recorded after {ref} had moved (a fast-forward, pull, reset or commit). "
+                "The guard never refuses a branch update.")
+    if effect == "record":
+        return "Recorded while the guard observed, so nothing held it: it landed when it was made."
+    if sources <= set(_SCAN_ONLY):
+        return "Recorded by a manual or CI scan, which reads a range and applies nothing."
+    return "Refused when it was made; nothing was applied."
+
+
+def _git_item(digest: str, records: List[dict], approval: Optional[dict], hooks_mode: str) -> dict:
+    """One change the git side recorded, folded from every ledger record that carries its digest."""
+    from backend.utils.clock import iso_text
+
+    newest, first = records[-1], records[0]
+    # A merge record names the branch that came in; the branch update it caused names only commits.
+    primary = next((r for r in reversed(records) if r.get("source") == "git-merge"), newest)
+    old_sha = new_sha = None
+    for item in reversed(records):
+        old_sha, new_sha = _record_shas(item)
+        if old_sha and new_sha:
+            break
+    effect = git_effect(records)
+    providers = newest.get("providers") or []
+    landed: Optional[bool] = effect == "record"
+    if effect == "allow_again" and all(r.get("source") in _SCAN_ONLY for r in records):
+        landed = None
+    return {
+        "kind": "git",
+        "digest": digest,
+        "subject": primary.get("subject"),
+        "source": primary.get("source"),
+        "sources": list(dict.fromkeys(r.get("source") for r in records if r.get("source"))),
+        "verdict": newest.get("verdict"),
+        "top_severity": newest.get("top_severity"),
+        "findings": [_finding_with_origin(f, providers) for f in newest.get("findings") or []],
+        "providers": providers,
+        "errors": newest.get("errors") or [],
+        "files": newest.get("files"),
+        "added_lines": newest.get("added_lines"),
+        "status": "approved" if approval else "open",
+        "approved": bool(approval),
+        "approved_at": iso_text(approval.get("ts")) if approval else None,
+        "decided_at": iso_text(approval.get("ts")) if approval else None,
+        "decided_by": approval.get("by") if approval else None,
+        "decision_note": approval.get("note") if approval else None,
+        **_own_decision_fields(newest.get("findings")),
+        "mode_at_record": newest.get("mode"),
+        "ref": next((r.get("ref") for r in reversed(records) if r.get("ref")), None),
+        "flagged_at": iso_text(first.get("ts")),
+        "last_seen_at": iso_text(newest.get("ts")),
+        "seen": len(records),
+        "old_sha": old_sha,
+        "new_sha": new_sha,
+        "approve_effect": effect,
+        "what_approve_does": APPROVE_EFFECTS[effect],
+        "approve_note": _git_note(records, effect, hooks_mode),
+        "can_reject": False,
+        "what_reject_does": "a git record cannot be rejected here: the ledger keeps approvals only. "
+                            "Undo the merge or reset the branch in git.",
+        "landed": landed,
+        "scanners_run": scanners_run(newest.get("source"), providers),
+    }
+
+
+def git_items(offset: int = 0, limit: int = 50, *, include_approved: bool = False, only_approved: bool = False,
+              with_commits: bool = True, hooks_mode: Optional[str] = None) -> tuple:
+    """(page, total): changes the git side held or blocked, newest first, read from the whole ledger.
+
+    Records of one change (a merge, then the branch update it caused) are folded
+    into one item by digest. An approval anywhere in the ledger settles it.
+    """
+    records = _ledger_records()
+    approvals = {r["digest"]: r for r in records if r.get("kind") == "approval" and r.get("digest")}
+    groups: Dict[str, List[dict]] = {}
+    last_index: Dict[str, int] = {}
+    for index, item in enumerate(records):
+        if item.get("kind") != "verdict" or item.get("verdict") in (None, "allow") or not item.get("digest"):
+            continue
+        groups.setdefault(item["digest"], []).append(item)
+        last_index[item["digest"]] = index
+    hooks_mode = hooks_mode or git_hooks_status().get("mode", "off")
+    if only_approved:
+        wanted = [d for d in groups if d in approvals]
+    else:
+        wanted = [d for d in groups if include_approved or d not in approvals]
+    order = sorted(wanted, key=last_index.get, reverse=True)
+    page = [_git_item(d, groups[d], approvals.get(d), hooks_mode) for d in order[offset:offset + limit]]
+    if with_commits:
+        for item in page:
+            item["commits"] = commit_dates(item["old_sha"], item["new_sha"])
+    return page, len(order)
+
+
+# -- decisions on several items ---------------------------------------------------------------------
+
+def new_batch_id() -> str:
+    """A short id that ties a bulk action's per-item records to its one summary line in the ledger."""
+    import secrets
+    from datetime import datetime
+
+    return f"bulk-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+
+
+def bulk_note(action: str, batch: str, count: int, note: str = "") -> str:
+    """The note each item of a bulk action is recorded with: says it was bulk, which batch, and the person's note."""
+    head = f"Bulk {action} {batch} ({count} item{'' if count == 1 else 's'})"
+    return f"{head}: {note.strip()}" if note.strip() else head
+
+
+def _log_bulk(action: str, batch: str, *, by: str, note: str, results: List[dict], **extra) -> None:
+    """One line in the git ledger for the whole bulk action, beside the per-item records."""
+    items: Dict[str, List[Any]] = {}
+    for item in results:
+        items.setdefault(item["outcome"], []).append(item.get("id", item.get("digest")))
+    left = [item.get("id", item.get("digest")) for item in results if item.get("left") == "own_decision"]
+    try:
+        _git_ledger_append({"kind": "bulk-decision", "action": action, "batch": batch, "by": by, "note": note,
+                            "asked": len(results), "items": items, "left_for_you": left, **extra})
+    except Exception as exc:
+        logger.warning("inbound guard: could not log bulk %s %s: %s", action, batch, exc)
+
+
+def approve_batch(ids: List[int], git_digests: List[str], *, by: str, note: str = "",
+                  include_blocks: bool = False, batch: Optional[str] = None) -> List[dict]:
+    """Approve items one at a time, each under the landing lock; a result per item says what happened.
+
+    Each item goes through ``approve_and_land`` or ``approve_git``, as a single
+    approval does, and gets its own record, with ``bulk_note`` as its note so
+    the record says it came from a bulk action. A blocked item is skipped unless
+    ``include_blocks``. An item with an own-decision finding
+    (``own_decision_findings``) is always skipped, with ``left: "own_decision"``
+    in its result; the landing functions refuse it again under the lock, so
+    nothing in a batch request can include it. One item failing does not stop
+    the rest. The whole action is logged once in the git ledger under ``batch``.
+    """
+    from backend.models import InboundScan, db
+    from backend.services.guarded_code_service import GuardedCodeError
+
+    batch = batch or new_batch_id()
+    item_note = bulk_note("approve", batch, len(ids) + len(git_digests), note)
+    left_out = "blocked; left out unless blocks are included"
+    own = {"outcome": "skipped", "reason": LEFT_FOR_YOU, "left": "own_decision"}
+    results: List[dict] = []
+    for scan_id in ids:
+        entry: Dict[str, Any] = {"kind": "scan", "id": scan_id}
+        row = db.session.get(InboundScan, scan_id)
+        if row is None:
+            results.append({**entry, "outcome": "failed", "reason": "No such inbound verdict"})
+            continue
+        if own_decision_findings(json.loads(row.findings or "[]")):
+            results.append({**entry, **own})
+            continue
+        if row.verdict == "block" and not include_blocks:
+            results.append({**entry, "outcome": "skipped", "reason": left_out})
+            continue
+        try:
+            done = approve_and_land(scan_id, by=by, note=item_note, override_block=include_blocks, bulk=batch)
+        except OwnDecisionRequired:
+            db.session.rollback()
+            results.append({**entry, **own})
+            continue
+        except (LookupError, ValueError, GuardedCodeError) as exc:
+            db.session.rollback()
+            results.append({**entry, "outcome": "failed", "reason": str(exc)})
+            continue
+        except Exception as exc:  # noqa: BLE001 - reported per item; the rest still run
+            db.session.rollback()
+            logger.warning("inbound guard: batch approve of #%s failed: %s", scan_id, exc, exc_info=True)
+            results.append({**entry, "outcome": "failed", "reason": str(exc)})
+            continue
+        results.append({**entry, "outcome": "approved", "effect": done["effect"],
+                        "landed_paths": done["landed_paths"]})
+    wanted = set(git_digests)
+    newest_findings = {r["digest"]: r.get("findings") for r in _ledger_records()
+                       if r.get("kind") == "verdict" and r.get("digest") in wanted}
+    for digest in git_digests:
+        entry = {"kind": "git", "digest": digest}
+        if own_decision_findings(newest_findings.get(digest)):
+            results.append({**entry, **own})
+            continue
+        try:
+            approve_git(digest, by, item_note, override_block=include_blocks, bulk=batch)
+        except OwnDecisionRequired:
+            results.append({**entry, **own})
+            continue
+        except LookupError as exc:
+            results.append({**entry, "outcome": "failed", "reason": str(exc)})
+            continue
+        except ValueError:  # a block without the override
+            results.append({**entry, "outcome": "skipped", "reason": left_out})
+            continue
+        except Exception as exc:  # noqa: BLE001 - reported per item
+            results.append({**entry, "outcome": "failed", "reason": str(exc)})
+            continue
+        results.append({**entry, "outcome": "approved", "effect": git_effect_for(digest), "landed_paths": []})
+    _log_bulk("approve", batch, by=by, note=note, results=results, include_blocks=include_blocks)
+    return results
+
+
+def reject_batch(ids: List[int], git_digests: List[str], *, by: str, note: str = "",
+                 batch: Optional[str] = None) -> List[dict]:
+    """Reject database items one at a time; git records cannot be rejected and come back skipped.
+
+    Each rejection is recorded with ``bulk_note``, and the action is logged once
+    in the git ledger under ``batch``.
+    """
+    from backend.models import db
+
+    batch = batch or new_batch_id()
+    item_note = bulk_note("reject", batch, len(ids) + len(git_digests), note)
+    results: List[dict] = []
+    for scan_id in ids:
+        entry: Dict[str, Any] = {"kind": "scan", "id": scan_id}
+        try:
+            reject_held(scan_id, by=by, note=item_note)
+        except Exception as exc:  # noqa: BLE001 - reported per item
+            db.session.rollback()
+            results.append({**entry, "outcome": "failed", "reason": str(exc)})
+            continue
+        results.append({**entry, "outcome": "rejected"})
+    for digest in git_digests:
+        results.append({"kind": "git", "digest": digest, "outcome": "skipped",
+                        "reason": "a git record cannot be rejected; undo the merge or reset the branch in git"})
+    _log_bulk("reject", batch, by=by, note=note, results=results)
+    return results
+
+
+# -- stale holds ------------------------------------------------------------------------------------
+
+STALE_NOTE = "the watch no longer holds this file for it: the file changed again and a newer hold covers it, or it is gone"
+
+
+def _stale_rows() -> List[Any]:
+    """Open source-watch holds the watch no longer tracks, oldest first.
+
+    The watch keeps one held baseline per file, pointing at the scan that holds
+    it. An open watch scan no held baseline points at was superseded by a newer
+    hold on the same file, or its file was removed; approving it would accept
+    nothing, and the newer hold carries every finding still in the file. A file
+    held with no scan id (``record`` could not store the newer verdict) has no
+    newer item, so its open holds are not stale.
+    """
+    from backend.models import InboundBaseline, InboundScan, db
+
+    held = db.session.query(InboundBaseline.scan_id).filter(
+        InboundBaseline.status == "held", InboundBaseline.scan_id.isnot(None))
+    unlinked = {path for (path,) in db.session.query(InboundBaseline.path).filter(
+        InboundBaseline.status == "held", InboundBaseline.scan_id.is_(None))}
+    rows = (db.session.query(InboundScan)
+            .filter(InboundScan.status == "open", InboundScan.source == "watch")
+            .filter(InboundScan.id.notin_(held))
+            .order_by(InboundScan.id).all())
+    return [row for row in rows if row.subject.partition(" change: ")[2] not in unlinked]
+
+
+def stale_summary() -> dict:
+    """How many open items are stale, and their ids, newest first."""
+    ids = [row.id for row in reversed(_stale_rows())]
+    return {"count": len(ids), "ids": ids, "why": STALE_NOTE}
+
+
+def clear_stale(*, by: str, note: str = "", batch: Optional[str] = None) -> dict:
+    """Close every stale hold as cleared, each with a bulk note, and log the action once in the git ledger."""
+    from backend.models import db
+
+    batch = batch or new_batch_id()
+    with _land_lock:
+        rows = _stale_rows()
+        item_note = bulk_note("clear of stale holds", batch, len(rows), note or STALE_NOTE)
+        for row in rows:
+            _settle(row, "clear", by, item_note)
+        db.session.commit()
+    results = [{"kind": "scan", "id": row.id, "outcome": "cleared"} for row in rows]
+    if results:
+        _log_bulk("clear-stale", batch, by=by, note=note or STALE_NOTE, results=results)
+    return {"batch": batch, "cleared": len(results), "ids": [r["id"] for r in results]}
+
+
+# -- decided records --------------------------------------------------------------------------------
+
+RESOLVED_STATUSES = ("approved", "rejected", "clear")
+_FIX_UNDECIDED = ("proposed", "triaged", "approved")
+
+
+def _clearable_query():
+    """Decided database records nothing reads any more.
+
+    Rejected and cleared rows only. Approved rows stay: ``is_approved`` reads
+    them to let the same change pass again. A row is also kept while a pending
+    fix that is still undecided shows its verdict, or while the source watch
+    still holds the file it was raised for.
+    """
+    from backend.models import InboundBaseline, InboundScan, PendingFix, db
+
+    undecided_fixes = db.session.query(PendingFix.id).filter(PendingFix.status.in_(_FIX_UNDECIDED))
+    held_files = db.session.query(InboundBaseline.scan_id).filter(
+        InboundBaseline.status == "held", InboundBaseline.scan_id.isnot(None))
+    return (db.session.query(InboundScan)
+            .filter(InboundScan.status.in_(("rejected", "clear")))
+            .filter(db.or_(InboundScan.pending_fix_id.is_(None), InboundScan.pending_fix_id.notin_(undecided_fixes)))
+            .filter(InboundScan.id.notin_(held_files)))
+
+
+def history_summary() -> dict:
+    """What clearing the decided records would remove and what it keeps, counted now."""
+    from backend.models import InboundScan, db
+
+    by_status = dict(db.session.query(InboundScan.status, db.func.count(InboundScan.id))
+                     .group_by(InboundScan.status).all())
+    removable = dict(_clearable_query().with_entities(InboundScan.status, db.func.count(InboundScan.id))
+                     .group_by(InboundScan.status).all())
+    rejected, cleared = removable.get("rejected", 0), removable.get("clear", 0)
+    kept_in_use = by_status.get("rejected", 0) + by_status.get("clear", 0) - rejected - cleared
+    return {
+        "removes": {"rejected": rejected, "cleared": cleared, "total": rejected + cleared},
+        "keeps": {"approved": by_status.get("approved", 0), "open": by_status.get("open", 0),
+                  "in_use": kept_in_use, "git_ledger": True},
+    }
+
+
+def clear_history(*, by: str) -> dict:
+    """Delete the decided records ``history_summary`` counts as removable, and log that it was done.
+
+    Approvals, open items and the git ledger are not touched. One line goes
+    into the git ledger saying who cleared how many.
+    """
+    from backend.models import InboundScan, db
+
+    with _land_lock:
+        ids = [row_id for (row_id,) in _clearable_query().with_entities(InboundScan.id).all()]
+        counts: Dict[str, int] = {}
+        for start in range(0, len(ids), 500):
+            chunk = db.session.query(InboundScan).filter(InboundScan.id.in_(ids[start:start + 500]))
+            for status, count in chunk.with_entities(InboundScan.status, db.func.count(InboundScan.id)).group_by(
+                    InboundScan.status).all():
+                counts[status] = counts.get(status, 0) + count
+            chunk.delete(synchronize_session=False)
+        db.session.commit()
+        removed = {"rejected": counts.get("rejected", 0), "cleared": counts.get("clear", 0), "total": len(ids)}
+        if ids:
+            try:
+                _git_ledger_append({"kind": "history-cleared", "by": by, "removed": removed})
+            except Exception as exc:
+                logger.warning("inbound guard: could not log the history clean-up: %s", exc)
+        return {"removed": removed, "keeps": history_summary()["keeps"]}
 
 
 # -- registries -----------------------------------------------------------------------------
@@ -480,7 +1189,6 @@ def _refresh_code_index(event: dict) -> None:
         return
     from backend.services import guarded_code_service
 
-    guarded_code_service.invalidate_lifecycle_cache()
     guarded_code_service._ANALYSIS_CACHE.clear()
     if (REPO_ROOT / ".zvec-grep").is_dir():
         _zvec_pending.set()
@@ -549,46 +1257,57 @@ def _settle(row, status: str, by: str, note: str) -> None:
     row.decision_note = note
 
 
-def approve_and_land(scan_id: int, *, by: str, note: str = "", override_block: bool = False) -> dict:
-    """Approve a held change and make it land, or change nothing.
+def approve_and_land(scan_id: int, *, by: str, note: str = "", override_block: bool = False,
+                     bulk: Optional[str] = None) -> dict:
+    """Approve an open verdict and do exactly what ``scan_effect`` says for it, or change nothing.
 
-    Every kind of held item lands here, so a person's "approve" means the same
+    Every kind of item is approved here, so a person's "approve" means the same
     thing wherever they press it:
-    - an edit waiting as a pending fix is applied (exact text only, and only if
-      it still reads as it did when it was held);
-    - a held file operation (create, delete, rename) is carried out;
-    - a source-watch hold takes the file as it is now as judged.
+    - apply: an edit waiting as a pending fix is applied (exact text only, and
+      only if it still reads as it did when it was held), or a held file
+      operation (create, delete, rename) is carried out;
+    - accept: a source-watch hold takes the file as it is now as judged;
+    - record / allow_again: the approval is recorded and nothing is written,
+      because the change already landed or its text was not kept.
     The change lands first and the approval is recorded after, so a failure
-    leaves the item open with the reason.
+    leaves the item open with the reason. Returns the described row plus
+    ``effect`` (what this approval did) and ``landed_paths``. ``bulk`` is set
+    by a bulk action: an own-decision change is then refused whatever the note.
     """
-    from backend.models import db
+    from backend.models import PendingFix, db
 
     with _land_lock:
         row = _open_scan(scan_id)
         if row.verdict == "block" and not override_block:
             raise ValueError("That change was blocked, not held. Read the findings; approving it needs override_block.")
+        if (bulk or not note.strip()) and own_decision_findings(json.loads(row.findings or "[]")):
+            raise OwnDecisionRequired(OWN_WORDS_NEEDED)
+        fix = db.session.get(PendingFix, row.pending_fix_id) if row.pending_fix_id else None
+        effect = scan_effect(row, fix.status if fix is not None else None)
         landed: List[str] = []
-        if row.pending_fix_id:
+        if effect == "apply" and row.pending_fix_id:
             landed = _land_pending_fix(row, by=by, note=note)
-        elif row.payload:
+        elif effect == "apply":
             landed = _land_payload(json.loads(row.payload))
             _emit({"kind": "landed", "paths": landed, "source": row.source, "subject": row.subject,
                    "digest": row.digest, "scan_id": row.id})
         _settle(row, "approved", by, note)
         db.session.commit()
-        if row.source == "watch":
+        if effect == "accept":
             from backend.services import inbound_guard_watch
 
             inbound_guard_watch.approve_held(row.id)
-        return {**row.to_dict(), "landed": landed}
+        return {**describe_scans([row])[0], "effect": effect, "landed_paths": landed}
 
 
 def _land_pending_fix(row, *, by: str, note: str) -> List[str]:
     """Apply the pending fix a held edit is waiting in, after checking it still reads as held."""
     import hashlib
+    import os
     from datetime import datetime
 
     from backend.models import InboundScan, PendingFix, db
+    from backend.services import pending_fix_review as review
     from backend.services.guarded_code_service import GuardedCodeError, apply_exact_replacement
 
     fix = db.session.get(PendingFix, row.pending_fix_id)
@@ -598,10 +1317,22 @@ def _land_pending_fix(row, *, by: str, note: str) -> List[str]:
         raise ValueError(f"The pending fix is already {fix.status}")
     if fix.original_content is None or fix.proposed_new_content is None:
         raise ValueError("The pending fix has no text to apply")
+    # The same staleness check as the fixes list: a fix for a file that changed
+    # since it was written lands only from there, where that is shown first.
+    fresh = review.freshness(fix)
+    if fresh["state"] in (review.OUT_OF_DATE, review.MANUAL):
+        raise ValueError(f"{fresh['detail']} Reject it and propose the edit again.")
+    if fresh["state"] == review.FILE_CHANGED:
+        raise ValueError(f"{fresh['detail']} Open it under Self-improvement fixes, check it, "
+                         "and apply it there.")
     path = Path(fix.file_path)
     if not path.is_absolute():
         path = REPO_ROOT / path
     current = path.read_text(encoding="utf-8") if path.is_file() else None
+    try:
+        mtime_before = os.path.getmtime(path)
+    except OSError:
+        mtime_before = None
     if current is None or current.count(fix.original_content) != 1:
         raise ValueError("Changed since it was held: the text it replaces is no longer in the file exactly once. "
                          "Reject it and propose the edit again.")
@@ -619,9 +1350,10 @@ def _land_pending_fix(row, *, by: str, note: str) -> List[str]:
                          "Reject it and propose the edit again.")
 
     pre_approved = []
-    if row.verdict == "block":
-        # The gate lets a block through only on an approval recorded for exactly
-        # this change; the person's override is that approval.
+    if row.verdict == "block" or own_decision_findings(json.loads(row.findings or "[]")):
+        # The gate lets a block, or a hold that reaches off the machine, through
+        # only on an approval recorded for exactly this change; the person's
+        # override, or their noted approval, is that approval.
         for twin in db.session.query(InboundScan).filter_by(digest=again.digest, status="open").all():
             _settle(twin, "approved", by, note or "approved despite the block")
             pre_approved.append(twin)
@@ -629,7 +1361,7 @@ def _land_pending_fix(row, *, by: str, note: str) -> List[str]:
     try:
         apply_exact_replacement(
             str(path), fix.original_content, fix.proposed_new_content,
-            origin="approved_fix", human_approved=True,
+            origin="approved_fix", human_approved=True, allow_reindent=False,
             expected_hash=hashlib.sha256(current.encode("utf-8")).hexdigest(),
         )
     except GuardedCodeError:
@@ -649,6 +1381,7 @@ def _land_pending_fix(row, *, by: str, note: str) -> List[str]:
         if twin.id != row.id:
             _settle(twin, "approved", by, f"applied with #{row.id}")
     db.session.commit()
+    review.note_own_write(str(path), mtime_before, fix.proposed_new_content)
     resolve_for_fix(fix.id, "approve", by=by, note=note)
     return [relative(path)]
 
@@ -677,7 +1410,7 @@ def reject_held(scan_id: int, *, by: str, note: str = "") -> dict:
         db.session.commit()
         if row.pending_fix_id:
             resolve_for_fix(row.pending_fix_id, "reject", by=by, note=note)
-        return {**row.to_dict(), "landed": []}
+        return {**describe_scans([row])[0], "effect": "reject", "landed_paths": []}
 
 
 def _land_payload(payload: dict) -> List[str]:
@@ -759,6 +1492,8 @@ def resolve_for_fix(pending_fix_id: int, decision: str, *, by: str, note: str = 
 
     The fixes dialog shows the guard's findings beside the diff, so its decision
     is the decision on them too; without this the review list would keep asking.
+    An approval leaves blocks and changes that reach off the machine open: each
+    is approved on its own in the review, the latter with a note.
     """
     from datetime import datetime
 
@@ -767,8 +1502,8 @@ def resolve_for_fix(pending_fix_id: int, decision: str, *, by: str, note: str = 
     status = "approved" if decision == "approve" else "rejected"
     rows = db.session.query(InboundScan).filter_by(pending_fix_id=pending_fix_id, status="open").all()
     for row in rows:
-        if status == "approved" and row.verdict == "block":
-            continue  # a block needs its own explicit approval
+        if status == "approved" and (row.verdict == "block" or own_decision_findings(json.loads(row.findings or "[]"))):
+            continue
         row.status = status
         row.decided_by = f"{by} (fix #{pending_fix_id})"[:80]
         row.decided_at = datetime.now()
@@ -786,8 +1521,8 @@ def verdicts_for_fixes(fix_ids: List[int]) -> Dict[int, dict]:
     out: Dict[int, dict] = {}
     rows = (db.session.query(InboundScan).filter(InboundScan.pending_fix_id.in_(fix_ids))
             .order_by(InboundScan.created_at.asc()).all())
-    for row in rows:
-        out[row.pending_fix_id] = row.to_dict()
+    for described in describe_scans(rows):
+        out[described["pending_fix_id"]] = described
     return out
 
 

@@ -5,11 +5,12 @@
 // share one prompt builder (they used to disagree about Look & Feel) and so
 // the family logic has a single definition instead of four inline tests that
 // disagreed about `auto` and exact-vs-fuzzy matching.
+import { translate } from "../i18n";
 
 /**
- * Sampling family for a catalog model id. `auto` is its own family: the
- * backend router may pick Z-Image, SDXL (for text-bearing prompts) or another
- * downloaded model, so the UI must not lock the guidance slider for it.
+ * Sampling family for a catalog model id. `auto` is its own family, used only
+ * while the page does not know what Auto renders with (controlsModelFor): it
+ * mirrors Z-Image's presets with guidance left editable.
  */
 export function modelFamily(model) {
   const m = String(model || 'auto').toLowerCase();
@@ -18,12 +19,42 @@ export function modelFamily(model) {
   // the substring families so a slug cannot pull the id elsewhere; the editing
   // model `qwen-image-edit` does not contain this token and is unaffected.
   if (m.includes('qwen-image-21')) return 'qwen-image-21';
+  // Shipped `moss-image` and user `user-moss-image-<slug>`; tested before FLUX
+  // because a MOSS repack can carry the FLUX.2 VAE's name.
+  if (m.includes('moss-image')) return 'moss-image';
+  // MiniMax H3 stills (one frame from the H3 video model).
+  if (m.includes('minimax-h3-t2i')) return 'minimax-h3-t2i';
+  // FLUX 3 Image Klein; its ids also contain 'flux', so it is tested first.
+  if (m.includes('flux3')) return 'flux3-klein';
   if (m.includes('flux')) return 'flux';
   if (m.includes('zimage') || m.includes('z-image')) return 'zimage';
-  if (m.includes('krea')) return m.includes('raw') ? 'krea-raw' : 'krea-turbo';
+  // Raw only when "raw" is a whole id segment (krea2-raw), not part of a word
+  // in a user model's name ("drawing"); stills_defaults.is_krea2_raw matches.
+  if (m.includes('krea')) return /(^|[^a-z0-9])raw($|[^a-z0-9])/.test(m) ? 'krea-raw' : 'krea-turbo';
   if (m.includes('sana')) return 'sana';
   if (m.includes('xl')) return m.includes('turbo') ? 'sdxl-turbo' : 'sdxl';
   return 'sd';
+}
+
+/**
+ * The family a user LoRA must name in `applies_to` (adapter rows of
+ * /batch-image/models) to stack on a render with this model, or null when the
+ * page offers no LoRAs for it.
+ *
+ * `auto` is read through `autoModel`, the model /batch-image/models says Auto
+ * renders with on this machine (the Settings choice, else the per-card router),
+ * whatever its family. A request on Auto with LoRAs is checked against that
+ * model and every prompt in it renders with it, on ComfyUI for SDXL, FLUX and
+ * MOSS-Image, offline for Z-Image and Krea 2
+ * (batch_image_generation_api._lora_check_model). With no autoModel the backend
+ * refuses LoRAs on Auto, so none are offered.
+ */
+export function loraFamilyFor(model, autoModel = null) {
+  const toLora = (fam) => (fam.startsWith('krea') ? 'krea2' : fam.replace('-turbo', ''));
+  const fam = modelFamily(model);
+  if (fam !== 'auto') return toLora(fam);
+  const autoFam = autoModel ? modelFamily(autoModel) : 'auto';
+  return autoFam === 'auto' ? null : toLora(autoFam);
 }
 
 /** Z-Image proper (CFG-distilled). `auto` is deliberately NOT included. */
@@ -55,7 +86,7 @@ export function promptStyleFor(model, modelOptions = [], autoPromptStyle = null)
   const opt = (modelOptions || []).find((o) => o.value === m);
   if (opt?.promptStyle) return opt.promptStyle;
   const fam = modelFamily(m);
-  return fam === 'zimage' || fam === 'qwen-image-21' ? 'natural' : 'tags';
+  return ['zimage', 'qwen-image-21', 'moss-image', 'flux3-klein', 'minimax-h3-t2i'].includes(fam) ? 'natural' : 'tags';
 }
 
 // Qwen-Image 2.1 guidance range. The official ComfyUI template
@@ -66,6 +97,20 @@ export function promptStyleFor(model, modelOptions = [], autoPromptStyle = null)
 // cfg 9 crushes the shadows to black.
 export const QWEN_IMAGE_21_GUIDANCE_MAX = 5;
 
+// MOSS-Image guidance range: the official ComfyUI template runs 2.5, the
+// model's user guide 3.0-6.0. The slider stops at 6, the upper end of the
+// registry's cfg_range for moss-image (media_model_registry.IMAGE_MODEL_LIMITS):
+// compared at 1024x1024, 2.5 to 6 all render clean.
+export const MOSS_IMAGE_GUIDANCE_MAX = 6;
+
+// FLUX 3 Image Klein is step-distilled: the official template samples at cfg 1
+// and the ComfyUI docs say raising it does not help, so guidance is fixed.
+export const FLUX3_KLEIN_GUIDANCE = 1.0;
+
+// MiniMax H3 stills sample with no CFG (BasicGuider in the official template),
+// so guidance is fixed.
+export const H3_STILL_GUIDANCE = 0;
+
 export const ZIMAGE_STEPS = 9;
 export const ZIMAGE_GUIDANCE = 0;
 
@@ -74,63 +119,83 @@ export const ZIMAGE_GUIDANCE = 0;
 export const ZIMAGE_PRESET_STEPS = { fast: 6, standard: 9, 'high-2k': 9 };
 
 const ZIMAGE_PRESETS = [
-  { value: 'fast', label: 'Fast', steps: 6, guidance: 0.0, description: 'Quick draft' },
-  { value: 'standard', label: 'Standard', steps: 9, guidance: 0.0, description: 'Official Turbo recipe (HF)' },
+  { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 6, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.zimage.fast'); } },
+  { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 9, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.zimage.standard'); } },
   // The 2K jump is its own explicitly-labelled preset: a preset that silently
   // rewrote the canvas to 2048x2048 put 16GB cards into memory crashes.
-  { value: 'high-2k', label: 'High 2K (2048²)', steps: 9, guidance: 0.0, description: 'Official recipe at 2K canvas — heavy; 16GB cards may refuse' },
+  { value: 'high-2k', get label() { return translate('options.imagePresets.labels.high2k'); }, steps: 9, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.zimage.high2k'); } },
 ];
 
 const PRESETS_BY_FAMILY = {
   flux: [
-    { value: 'flux-fast', label: 'FLUX Fast', steps: 16, guidance: 3.0, description: 'Faster FLUX.1-dev stills' },
-    { value: 'flux-quality', label: 'FLUX Max Quality', steps: 28, guidance: 3.5, description: 'Default max-quality FLUX.1-dev' },
-    { value: 'flux-ultra', label: 'FLUX Ultra', steps: 40, guidance: 4.0, description: 'Highest steps — slow, peak detail' },
+    { value: 'flux-fast', get label() { return translate('options.imagePresets.labels.fluxFast'); }, steps: 16, guidance: 3.0, get description() { return translate('options.imagePresets.descriptions.flux.fluxFast'); } },
+    { value: 'flux-quality', get label() { return translate('options.imagePresets.labels.fluxQuality'); }, steps: 28, guidance: 3.5, get description() { return translate('options.imagePresets.descriptions.flux.fluxQuality'); } },
+    { value: 'flux-ultra', get label() { return translate('options.imagePresets.labels.fluxUltra'); }, steps: 40, guidance: 4.0, get description() { return translate('options.imagePresets.descriptions.flux.fluxUltra'); } },
   ],
   zimage: ZIMAGE_PRESETS,
-  // `auto` resolves to the product default (Z-Image) when nothing else fits,
-  // so its presets mirror that family; guidance stays editable.
+  // Auto before /batch-image/models has named its model (controlsModelFor):
+  // the product default is Z-Image, so its presets mirror that family.
   auto: ZIMAGE_PRESETS,
   'krea-turbo': [
-    { value: 'fast', label: 'Fast', steps: 6, guidance: 0.0, description: 'Krea turbo CFG-free' },
-    { value: 'standard', label: 'Standard', steps: 8, guidance: 0.0, description: 'Balanced turbo' },
-    { value: 'high', label: 'High Quality', steps: 12, guidance: 0.0, description: 'More steps' },
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 6, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.kreaTurbo.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 8, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.kreaTurbo.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 12, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.kreaTurbo.high'); } },
   ],
   'krea-raw': [
-    { value: 'standard', label: 'Standard', steps: 40, guidance: 3.5, description: 'Krea raw quality' },
-    { value: 'high', label: 'High Quality', steps: 52, guidance: 3.5, description: 'Default raw' },
-    { value: 'ultra', label: 'Ultra', steps: 60, guidance: 3.5, description: 'Slow, peak detail' },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 40, guidance: 3.5, get description() { return translate('options.imagePresets.descriptions.kreaRaw.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 52, guidance: 3.5, get description() { return translate('options.imagePresets.descriptions.kreaRaw.high'); } },
+    { value: 'ultra', get label() { return translate('options.imagePresets.labels.ultra'); }, steps: 60, guidance: 3.5, get description() { return translate('options.imagePresets.descriptions.kreaRaw.ultra'); } },
   ],
   // SDXL Turbo is a 1-4 step, CFG-free distillation; the backend validator
   // clamps to that range (settings_validator.py), so offering the SDXL Base
   // 20-35 step presets showed numbers that never ran.
   'sdxl-turbo': [
-    { value: 'fast', label: 'Fast', steps: 1, guidance: 0.0, description: 'Single-step preview' },
-    { value: 'standard', label: 'Standard', steps: 4, guidance: 0.0, description: 'Turbo recipe (4 steps, CFG-free)' },
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 1, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.sdxlTurbo.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 4, guidance: 0.0, get description() { return translate('options.imagePresets.descriptions.sdxlTurbo.standard'); } },
   ],
   // Sana Sprint samples in 1-4 steps with an embedded guidance of 4.5; 2 steps
   // was the cleanest of 1/2/4 (media_model_registry, sana family row).
   sana: [
-    { value: 'fast', label: 'Fast', steps: 1, guidance: 4.5, description: 'Single-step preview' },
-    { value: 'standard', label: 'Standard', steps: 2, guidance: 4.5, description: 'Sana Sprint recipe (2 steps)' },
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 1, guidance: 4.5, get description() { return translate('options.imagePresets.descriptions.sana.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 2, guidance: 4.5, get description() { return translate('options.imagePresets.descriptions.sana.standard'); } },
   ],
   // Qwen-Image 2.1 numbers come from the official ComfyUI template
   // (image_qwen_image_2_1_t2i.json): 25 steps, cfg 1.0, euler/simple, with the
   // note that the official pipeline uses 40-50 steps. Nothing below 25 is offered
   // because no faster count has been measured on a card.
   'qwen-image-21': [
-    { value: 'standard', label: 'Standard', steps: 25, guidance: 1.0, description: 'Official ComfyUI template (25 steps, cfg 1)' },
-    { value: 'high', label: 'High Quality', steps: 40, guidance: 1.0, description: 'Official pipeline range (40-50 steps), slower' },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 25, guidance: 1.0, get description() { return translate('options.imagePresets.descriptions.qwenImage21.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 40, guidance: 1.0, get description() { return translate('options.imagePresets.descriptions.qwenImage21.high'); } },
+  ],
+  // MOSS-Image numbers come from the official ComfyUI template
+  // (image_moss_image_t2i.json: 25 steps, cfg 2.5, er_sde/simple) and the
+  // model's user guide (50 steps, cfg 3.0). Fast is 16 steps: compared from 12
+  // to 50 at 1024x1024, 16 renders lettering and figures as clean as 25
+  // (media_model_registry, moss-image row).
+  'moss-image': [
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 16, guidance: 2.5, get description() { return translate('options.imagePresets.descriptions.mossImage.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 25, guidance: 2.5, get description() { return translate('options.imagePresets.descriptions.mossImage.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 50, guidance: 3.0, get description() { return translate('options.imagePresets.descriptions.mossImage.high'); } },
+  ],
+  // FLUX 3 Image Klein numbers come from the official ComfyUI template
+  // (image_flux3_klein_distilled_t2i.json: 15 steps, cfg 1, er_sde/simple).
+  // MiniMax H3 stills: the official template's 30 steps, no CFG
+  // (video_model_registry minimax-h3-t2i, where the measurements are).
+  'minimax-h3-t2i': [
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 30, guidance: 0, get description() { return translate('options.imagePresets.descriptions.h3Still.standard'); } },
+  ],
+  'flux3-klein': [
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 15, guidance: 1.0, get description() { return translate('options.imagePresets.descriptions.flux3Klein.standard'); } },
   ],
   sdxl: [
-    { value: 'fast', label: 'Fast', steps: 20, guidance: 6.0, description: 'Quick SDXL' },
-    { value: 'standard', label: 'Standard', steps: 25, guidance: 7.0, description: 'Balanced SDXL' },
-    { value: 'high', label: 'High Quality', steps: 35, guidance: 7.5, description: 'Final SDXL' },
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 20, guidance: 6.0, get description() { return translate('options.imagePresets.descriptions.sdxl.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 25, guidance: 7.0, get description() { return translate('options.imagePresets.descriptions.sdxl.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 35, guidance: 7.5, get description() { return translate('options.imagePresets.descriptions.sdxl.high'); } },
   ],
   sd: [
-    { value: 'fast', label: 'Fast', steps: 15, guidance: 7.0, description: 'Quick generation, good for testing' },
-    { value: 'standard', label: 'Standard', steps: 20, guidance: 7.5, description: 'Balanced quality and speed' },
-    { value: 'high', label: 'High Quality', steps: 30, guidance: 8.0, description: 'High quality, slower generation' },
+    { value: 'fast', get label() { return translate('options.imagePresets.labels.fast'); }, steps: 15, guidance: 7.0, get description() { return translate('options.imagePresets.descriptions.sd.fast'); } },
+    { value: 'standard', get label() { return translate('options.imagePresets.labels.standard'); }, steps: 20, guidance: 7.5, get description() { return translate('options.imagePresets.descriptions.sd.standard'); } },
+    { value: 'high', get label() { return translate('options.imagePresets.labels.high'); }, steps: 30, guidance: 8.0, get description() { return translate('options.imagePresets.descriptions.sd.high'); } },
   ],
 };
 
@@ -149,6 +214,9 @@ const DEFAULT_PRESET_BY_FAMILY = {
   'sdxl-turbo': 'standard',
   sana: 'standard',
   'qwen-image-21': 'standard',
+  'moss-image': 'standard',
+  'flux3-klein': 'standard',
+  'minimax-h3-t2i': 'standard',
   sdxl: 'standard',
   sd: 'standard',
 };
@@ -163,6 +231,170 @@ export function resolveQualityPreset(model, current) {
   const presets = qualityPresetsForModel(model);
   if (current && presets.some((p) => p.value === current)) return current;
   return DEFAULT_PRESET_BY_FAMILY[modelFamily(model)] || 'standard';
+}
+
+/** Families whose stills render on a ComfyUI graph, one picture at a time. */
+export const COMFY_STILLS_FAMILIES = new Set(['flux', 'qwen-image-21', 'moss-image', 'flux3-klein', 'minimax-h3-t2i']);
+
+/** The page's Max Workers where no family renders one picture at a time. */
+export const DEFAULT_MAX_WORKERS = 2;
+
+/**
+ * The model whose family sets the page's quality presets, steps, guidance,
+ * sizes and family notes: the picked model, or on Auto the model Auto renders
+ * with (`samplingModel`, the page's copy of /batch-image/models' auto_model).
+ * `auto`, with its own table, only while that is not known.
+ */
+export function controlsModelFor(model, samplingModel) {
+  const m = String(model || 'auto');
+  if (m !== 'auto') return m;
+  const s = String(samplingModel || '');
+  return s && s !== 'auto' ? s : 'auto';
+}
+
+/**
+ * `prev` with `model` selected and the sampling controls set for
+ * `samplingModel`, the model that render uses (the model itself, or what Auto
+ * renders with). The preset is kept where that family offers it, else the
+ * family default, and steps and guidance take the preset's values.
+ *
+ * `followAuto` is for Auto moving to another model with no pick on this page
+ * (a Settings > Generation choice, an install, settings saved on another day).
+ * A typed step count stays, as the backend keeps it, and so does a size
+ * `sizeOffered(width, height, samplingModel)` says the new family offers. A
+ * pick resets both.
+ */
+export function paramsForModel(prev, model, samplingModel, { followAuto = false, sizeOffered = null } = {}) {
+  const auto = String(model || 'auto') === 'auto';
+  const sampling = auto ? controlsModelFor('auto', samplingModel) : model;
+  const fam = modelFamily(sampling);
+  const next = { ...prev, model, sampling_model: auto && sampling !== 'auto' ? sampling : null };
+  const presetValue = resolveQualityPreset(sampling, prev.quality_preset);
+  const preset = qualityPresetsForModel(sampling).find((p) => p.value === presetValue);
+  const keepSteps = followAuto && prev.steps_explicit === true;
+  next.quality_preset = presetValue;
+  if (!keepSteps) {
+    next.steps_explicit = false;
+    if (preset) next.steps = preset.steps;
+  }
+  if (preset) next.guidance = preset.guidance;
+  if (fam === 'zimage') {
+    // Z-Image is CFG-free: guidance MUST be 0, official recipe is 9 steps.
+    if (!keepSteps) next.steps = ZIMAGE_PRESET_STEPS[presetValue] ?? ZIMAGE_STEPS;
+    next.guidance = ZIMAGE_GUIDANCE;
+  }
+  if (fam === 'flux3-klein') next.guidance = FLUX3_KLEIN_GUIDANCE;
+  if (fam === 'minimax-h3-t2i') next.guidance = H3_STILL_GUIDANCE;
+  // VRAM safety: a ComfyUI graph renders one picture at a time. The slider is
+  // locked there, so a 1 left from such a family was never picked: leaving it
+  // restores the default.
+  const prevFam = modelFamily(controlsModelFor(prev.model, prev.sampling_model));
+  if (COMFY_STILLS_FAMILIES.has(fam)) next.max_workers = 1;
+  else if (COMFY_STILLS_FAMILIES.has(prevFam) && prev.max_workers === 1) next.max_workers = DEFAULT_MAX_WORKERS;
+
+  // SD 1.5-class finetunes are 512-native; every other family starts at 1024.
+  const familySide = fam === 'sd' ? 512 : 1024;
+  const keepSize = followAuto && (!sizeOffered || sizeOffered(prev.width, prev.height, sampling));
+  if (!keepSize) {
+    next.width = familySide;
+    next.height = familySide;
+  }
+  // The explicit High 2K preset is the only thing that puts the canvas at
+  // 2048x2048, and leaving it restores 1K (a 2K draft is the 16 GB OOM the
+  // preset was split out to avoid).
+  if (presetValue === 'high-2k' && !followAuto) {
+    next.width = 2048;
+    next.height = 2048;
+  } else if (presetValue !== 'high-2k' && prev.quality_preset === 'high-2k'
+    && next.width === 2048 && next.height === 2048) {
+    next.width = familySide;
+    next.height = familySide;
+  }
+  return next;
+}
+
+/**
+ * `prev` with its sampling controls set for the model that renders, or `prev`
+ * itself when they already are. On Auto that is `autoModel` (null when the
+ * model list could not name one: `auto`'s own table); before the list has
+ * answered (`listed` false) the Auto model the page last saw stands. A preset
+ * the family does not offer (restored from another family) is replaced too.
+ */
+export function syncSamplingControls(prev, autoModel, { listed = true, sizeOffered = null } = {}) {
+  const auto = String(prev.model || 'auto') === 'auto';
+  const current = controlsModelFor(prev.model, prev.sampling_model);
+  const target = !auto ? prev.model : listed ? controlsModelFor('auto', autoModel) : current;
+  const offered = qualityPresetsForModel(target).some((p) => p.value === prev.quality_preset);
+  if (modelFamily(current) === modelFamily(target) && offered) {
+    const want = auto && target !== 'auto' ? target : null;
+    return (prev.sampling_model ?? null) === want ? prev : { ...prev, sampling_model: want };
+  }
+  return paramsForModel(prev, prev.model, target, { followAuto: true, sizeOffered });
+}
+
+/**
+ * What a batch's sampling notices say, each once: steps raised to a model's
+ * measured floor, or Auto's steps and guidance resampled for the model it
+ * rendered with. From the status route's steps_notices, else each result's.
+ */
+export function batchStepsNotices(batch) {
+  const listed = Array.isArray(batch?.steps_notices)
+    ? batch.steps_notices
+    : (batch?.results || []).map((r) => r?.metadata?.steps_notice);
+  return [...new Set(listed.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()))];
+}
+
+/**
+ * The steps one image rendered at and the count that was asked for, when the
+ * two differ (a floor or an Auto resample changed it), else null.
+ */
+export function stepsChangeOf(metadata) {
+  const steps = Number(metadata?.steps);
+  const requested = metadata?.steps_requested;
+  if (requested === null || requested === undefined || requested === '') return null;
+  const asked = Number(requested);
+  if (!Number.isFinite(steps) || !Number.isFinite(asked) || steps === asked) return null;
+  return { steps, requested: asked };
+}
+
+/**
+ * What the backend changed in a batch's sampling, from its images' metadata,
+ * for the queue card and the batch window to say in the reader's language:
+ * `changes` holds one { model, steps, guidance } per distinct change, where
+ * `model` is the model the image names (null when it names none or Auto),
+ * `steps` is stepsChangeOf's { steps, requested } and `guidance` is
+ * { guidance, requested } for an image with a notice whose guidance differs
+ * from what a typed-prompt batch sent (retry_data). `unexplained` keeps the
+ * backend's own sentences for notices those fields do not account for (a
+ * status without results, a guidance-only change the batch cannot show), so
+ * nothing the backend said is dropped.
+ */
+export function batchSamplingChanges(batch) {
+  const results = Array.isArray(batch?.results) ? batch.results : [];
+  if (!results.length) return { changes: [], unexplained: batchStepsNotices(batch) };
+  const sent = batch?.retry_data?.mode === 'text' ? Number(batch.retry_data?.params?.guidance) : NaN;
+  const changes = new Map();
+  const unexplained = new Set();
+  results.forEach((r) => {
+    const md = r?.metadata;
+    if (!md) return;
+    const notice = typeof md.steps_notice === 'string' ? md.steps_notice.trim() : '';
+    const steps = stepsChangeOf(md);
+    const rendered = Number(md.guidance);
+    const guidance = notice && Number.isFinite(sent) && Number.isFinite(rendered) && Math.abs(rendered - sent) > 1e-6
+      ? { guidance: rendered, requested: sent }
+      : null;
+    // 'auto' names no model: a prompt the router placed records Auto itself.
+    const used = typeof md.model_used === 'string' ? md.model_used.trim() : '';
+    const model = used && used.toLowerCase() !== 'auto' ? used : null;
+    if (!steps && !guidance) {
+      if (notice) unexplained.add(notice);
+      return;
+    }
+    const key = JSON.stringify([model, steps, guidance]);
+    if (!changes.has(key)) changes.set(key, { model, steps, guidance });
+  });
+  return { changes: [...changes.values()], unexplained: [...unexplained] };
 }
 
 // Legacy batches stored prompts with the old " (i+1)" copy counter baked in.
@@ -230,13 +462,14 @@ export function buildFinalPrompts({ inputMode, batchItems, lookAndFeel, quantity
  */
 export function imageModelOption(m) {
   const installed = m.is_downloaded !== false;
-  const size = m.size_gb ? ` ~${m.size_gb} GB` : '';
   return {
     value: m.id,
     label: m.recommended ? `${m.label} ⭐` : m.label,
     description: installed
       ? (m.description || '')
-      : `${m.description || ''} (not installed — Install downloads${size})`.trim(),
+      : (m.size_gb
+        ? translate('messages.imageModels.notInstalledSize', { description: m.description || '', size: m.size_gb })
+        : translate('messages.imageModels.notInstalled', { description: m.description || '' })).trim(),
     installed,
     recommended: !!m.recommended,
     name: m.name || m.label || m.id,
@@ -251,7 +484,9 @@ export function imageModelOption(m) {
  * A picked model that is not installed blocks Generate: the run would be
  * refused. Auto chooses among installed models, so it never blocks; when no
  * listed model is installed it names the recommended one so the page can
- * offer Install (a ComfyUI route may still render without it).
+ * offer Install (a ComfyUI route may still render without it). The list API
+ * moves `recommended` to a model whose RAM need this machine can hold when the
+ * catalog's choice can't be admitted here.
  */
 export function modelInstallNeed(options, value) {
   if (!value || value === 'auto') {

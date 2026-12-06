@@ -16,8 +16,6 @@ _cancel_<kind>() function. The API layer doesn't change.
 from __future__ import annotations
 
 import logging
-import os
-import signal
 from typing import Callable
 
 from backend.services.job_types import JobKind
@@ -45,6 +43,15 @@ def _cancel_task(native_id: str) -> bool:
     if task.status in ("completed", "failed", "cancelled"):
         # Already terminal — nothing to cancel, but caller's intent is satisfied.
         return True
+
+    # A render batch handed to the backend's own queue is stopped there; its
+    # Celery task ended when it handed the batch over.
+    try:
+        from backend.services import job_handoff
+        if job_handoff.is_handoff(task.type):
+            job_handoff.cancel(task.type, task.handler_config)
+    except Exception as e:
+        logger.warning("cancel_task: could not cancel the batch of Task #%s: %s", task.id, e)
 
     # (a) Try Celery revoke first if the Task carries a celery task id.
     celery_task_id = getattr(task, "job_id", None)
@@ -74,7 +81,15 @@ def _cancel_task(native_id: str) -> bool:
 
 
 def _cancel_training(native_id: str) -> bool:
-    """Cancel a TrainingJob — PID SIGTERM if known, else mark + Celery revoke."""
+    """Cancel a TrainingJob the way the Training page does (training routes'
+    ``_cancel``): mark the row first, so the task reading the status ends as
+    cancelled rather than failed, then stop the trainer and drop a queued task.
+
+    The recorded pid is only signalled through ``stop_trainer``, which checks it
+    still is a trainer: a row left active by a worker that died keeps a pid that
+    may belong to another program by now. The task is revoked without
+    terminate; a running one notices the cancel and releases the GPU itself.
+    """
     try:
         from backend.models import TrainingJob, db
     except ImportError:
@@ -86,32 +101,33 @@ def _cancel_training(native_id: str) -> bool:
     if job.status in ("completed", "failed", "cancelled"):
         return True
 
-    pid = getattr(job, "pid", None)
-    if pid:
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-            logger.info("cancel_training: SIGTERM'd pid %s for TrainingJob %s", pid, job.id)
-        except (ProcessLookupError, ValueError):
-            logger.info("cancel_training: pid %s already gone for TrainingJob %s", pid, job.id)
-        except Exception as e:
-            logger.warning("cancel_training: SIGTERM failed for pid %s (%s)", pid, e)
-
-    if job.celery_task_id:
-        try:
-            from backend.celery_app import celery
-            celery.control.revoke(job.celery_task_id, terminate=True, signal="SIGTERM")
-        except Exception as e:
-            logger.warning("cancel_training: Celery revoke failed (%s)", e)
-
     try:
         job.status = "cancelled"
         if hasattr(job, "error_message"):
             job.error_message = "Cancelled by user"
+        pid, job.pid = getattr(job, "pid", None), None
         db.session.commit()
-        return True
     except Exception:
         db.session.rollback()
         return False
+
+    if pid:
+        try:
+            from backend.services.training_runner import stop_trainer
+            if stop_trainer(pid):
+                logger.info("cancel_training: stopped trainer pid %s for TrainingJob %s", pid, job.id)
+            else:
+                logger.info("cancel_training: pid %s is not a running trainer for TrainingJob %s", pid, job.id)
+        except Exception as e:
+            logger.warning("cancel_training: stopping pid %s failed (%s)", pid, e)
+
+    if job.celery_task_id:
+        try:
+            from backend.celery_app import celery
+            celery.control.revoke(job.celery_task_id)
+        except Exception as e:
+            logger.warning("cancel_training: Celery revoke failed (%s)", e)
+    return True
 
 
 def _cancel_unified_progress(native_id: str) -> bool:
@@ -223,8 +239,9 @@ def _cancel_music_video(native_id: str) -> bool:
 
     if was_generating:
         try:
+            from backend.services.comfyui_prompt_owner import job_owner
             from backend.services.video_generation_router import get_video_router
-            get_video_router().interrupt()
+            get_video_router().interrupt(owner=job_owner("music_video", native_id))
         except Exception as e:
             logger.warning("cancel_music_video: interrupt failed for %s (%s)", native_id, e)
 
@@ -254,12 +271,31 @@ def _cancel_video_gen(native_id: str) -> bool:
         return False
 
 
+def _cancel_image_batch(native_id: str) -> bool:
+    """Cancel a queued or running image batch. Files already written stay."""
+    try:
+        from backend.services.batch_image_generator import get_batch_image_generator
+    except ImportError:
+        return False
+    try:
+        return bool(get_batch_image_generator().cancel_batch(str(native_id)))
+    except Exception as e:
+        logger.warning("cancel_image_batch: %s failed (%s)", native_id, e)
+        return False
+
+
 def _cancel_video_render(native_id: str) -> bool:
     """Editor render — SIGTERM the ffmpeg subprocess. Lives in the editor
     plan (plans/2026-04-29-video-editor.md) which adds a render queue;
     until that ships, returning False is the honest answer."""
     logger.info("cancel_video_render: stub — video editor render queue lands later")
     return False
+
+
+def _cancel_video_analysis(native_id: str) -> bool:
+    """Video style analysis: flag the job so the next stage stops before it starts."""
+    from backend.services.video_style import jobs
+    return jobs.request_cancel(str(native_id))
 
 
 CANCEL_DISPATCH: dict[JobKind, Callable[[str], bool]] = {
@@ -273,6 +309,8 @@ CANCEL_DISPATCH: dict[JobKind, Callable[[str], bool]] = {
     JobKind.BATCH_CSV: _cancel_batch_csv,
     JobKind.VIDEO_GEN: _cancel_video_gen,
     JobKind.MUSIC_VIDEO: _cancel_music_video,
+    JobKind.IMAGE_BATCH: _cancel_image_batch,
+    JobKind.VIDEO_ANALYSIS: _cancel_video_analysis,
     JobKind.VIDEO_RENDER: _cancel_video_render,
     JobKind.LORA_TRAIN: _cancel_lora_train,
     JobKind.UNIFIED_PROGRESS: _cancel_unified_progress,

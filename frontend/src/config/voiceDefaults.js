@@ -8,21 +8,24 @@
  * because the browser's storage event only reaches other tabs.
  */
 
+import { translate } from "../i18n";
+
 export const VOICE_SETTINGS_KEY = "guaardvark_voiceSettings";
 export const VOICE_SETTINGS_EVENT = "voiceSettingsChanged";
 
 /** What a click on a mic button does. Holding a mic button always talks. */
 export const ACTIVATION_MODES = Object.freeze(["push", "toggle", "handsfree"]);
 export const DEFAULT_ACTIVATION_MODE = "handsfree";
+// Getters, so each read follows the interface's language.
 export const ACTIVATION_MODE_LABELS = Object.freeze({
-  push: "Push to talk",
-  toggle: "Tap to talk",
-  handsfree: "Hands-free",
+  get push() { return translate("options.voiceActivation.push.label"); },
+  get toggle() { return translate("options.voiceActivation.toggle.label"); },
+  get handsfree() { return translate("options.voiceActivation.handsfree.label"); },
 });
 export const ACTIVATION_MODE_HELP = Object.freeze({
-  push: "Hold the mic (or Ctrl+Shift+Space) while you speak; release to send.",
-  toggle: "Click, speak, and it sends when you pause. The mic closes after each message.",
-  handsfree: "Click once and talk; every pause sends a message until you click again.",
+  get push() { return translate("options.voiceActivation.push.help"); },
+  get toggle() { return translate("options.voiceActivation.toggle.help"); },
+  get handsfree() { return translate("options.voiceActivation.handsfree.help"); },
 });
 
 /**
@@ -65,6 +68,36 @@ export const VOICE_LIMITS = Object.freeze({
   minSpeechDuration: { min: 100, max: 2000, step: 100 },
   activeListeningDuration: { min: 10000, max: 120000, step: 5000 },
 });
+
+/**
+ * A saved voice is the person's own cloned voice. Its id is `clone:<clip file>`
+ * and GET /voice/voices lists it with engine "chatterbox"; it is spoken by the
+ * Audio Foundry plugin and by nothing else.
+ */
+export const SAVED_VOICE_PREFIX = "clone:";
+export const isSavedVoiceId = (id) =>
+  typeof id === "string" && id.startsWith(SAVED_VOICE_PREFIX) && id.length > SAVED_VOICE_PREFIX.length;
+export const isSavedVoice = (voice) => voice?.engine === "chatterbox" || isSavedVoiceId(voice?.id);
+
+/** The clip file name inside a saved-voice id, for naming one that is no longer listed. */
+export const savedVoiceClipName = (id) => (isSavedVoiceId(id) ? id.slice(SAVED_VOICE_PREFIX.length) : "");
+
+/** /voice/voices entries split for a chooser: the saved voices, then the engine's own. */
+export function groupReplyVoices(voices) {
+  const list = Array.isArray(voices) ? voices : [];
+  return {
+    saved: list.filter(isSavedVoice),
+    builtIn: list.filter((voice) => !isSavedVoice(voice)),
+  };
+}
+
+/**
+ * The id a reply voice has as the machine-wide system voice: its own when
+ * Audio Foundry speaks it (a Kokoro or saved voice), "" for a Piper voice,
+ * which cannot be the system voice.
+ */
+export const systemVoiceIdFor = (voice) =>
+  voice && (voice.engine === "kokoro" || isSavedVoice(voice)) ? voice.id : "";
 
 const NUMERIC_KEYS = Object.keys(VOICE_DEFAULTS).filter(
   (key) => typeof VOICE_DEFAULTS[key] === "number"
@@ -145,6 +178,25 @@ export function vadConfigFrom(settings) {
     minSpeechMs: s.minSpeechDuration,
     maxSegmentMs: s.maxSegmentDuration,
   };
+}
+
+/**
+ * The pause that ends an utterance while the camera is on (video chat), used
+ * in place of silenceTimeout while that is still at its default; a value the
+ * person set themselves is kept. 1000 ms is the Settings slider's minimum.
+ * Measured 2026-12-03 on ten spoken camera questions (gemma4:12b, Piper voice):
+ * all ten arrived as whole sentences at 1000 ms, and every turn answers 500 ms
+ * sooner than at the 1500 ms default. Untested on speakers who pause mid-sentence.
+ */
+export const VIDEO_CHAT_SILENCE_MS = 1000;
+
+/** The VAD settings for a session, with the video-chat pause when the camera is on. */
+export function vadConfigForSession(settings, { videoChat = false } = {}) {
+  const base = vadConfigFrom(settings);
+  if (videoChat && base.silenceMs === VOICE_DEFAULTS.silenceTimeout) {
+    return { ...base, silenceMs: Math.min(base.silenceMs, VIDEO_CHAT_SILENCE_MS) };
+  }
+  return base;
 }
 
 export const isActivationMode = (mode) => ACTIVATION_MODES.includes(mode);

@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -20,7 +21,9 @@ from pydantic import BaseModel, Field, ConfigDict
 # Names only — this module keeps torch inside its methods, so importing it
 # here does not pull the ML stack into service startup.
 from backends.voice_gen_chatterbox import EMOTION_PRESETS
+from backends import voice_gen_chatterbox_mtl as chatterbox_mtl
 from backends.kokoro_voices import UnknownVoice, check_voice_id
+from backends import saved_voices
 from backends.voice_consent import ConsentRequired, require_consent
 from service.bootstrap import bootstrap
 from service.config_loader import load_config, resolve_backend_url
@@ -38,8 +41,13 @@ _EMOTION_PATTERN = "^(" + "|".join(sorted(EMOTION_PRESETS)) + ")$"
 
 class FxRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
+    # Omitted or "stable-audio-open": Stable Audio Open 1.0. "stable-audio-3-medium":
+    # the optional Stable Audio 3 Medium (backends/audio_fx.py), refused until installed.
+    model: Optional[str] = Field(None, pattern=r"^(stable-audio-open|stable-audio-3-medium)$")
     prompt: str = Field(..., min_length=1)
-    duration_s: float = Field(10.0, gt=0, le=47.0)
+    # The ceiling here is the longest any FX model makes; each model's own limit
+    # is checked in generate_fx (backends/audio_fx.max_duration_s).
+    duration_s: float = Field(10.0, gt=0, le=330.0)
     output_format: str = Field("wav", pattern="^(wav|mp3)$")
     seed: Optional[int] = None
     async_mode: bool = Field(False, alias="async")
@@ -63,12 +71,23 @@ class VoiceRequest(BaseModel):
     # Reproduces a take exactly. The backend has always honoured this; it was
     # missing here, so callers could not reach it.
     seed: Optional[int] = None
+    # Chatterbox only: the language to speak, a code from
+    # backends/chatterbox_mtl_files.json. Anything but English needs the
+    # optional Chatterbox Multilingual install.
+    language: Optional[str] = Field(None, max_length=8)
+    # Chatterbox only: 'multilingual' speaks English with the multilingual model too.
+    chatterbox_model: Optional[str] = Field(None, pattern="^(english|multilingual)$")
     output_format: str = Field("wav", pattern="^(wav|mp3)$")
     async_mode: bool = Field(False, alias="async")
     # With async: queue a job however short the text, so the caller always
     # gets a job id to poll (MCP's generate_speech, which must answer before
     # its client's call timeout even on a cold model load).
     queue: bool = False
+    # False leaves the clip out of the media library, for a caller that keeps
+    # the file itself and speaks a whole script a sentence at a time.
+    register: bool = True
+    # Kokoro: return when each word starts and ends, in meta.words.
+    word_times: bool = False
 
 
 class MusicRequest(BaseModel):
@@ -86,6 +105,18 @@ class MusicRequest(BaseModel):
     output_format: str = Field("wav", pattern="^(wav|mp3)$")
     seed: Optional[int] = None
     async_mode: bool = Field(False, alias="async")
+    # ACE-Step 1.5. A bpm, key, meter or language the person stated or edited.
+    # Empty means the planner may choose. arrangement_accepted means the
+    # caption is already the one to render, and must not be planned again.
+    bpm: Optional[int] = Field(None, ge=30, le=300)
+    keyscale: Optional[str] = Field(None, max_length=32)
+    timesignature: Optional[str] = Field(None, max_length=8)
+    vocal_language: Optional[str] = Field(None, max_length=16)
+    arrangement_accepted: bool = False
+    # ACE-Step 1.5: render this text as sent, with no planner at any stage.
+    # audio_sketch lets the planner lay out audio codes under that same text.
+    direct: bool = False
+    audio_sketch: bool = False
 
 
 # ---------- app setup --------------------------------------------------------
@@ -107,6 +138,22 @@ def _load_guard():
     return module
 
 
+# The backend and the Studio poll /health and the status endpoints every few
+# seconds, which buried everything else in this service's log. Successful reads
+# are not logged; writes (the requests that did something) and every error are.
+class _QuietReadsFilter(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            try:
+                return not (args[1] in ("GET", "HEAD") and int(args[4]) < 400)
+            except (TypeError, ValueError):
+                return True
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietReadsFilter())
+
 # No CORS middleware: browsers never call this service. The Studio goes
 # through the backend's /api/audio-foundry proxy, and every other caller is a
 # process on this machine (scripts/start.sh binds 127.0.0.1). A page whose
@@ -118,6 +165,36 @@ app = FastAPI(
     description="Audio generation plugin for Guaardvark (voiceover, SFX, music).",
 )
 app.add_middleware(_load_guard().HostCheckASGIMiddleware)
+
+# Generations answered inline never get a job id, so GET /jobs alone cannot
+# tell the backend that a voice-over or a song is being made. This counts the
+# POST /generate/* and /plan/* requests still open (a streamed reply stays
+# open until its last chunk); a queued request returns 202 at once and is
+# covered by its job.
+_inline = {"active": 0}
+
+
+class _InlineGenerationCounter:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        counted = (
+            scope.get("type") == "http"
+            and scope.get("method") == "POST"
+            and str(scope.get("path", "")).startswith(("/generate/", "/plan/"))
+        )
+        if not counted:
+            await self.app(scope, receive, send)
+            return
+        _inline["active"] += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _inline["active"] -= 1
+
+
+app.add_middleware(_InlineGenerationCounter)
 
 _config = load_config()
 
@@ -132,6 +209,9 @@ _orch_client = OrchestratorClient(
 )
 
 _dispatcher = Dispatcher(orchestrator=_orch_client)
+_dispatcher.gpu_wait_s = float(_gpu_cfg.get("wait_for_gpu_s", _dispatcher.gpu_wait_s) or 0)
+threading.Thread(target=_dispatcher.forget_slots_from_before, name="audio-forget-slots", daemon=True).start()
+_dispatcher.start_idle_unloader(int(_gpu_cfg.get("idle_unload_s", 0) or 0))
 bootstrap(_dispatcher, _config)
 
 
@@ -152,7 +232,7 @@ _FX_RT_FACTOR = float(_async_cfg.get("fx_realtime_factor", 1.2))
 _ASYNC_ENABLED = bool(_async_cfg.get("enabled", True))
 
 
-def _finalize(result, intent: Intent | None = None, params: dict | None = None) -> dict:
+def _finalize(result, intent: Intent | None = None, params: dict | None = None, register: bool = True) -> dict:
     """Register the output and build the response dict. Shared by the inline
     path and the async worker so the shape is identical.
 
@@ -161,7 +241,7 @@ def _finalize(result, intent: Intent | None = None, params: dict | None = None) 
     reg_cfg = _config.get("runtime", {}).get("registration", {})
     doc = None
     registration_error = None
-    if reg_cfg.get("enabled", True):
+    if reg_cfg.get("enabled", True) and register:
         backend_url = resolve_backend_url(reg_cfg.get("backend_url"))
         subfolder = filename = None
         if intent == Intent.VOICE:
@@ -231,6 +311,7 @@ def _dispatch(intent: Intent, req) -> Any:
     params = req.model_dump(exclude_none=True)
     want_async = bool(params.pop("async_mode", False))
     always_queue = bool(params.pop("queue", False))
+    register = bool(params.pop("register", True))
     est = _estimate_seconds(intent, params)
     if _ASYNC_ENABLED and want_async and (always_queue or est >= _ASYNC_THRESHOLD_S):
         job_id = _jobs.submit(intent.value, params)
@@ -241,7 +322,7 @@ def _dispatch(intent: Intent, req) -> Any:
             "estimate_s": round(est, 1),
             "poll_url": f"/jobs/{job_id}",
         })
-    return _run(intent, params)
+    return _run(intent, params, register=register)
 
 
 # ---------- endpoints --------------------------------------------------------
@@ -294,10 +375,14 @@ def list_voices() -> dict[str, Any]:
     """Return the available voice catalog grouped by backend.
 
     Kokoro voices come from backends/kokoro_voices.json; each carries
-    ``installed``, true when its voice pack is in the local Hugging Face cache
-    (a voice that is not installed is refused at generation with an Install
-    hint rather than downloaded). Chatterbox voices come from reference clips
-    at request-time, so the Chatterbox section just describes the contract.
+    ``installed``, true when its voice pack is in the local Hugging Face cache,
+    and ``language_installed``, false when its language's phonemizer is not in
+    this environment (the group then names the Manage-models row to Install).
+    A voice missing either is refused at generation with an Install hint
+    rather than downloaded. Chatterbox voices come from reference clips at
+    request-time, so the Chatterbox section just describes the contract.
+    ``saved`` lists the cloned voices that can be sent as ``voice_id``
+    (``clone:<clip>``): the reference clips with a consent record.
 
     Frontend uses this to render the voice picker dropdown so we don't have
     to redeploy the UI when the catalog changes.
@@ -307,32 +392,44 @@ def list_voices() -> dict[str, Any]:
 
     catalog = kokoro_voices.load_catalog()
     repo = kokoro_voices.hf_repo()
-    groups = [
-        {
-            "label": group["label"],
-            "voices": [
-                {**voice,
-                 "installed": cached_hub_file(repo, kokoro_voices.voice_file(voice["id"])) is not None}
-                for voice in group["voices"]
-            ],
-        }
-        for group in catalog["groups"]
-    ]
+    groups = kokoro_voices.voice_groups(
+        lambda voice_id: cached_hub_file(repo, kokoro_voices.voice_file(voice_id)) is not None
+    )
+    missing = chatterbox_mtl.missing_weights()
     return {
+        "saved": saved_voices.list_voices(),
         "kokoro": {"default": catalog["default"], "groups": groups},
         "chatterbox": {
             "type": "reference_clip",
             "description": (
                 "Zero-shot voice cloning from a 5-10s reference clip imported in Audio Studio "
                 "with consent recorded. Pass its path as `reference_clip_path` in the "
-                "/generate/voice request; a clip without a consent record is refused (403)."
+                "/generate/voice request; a clip without a consent record is refused (403). "
+                "`language` picks the language; any but 'en' needs Chatterbox Multilingual, "
+                "and a language whose row has `available` false needs its `pack` installed too."
             ),
+            "multilingual": {
+                "installed": not missing,
+                "missing": missing,
+                "install": {"id": chatterbox_mtl.INSTALL_ID, "name": chatterbox_mtl.INSTALL_NAME},
+                "languages": chatterbox_mtl.language_rows(),
+            },
         },
     }
 
 
 @app.post("/generate/fx")
 def generate_fx(req: FxRequest) -> Any:
+    from backends.audio_fx import max_duration_s, model_of
+
+    model = model_of({"model": req.model})
+    sao_max = _config.get("runtime", {}).get("backends", {}).get("audio_fx", {}).get("max_duration_s", 47.0)
+    limit = max_duration_s(model, sao_max)
+    if req.duration_s > limit:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{model} makes up to {limit:g} s; {req.duration_s:g} s was asked for.",
+        )
     return _dispatch(Intent.FX, req)
 
 
@@ -343,10 +440,17 @@ def _checked_voice_request(req: VoiceRequest) -> VoiceRequest:
 
     * a reference clip without a consent record (403); ChatterboxBackend
       checks again when it clones. The clip travels on as the real path that
-      was checked, and decides the voice, so voice_id is then not used;
+      was checked, and decides the voice, so voice_id is then not used.
+      A saved voice (voice_id ``clone:<clip>``) is such a clip, named by id;
     * a voice_id with backend 'chatterbox', which has no built-in voices, or
-      one that is not a catalog Kokoro voice (400).
+      one that is not a catalog Kokoro voice (400);
+    * a language Chatterbox does not speak, or one sent with a Kokoro voice
+      (400), and one that needs Chatterbox Multilingual, or its language pack,
+      before it is installed (409).
     """
+    if not req.reference_clip_path and saved_voices.is_saved_voice_id(req.voice_id):
+        req = _with_saved_voice(req)
+    _check_chatterbox_language(req)
     if req.reference_clip_path:
         try:
             clip = require_consent(req.reference_clip_path)
@@ -360,10 +464,63 @@ def _checked_voice_request(req: VoiceRequest) -> VoiceRequest:
                 "used with backend 'chatterbox'. Use backend 'kokoro' or 'auto' for a "
                 "built-in voice, or a reference clip to clone one."))
         try:
-            check_voice_id(req.voice_id)
+            voice_id = check_voice_id(req.voice_id)
         except UnknownVoice as e:
             raise HTTPException(status_code=400, detail=str(e))
+        _require_voice_language(voice_id)
     return req
+
+
+def _with_saved_voice(req: VoiceRequest) -> VoiceRequest:
+    """The request with its saved voice (backends/saved_voices.py) turned into
+    the clip it names. Chatterbox speaks it whatever backend was asked for:
+    callers that only know built-in voices send 'kokoro' with every voice id,
+    and Kokoro cannot speak a cloned voice."""
+    try:
+        clip = saved_voices.resolve(req.voice_id)
+    except ConsentRequired as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    backend = "chatterbox" if req.backend == "kokoro" else req.backend
+    return req.model_copy(update={
+        "reference_clip_path": str(clip), "voice_id": None, "backend": backend})
+
+
+def _check_chatterbox_language(req: VoiceRequest) -> None:
+    """The Chatterbox language checks of _checked_voice_request."""
+    if not req.language and not req.chatterbox_model:
+        return
+    try:
+        multilingual = chatterbox_mtl.wants_multilingual(req.model_dump())
+    except chatterbox_mtl.UnsupportedLanguage as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    kokoro = req.backend == "kokoro" or (req.voice_id and not req.reference_clip_path)
+    if kokoro:
+        if multilingual:
+            raise HTTPException(status_code=400, detail=(
+                "language and chatterbox_model choose Chatterbox's language; a Kokoro voice "
+                "speaks the language it was made for. Pick a Kokoro voice in that language, "
+                "or use Chatterbox without a voice_id."))
+        return
+    if multilingual:
+        from backends.hub_weights import WeightsNotInstalled
+        try:
+            chatterbox_mtl.require_installed()
+            chatterbox_mtl.require_language(chatterbox_mtl.normalize_language(req.language))
+        except WeightsNotInstalled as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+
+def _require_voice_language(voice_id: str) -> None:
+    """409 before a job is accepted when the voice's language is not installed
+    (Japanese and Mandarin are their own Install in Manage models)."""
+    from backends import kokoro_voices
+    from backends.hub_weights import WeightsNotInstalled
+    from backends.voice_gen_kokoro import KokoroBackend
+
+    try:
+        KokoroBackend._require_language(kokoro_voices.voice_language(voice_id))
+    except WeightsNotInstalled as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/generate/voice")
@@ -380,17 +537,26 @@ def generate_voice_stream(req: VoiceRequest) -> Any:
     """
     from starlette.responses import StreamingResponse
     params = _checked_voice_request(req).model_dump(exclude_none=True)
+    params.pop("register", None)
+    params.pop("word_times", None)
     # The status is sent with the first byte, so every error that can happen
     # before audio exists maps to the same codes as /generate/voice.
     with _http_errors(Intent.VOICE):
         # Force inline load for stream path (chat texts are short)
         with _dispatcher._intent_locks[Intent.VOICE]:
-            with _dispatcher._state_lock:
-                backend = _dispatcher._backends.get(Intent.VOICE)
-                if backend is None:
-                    raise NotWired("No voice backend registered")
-                if not backend.is_loaded:
-                    _dispatcher._load_with_orchestrator(Intent.VOICE, backend)
+            def _prepare():
+                with _dispatcher._state_lock:
+                    backend = _dispatcher._backends.get(Intent.VOICE)
+                    if backend is None:
+                        raise NotWired("No voice backend registered")
+                    select = getattr(backend, "select_for_request", None)
+                    if select is not None:
+                        select(params)
+                    if not backend.is_loaded:
+                        _dispatcher._load_with_orchestrator(Intent.VOICE, backend)
+                    return backend
+
+            _dispatcher.load_when_free(Intent.VOICE, _prepare)
         _dispatcher._last_used[Intent.VOICE] = __import__("time").monotonic()
         backend = _dispatcher._backends[Intent.VOICE]
         if hasattr(backend, "stream"):
@@ -409,6 +575,35 @@ def generate_voice_stream(req: VoiceRequest) -> Any:
             else:
                 yield item
     return StreamingResponse(byte_stream(), media_type="audio/wav")
+
+
+@app.post("/plan/music")
+def plan_music(req: MusicRequest) -> Any:
+    """ACE-Step 1.5 only: expand a description into a caption and metadata. No audio."""
+    params = req.model_dump(exclude_none=True)
+    drop = ("async_mode", "output_format", "negative_prompt", "seed", "arrangement_accepted", "direct", "audio_sketch")
+    for key in drop:
+        params.pop(key, None)
+    # A length the request did not name is the planner's to choose; the model's
+    # 60 s default only applies to a render (issue #459).
+    if "duration_s" not in req.model_fields_set:
+        params.pop("duration_s", None)
+    if params.get("model") not in (None, "ace-step-1.5"):
+        raise HTTPException(status_code=400, detail="Arrange is for ACE-Step 1.5")
+    params["model"] = "ace-step-1.5"
+    try:
+        arrangement = _dispatcher.plan(Intent.MUSIC, **params)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except NotWired as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
+    except BackendUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("Music arrangement failed")
+        detail = str(e).split("Traceback (most recent call last)")[0]
+        raise HTTPException(status_code=500, detail=" ".join(detail.split())[:1000]) from e
+    return {"arrangement": arrangement}
 
 
 @app.post("/generate/music")
@@ -448,7 +643,7 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 @app.get("/jobs")
 def list_jobs() -> dict[str, Any]:
-    return {"jobs": _jobs.list()}
+    return {"jobs": _jobs.list(), "inline_active": _inline["active"]}
 
 
 @app.post("/jobs/{job_id}/cancel")
@@ -466,7 +661,7 @@ def clear_jobs() -> dict[str, Any]:
 
 # ---------- helpers ----------------------------------------------------------
 
-def _run(intent: Intent, params: dict[str, Any]) -> dict[str, Any]:
+def _run(intent: Intent, params: dict[str, Any], register: bool = True) -> dict[str, Any]:
     """Synchronous generate (short inputs / async not requested).
 
     Translates NotWired to 501, an unknown Kokoro voice id to 400, a clip
@@ -479,7 +674,7 @@ def _run(intent: Intent, params: dict[str, Any]) -> dict[str, Any]:
     params.pop("cancel_event", None)
     with _http_errors(intent):
         result = _dispatcher.generate(intent, **params)
-    return _finalize(result, intent, params)
+    return _finalize(result, intent, params, register=register)
 
 
 @contextmanager
@@ -494,7 +689,7 @@ def _http_errors(intent: Intent):
         raise HTTPException(status_code=501, detail=str(e))
     except BackendUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
-    except UnknownVoice as e:
+    except (UnknownVoice, chatterbox_mtl.UnsupportedLanguage) as e:
         raise HTTPException(status_code=400, detail=str(e))
     except ConsentRequired as e:
         raise HTTPException(status_code=403, detail=str(e))

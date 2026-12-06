@@ -5,6 +5,11 @@ page covers the parts of the interface that are easy to miss: menus behind a
 right-click, cards you can move and resize, drag and drop, voice, and keyboard
 shortcuts. For what each feature does, see [CAPABILITIES.md](../CAPABILITIES.md).
 
+To give it its own window and a desktop icon, install it as an app: in Chrome or Edge,
+open http://localhost:5173 and click the install icon in the address bar. It opens like
+any other program and needs no account or internet connection. Browsers offer the install only on
+`localhost` or an https address, so install it on the machine that runs Guaardvark.
+
 - [Navigation: sidebar or workspaces](#navigation-sidebar-or-workspaces)
 - [Right-click menus](#right-click-menus)
 - [Cards you can move and resize](#cards-you-can-move-and-resize)
@@ -23,12 +28,12 @@ shortcuts. For what each feature does, see [CAPABILITIES.md](../CAPABILITIES.md)
 There are two ways to list the pages. Switch between them in **Settings → General →
 Navigation**; the choice is saved in this browser.
 
-- **Sidebar** (the default) lists every page down the left, grouped under Main, Code,
+- **Sidebar** lists every page down the left, grouped under Main, Code,
   Studio, Management and Configuration. The button at the bottom expands it to show names or
   collapses it to icons; hover an icon to see its name. On a narrow window it collapses
   by itself. The bottom of the sidebar also holds System Metrics, Agent Screen and the
   microphone.
-- **Workspaces** puts a bar across the top with eight workspaces: Home, Chat, Studio,
+- **Workspaces** (the default) puts a bar across the top with eight workspaces: Home, Chat, Studio,
   Library, Code, Work, Agents and System. Click one to open its first page; when it has
   more than one page, a second row lists them. A few pages are listed only here: Voice,
   Training, Upload, Bulk Import, WordPress Sites, WordPress Pages and System Dashboard.
@@ -123,8 +128,11 @@ Files and Media pages open folders as windows that behave the same way.
 - **Resize** it from any edge or corner.
 - **Double-click the title bar** to fold the card down to its title bar, and again to
   open it. (On Notes this works in the Normal layout.)
-- **Click** a card to bring it to the front. Cards may overlap; nothing snaps into
-  place.
+- **Click** anywhere in a card to bring it to the front.
+- On the Dashboard and the other pages made of cards (Video Gen, Image Edit, Music
+  Video, Film Crew, Plugins and the rest), cards never cover each other: drop or resize
+  a card onto others and they move clear of it. On Notes, the Code Editor and
+  the Video Editor, cards may overlap and the one you touched last stays on top.
 
 Layouts are saved by Guaardvark itself, not by the browser, so the same arrangement
 comes back after a reload or from another browser.
@@ -151,7 +159,8 @@ wider.
 - **Code Editor**: the buttons at the top apply the balanced layout (20% / 60% / 20%)
   or reset the layout.
 - **Notes**: the layout button cycles Normal, Compact and Collapsed (bars down the
-  right; click one to go back to Normal). Double-click a note's title to rename it.
+  right; click one to go back to Normal). Double-click a note's title bar to minimize or
+  expand it; double-click the name of an open note to rename it.
   Closing a note moves it to the Closed notes list.
 - **Files**: folders and files sit on a desktop; drag the icons around and they settle
   on a grid. Double-click a folder to open it as a window. Each window switches between

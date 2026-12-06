@@ -1,6 +1,7 @@
 /**
- * ToolCallCard - Inline collapsible card for a single tool call + result.
- * Displayed within a message bubble during unified chat streaming.
+ * ToolCallCard - Inline collapsible step for a single tool call + result:
+ * a title coloured by the call's state over plain text. Displayed within a
+ * message bubble during unified chat streaming.
  */
 import React, { useEffect, useState } from "react";
 import PropTypes from "prop-types";
@@ -9,15 +10,10 @@ import {
   Typography,
   Collapse,
   IconButton,
-  Chip,
   CircularProgress,
 } from "@mui/material";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
-import BuildIcon from "@mui/icons-material/Build";
-import CheckCircleIcon from "@mui/icons-material/CheckCircle";
-import ErrorIcon from "@mui/icons-material/Error";
-import HourglassEmptyIcon from "@mui/icons-material/HourglassEmpty";
 import ThumbUpIcon from "@mui/icons-material/ThumbUp";
 import ThumbDownIcon from "@mui/icons-material/ThumbDown";
 import ThumbUpOutlinedIcon from "@mui/icons-material/ThumbUpOutlined";
@@ -30,13 +26,17 @@ import { BASE_URL } from "../../api/apiClient";
 import { ActionButton } from "../settings/ui";
 import { guardedMediaSrc } from "../../utils/assetGuard";
 import ArtifactCard, { CSVTable, artifactShape } from "./ArtifactCard";
+import SelfEditNotice from "./SelfEditNotice";
+import VarkVidPlanCard from "./VarkVidPlanCard";
+import AgentUndoNotice from "./AgentUndoNotice";
 import { consentImageSrc } from "./consentApproval";
+import { translate, useUiTranslation } from "../../i18n";
+import { STEP_COLORS, stepHeaderSx, stepTitleSx, stepBodySx } from "./stepText";
 
 // Tools that get thumbs up/down feedback — agent actions the user can judge
 const FEEDBACK_TOOLS = new Set(["agent_task_execute", "agent_screen_capture"]);
 
-const CONSENT_COPY =
-  "By approving, you confirm you have the right to use this person's likeness — your own photo, or a Cast subject you uploaded.";
+const consentCopy = () => translate("chat.toolCall.consentCopy");
 
 const ToolCallCard = ({
   toolName,
@@ -51,13 +51,17 @@ const ToolCallCard = ({
   consent,
   consentImage,
   consentPrompt,
+  approvalReason,
+  approvalOnceOnly,
   messageId,
   requestId,
   cardKey,
 }) => {
+  const { t } = useUiTranslation();
   const artifact = result?.artifact || null;
-  // A card that produced a file opens by default so the file is visible in the thread.
-  const [expanded, setExpanded] = useState(Boolean(artifact));
+  const varkvid = result?.card?.kind === "varkvid" ? result.card : null;
+  // A card that produced a file, or has a plan to check, opens by default so it is visible in the thread.
+  const [expanded, setExpanded] = useState(Boolean(artifact || varkvid));
   const [feedback, setFeedback] = useState(null); // null | "up" | "down"
   const [taughtNote, setTaughtNote] = useState("");
   const [responded, setResponded] = useState(false);
@@ -68,6 +72,10 @@ const ToolCallCard = ({
   useEffect(() => {
     if (artifactKey) setExpanded(true);
   }, [artifactKey]);
+  const varkvidKey = varkvid?.job_id || null;
+  useEffect(() => {
+    if (varkvidKey) setExpanded(true);
+  }, [varkvidKey]);
 
   const showFeedback = FEEDBACK_TOOLS.has(toolName) && result && !isPending;
 
@@ -124,13 +132,13 @@ const ToolCallCard = ({
   // Waiting states (approval, running) use the theme's primary colour; red and
   // green are kept for a tool that actually failed or finished.
   const awaitingApproval = requiresApproval && !responded;
-  const borderColor = awaitingApproval || isPending
-    ? "primary.main"
+  const titleColor = awaitingApproval || isPending
+    ? STEP_COLORS.toolPending
     : isSuccess
-    ? "success.main"
+    ? STEP_COLORS.toolSuccess
     : isError
-    ? "error.main"
-    : "grey.500";
+    ? STEP_COLORS.toolError
+    : STEP_COLORS.toolIdle;
 
   // Summarize params for collapsed view
   const paramSummary = params
@@ -143,60 +151,32 @@ const ToolCallCard = ({
     : "";
 
   return (
-    <Box
-      sx={{
-        my: 0.5,
-        borderLeft: 3,
-        borderColor,
-        borderRadius: 1,
-        bgcolor: awaitingApproval ? "action.selected" : "action.hover",
-        overflow: "hidden",
-        opacity: requiresApproval && !responded ? 1 : 0.9,
-      }}
-    >
+    <Box sx={{ my: 0.5 }}>
       {/* Collapsed header */}
       <Box
-        sx={{
-          display: "flex",
-          alignItems: "center",
-          gap: 0.5,
-          px: 1,
-          py: 0.5,
-          cursor: "pointer",
-          "&:hover": { bgcolor: "action.selected" },
-        }}
+        sx={{ ...stepHeaderSx, color: titleColor }}
         onClick={() => setExpanded((prev) => !prev)}
       >
-        {requiresApproval && !responded ? (
-          <SecurityIcon sx={{ fontSize: 14, color: "primary.main" }} />
+        {awaitingApproval ? (
+          <SecurityIcon sx={{ fontSize: 14 }} />
         ) : isPending ? (
-          <CircularProgress size={14} color="primary" />
-        ) : (
-          <BuildIcon sx={{ fontSize: 14, color: borderColor }} />
-        )}
+          <CircularProgress size={12} color="inherit" />
+        ) : null}
 
-        <Typography
-          variant="caption"
-          sx={{ 
-            fontWeight: 600, 
-            fontFamily: "monospace",
-            color: "text.primary"
-          }}
-        >
-          {toolName} {requiresApproval && !responded && "(Needs Approval)"}
+        <Typography component="span" sx={{ ...stepTitleSx, flexShrink: 0 }}>
+          {toolName} {awaitingApproval && t("chat.toolCall.needsApproval")}
         </Typography>
 
         {paramSummary && (
           <Typography
-            variant="caption"
-            color="text.secondary"
+            component="span"
             sx={{
-              flex: 1,
+              color: "text.secondary",
+              minWidth: 0,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
-              fontFamily: "monospace",
-              fontSize: "0.65rem",
+              fontSize: "0.75rem",
             }}
           >
             ({paramSummary})
@@ -204,25 +184,16 @@ const ToolCallCard = ({
         )}
 
         {durationMs != null && (
-          <Chip
-            label={`${durationMs}ms`}
-            size="small"
-            variant="outlined"
-            sx={{ height: 18, fontSize: "0.6rem" }}
-          />
+          <Typography component="span" sx={{ color: "text.secondary", fontSize: "0.75rem", flexShrink: 0 }}>
+            {durationMs}ms
+          </Typography>
         )}
 
-        {!isPending && !requiresApproval && (
-          isSuccess ? (
-            <CheckCircleIcon sx={{ fontSize: 14, color: "success.main" }} />
-          ) : isError ? (
-            <ErrorIcon sx={{ fontSize: 14, color: "error.main" }} />
-          ) : (
-            <HourglassEmptyIcon sx={{ fontSize: 14, color: "grey.500" }} />
-          )
-        )}
-
-        <IconButton size="small" sx={{ p: 0 }}>
+        <IconButton
+          size="small"
+          disableRipple
+          sx={{ p: 0, color: "inherit", "&:hover": { bgcolor: "transparent" } }}
+        >
           {expanded ? (
             <ExpandLessIcon sx={{ fontSize: 16 }} />
           ) : (
@@ -233,7 +204,7 @@ const ToolCallCard = ({
 
       {/* Expanded details */}
       <Collapse in={expanded || (requiresApproval && !responded)}>
-        <Box sx={{ px: 1.5, pb: 1, fontSize: "0.7rem" }}>
+        <Box sx={{ pb: 0.5, fontSize: "0.75rem" }}>
           {/* Approval UI */}
           {requiresApproval && !responded && (
             consent ? (
@@ -242,7 +213,7 @@ const ToolCallCard = ({
                 sx={{ mb: 1, p: 1.25, bgcolor: "background.paper", borderRadius: 1, border: "1px solid", borderColor: "divider" }}
               >
                 <Typography variant="body2" sx={{ display: "block", mb: 1, lineHeight: 1.45 }}>
-                  {CONSENT_COPY}
+                  {consentCopy()}
                 </Typography>
                 {(consentImage || consentPrompt) && (
                   <Box sx={{ display: "flex", gap: 1, alignItems: "flex-start", mb: 1 }}>
@@ -250,7 +221,7 @@ const ToolCallCard = ({
                       <Box
                         component="img"
                         src={guardedMediaSrc(consentImageSrc(consentImage))}
-                        alt="Reference likeness"
+                        alt={t("chat.toolCall.referenceAlt")}
                         sx={{
                           width: 72,
                           height: 72,
@@ -269,8 +240,8 @@ const ToolCallCard = ({
                         </Typography>
                       )}
                       {consentImage && !consentImageSrc(consentImage) && (
-                        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
-                          Reference: {consentImage}
+                        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.25 }}>
+                          {t("chat.toolCall.reference", { image: consentImage })}
                         </Typography>
                       )}
                     </Box>
@@ -278,10 +249,10 @@ const ToolCallCard = ({
                 )}
                 <Box sx={{ display: "flex", gap: 1, alignItems: "center", flexWrap: "wrap" }}>
                   <ActionButton kind="primary" onClick={() => handleApproval(true)}>
-                    I have the right to use this likeness
+                    {t("chat.toolCall.consentApprove")}
                   </ActionButton>
                   <ActionButton kind="link" onClick={() => handleApproval(false)}>
-                    Decline
+                    {t("chat.toolCall.decline")}
                   </ActionButton>
                 </Box>
               </Box>
@@ -290,22 +261,33 @@ const ToolCallCard = ({
                 data-testid="tool-approval-card"
                 sx={{ mb: 1, p: 1.25, bgcolor: "background.paper", borderRadius: 1, border: "1px solid", borderColor: "divider" }}
               >
+                {approvalReason && (
+                  <Typography
+                    variant="body2"
+                    data-testid="tool-approval-reason"
+                    sx={{ display: "block", mb: 0.75, whiteSpace: "pre-wrap" }}
+                  >
+                    {approvalReason}
+                  </Typography>
+                )}
                 <Typography variant="body2" sx={{ display: "block", mb: 1 }}>
-                  This action needs your approval. Go ahead?
+                  {t("chat.toolCall.approvalPrompt")}
                 </Typography>
                 <Box sx={{ display: "flex", gap: 1, alignItems: "center", flexWrap: "wrap" }}>
                   <ActionButton kind="primary" onClick={() => handleApproval(true)}>
-                    Approve
+                    {t("chat.toolCall.approve")}
                   </ActionButton>
-                  <ActionButton
-                    kind="neutral"
-                    tooltip={`Run ${toolName} without asking from now on. Undo it on the Approvals page.`}
-                    onClick={() => handleApproval(true, "always")}
-                  >
-                    Always approve
-                  </ActionButton>
+                  {!approvalOnceOnly && (
+                    <ActionButton
+                      kind="neutral"
+                      tooltip={t("chat.toolCall.alwaysApproveTooltip", { tool: toolName })}
+                      onClick={() => handleApproval(true, "always")}
+                    >
+                      {t("chat.toolCall.alwaysApprove")}
+                    </ActionButton>
+                  )}
                   <ActionButton kind="link" onClick={() => handleApproval(false)}>
-                    Reject
+                    {t("chat.toolCall.reject")}
                   </ActionButton>
                 </Box>
               </Box>
@@ -316,25 +298,14 @@ const ToolCallCard = ({
           {params && Object.keys(params).length > 0 && (
             <Box sx={{ mb: 0.5 }}>
               <Typography
-                variant="caption"
-                sx={{ fontWeight: 600, display: "block", mb: 0.25 }}
+                component="div"
+                sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.75rem" }}
               >
-                Parameters:
+                {t("chat.toolCall.parameters")}:
               </Typography>
               <Box
                 component="pre"
-                sx={{
-                  m: 0,
-                  p: 0.5,
-                  bgcolor: "background.default",
-                  borderRadius: 0.5,
-                  fontSize: "0.65rem",
-                  fontFamily: "monospace",
-                  overflow: "auto",
-                  maxHeight: 120,
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-word",
-                }}
+                sx={{ ...stepBodySx, fontFamily: "monospace", overflow: "auto", maxHeight: 120 }}
               >
                 {JSON.stringify(params, null, 2)}
               </Box>
@@ -345,10 +316,10 @@ const ToolCallCard = ({
           {(outputChunks || result) && !artifact && (
             <Box>
               <Typography
-                variant="caption"
-                sx={{ fontWeight: 600, display: "block", mb: 0.25 }}
+                component="div"
+                sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.75rem" }}
               >
-                {isPending ? "Output (streaming):" : "Result:"}
+                {isPending ? t("chat.toolCall.outputStreaming") : t("chat.toolCall.result")}:
               </Typography>
               
               {/* Specialized Renderers */}
@@ -366,25 +337,18 @@ const ToolCallCard = ({
                 <Box
                   component="pre"
                   sx={{
-                    m: 0,
-                    p: 0.5,
-                    bgcolor: isPending ? "action.disabledBackground" : isSuccess ? "success.main" : "error.main",
-                    color: isPending ? "text.primary" : "white",
-                    borderRadius: 0.5,
-                    fontSize: "0.65rem",
+                    ...stepBodySx,
                     fontFamily: "monospace",
+                    color: isError ? "error.main" : "text.primary",
                     overflow: "auto",
                     maxHeight: 200,
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                    opacity: 0.9,
                   }}
                 >
                   {isPending 
-                    ? (outputChunks || "Waiting for output...")
+                    ? (outputChunks || t("chat.toolCall.waitingForOutput"))
                     : isSuccess
-                    ? result.output || "Success (no output)"
-                    : result.error || "Unknown error"}
+                    ? result.output || t("chat.toolCall.successNoOutput")
+                    : result.error || t("chat.toolCall.unknownError")}
                 </Box>
               )}
             </Box>
@@ -392,13 +356,34 @@ const ToolCallCard = ({
 
           {artifact && <ArtifactCard artifact={artifact} />}
 
+          {varkvid && <VarkVidPlanCard card={varkvid} />}
+
+          {result?.self_edit && <SelfEditNotice edit={result.self_edit} />}
+
+          {/* What was checked after the call, and the files it changed */}
+          {result?.verification?.summary && (
+            <Typography
+              variant="caption"
+              data-testid="tool-outcome-check"
+              sx={{
+                display: "block",
+                mt: 0.5,
+                wordBreak: "break-word",
+                color: result.verification.ok === false ? "error.main" : "text.secondary",
+              }}
+            >
+              {result.verification.summary}
+            </Typography>
+          )}
+          {result?.undo && <AgentUndoNotice undo={result.undo} />}
+
           {/* Thumbs up/down feedback for agent tasks */}
           {showFeedback && (
             <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, mt: 0.5, justifyContent: "flex-end" }}>
-              <Typography variant="caption" color="text.secondary" sx={{ mr: 0.5 }}>
-                Did this work?
+              <Typography variant="caption" sx={{ color: "text.secondary", mr: 0.5 }}>
+                {t("chat.toolCall.feedbackPrompt")}
               </Typography>
-              <Tooltip title="Yes, it worked">
+              <Tooltip title={t("chat.toolCall.feedbackUp")}>
                 <IconButton
                   size="small"
                   onClick={() => handleFeedback(true)}
@@ -411,7 +396,7 @@ const ToolCallCard = ({
                   )}
                 </IconButton>
               </Tooltip>
-              <Tooltip title="No, it missed">
+              <Tooltip title={t("chat.toolCall.feedbackDown")}>
                 <IconButton
                   size="small"
                   onClick={() => handleFeedback(false)}
@@ -445,6 +430,9 @@ ToolCallCard.propTypes = {
     output: PropTypes.string,
     error: PropTypes.string,
     artifact: artifactShape,
+    verification: PropTypes.shape({ ok: PropTypes.bool, summary: PropTypes.string }),
+    undo: PropTypes.object,
+    card: PropTypes.object,
   }),
   durationMs: PropTypes.number,
   isPending: PropTypes.bool,
@@ -459,6 +447,8 @@ ToolCallCard.propTypes = {
   consent: PropTypes.bool,
   consentImage: PropTypes.string,
   consentPrompt: PropTypes.string,
+  approvalReason: PropTypes.string,
+  approvalOnceOnly: PropTypes.bool,
 };
 
 export default ToolCallCard;

@@ -1,0 +1,143 @@
+{
+  "filter": {
+    "status": "ステータス",
+    "all": "すべて",
+    "active": "アクティブ",
+    "completed": "完了",
+    "failed": "失敗",
+    "project": "プロジェクト: {{name}}",
+    "client": "クライアント: {{name}}",
+    "website": "ウェブサイト: {{url}}"
+  },
+  "lookup": {
+    "projectsFailed": "プロジェクトを読み込めませんでした: {{error}}",
+    "modelsFailed": "モデルを読み込めませんでした: {{error}}",
+    "requestFailed": "リクエストに失敗しました"
+  },
+  "video": {
+    "loadFailed": "ビデオバッチジョブの読み込みに失敗しました",
+    "cancelled": "ビデオバッチジョブがキャンセルされました",
+    "cancelRefused": "VideoGenジョブをキャンセルできませんでした",
+    "cancelFailed": "キャンセルに失敗しました",
+    "title": "ビデオバッチジョブ",
+    "intro": "ビデオとバッチビデオからの、待機中・実行中・一時停止中のバッチです。",
+    "cancelTitle": "{{label}}をキャンセル",
+    "cancelDescription": "このバッチを停止します。現在レンダリング中のクリップは中断されます。",
+    "cancelKeeps": "すでに書き出されたクリップ",
+    "refresh": "ビデオバッチジョブを更新",
+    "empty": "保留中のビデオバッチジョブはありません。",
+    "label": "ラベル",
+    "status": "ステータス",
+    "progress": "進捗",
+    "actions": "アクション",
+    "cancel": "キャンセル",
+    "pause": "一時停止",
+    "resume": "再開",
+    "keepGoing": "続行",
+    "paused": "ビデオバッチを一時停止しました",
+    "pausing": "処理中のクリップが終わると、バッチは一時停止します",
+    "resumed": "ビデオバッチを再開しました。キューの最後尾に入ります。",
+    "pauseRefused": "このバッチを一時停止または再開できませんでした",
+    "pauseHelp": "再開するまでキューの順番を譲ります。何も失われません。",
+    "pauseRunningHelp": "処理中のクリップの後で停止し、GPUを解放します。完成したクリップは保持されます。",
+    "resumeHelp": "キューの最後尾に入り、まだ完成していないクリップをレンダリングします。",
+    "keepGoingHelp": "一時停止を取り消し、バッチをそのまま続行します。"
+  },
+  "notFound": "タスク {{id}} が見つかりませんでした",
+  "queue": {
+    "started": "タスクキューの処理を開始しました",
+    "failed": "キューの処理に失敗しました: {{error}}"
+  },
+  "created": "タスクを作成しました",
+  "updated": "タスクを更新しました",
+  "saveFailed": "タスクの保存に失敗しました: {{error}}",
+  "deleted": "タスクを削除しました",
+  "duplicatedWithId": "タスクを複製しました（ID: {{id}}）",
+  "duplicated": "タスクを複製しました",
+  "duplicateFailed": "タスクの複製に失敗しました: {{error}}",
+  "delete": {
+    "title": "このタスクを削除",
+    "description": "「{{name}}」を削除します。",
+    "thisTask": "このタスク",
+    "confirm": "タスクを削除",
+    "keeps": "すでに書き出された出力ファイル"
+  },
+  "deleteFailed": "タスクの削除に失敗しました: {{error}}",
+  "start": {
+    "invalid": "無効なタスクデータです",
+    "starting": "タスクを開始中: {{name}}",
+    "unnamed": "名前のないタスク",
+    "failed": "タスクの開始に失敗しました: {{error}}",
+    "started": "タスク「{{name}}」を開始しました"
+  },
+  "clear": {
+    "none": "削除するタスクはありません",
+    "title": "すべてのジョブを削除",
+    "description": "フィルターで非表示になっているものも含め、すべてのジョブを削除します。",
+    "keeps": "すでに書き出された出力ファイル",
+    "tasksFact": "タスク",
+    "onScreen": "画面上",
+    "confirm": "すべて削除",
+    "clearing": "すべてのタスクを削除中...",
+    "done": "タスクを{{count}}件削除しました",
+    "failed": "タスクの削除に失敗しました: {{error}}"
+  },
+  "title": "ジョブ",
+  "counts": {
+    "pending": "保留: {{count}}",
+    "queued": "待機中: {{count}}",
+    "running": "実行中: {{count}}"
+  },
+  "runQueue_other": "タスクを{{count}}件実行",
+  "clearAll": "すべてクリア",
+  "newJob": "新規ジョブ",
+  "newMenu": {
+    "code": "コード生成",
+    "csv": "CSVファイル",
+    "content": "コンテンツ生成",
+    "analysis": "データ分析",
+    "custom": "カスタムジョブ"
+  },
+  "typeFilter": {
+    "label": "タイプ",
+    "all": "すべてのタイプ",
+    "code": "コード生成",
+    "csv": "CSVファイル",
+    "content": "コンテンツ",
+    "analysis": "分析",
+    "bulk": "一括コンテンツ",
+    "website": "ウェブサイト",
+    "custom": "カスタム"
+  },
+  "types": {
+    "file_generation": "CSVファイル",
+    "code_generation": "コード",
+    "content_generation": "コンテンツ",
+    "bulk_content_generation": "一括コンテンツ",
+    "data_analysis": "分析",
+    "website_analysis": "ウェブサイト",
+    "custom": "カスタム"
+  },
+  "loading": "タスクを読み込み中...",
+  "emptyTitle": "ジョブはまだありません",
+  "emptyDescription": "「新規ジョブ」から追加してください。",
+  "emptyFilteredTitle": "一致するジョブはありません",
+  "emptyFilteredDescription": "ステータスまたはタイプのフィルターで非表示になっています。",
+  "clearFilters": "すべて表示",
+  "stop": {
+    "noJob": "このジョブはまだ開始されていないため、キャンセルするものはありません。",
+    "stopped": "「{{name}}」を停止しました。",
+    "failed": "ジョブを停止できませんでした：{{error}}"
+  },
+  "menu": {
+    "start": "開始",
+    "cancel": "キャンセル",
+    "edit": "編集",
+    "duplicate": "複製",
+    "newCode": "新規コード生成",
+    "newCsv": "新規CSVファイル",
+    "newContent": "新規コンテンツ生成",
+    "newAnalysis": "新規データ分析",
+    "newCustom": "新規カスタムジョブ"
+  }
+}

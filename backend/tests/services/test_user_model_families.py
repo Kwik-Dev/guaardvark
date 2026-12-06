@@ -450,3 +450,79 @@ def test_wan_5b_lora_is_filed_under_the_5b():
     m = _video(["HSToric_Color_Wan2.2_5B_LoRA.safetensors"],
                repo="AlekseyCalvin/HSToric_Color_Wan2.2_5B_LoRA_BySilverAgePoets")
     assert (m[0]["role"], m[0]["like"]) == ("lora", "wan22-5b")
+
+
+def test_krea2_takes_loras_offline():
+    row = next(r for r in umf.IMAGE_FAMILIES if r["id"] == "krea2")
+    assert "lora" in row["roles"] and row["lora_engine"] == "offline"
+    assert "krea2" in umf.image_lora_families()
+
+
+def test_krea2_lora_named_only_by_its_card():
+    matches = umf.match_families(
+        domain="image", files=[{"src": "m87_lora_v1.safetensors"}], src=None,
+        hf_repo="someone/M87", has_model_index=False, base_model=["krea/Krea-2-Turbo"],
+    )
+    assert matches[0]["family"] == "krea2" and matches[0]["role"] == "lora"
+
+
+def test_flux_krea_lora_is_flux_not_krea2():
+    matches = umf.match_families(
+        domain="image", files=[{"src": "flux-krea-style-lora.safetensors"}], src=None,
+        hf_repo="someone/flux-krea-style", has_model_index=False,
+        base_model=["black-forest-labs/FLUX.1-Krea-dev"],
+    )
+    assert matches[0]["family"] == "flux"
+
+
+def test_card_trigger_words_keep_declared_words_and_drop_template_placeholders():
+    from backend.services.lora_trigger_words import card_trigger_words
+
+    # Cards seen on the Hub: a diffusers trainer card, a comma list, and the
+    # placeholders LoRA card templates leave in instance_prompt.
+    assert card_trigger_words({"instance_prompt": "isometric skeuomorphic 3D"}) == ["isometric skeuomorphic 3D"]
+    # One trained phrase stays whole; a trigger_words string is a list.
+    assert card_trigger_words({"instance_prompt": "in the style of TOK, watercolor"}) == [
+        "in the style of TOK, watercolor"
+    ]
+    assert card_trigger_words({"trigger_words": "Pixel Art, PixArFK"}) == ["Pixel Art", "PixArFK"]
+    assert card_trigger_words({"instance_prompt": "Pixel art style."}) == ["Pixel art style"]
+    assert card_trigger_words({"instance_prompt": "none"}) == []
+    assert card_trigger_words({"instance_prompt": "--preview"}) == []
+    assert card_trigger_words({"trigger_words": ["tok", "TOK", " tok2 "]}) == ["tok", "tok2"]
+    assert card_trigger_words(None) == []
+    assert card_trigger_words({"widget": [{"text": "a sample prompt"}]}) == []
+
+
+def test_trigger_words_are_capped_in_count_and_length():
+    from backend.services.lora_trigger_words import MAX_TRIGGER_WORDS, normalize_trigger_words
+
+    assert len(normalize_trigger_words([f"w{i}" for i in range(20)])) == MAX_TRIGGER_WORDS
+    assert normalize_trigger_words("x" * 200) == []
+    assert normalize_trigger_words('["a", "b"]', None, "") == ["a", "b"]
+
+
+def test_inspect_reads_trigger_words_from_the_card(monkeypatch):
+    from types import SimpleNamespace
+
+    import huggingface_hub
+
+    class _Api:
+        def repo_info(self, **_k):
+            return SimpleNamespace(gated=False, siblings=[
+                SimpleNamespace(rfilename="pytorch_lora_weights.safetensors", size=1),
+            ])
+
+        def model_info(self, *_a, **_k):
+            return SimpleNamespace(
+                pipeline_tag="text-to-image", gated=False, license=None,
+                card_data={"base_model": "krea/Krea-2-Raw", "instance_prompt": "isometric skeuomorphic 3D"},
+            )
+
+        def list_repo_files(self, *_a, **_k):
+            return ["pytorch_lora_weights.safetensors", "README.md"]
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _Api)
+    inspected = umf.inspect_hf_repo("https://huggingface.co/linoyts/krea2-isometric-3d-lora")
+    assert inspected["trigger_words"] == ["isometric skeuomorphic 3D"]
+    assert inspected["base_model"] == ["krea/Krea-2-Raw"]

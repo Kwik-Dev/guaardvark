@@ -14,19 +14,30 @@ backend's voice API, the Film Crew Editor, MCP's generate_speech):
                            Kokoro cannot speak in that voice
       a voice_id        -> Kokoro speaking that built-in voice; no fallback,
                            since Chatterbox has no built-in voices
+      a language        -> Chatterbox in that language (below); no fallback,
+                           since Kokoro's default voice would read it as English
       neither           -> Chatterbox's stock voice, falling back to Kokoro's
                            default voice on any error; the result's
                            meta["fallback"] records it with the reason
+
+Chatterbox is two models. A ``language`` other than English, or
+``chatterbox_model="multilingual"``, routes to Chatterbox Multilingual
+(MULTILINGUAL), an optional Install that is refused until installed; anything
+else is the English model, exactly as before the language existed.
 
 A request that names nothing therefore sounds exactly as it always did; a
 named voice or clip is either honoured or refused, never swapped for another
 voice.
 
 vram_mb_estimate is the *max* of the inner backends, not the sum — both are
-never expected to be loaded simultaneously in steady state. The dispatcher's
-orchestrator request uses this number; if both happen to be loaded briefly
-during a fallback, the orchestrator's eviction logic will catch up next
-request.
+never expected to be loaded simultaneously in steady state. If both happen to
+be loaded briefly during a fallback, the orchestrator's eviction logic will
+catch up next request.
+
+A cold load brings up the engine the request routes to: a request for a
+built-in voice loads Kokoro alone, so narration on a machine with no GPU
+never loads Chatterbox first. The orchestrator request stays the max above,
+since Chatterbox may still load into the same slot on a later request.
 """
 from __future__ import annotations
 
@@ -36,23 +47,32 @@ from typing import Any
 
 from backends.base import AudioBackend, GenerationResult, GenerationCancelled
 from backends.voice_gen_chatterbox import ChatterboxBackend
+from backends.voice_gen_chatterbox_mtl import ChatterboxMultilingualBackend, wants_multilingual
 from backends.voice_gen_kokoro import KokoroBackend
 
 logger = logging.getLogger(__name__)
 
 AUTO = "auto"
+MULTILINGUAL = "chatterbox_multilingual"
 
 
 def route(params: dict[str, Any]) -> str:
-    """The engine this request asks for: 'chatterbox', 'kokoro', or AUTO
-    (Chatterbox's stock voice with the Kokoro fallback)."""
+    """The engine this request asks for: 'chatterbox', MULTILINGUAL, 'kokoro',
+    or AUTO (Chatterbox's stock voice with the Kokoro fallback).
+
+    Raises UnsupportedLanguage for a language Chatterbox does not speak."""
     requested = str(params.get("backend") or AUTO).lower()
-    if requested in ("chatterbox", "kokoro"):
+    if requested == "kokoro":
         return requested
+    chatterbox = MULTILINGUAL if wants_multilingual(params) else "chatterbox"
+    if requested == "chatterbox":
+        return chatterbox
     if params.get("reference_clip_path"):
-        return "chatterbox"
+        return chatterbox
     if params.get("voice_id"):
         return "kokoro"
+    if chatterbox == MULTILINGUAL:
+        return MULTILINGUAL
     return AUTO
 
 
@@ -66,25 +86,71 @@ class VoiceGenBackend(AudioBackend):
         kokoro_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._chatterbox = ChatterboxBackend(output_root, **(chatterbox_kwargs or {}))
+        self._chatterbox_mtl = ChatterboxMultilingualBackend(output_root, **(chatterbox_kwargs or {}))
         self._kokoro = KokoroBackend(output_root, **(kokoro_kwargs or {}))
+        # route() of the request the dispatcher is about to load for.
+        self._requested = AUTO
 
     # AudioBackend interface ------------------------------------------------
 
     @property
     def vram_mb_estimate(self) -> int:  # type: ignore[override]
-        return max(self._chatterbox.vram_mb_estimate, self._kokoro.vram_mb_estimate)
+        # The multilingual model counts only while it is wanted or resident, so
+        # a machine that never uses it asks the orchestrator for what it did before.
+        estimates = [self._chatterbox.vram_mb_estimate, self._kokoro.vram_mb_estimate]
+        if self._requested == MULTILINGUAL or self._chatterbox_mtl.is_loaded:
+            estimates.append(self._chatterbox_mtl.vram_mb_estimate)
+        return max(estimates)
 
     @property
     def is_loaded(self) -> bool:
-        return self._chatterbox.is_loaded or self._kokoro.is_loaded
+        return self._chatterbox.is_loaded or self._chatterbox_mtl.is_loaded or self._kokoro.is_loaded
+
+    @property
+    def loaded_models(self) -> list[str]:
+        """The catalog ids (backend/services/audio_foundry_models.py) of the
+        engines that hold their model now."""
+        engines = (("chatterbox", self._chatterbox), ("chatterbox-multilingual", self._chatterbox_mtl),
+                   ("kokoro", self._kokoro))
+        return [model for model, engine in engines if engine.is_loaded]
+
+    def select_for_request(self, params: dict[str, Any]) -> bool:
+        """Note the engine this request speaks with, for load().
+
+        Moving to or from Chatterbox Multilingual unloads whatever else is
+        resident, so the dispatcher loads it through the orchestrator with its
+        own estimate rather than beside the English model. Returns True then
+        (the slot no longer holds what was recorded); otherwise nothing is
+        unloaded and it returns False."""
+        self._requested = route(params)
+        if self._requested == MULTILINGUAL:
+            others = [self._chatterbox, self._kokoro]
+        elif self._chatterbox_mtl.is_loaded and self._requested != "kokoro":
+            others = [self._chatterbox_mtl]
+        else:
+            return False
+        unloaded = False
+        for other in others:
+            if other.is_loaded:
+                other.unload()
+                unloaded = True
+        return unloaded
 
     def load(self) -> None:
-        """Pre-load the primary (Chatterbox). Falls back to Kokoro on OOM/import-failure.
+        """Load the engine the request routes to: Kokoro for a built-in voice,
+        otherwise Chatterbox, falling back to Kokoro on OOM/import-failure.
 
         Called once by the dispatcher when the voice intent is first hit cold.
         Per-call routing in generate() can lazily load the other backend on
         demand; this just gets *something* warm so the first call is fast.
         """
+        if self._requested == "kokoro":
+            self._kokoro.load()
+            return
+        if self._requested == MULTILINGUAL:
+            # No Kokoro fallback: it cannot speak the language asked for.
+            self._chatterbox_mtl.load()
+            return
         try:
             self._chatterbox.load()
         except Exception as e:
@@ -96,12 +162,15 @@ class VoiceGenBackend(AudioBackend):
     def unload(self) -> None:
         # Idempotent on each — base contract guarantees no-op if already unloaded.
         self._chatterbox.unload()
+        self._chatterbox_mtl.unload()
         self._kokoro.unload()
 
     def generate(self, **params: Any) -> GenerationResult:
         engine = route(params)
         if engine == "chatterbox":
             return self._gen_with(self._chatterbox, params)
+        if engine == MULTILINGUAL:
+            return self._gen_with(self._chatterbox_mtl, params)
         if engine == "kokoro":
             return self._gen_with(self._kokoro, params)
 

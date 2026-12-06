@@ -28,6 +28,7 @@ from typing import Any, Callable
 import psutil
 import requests
 
+from .agent_backends.base_backend import SWARM_OWN_FILES as _SWARM_OWN_FILES
 from .backend_url import backend_api_url
 from .config import SwarmConfig, check_internet
 from .gpu_hold import GpuHoldClient, ollama_model_of
@@ -53,20 +54,22 @@ POLL_INTERVAL = 5
 
 def _backend_classes() -> dict:
     """Backend name in config.yaml -> the class that runs it."""
-    from .agent_backends.claude_backend import ClaudeBackend
-    from .agent_backends.cline_backend import ClineBackend
+    from .agent_backends import backend_classes
 
-    return {"claude": ClaudeBackend, "cline": ClineBackend}
+    return backend_classes()
 
 
 def backend_installed(name: str, backend_config) -> bool:
-    """Whether a configured backend's CLI is on this machine.
+    """Whether a configured backend can run on this machine.
 
-    The configured command on PATH, or else the backend's own check (cline
-    accepts several CLI names). Never runs a model.
+    For a CLI backend: the configured command on PATH, or else the backend's
+    own check (cline accepts several CLI names). For a built-in backend: its
+    own check alone. Never runs a model.
     """
     import shutil
 
+    if getattr(backend_config, "builtin", False):
+        return bool(backend_config.installed())
     command = getattr(backend_config, "command", "") or ""
     if command and shutil.which(command):
         return True
@@ -84,12 +87,17 @@ def backend_installed(name: str, backend_config) -> bool:
         return False
 
 
-# Files the agent backends write into a worktree for their own bookkeeping
-# (wrapper script, log, exit status, captured reply); not the agent's work.
-_SWARM_OWN_FILES = frozenset({".swarm-run.sh", ".swarm-agent.log", ".swarm-status", "completion.md"})
+# Caches an agent leaves by running its code or tests. In a repository whose
+# .gitignore does not list them they show as untracked, and a task that had
+# committed its work was sent to review for "uncommitted changes".
+_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 
-# Tag values that mean "no preference", as the plan's "Assign to:" line reads them.
-_NO_PREFERENCE = ("", "any", "auto", "none")
+
+def _not_the_agents_work(path: str) -> bool:
+    """An untracked path that is bookkeeping or a cache, not something the
+    agent was asked to write."""
+    return (path in _SWARM_OWN_FILES or path.endswith(".pyc")
+            or any(part in _CACHE_DIRS for part in path.split("/")))
 
 # Freeze-guard thresholds for the shared 60GB box. Each spawned agent is a
 # `claude`/`cline` subprocess that can balloon RAM (and carry "shadow RAM"
@@ -98,8 +106,24 @@ _NO_PREFERENCE = ("", "any", "auto", "none")
 # the operator's PC. This is intentionally conservative and CHEAP (pure psutil,
 # no GPU/subprocess probes) so it can run on every spawn tick.
 SPAWN_MIN_RAM_AVAIL_GB = 6.0
-SPAWN_MAX_SWAP_USED_GB = 1.0
+# The same swap floor as the backend's load gate (system_load_gate.py,
+# SWAP_HARD_MAX_GB), with the same override. Swap in use is not pressure by
+# itself: pages swapped out stay there after the pressure has passed. It was
+# 1 GB here, and a machine with 30 GB of RAM available and 8 GB of old swap
+# in use never started an agent. The RAM floor above is the working limit.
+SPAWN_MAX_SWAP_USED_GB = 8.0
+# With nothing running, how long a swarm waits on the guards before its
+# waiting tasks fail with the reason, instead of showing "running" for good.
+SPAWN_WAIT_LIMIT_S = 600
 _GB = 1024 ** 3
+
+
+def _swap_limit_gb() -> float:
+    raw = os.environ.get("GUAARDVARK_SWAP_HARD_MAX_GB", "").strip()
+    try:
+        return float(raw) if raw else SPAWN_MAX_SWAP_USED_GB
+    except ValueError:
+        return SPAWN_MAX_SWAP_USED_GB
 
 
 def _spawn_freeze_guard_block_reason() -> str | None:
@@ -118,8 +142,8 @@ def _spawn_freeze_guard_block_reason() -> str | None:
         return None
     if ram_avail_gb < SPAWN_MIN_RAM_AVAIL_GB:
         return f"RAM available {ram_avail_gb:.1f} GB < {SPAWN_MIN_RAM_AVAIL_GB:.0f} GB floor"
-    if swap_used_gb > SPAWN_MAX_SWAP_USED_GB:
-        return f"swap in use {swap_used_gb:.1f} GB > {SPAWN_MAX_SWAP_USED_GB:.0f} GB"
+    if swap_used_gb > _swap_limit_gb():
+        return f"swap in use {swap_used_gb:.1f} GB > {_swap_limit_gb():.0f} GB"
     return None
 
 
@@ -164,6 +188,10 @@ class SwarmOrchestrator:
         # threading for async operation
         self._thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
+        self._waiting_on: str | None = None
+        self._waiting_since: float | None = None
+        # The backend this launch named for tasks that name none.
+        self._default_backend: str | None = None
 
         # event callbacks — the future UI hooks into these
         self._on_event: Callable[[TimelineEvent], None] | None = None
@@ -175,6 +203,7 @@ class SwarmOrchestrator:
         max_agents: int | None = None,
         auto_merge: bool | None = None,
         dry_run: bool = False,
+        default_backend: str | None = None,
     ) -> SwarmResult:
         """
         Launch a swarm synchronously. Blocks until all agents complete.
@@ -185,9 +214,11 @@ class SwarmOrchestrator:
         fm = flight_mode if flight_mode is not None else self.config.flight_mode
         max_a = max_agents if max_agents is not None else self.config.max_concurrent_agents
         do_merge = auto_merge if auto_merge is not None else self.config.auto_merge
+        self._default_backend = default_backend
 
-        # generate swarm identity
-        self.swarm_id = generate_swarm_id()
+        # Swarm identity. launch_async has already issued one and handed it to
+        # the caller, which tracks the swarm under it; keep that id.
+        self.swarm_id = self.swarm_id or generate_swarm_id()
         logger.info(f"Starting swarm {self.swarm_id} from {plan_path}")
 
         # parse the plan
@@ -283,7 +314,7 @@ class SwarmOrchestrator:
                 self._release_gpu_hold(task_id)
 
         # merge phase
-        if do_merge and self.merge_mgr:
+        if do_merge and self.merge_mgr and not self._cancel_event.is_set():
             self._run_merge_phase(tasks)
 
         # final summary
@@ -337,11 +368,30 @@ class SwarmOrchestrator:
             if backend:
                 backend.kill(process)
             self._release_gpu_hold(task_id)
+            # _processes keeps finished agents too; only a task still running
+            # was cancelled.
             task = self._find_task(task_id)
-            if task:
+            if task and task.status == SwarmStatus.RUNNING:
                 task.status = SwarmStatus.CANCELLED
 
         self._emit_event("swarm_cancelled", "swarm", {"swarm_id": self.swarm_id})
+
+    def _overall_status(self) -> str:
+        """running, cancelled, failed or completed. "completed" means the run
+        ended by itself and at least one task finished its work; a run that
+        was cancelled, crashed, or in which no task got anywhere is not
+        reported as completed."""
+        if self.is_running():
+            return "running"
+        if self._cancel_event.is_set():
+            return "cancelled"
+        if getattr(self, "_error", None):
+            return "failed"
+        tasks = self.result.tasks if self.result else []
+        finished = {SwarmStatus.DONE, SwarmStatus.MERGED, SwarmStatus.NEEDS_REVIEW, SwarmStatus.NO_CHANGES}
+        if tasks and not any(t.status in finished for t in tasks):
+            return "failed"
+        return "completed"
 
     def is_running(self) -> bool:
         """Is the swarm still running?"""
@@ -358,6 +408,7 @@ class SwarmOrchestrator:
         if not self.result:
             return {
                 "swarm_id": self.swarm_id,
+                "repo_path": str(self.repo_path),
                 "status": "failed" if getattr(self, "_error", None) else "not_started",
                 "error": getattr(self, "_error", None),
                 "tasks": [],
@@ -375,13 +426,18 @@ class SwarmOrchestrator:
 
         return {
             "swarm_id": self.swarm_id,
-            "status": "running" if self.is_running() else "completed",
+            "repo_path": str(self.repo_path),
+            "status": self._overall_status(),
+            "error": getattr(self, "_error", None),
+            # Why no new agent is being started right now, when that is so.
+            "waiting_on": getattr(self, "_waiting_on", None),
             "flight_mode": self.result.flight_mode,
             "tasks": [t.to_dict() for t in self.result.tasks],
             "tasks_by_status": self.result.tasks_by_status,
             "running_count": len(running),
             "total_cost_usd": self.result.total_cost_usd,
             "total_tokens": self.result.total_tokens,
+            "usage_reported": True,
             "elapsed_seconds": (time.time() - self.result.started_at) if self.result.started_at else 0,
             "disk_usage_mb": round(disk_mb, 1),
         }
@@ -433,7 +489,7 @@ class SwarmOrchestrator:
                 return f"Error: git diff failed: {res.stderr.strip()}"
             out = res.stdout
             untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
-            untracked = [p for p in untracked if p not in _SWARM_OWN_FILES]
+            untracked = [p for p in untracked if not _not_the_agents_work(p)]
             if untracked:
                 out += ("\n" if out else "") + "# Untracked files (not in the diff):\n" + "\n".join(
                     f"#   {p}" for p in untracked
@@ -484,9 +540,11 @@ class SwarmOrchestrator:
 
             # Check system health before launching new agents
             monitor = get_resource_monitor()
+            held_by = None
             if available_slots > 0 and not monitor.is_healthy():
                 logger.warning(f"Swarm throttling: skipping spawn due to high system load")
                 available_slots = 0 # force throttle this tick
+                held_by = "system load is high (CPU, RAM or free VRAM)"
                 self._emit_event("swarm_throttled", "swarm", monitor.get_system_stats())
 
             # launch tasks to fill available slots
@@ -502,6 +560,7 @@ class SwarmOrchestrator:
                         "Swarm freeze-guard: withholding spawn (%s) — throttling", block_reason
                     )
                     self._emit_event("swarm_throttled", "swarm", {"freeze_guard": block_reason})
+                    held_by = block_reason
                     break  # try again next poll tick
                 try:
                     self._launch_task(task, online)
@@ -510,6 +569,21 @@ class SwarmOrchestrator:
                     task.status = SwarmStatus.FAILED
                     task.error = str(e)
                     self._emit_event("task_failed", task.id, {"error": str(e)})
+
+            # What the swarm is waiting on, for the status the page shows; a
+            # swarm with nothing running does not wait on it for good.
+            if held_by and ready:
+                self._waiting_since = self._waiting_since or time.time()
+                self._waiting_on = held_by
+                if running_count == 0 and time.time() - self._waiting_since > SPAWN_WAIT_LIMIT_S:
+                    for t in ready:
+                        t.status = SwarmStatus.FAILED
+                        t.error = (f"Not started: the machine stayed too busy for "
+                                   f"{SPAWN_WAIT_LIMIT_S // 60} minutes ({held_by}).")
+                        self._emit_event("task_failed", t.id, {"error": t.error})
+            else:
+                self._waiting_since = None
+                self._waiting_on = None
 
             # are we done?
             all_terminal = all(t.status in TERMINAL_STATUSES for t in tasks)
@@ -534,37 +608,18 @@ class SwarmOrchestrator:
     def _launch_task(self, task: SwarmTask, online: bool) -> None:
         """Create a worktree and spawn an agent for a single task."""
         # select backend
-        preferred = task.preferred_backend
-        
-        # [Model: ...] and [Backend: ...] tags, keys in any letter case. A model
-        # tag wins over a backend tag; either one that names something
-        # unavailable fails the task rather than falling back.
-        tags = {str(k).strip().lower(): str(v).strip() for k, v in task.tags.items()}
-        model_tag = tags.get("model", "")
-        backend_tag = tags.get("backend", "")
-        if model_tag.lower() in _NO_PREFERENCE:
-            model_tag = ""
-        if backend_tag.lower() in _NO_PREFERENCE:
-            backend_tag = ""
-
-        if model_tag:
-            backend_config, reason = self.config.select_backend_for_model(model_tag, online=online)
-            if not backend_config:
-                raise RuntimeError(f"requested model {model_tag} not available: {reason}")
-        else:
-            if backend_tag:
-                preferred = backend_tag.lower()
-            backend_config, reason = self.config.select_backend(preferred, online=online)
-            if not backend_config and preferred:
-                raise RuntimeError(f"requested backend {preferred} not available: {reason}")
+        # A task that names a model or backend that is unavailable fails
+        # rather than falling back to another one.
+        backend_config, reason, named = self.config.backend_for_task(
+            task, online=online, default=self._default_backend)
+        if not backend_config and named:
+            raise RuntimeError(reason)
         if not backend_config:
             configured = list(self.config.backends.keys())
-            import shutil
-            installed = [n for n in configured if shutil.which(self.config.backends[n].command)]
+            installed = [n for n in configured if backend_installed(n, self.config.backends[n])]
             raise RuntimeError(
                 f"No backend available for {'offline' if not online else 'online'} mode: {reason}. "
-                f"Configured: {configured}. Installed: {installed or 'none'}. "
-                f"{'Install cline/openclaw for offline mode, or disable flight mode.' if not online else ''}"
+                f"Configured: {configured}. Installed: {installed or 'none'}."
             )
 
         backend = self._backends.get(backend_config.name)
@@ -572,7 +627,21 @@ class SwarmOrchestrator:
             raise RuntimeError(f"Backend '{backend_config.name}' not initialized")
 
         # create worktree
-        wt_info = self.worktree_mgr.create(task.id)
+        # A task that depends on others starts from their branches, not from
+        # the base branch: their work is not merged until the swarm ends.
+        dependency_branches = [
+            dep.branch_name for dep in (self._find_task(d) for d in (task.dependencies or []))
+            if dep is not None and dep.branch_name and dep.status in (SwarmStatus.DONE, SwarmStatus.MERGED)
+        ]
+        if dependency_branches:
+            wt_info = self.worktree_mgr.create(task.id, start_points=dependency_branches)
+        else:
+            wt_info = self.worktree_mgr.create(task.id)
+        left_out = getattr(self.worktree_mgr, "dependency_problems", None)
+        if left_out:
+            task.tags["dependency_note"] = (
+                "Started without the work of " + ", ".join(left_out)
+                + ": it did not merge cleanly with the other dependencies.")
         task.branch_name = wt_info.branch_name
         task.worktree_path = wt_info.worktree_path
         task.backend_name = backend_config.name
@@ -591,8 +660,8 @@ class SwarmOrchestrator:
             logger.debug(f"Could not record base HEAD for {task.id}: {e}")
 
         # spawn the agent, holding its local model on the GPU while it runs
-        config_dict = self._backend_call_config(backend_config)
-        self._hold_gpu(task, backend_config)
+        config_dict = self._call_config(backend_config, backend)
+        self._hold_gpu(task, config_dict["model"])
         try:
             process = backend.spawn(wt_info.worktree_path, task, config_dict)
         except Exception:
@@ -650,15 +719,14 @@ class SwarmOrchestrator:
                     task.status = SwarmStatus.DONE
                 task.completed_at = time.time()
 
-                # grab cost/token estimates
+                # tokens and cost, when the agent CLI reported them
                 tokens, cost = backend.estimate_cost(process)
                 task.token_count = tokens
                 task.estimated_cost_usd = cost
 
-                logger.info(
-                    f"Task '{task_id}' completed in {task.elapsed_human} "
-                    f"(tokens={tokens:,}, cost=${cost:.2f})"
-                )
+                reported = (f" (tokens={tokens:,}" + (f", cost=${cost:.2f}" if cost > 0 else "") + ")"
+                            if tokens > 0 else "")
+                logger.info(f"Task '{task_id}' completed in {task.elapsed_human}{reported}")
                 self._emit_event("task_completed", task_id, {
                     "elapsed": task.elapsed_human,
                     "tokens": tokens,
@@ -775,7 +843,7 @@ class SwarmOrchestrator:
                     ["git", "ls-files", "--others", "--exclude-standard"],
                     cwd=task.worktree_path, capture_output=True, text=True, timeout=5,
                 ).stdout.split()
-                if p not in _SWARM_OWN_FILES
+                if not _not_the_agents_work(p)
             ]
             return {
                 "base_head": base_head,
@@ -847,14 +915,27 @@ class SwarmOrchestrator:
             "model": backend_config.model,
         }
 
+    def _call_config(self, backend_config, backend) -> dict[str, Any]:
+        """_backend_call_config, with the model the backend would run now (a
+        backend that picks among installed models names its pick) and the
+        swarm's test command."""
+        config_dict = self._backend_call_config(backend_config)
+        run_model = getattr(backend, "run_model", None)
+        if callable(run_model):
+            config_dict["model"] = run_model(config_dict)
+        config_dict["test_command"] = self.config.test_command
+        return config_dict
+
     def _gpu_client(self) -> GpuHoldClient:
         if self._gpu is None:
             self._gpu = GpuHoldClient(self._backend_url)
         return self._gpu
 
-    def _hold_gpu(self, task: SwarmTask, backend_config) -> None:
-        """Hold the Ollama model this task's agent runs, if it runs one."""
-        model = ollama_model_of(backend_config.model)
+    def _hold_gpu(self, task: SwarmTask, model_setting) -> None:
+        """Hold the Ollama model this task's agent runs, if it runs one.
+        ``model_setting`` is the model as configured (``ollama/<name>``), or a
+        backend config carrying it."""
+        model = ollama_model_of(getattr(model_setting, "model", model_setting))
         if not model or task.id in self._gpu_holds:
             return
         slot_id = self._gpu_client().hold(model)
@@ -887,7 +968,7 @@ class SwarmOrchestrator:
             )
             return None
         try:
-            command = backend.command_prefix(self._backend_call_config(backend_config))
+            command = backend.command_prefix(self._call_config(backend_config, backend))
         except NotImplementedError:
             return None
         from .diagnostic_agent import DiagnosticAgent

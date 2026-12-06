@@ -1,7 +1,7 @@
 """Website management commands — list, create, info, delete, scrape."""
 
 import typer
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_json, get_global_server
 from llx import output
 
@@ -10,8 +10,8 @@ websites_app = typer.Typer(help="Website management", no_args_is_help=True)
 
 @websites_app.command("list")
 def websites_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List all websites."""
     server = server or get_global_server()
@@ -30,61 +30,56 @@ def websites_list(
 
         rows = [{
             "id": s.get("id", ""),
-            "name": s.get("name", ""),
             "url": s.get("url", ""),
-            "pages": s.get("page_count", 0),
+            "status": s.get("status") or "",
+            "documents": s.get("document_count") or 0,
+            "last crawled": (s.get("last_crawled") or "never").replace("T", " ")[:16],
         } for s in sites]
-        output.print_table(rows, columns=["id", "name", "url", "pages"], title=f"Websites ({len(rows)})")
+        output.print_table(rows, columns=["id", "url", "status", "documents", "last crawled"],
+                           title=f"Websites ({len(rows)})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @websites_app.command("create")
 def websites_create(
-    name: str = typer.Argument(..., help="Website name"),
     url: str = typer.Argument(..., help="Website URL"),
+    legacy_url: str = typer.Argument(None, hidden=True),
     client_id: int = typer.Option(None, "--client", "-c", help="Client ID"),
-    project_id: int = typer.Option(None, "--project", "-p", help="Project ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    project_id: int = typer.Option(..., "--project", "-p", help="Project the website belongs to (see: guaardvark projects list)"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a new website entry."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
     try:
+        # The older form was `create NAME URL`; a website has no name, so the
+        # URL is whichever argument came last.
+        url = legacy_url or url
         api_client = get_client(server)
-        body = {"name": name, "url": url}
+        body = {"url": url, "project_id": project_id}
         if client_id:
             body["client_id"] = client_id
-        if project_id:
-            body["project_id"] = project_id
         data = api_client.post("/api/websites/", json=body)
         result = data.get("data", data) if isinstance(data, dict) else data
 
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": result})
         else:
-            output.print_success(f"Created website: {name} (id: {result.get('id', '?')})")
+            output.print_success(f"Created website: {url} (id: {result.get('id', '?')})")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @websites_app.command("info")
 def websites_info(
     website_id: int = typer.Argument(..., help="Website ID"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show website details."""
     server = server or get_global_server()
@@ -100,25 +95,23 @@ def websites_info(
         else:
             output.print_kv({
                 "ID": result.get("id", ""),
-                "Name": result.get("name", ""),
                 "URL": result.get("url", ""),
-                "Pages": result.get("page_count", 0),
+                "Status": result.get("status") or "—",
+                "Documents": result.get("document_count") or 0,
+                "Last crawled": (result.get("last_crawled") or "never").replace("T", " ")[:16],
+                "Project": (result.get("project") or {}).get("name", "—"),
                 "Client": (result.get("client") or {}).get("name", "—"),
             }, title="Website Details")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @websites_app.command("scrape")
 def websites_scrape(
     website_id: int = typer.Argument(..., help="Website ID to scrape"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Trigger a scrape of the website."""
     server = server or get_global_server()
@@ -126,7 +119,7 @@ def websites_scrape(
     output.set_json_mode(json_out)
     try:
         api_client = get_client(server)
-        data = api_client.post(f"/api/websites/{website_id}/scrape")
+        data = api_client.post(f"/api/websites/{website_id}/scrape", json={})
         result = data.get("data", data) if isinstance(data, dict) else data
 
         if json_out or output.is_pipe():
@@ -135,27 +128,22 @@ def websites_scrape(
             msg = result.get("message", f"Scrape started for website {website_id}")
             output.print_success(msg)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @websites_app.command("delete")
 def websites_delete(
     website_id: int = typer.Argument(..., help="Website ID"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Delete a website."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
-    if not force and not (json_out or output.is_pipe()):
-        typer.confirm(f"Delete website {website_id}?", abort=True)
+    output.confirm_destructive(f"Delete website {website_id}?", force)
     try:
         api_client = get_client(server)
         api_client.delete(f"/api/websites/{website_id}")
@@ -165,9 +153,5 @@ def websites_delete(
             )
         else:
             output.print_success(f"Deleted website {website_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

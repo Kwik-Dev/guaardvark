@@ -136,7 +136,7 @@ def test_status_still_exits_one_when_the_celery_leg_cannot_connect(
 
     result = cli_runner.invoke(app, ["--json", "status"])
 
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 3, result.output   # 3 = server unreachable (CLI exit codes)
     payload = json.loads(result.output)
     assert payload["status"] == "error"
     assert payload["error"]["code"] == "CONNECTION_ERROR"

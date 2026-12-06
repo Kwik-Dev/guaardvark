@@ -19,6 +19,16 @@ from .models import MergeResult, SwarmTask, SwarmStatus
 
 logger = logging.getLogger("swarm.merge")
 
+
+def _test_env() -> dict[str, str]:
+    """Environment for a pre-merge test run: an agent's branch is running, so
+    it gets no secrets and a database URL that reaches nothing."""
+    from .agent_backends.base_backend import agent_env
+
+    env = agent_env()
+    env.update(DATABASE_URL="postgresql://swarm-merge-tests@127.0.0.1:1/none", GUAARDVARK_MODE="test")
+    return env
+
 # The inbound guard ships with the Guaardvark checkout this plugin lives in.
 _GUAARDVARK_ROOT = Path(__file__).resolve().parents[3]
 
@@ -118,10 +128,9 @@ class MergeManager:
         """
         task_id = branch_name.split("/")[-1] if "/" in branch_name else branch_name
 
-        # make sure we're on the base branch
-        current = self._git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        if current != self.base_branch:
-            self._git("checkout", self.base_branch, check=False)
+        off_base = self._off_base_branch()
+        if off_base:
+            return MergeResult(task_id=task_id, success=False, error=off_base)
 
         # try a dry-run merge
         result = self._git(
@@ -173,12 +182,20 @@ class MergeManager:
 
         # optionally run tests in the worktree before merging
         if run_tests and task.worktree_path:
-            test_passed = self._run_tests(task.worktree_path, test_command)
-            if not test_passed:
+            # The tests that cover what the branch changed, run in its
+            # worktree. The whole suite does not finish inside the time limit
+            # on a large repository, which read as "tests failed" every time.
+            touched = self._git("diff", "--name-only", f"{self.base_branch}...{task.branch_name}",
+                                check=False).stdout.splitlines()
+            targets = self._test_targets(touched, root=task.worktree_path)
+            problem = self._run_tests(task.worktree_path, test_command, targets) if targets else None
+            if problem:
                 return MergeResult(
                     task_id=task.id, success=False,
-                    error=f"Tests failed in worktree — refusing to merge",
+                    error=f"{problem} in the worktree ({' '.join(targets)}); not merged",
                 )
+            if not targets:
+                logger.info(f"No tests cover the files {task.id} changed; merging without a test run")
 
         # check for conflicts first
         check = self.check_conflicts(task.branch_name)
@@ -192,9 +209,9 @@ class MergeManager:
             return check
 
         # actually merge
-        current = self._git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        if current != self.base_branch:
-            self._git("checkout", self.base_branch)
+        off_base = self._off_base_branch()
+        if off_base:
+            return MergeResult(task_id=task.id, success=False, error=off_base)
 
         result = self._git(
             "merge", "--no-ff", task.branch_name,
@@ -232,8 +249,10 @@ class MergeManager:
         leaves the task for review.
         """
         logger.info(f"Conflict detected for {task.id}, invoking MergerAgent...")
+        off_base = self._off_base_branch()
+        if off_base:
+            return MergeResult(task_id=task.id, success=False, error=off_base)
         try:
-            self._git("checkout", self.base_branch)
             self._git("merge", "--no-ff", "--no-commit", task.branch_name, check=False)
             conflicts = self._get_conflict_files() or check.conflict_files
 
@@ -278,16 +297,23 @@ class MergeManager:
         if not targets:
             return ("No tests cover the files this merge touches, so the "
                     "MergerAgent's resolution was not committed untested")
-        if not self._run_tests(str(self.repo_path), test_command, targets):
-            return f"Tests failed on the resolved merge: {' '.join(targets)}"
+        problem = self._run_tests(str(self.repo_path), test_command, targets)
+        if problem:
+            return f"{problem} on the resolved merge: {' '.join(targets)}"
         return None
 
-    def _test_targets(self, touched: list[str]) -> list[str]:
+    def _test_targets(self, touched: list[str], root: str | Path | None = None) -> list[str]:
         """Test files for ``touched`` paths: the test files among them, and
         test_<name>.py / <name>_test.py anywhere in the repo for each touched
-        Python module."""
+        Python module.
+
+        ``root`` is the checkout the tests will run in, the main one by
+        default. A task's worktree holds the test files its branch adds; the
+        main checkout does not have them until the merge.
+        """
+        root = Path(root) if root else self.repo_path
         by_name: dict[str, list[str]] = {}
-        for path in self._git("ls-files", check=False).stdout.splitlines():
+        for path in self._git("-C", str(root), "ls-files", check=False).stdout.splitlines():
             by_name.setdefault(PurePosixPath(path).name, []).append(path)
 
         targets: list[str] = []
@@ -301,7 +327,7 @@ class MergeManager:
                 stem = name[:-3]
                 candidates = by_name.get(f"test_{stem}.py", []) + by_name.get(f"{stem}_test.py", [])
             for candidate in candidates:
-                if candidate not in targets and (self.repo_path / candidate).is_file():
+                if candidate not in targets and (root / candidate).is_file():
                     targets.append(candidate)
         return targets
 
@@ -402,6 +428,16 @@ class MergeManager:
             raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr}")
         return result
 
+    def _off_base_branch(self) -> str | None:
+        """Why a merge cannot run here, or None. The checkout is the running
+        install: its branch is the person's to change, never switched for a
+        merge."""
+        current = self._git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+        if current == self.base_branch:
+            return None
+        return (f"The repository is on '{current}', and this swarm branched from '{self.base_branch}'. "
+                f"Switch back to '{self.base_branch}' and merge again; the task branches are kept.")
+
     def _get_conflict_files(self) -> list[str]:
         """Get list of files with merge conflicts."""
         result = self._git("diff", "--name-only", "--diff-filter=U", check=False)
@@ -409,8 +445,13 @@ class MergeManager:
             return result.stdout.strip().split("\n")
         return []
 
-    def _run_tests(self, worktree_path: str, test_command: str, targets: list[str] | None = None) -> bool:
-        """Run tests in a worktree, limited to ``targets`` when given. Returns True if they pass."""
+    def _run_tests(self, worktree_path: str, test_command: str, targets: list[str] | None = None) -> str | None:
+        """Run tests in a worktree, limited to ``targets`` when given.
+
+        Returns None when they pass, else what went wrong: "Tests failed",
+        "Tests timed out", or "Tests could not run (<reason>)" when the test
+        command never got as far as running a test. None of these is a pass.
+        """
         command = test_command.split() + list(targets or [])
         logger.info(f"Running tests in {worktree_path}: {' '.join(command)}")
         try:
@@ -420,16 +461,23 @@ class MergeManager:
                 capture_output=True,
                 text=True,
                 timeout=300,  # 5 minute timeout for tests
+                env=_test_env(),
             )
             if result.returncode == 0:
                 logger.info(f"Tests passed in {worktree_path}")
-                return True
-            else:
-                logger.warning(f"Tests failed in {worktree_path}: {result.stdout[-500:]}")
-                return False
+                return None
+            # A test runner reports its results on stdout. Only an error and
+            # no report means the command itself did not start, such as an
+            # interpreter that has no pytest installed.
+            if not result.stdout.strip() and result.stderr.strip():
+                reason = result.stderr.strip().splitlines()[-1][:300]
+                logger.warning(f"Tests could not run in {worktree_path}: {reason}")
+                return f"Tests could not run ({reason})"
+            logger.warning(f"Tests failed in {worktree_path}: {result.stdout[-500:]}")
+            return "Tests failed"
         except subprocess.TimeoutExpired:
             logger.warning(f"Tests timed out in {worktree_path}")
-            return False
+            return "Tests timed out"
         except Exception as e:
-            logger.warning(f"Could not run tests in {worktree_path}: {e}")
-            return False
+            logger.warning(f"Tests could not run in {worktree_path}: {e}")
+            return f"Tests could not run ({e})"

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import uuid
 from typing import Optional
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from flask import Blueprint, current_app, jsonify, request, send_file
 from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.utils import secure_filename
 
-from sqlalchemy import func as sa_func
+from sqlalchemy import false as sa_false, func as sa_func, literal as sa_literal, or_ as sa_or
 
 from backend.celery_dispatch import TaskNotStarted
 from backend.config import GUAARDVARK_PROJECT_NAME
@@ -218,7 +219,42 @@ _DOC_SORT_COLS = {
     "name": DBDocument.filename,
     "date": DBDocument.uploaded_at,
     "size": DBDocument.size,
+    "type": DBDocument.type,
 }
+
+# File extensions per kind for browse's kinds= filter. "other" is every file
+# that is none of the three.
+_MEDIA_KIND_EXTS = {
+    "image": ("png", "jpg", "jpeg", "webp", "gif", "bmp"),
+    "video": ("mp4", "webm", "mov", "mkv"),
+    "audio": ("wav", "mp3", "flac", "ogg", "m4a"),
+}
+
+
+def _kind_filter(kinds):
+    """A SQL condition matching documents of any of ``kinds``, or None for all."""
+    from sqlalchemy import and_, or_
+    name = sa_func.lower(DBDocument.filename)
+    def of(exts):
+        return or_(*[name.like(f"%.{ext}") for ext in exts])
+    parts = [of(_MEDIA_KIND_EXTS[k]) for k in kinds if k in _MEDIA_KIND_EXTS]
+    if "other" in kinds:
+        parts.append(and_(*[~of(exts) for exts in _MEDIA_KIND_EXTS.values()]))
+    return or_(*parts) if parts else None
+
+
+def _media_folder_ids() -> set:
+    """Ids of the folders that hold a picture, video or sound somewhere below."""
+    media = _kind_filter(_MEDIA_KIND_EXTS)
+    holding = {fid for (fid,) in db.session.query(DBDocument.folder_id).filter(media).distinct() if fid}
+    if not holding:
+        return set()
+    paths = {p for (p,) in db.session.query(Folder.path).filter(Folder.id.in_(holding))}
+    ancestors = set()
+    for path in paths:
+        parts = path.split("/")
+        ancestors.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return {fid for (fid,) in db.session.query(Folder.id).filter(Folder.path.in_(ancestors))}
 
 LIVE_REPO_PREFIX = "/__repo__"
 
@@ -277,12 +313,41 @@ def _browse_live_repo_folder(folder_path: str) -> dict:
     return listing
 
 
+@files_bp.route("/live-repo/code-map", methods=["GET"])
+def live_repo_code_map():
+    """
+    GET /api/files/live-repo/code-map
+    The repository map and import graph of the live repo mount. Built from
+    disk on the first request and reused until a source file changes, so it is
+    kept out of the browse listing and fetched only when someone asks for it.
+    """
+    from backend.services.repository_analysis_service import project_code_map
+
+    try:
+        data = project_code_map("self", str(default_repo_root()))
+    except Exception as e:  # noqa: BLE001 - reported to the caller
+        logger.error("Mapping the live repo failed: %s", e, exc_info=True)
+        return error_response(f"Could not map the repository: {e}", 500, "CODE_MAP_FAILED")
+    return success_response({
+        "repository_map": data.get("repository_map") or "",
+        "dependency_graph": data.get("dependency_graph") or {},
+        "analyzed_at": data.get("analyzed_at"),
+        "file_count": data.get("file_count", 0),
+    })
+
+
 @files_bp.route("/browse", methods=["GET"])
 @ensure_db_session_cleanup
 def browse_folder():
     """
     GET /api/files/browse?path=/My Projects&fields=light&offset=0&limit=200&sort_by=name&sort_dir=asc
     List contents of a folder (both subfolders and files)
+
+    Also: recursive=1 lists every file below the folder and no folders;
+    kinds=image,video,audio,other keeps those files; media_only=1 keeps the
+    folders holding media and, without kinds, only media files; q= matches
+    names and what a file was made from; sort_by=type; fields=media adds the
+    media fields (title, prompt, model, duration) to the light fields.
     """
     logger.info("API: Browse folder request")
 
@@ -293,7 +358,14 @@ def browse_folder():
         limit = max(0, int(request.args.get("limit", 0)))  # 0 = unlimited (backward compat)
         sort_by = request.args.get("sort_by", "name")
         sort_dir = request.args.get("sort_dir", "asc")
-        use_light = fields == "light"
+        use_media = fields == "media"
+        use_light = fields == "light" or use_media
+        recursive = request.args.get("recursive") in ("1", "true")
+        media_only = request.args.get("media_only") in ("1", "true")
+        kinds = {k.strip() for k in request.args.get("kinds", "").split(",") if k.strip()}
+        if media_only and not kinds:
+            kinds = set(_MEDIA_KIND_EXTS)
+        search = request.args.get("q", "").strip()[:200]
 
         # Safety check
         if not ensure_path_is_safe(folder_path):
@@ -333,6 +405,25 @@ def browse_folder():
             breadcrumbs.insert(0, {"name": "Root", "path": "/"})
             resp_path = folder.path
 
+        if recursive:
+            if folder_id_val is None:
+                doc_q = DBDocument.query
+            else:
+                below = [fid for (fid,) in db.session.query(Folder.id).filter(
+                    Folder.path.startswith(f"{folder.path}/", autoescape=True))]
+                doc_q = DBDocument.query.filter(DBDocument.folder_id.in_([folder.id, *below]))
+            folder_q = Folder.query.filter(sa_false())
+        kind_cond = _kind_filter(kinds) if kinds else None
+        if kind_cond is not None:
+            doc_q = doc_q.filter(kind_cond)
+        if media_only and not recursive:
+            folder_q = folder_q.filter(Folder.id.in_(_media_folder_ids()))
+        if search:
+            pattern = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            folder_q = folder_q.filter(Folder.name.ilike(pattern, escape="\\"))
+            doc_q = doc_q.filter(DBDocument.filename.ilike(pattern, escape="\\")
+                                 | DBDocument.file_metadata.ilike(pattern, escape="\\"))
+
         # Get total counts before pagination
         total_folders = folder_q.count()
         total_documents = doc_q.count()
@@ -370,7 +461,11 @@ def browse_folder():
         # Serialize
         if use_light:
             folder_dicts = [f.to_dict_light() for f in folders]
-            doc_dicts = [d.to_dict_light() for d in documents]
+            if use_media:
+                from backend.services.media_recipe import media_row
+                doc_dicts = [media_row(d) for d in documents]
+            else:
+                doc_dicts = [d.to_dict_light() for d in documents]
             # Inject batch counts
             folder_ids = [f.id for f in folders]
             sub_counts = _batch_subfolder_counts(folder_ids)
@@ -384,7 +479,7 @@ def browse_folder():
             folder_dicts = [f.to_dict() for f in folders]
             doc_dicts = [d.to_dict() for d in documents]
 
-        if not folder_path or folder_path == "/":
+        if (not folder_path or folder_path == "/") and not (recursive or media_only or search):
             folder_dicts = [_live_repo_mount_folder(), *folder_dicts]
             total_folders += 1
 
@@ -459,17 +554,46 @@ def create_folder():
 
 def _update_child_paths(folder: Folder, old_base: str, new_base: str):
     """Batch update paths for all descendants when parent is renamed/moved.
-    Uses bulk SQL UPDATE instead of recursive Python iteration."""
-    # Update all descendant folders in one query
-    Folder.query.filter(Folder.path.like(f"{old_base}/%")).update(
-        {Folder.path: sa_func.replace(Folder.path, old_base, new_base)},
-        synchronize_session='fetch'
-    )
-    # Update all descendant documents in one query
-    DBDocument.query.filter(DBDocument.path.like(f"{old_base}/%")).update(
-        {DBDocument.path: sa_func.replace(DBDocument.path, old_base, new_base)},
-        synchronize_session='fetch'
-    )
+    Uses bulk SQL UPDATE instead of recursive Python iteration. Only the
+    leading old_base is swapped: a descendant whose path repeats that name
+    further down (A/A/f) keeps the rest of its path."""
+    # SQL substr is 1-based, so this starts at the '/' after old_base.
+    tail_from = len(old_base) + 1
+    for model in (Folder, DBDocument):
+        model.query.filter(model.path.startswith(f"{old_base}/", autoescape=True)).update(
+            {model.path: sa_literal(new_base) + sa_func.substr(model.path, tail_from)},
+            synchronize_session='fetch'
+        )
+
+
+def _busy_batch_under(physical: Path) -> Optional[str]:
+    """The id of an image or video batch queued or rendering in ``physical`` or
+    below it. Its worker writes to the folder it started with, so that folder
+    must not be moved or renamed until it finishes."""
+    try:
+        from backend.services.generation_history_service import live_batch_dirs
+        top = os.path.abspath(physical)
+        for batch_id, batch_dir in live_batch_dirs():
+            d = os.path.abspath(batch_dir)
+            if d == top or d.startswith(top + os.sep):
+                return batch_id
+    except Exception as e:
+        logger.warning(f"Could not check for running batches under {physical}: {e}")
+    return None
+
+
+def _folder_target_taken(old_physical: Path, new_physical: Path) -> bool:
+    """True when a directory or file other than ``old_physical`` already sits
+    at ``new_physical``. shutil.move would put the folder inside it instead of
+    at that path, leaving every row under the folder pointing at nothing.
+    A rename that only changes case on a case-insensitive disk is the same
+    directory and is not taken."""
+    if not old_physical.exists() or not os.path.lexists(new_physical):
+        return False
+    try:
+        return not old_physical.samefile(new_physical)
+    except OSError:
+        return True
 
 
 @files_bp.route("/folder/<int:folder_id>", methods=["PUT"])
@@ -495,6 +619,11 @@ def rename_folder(folder_id):
             return error_response("Folder name too long", 400, "INVALID_FILENAME")
         old_path = folder.path
         old_physical_path = get_physical_path(old_path)
+        busy = _busy_batch_under(old_physical_path)
+        if busy:
+            return error_response(
+                f"{busy} is still queued or rendering in this folder. Rename it when it finishes.",
+                409, "BATCH_RUNNING")
         if folder.parent_id:
             parent = db.session.get(Folder, folder.parent_id)
             new_path = f"{parent.path}/{new_name}"
@@ -502,7 +631,7 @@ def rename_folder(folder_id):
             new_path = new_name
         new_physical_path = get_physical_path(new_path)
         existing = Folder.query.filter_by(path=new_path).first()
-        if existing:
+        if existing or _folder_target_taken(old_physical_path, new_physical_path):
             return error_response("Folder with this name already exists", 409, "FOLDER_EXISTS")
         if old_physical_path.exists():
             shutil.move(str(old_physical_path), str(new_physical_path))
@@ -571,6 +700,13 @@ def move_folder(folder_id):
         # Move physical directory
         old_physical_path = get_physical_path(old_path)
         new_physical_path = get_physical_path(new_path)
+        busy = _busy_batch_under(old_physical_path)
+        if busy:
+            return error_response(
+                f"{busy} is still queued or rendering in this folder. Move it when it finishes.",
+                409, "BATCH_RUNNING")
+        if _folder_target_taken(old_physical_path, new_physical_path):
+            return error_response("A folder with this name already exists at the destination", 409, "FOLDER_EXISTS")
         if old_physical_path.exists():
             new_physical_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(old_physical_path), str(new_physical_path))
@@ -707,6 +843,7 @@ def _cascade_properties_to_folder(folder: Folder, properties: dict, stats: dict)
             updated = True
         if 'project_id' in properties:
             doc.project_id = properties['project_id']
+            stats.setdefault('document_ids', []).append(doc.id)
             updated = True
         if 'website_id' in properties:
             doc.website_id = properties['website_id']
@@ -803,7 +940,14 @@ def link_folder_to_entities(folder_id):
         folder.updated_at = datetime.datetime.now()
         
         db.session.commit()
-        
+
+        # Indexed documents keep the project they were indexed under in their
+        # vectors; stamp the new one so the project's chats retrieve them.
+        document_ids = stats.pop('document_ids', [])
+        if document_ids:
+            from backend.services.indexing_service import retag_document_vectors
+            stats['vectors_retagged'] = retag_document_vectors(document_ids, properties['project_id'])
+
         logger.info(f"Updated entity links for folder {folder_id} and cascaded to {stats['files_updated']} files in {stats['folders_processed']} subfolders")
         
         return success_response({
@@ -831,14 +975,10 @@ def _delete_folder_recursive(folder: Folder, deleted_folders: list, deleted_docu
     doc_ids_to_deindex = []
     for document in documents:
         doc_ids_to_deindex.append((document.id, getattr(document, "project_id", None)))
-        doc_path = document.path
-        physical_doc_path = get_physical_path(doc_path)
-        if physical_doc_path.exists():
-            try:
-                physical_doc_path.unlink()
-                logger.info(f"Deleted physical document: {physical_doc_path}")
-            except Exception as e:
-                logger.warning(f"Failed to delete physical document {physical_doc_path}: {e}")
+        try:
+            _delete_document_file(document)
+        except Exception as e:
+            logger.warning(f"Failed to delete the file of document {document.id}: {e}")
         db.session.delete(document)
         deleted_documents.append(document.filename)
 
@@ -1083,7 +1223,12 @@ def upload_file():
         response_data = document.to_dict()
         if job_id:
             response_data['job_id'] = job_id
-        
+        if getattr(document, "reused_existing", False):
+            response_data['reused_existing'] = True
+            logger.info(f"Upload matched existing file {document.filename} (ID: {document.id})")
+            return success_response(
+                response_data, "This file is already here; the existing copy was kept", status_code=200)
+
         logger.info(f"Successfully uploaded file {document.filename} (ID: {document.id})")
         return success_response(response_data, "File uploaded successfully", status_code=201)
         
@@ -1165,6 +1310,21 @@ def move_document(doc_id):
                 return error_response("Destination folder not found", 404, "DEST_NOT_FOUND")
             dest_folder_id = dest_folder.id
         old_path = document.path
+        from backend.services.document_path_resolver import file_outside_uploads
+        if file_outside_uploads(document) is not None:
+            # A generated file kept outside uploads (a text overlay, an editor
+            # render) is filed, not relocated: the record keeps naming the
+            # file where it is and only changes folder. Rewriting the path to
+            # the folder's would leave the record pointing at nothing.
+            from backend.utils.filename_resolver import resolve_filename
+            document.filename = resolve_filename(
+                dest_folder_id, document.filename, db.session, DBDocument, exclude_id=document.id,
+            )
+            document.folder_id = dest_folder_id
+            document.updated_at = datetime.datetime.now()
+            db.session.commit()
+            logger.info(f"Filed document {doc_id} under {dest_path or '/'}; its file stays at {old_path}")
+            return success_response(document.to_dict())
         old_physical_path = get_physical_path(old_path)
         # Apply the resolver against the destination folder — was a silent
         # overwrite before, which is the fastest way to lose a file.
@@ -1184,6 +1344,18 @@ def move_document(doc_id):
         else:
             new_path = resolved_filename
         new_physical_path = get_physical_path(new_path)
+        # A file can sit on disk under another name than the one shown (a
+        # rename changes the shown name only), so a name free among the
+        # siblings' shown names may still be another document's file.
+        if new_physical_path != old_physical_path and os.path.lexists(new_physical_path):
+            from backend.utils.filename_resolver import resolve_storage_filename
+            in_folder = dest_path if dest_path and dest_path != "/" else ""
+            resolved_filename = resolve_storage_filename(
+                dest_folder_id, new_physical_path.parent, in_folder,
+                document.filename, db.session, DBDocument,
+            )
+            new_path = f"{in_folder}/{resolved_filename}" if in_folder else resolved_filename
+            new_physical_path = get_physical_path(new_path)
         if old_physical_path.exists():
             new_physical_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(old_physical_path), str(new_physical_path))
@@ -1287,6 +1459,36 @@ def copy_document(doc_id):
         return error_response("Failed to copy document", 500, "COPY_ERROR")
 
 
+def _delete_document_file(document) -> bool:
+    """Remove the file behind a document that is being deleted. True when a
+    file was removed.
+
+    A file in uploads is found by the usual join. A generated file kept
+    outside uploads is removed only when the record names that exact file and
+    no other record does; a record that merely shares a name with a file is
+    never grounds to delete it.
+    """
+    from backend.services.document_path_resolver import file_outside_uploads
+
+    outside = file_outside_uploads(document)
+    if outside is None:
+        physical_path = get_physical_path(document.path)
+        if physical_path.exists() and physical_path.is_file():
+            physical_path.unlink()
+            logger.info(f"Deleted physical file: {physical_path}")
+            return True
+        return False
+    shared = DBDocument.query.filter(
+        DBDocument.path == document.path, DBDocument.id != document.id,
+    ).count()
+    if shared:
+        logger.info(f"Kept {outside}: {shared} other document(s) name the same file")
+        return False
+    outside.unlink()
+    logger.info(f"Deleted physical file outside uploads: {outside}")
+    return True
+
+
 @files_bp.route("/document/<int:doc_id>", methods=["DELETE"])
 @ensure_db_session_cleanup
 def delete_document(doc_id):
@@ -1297,11 +1499,7 @@ def delete_document(doc_id):
         if not document:
             return error_response("Document not found", 404, "DOCUMENT_NOT_FOUND")
         doc_filename = document.filename
-        doc_path = document.path
-        physical_path = get_physical_path(doc_path)
-        if physical_path.exists():
-            physical_path.unlink()
-            logger.info(f"Deleted physical file: {physical_path}")
+        _delete_document_file(document)
         # Remove from vector index if it was indexed
         index_instance = current_app.config.get("LLAMA_INDEX_INDEX")
         storage_dir = current_app.config.get("STORAGE_DIR")
@@ -1385,14 +1583,10 @@ def bulk_delete():
                         errors.append({"type": "document", "id": iid, "error": "not found"})
                         continue
                     doc_ids_to_deindex.append((document.id, getattr(document, "project_id", None)))
-                    doc_path = document.path
-                    physical_path = get_physical_path(doc_path)
-                    if physical_path.exists():
-                        try:
-                            physical_path.unlink()
-                            logger.info(f"Deleted physical file: {physical_path}")
-                        except Exception as e:
-                            logger.warning(f"Failed to delete physical file {physical_path}: {e}")
+                    try:
+                        _delete_document_file(document)
+                    except Exception as e:
+                        logger.warning(f"Failed to delete the file of document {document.id}: {e}")
                     deleted_documents.append(document.filename)
                     db.session.delete(document)
                 else:
@@ -1512,13 +1706,12 @@ def download_document(doc_id):
         document = db.session.get(DBDocument, doc_id)
         if not document:
             return error_response("Document not found", 404, "DOCUMENT_NOT_FOUND")
-        # Use the multi-base resolver so files outside UPLOAD_DIR (notably
-        # plugins/comfyui/ComfyUI/output/) still resolve. Fall back to the
-        # naive UPLOAD_BASE join for files that ARE under UPLOAD_DIR — the
-        # resolver tries that first anyway, so this is a safety net.
+        # The resolver finds files outside UPLOAD_DIR too (generator output
+        # folders) and serves only what lies, symlinks followed, inside the
+        # uploads or an output folder.
         from backend.services.document_path_resolver import resolve_document_path
-        physical_path = resolve_document_path(document) or get_physical_path(document.path)
-        if not physical_path or not physical_path.exists():
+        physical_path = resolve_document_path(document)
+        if not physical_path:
             return error_response("File not found on disk", 404, "FILE_NOT_FOUND")
         # Serve inline for media files and PDFs so <video>, <img>, <audio>, and <iframe>
         # tags can play/display them; fall back to attachment for everything else.
@@ -1563,6 +1756,99 @@ def _thumbnail_dirs(physical: Path) -> list[Path]:
     return dirs
 
 
+# Long sides a sized thumbnail is made at; a request is rounded up to one of
+# these so each file has at most four cached sizes.
+_THUMB_SIZES = (160, 320, 480, 640)
+_THUMB_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+_THUMB_VIDEO_EXTS = {".mp4", ".webm", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".m4v"}
+
+
+def _thumb_size(raw: str) -> Optional[int]:
+    try:
+        wanted = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if wanted <= 0:
+        return None
+    return next((s for s in _THUMB_SIZES if s >= wanted), _THUMB_SIZES[-1])
+
+
+def _thumb_cache_path(source: Path, tag: str) -> Path:
+    import hashlib
+    from backend.config import CACHE_DIR
+    st = source.stat()
+    key = hashlib.sha1(
+        f"{os.path.abspath(source)}|{st.st_mtime_ns}|{st.st_size}|{tag}".encode()
+    ).hexdigest()
+    return Path(CACHE_DIR) / "thumbnails" / key[:2] / f"{key}.{'jpg' if tag == 'frame' else 'webp'}"
+
+
+def _video_frame(physical: Path) -> Optional[Path]:
+    """A still of a video: the generator's own thumbnail when there is one,
+    else its first frame, extracted once into the thumbnail cache."""
+    from backend.services.document_path_resolver import servable_file
+    for candidate_dir in _thumbnail_dirs(physical):
+        for name in (f"{physical.stem}_thumb.jpg", f"{physical.stem}.jpg"):
+            found = servable_file(candidate_dir / name)
+            if found is not None:
+                return found
+    frame = _thumb_cache_path(physical, "frame")
+    if frame.is_file():
+        return frame
+    import subprocess
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    tmp = frame.with_suffix(f".{uuid.uuid4().hex}.tmp.jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-i", str(physical), "-vf", "select=eq(n\\,0)",
+             "-frames:v", "1", "-q:v", "3", "-y", str(tmp)],
+            capture_output=True, timeout=15,
+        )
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, frame)
+            return frame
+    except Exception as e:
+        logger.warning(f"Failed to take a frame of {physical.name}: {e}")
+    finally:
+        tmp.unlink(missing_ok=True)
+    return None
+
+
+def _sized_thumbnail(physical: Path, size: int) -> Optional[Path]:
+    """A WebP of an image or video at most ``size`` px on its long side, cached
+    under data/cache/thumbnails by path, modification time and size. None for
+    other kinds of file."""
+    ext = physical.suffix.lower()
+    if ext in _THUMB_VIDEO_EXTS:
+        source = _video_frame(physical)
+    elif ext in _THUMB_IMAGE_EXTS:
+        source = physical
+    else:
+        return None
+    if source is None:
+        return None
+    out = _thumb_cache_path(physical, str(size))
+    if out.is_file():
+        return out
+    from PIL import Image, ImageOps
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(f".{uuid.uuid4().hex}.tmp.webp")
+    try:
+        with Image.open(source) as im:
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((size, size))
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA" if "A" in im.getbands() or "transparency" in im.info else "RGB")
+            im.save(tmp, "WEBP", quality=80, method=4)
+        os.replace(tmp, out)
+        return out
+    except Exception as e:
+        logger.warning(f"Failed to make a thumbnail of {physical.name}: {e}")
+        return None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @files_bp.route("/thumbnail", methods=["GET"])
 def get_thumbnail():
     """GET /api/files/thumbnail - Get thumbnail for a document.
@@ -1579,7 +1865,15 @@ def get_thumbnail():
     the source, then in the batch's thumbnails/ one level up (see
     _thumbnail_dirs). Generates one on the fly for video files via ffmpeg.
     Falls back to serving the original file when nothing else hits.
+
+      &size=<px>   - a WebP at most that many px on its long side (rounded up
+                     to 160/320/480/640), for images and videos only; other
+                     files get 404 instead of the original.
+      &v=<stamp>   - the file's modification stamp; the reply may then be
+                     cached by the browser for a week.
     """
+    from backend.services.document_path_resolver import resolve_document_path, servable_file
+
     doc_id_arg = request.args.get("document_id", "").strip()
     doc_path = request.args.get("path", "").strip()
 
@@ -1596,7 +1890,6 @@ def get_thumbnail():
         doc_row = db.session.get(DBDocument, doc_id)
         if doc_row is None:
             return error_response("Document not found", 404, "DOCUMENT_NOT_FOUND")
-        from backend.services.document_path_resolver import resolve_document_path
         doc_physical = resolve_document_path(doc_row)
         if doc_physical is None:
             return error_response("File not found", 404, "FILE_NOT_FOUND")
@@ -1604,11 +1897,19 @@ def get_thumbnail():
         if not ensure_path_is_safe(doc_path):
             return error_response("Invalid path", 400, "INVALID_PATH")
         base = get_upload_base_path()
-        doc_physical = contained(base, doc_path.lstrip("/"))
-        if not doc_physical.exists():
+        doc_physical = servable_file(contained(base, doc_path.lstrip("/")))
+        if doc_physical is None:
             return error_response("File not found", 404, "FILE_NOT_FOUND")
     else:
         return error_response("path or document_id parameter required", 400, "NO_TARGET")
+
+    cache_age = 7 * 86400 if request.args.get("v") else None
+    size = _thumb_size(request.args.get("size"))
+    if size:
+        thumb = _sized_thumbnail(doc_physical, size)
+        if thumb is None:
+            return error_response("No thumbnail for this file", 404, "NO_THUMBNAIL")
+        return send_file(str(thumb), mimetype="image/webp", conditional=True, max_age=cache_age)
 
     # Look for a cached thumbnail, nearest location first.
     parent_dir = doc_physical.parent
@@ -1617,14 +1918,19 @@ def get_thumbnail():
     thumb_path = thumb_dir / thumb_name
 
     for candidate_dir in _thumbnail_dirs(doc_physical):
-        for ext, mimetype in ((".jpg", "image/jpeg"), (".png", "image/png")):
-            candidate = candidate_dir / (doc_physical.stem + ext)
-            if candidate.exists():
-                return send_file(str(candidate), mimetype=mimetype)
+        # <stem>_thumb.jpg is the video generators' name for a clip's still.
+        for name, mimetype in ((doc_physical.stem + ".jpg", "image/jpeg"),
+                               (doc_physical.stem + ".png", "image/png"),
+                               (doc_physical.stem + "_thumb.jpg", "image/jpeg")):
+            candidate = servable_file(candidate_dir / name)
+            if candidate is not None:
+                return send_file(str(candidate), mimetype=mimetype, max_age=cache_age)
 
     # For video files, try to generate a thumbnail on the fly via ffmpeg
     video_exts = {'.mp4', '.webm', '.avi', '.mov', '.mkv', '.flv', '.wmv', '.m4v'}
-    if doc_physical.suffix.lower() in video_exts:
+    # ffmpeg -y writes through a link, so only into a real folder and a new name.
+    if (doc_physical.suffix.lower() in video_exts
+            and not thumb_dir.is_symlink() and not os.path.lexists(thumb_path)):
         try:
             import subprocess
             thumb_dir.mkdir(parents=True, exist_ok=True)
@@ -1901,13 +2207,32 @@ def search_files():
         return error_response("Search failed", 500, "SEARCH_ERROR")
 
 
+# File extensions behind /recent?kind=...
+_RECENT_KINDS = {
+    "image": (".png", ".jpg", ".jpeg", ".webp", ".gif"),
+    "video": (".mp4", ".webm", ".mov", ".mkv", ".m4v"),
+}
+
+
 @files_bp.route("/recent", methods=["GET"])
 def get_recent_files():
-    """GET /api/files/recent?limit=20 - Get recently uploaded files"""
+    """GET /api/files/recent?limit=20&kind=image - Newest files first.
+
+    kind (optional): "image" or "video" keeps only files of that kind, so a
+    library full of documents still answers with its latest pictures or clips.
+    """
     logger.info("API: Get recent files request")
     try:
-        limit = request.args.get("limit", 20, type=int)
-        documents = DBDocument.query.order_by(DBDocument.uploaded_at.desc()).limit(limit).all()
+        limit = max(1, min(request.args.get("limit", 20, type=int), 500))
+        kind = request.args.get("kind", "").strip().lower()
+        query = DBDocument.query
+        if kind:
+            extensions = _RECENT_KINDS.get(kind)
+            if extensions is None:
+                return error_response("kind must be image or video", 400, "INVALID_KIND")
+            name = sa_func.lower(DBDocument.filename)
+            query = query.filter(sa_or(*[name.like(f"%{ext}") for ext in extensions]))
+        documents = query.order_by(DBDocument.uploaded_at.desc()).limit(limit).all()
         return success_response({"documents": [d.to_dict() for d in documents]})
     except Exception as e:
         logger.error(f"Error getting recent files: {e}", exc_info=True)

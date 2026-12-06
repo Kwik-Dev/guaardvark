@@ -1,5 +1,7 @@
 import React from "react";
+import { Link as RouterLink } from "react-router-dom";
 import {
+  Link,
   Typography,
   Box,
   Button,
@@ -13,6 +15,13 @@ import FileDownloadIcon from "@mui/icons-material/FileDownload";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import VoiceListeningSettings from "../voice/VoiceListeningSettings";
 import SpeechModelSelect from "../voice/SpeechModelSelect";
+import SystemVoiceRow from "./SystemVoiceRow";
+import { useUiTranslation, Trans } from "../../i18n";
+import {
+  groupReplyVoices,
+  isSavedVoiceId,
+  savedVoiceClipName,
+} from "../../config/voiceDefaults";
 
 const VoiceSettingsContent = ({
   voiceSettings,
@@ -35,17 +44,48 @@ const VoiceSettingsContent = ({
   onManageVoiceModels,
   showMessage,
 }) => {
+  const { t } = useUiTranslation();
   const whisperCliMissing = voiceStatus && voiceStatus.whisper_installed === false;
   const pendingManual = whisperManualInstall
     || (whisperCliMissing && voiceStatus?.can_auto_install === false && voiceStatus?.manual_command
       ? {
         command: voiceStatus.manual_command,
-        reason: 'Building Whisper.cpp needs cmake and a compiler. This machine asks for a sudo password, and Guaardvark cannot type that from a web page. Run the command below in a terminal on this machine, then click Install Whisper again.',
+        reason: t("settingsSections.voice.manualReason"),
       }
       : null);
   const installTooltip = voiceStatus?.install_method === 'pkexec'
-    ? 'Your desktop will ask for your password, then the build starts.'
-    : 'Clones whisper.cpp and builds it. May take a minute or two.';
+    ? t("settingsSections.voice.installTooltipPkexec")
+    : t("settingsSections.voice.installTooltip");
+
+  // The person's own saved voices are listed first, in their own group.
+  const { saved: myVoices, builtIn: builtInVoices } = groupReplyVoices(availableVoices);
+  const chosenVoice = availableVoices.find((voice) => voice.id === voiceSettings.voice);
+  // A saved voice that is chosen but no longer listed was deleted, or its
+  // consent was withdrawn; it stays the choice until the person picks another.
+  const ownVoiceGone = isSavedVoiceId(voiceSettings.voice) && !chosenVoice;
+  const ownVoiceStopped = Boolean(chosenVoice) && isSavedVoiceId(chosenVoice.id) && chosenVoice.available === false;
+
+  const voiceChip = (voice, unavailableLabel) => {
+    const isAvailable = voice.available !== false;
+    const isSelected = voiceSettings.voice === voice.id;
+    return (
+      <Chip
+        key={voice.id}
+        label={isAvailable ? voice.name : unavailableLabel}
+        size="small"
+        color={isSelected ? 'primary' : 'default'}
+        onClick={() => isAvailable && handleVoiceSettingChange('voice', voice.id)}
+        variant={isSelected ? 'filled' : 'outlined'}
+        disabled={!voiceSettings.ttsEnabled || !isAvailable}
+        sx={{
+          '& .MuiChip-label': {
+            color: isSelected ? 'inherit' : (isAvailable ? 'text.secondary' : 'text.disabled')
+          },
+          opacity: isAvailable ? 1 : 0.5
+        }}
+      />
+    );
+  };
 
   return (
     <>
@@ -76,13 +116,13 @@ const VoiceSettingsContent = ({
                     onClick={installWhisperCpp}
                     disabled={isInstallingWhisper}
                   >
-                    {isInstallingWhisper ? 'Building...' : 'Install Whisper'}
+                    {isInstallingWhisper ? t("settingsSections.voice.building") : t("settingsSections.voice.installWhisper")}
                   </Button>
                 </span>
               </Tooltip>
             }
           >
-            Speech recognition (Whisper.cpp) is not installed. Install it to enable voice input.
+            {t("settingsSections.voice.whisperMissing")}
           </MuiAlert>
           {pendingManual && (
             <MuiAlert severity="warning" sx={{ mb: 2 }}>
@@ -103,7 +143,7 @@ const VoiceSettingsContent = ({
                 <Box component="code" sx={{ flex: 1, whiteSpace: 'pre' }}>
                   {pendingManual.command}
                 </Box>
-                <Tooltip title="Copy command">
+                <Tooltip title={t("settingsSections.voice.copyCommand")}>
                   <Button
                     size="small"
                     color="inherit"
@@ -111,7 +151,7 @@ const VoiceSettingsContent = ({
                     onClick={() => onCopyWhisperCommand?.(pendingManual.command)}
                     sx={{ flexShrink: 0 }}
                   >
-                    Copy
+                    {t("settingsSections.voice.copy")}
                   </Button>
                 </Tooltip>
               </Box>
@@ -133,18 +173,18 @@ const VoiceSettingsContent = ({
               onClick={installWhisperSpeechModel}
               disabled={isInstallingWhisper}
             >
-              Install
+              {t("settingsSections.voice.install")}
             </Button>
           }
         >
-          Install the speech model to use voice
+          {t("settingsSections.voice.speechModelMissing")}
         </MuiAlert>
       )}
 
       {/* FFmpeg Warning */}
       {!isVoiceLoading && !voiceError && voiceStatus && voiceStatus.ffmpeg_available === false && (
         <MuiAlert severity="warning" sx={{ mb: 2 }}>
-          FFmpeg is not installed. Voice features require FFmpeg. Install it with: sudo apt install ffmpeg
+          {t("settingsSections.voice.ffmpegMissing")}
         </MuiAlert>
       )}
 
@@ -161,22 +201,22 @@ const VoiceSettingsContent = ({
               onClick={installDefaultVoiceModel}
               disabled={isInstallingVoice}
             >
-              {isInstallingVoice ? 'Installing...' : 'Install'}
+              {isInstallingVoice ? t("settingsSections.voice.installing") : t("settingsSections.voice.install")}
             </Button>
           }
         >
-          No voice models installed. Install LibriTTS (English US) to enable Text-to-Speech.
+          {t("settingsSections.voice.noVoiceModels")}
         </MuiAlert>
       )}
 
       {/* Show install option in header area if some but not all models installed */}
       {!isVoiceLoading && !voiceError && voiceModelsStatus && voiceModelsStatus.installed_count > 0 && !voiceModelsStatus.models?.find(m => m.voice_id === 'libritts')?.installed && (
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
-          <Typography variant="body2" color="text.secondary">
-            LibriTTS (recommended voice) is not installed.
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("settingsSections.voice.libriTtsMissing")}
           </Typography>
           <Chip
-            label={isInstallingVoice ? 'Installing...' : 'Install LibriTTS'}
+            label={isInstallingVoice ? t("settingsSections.voice.installing") : t("settingsSections.voice.installLibriTts")}
             size="small"
             color="primary"
             variant="outlined"
@@ -193,7 +233,7 @@ const VoiceSettingsContent = ({
           {/* Main Controls */}
           <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 3 }}>
             <Chip
-              label="Text-to-Speech"
+              label={t("settingsSections.voice.textToSpeech")}
               color={voiceSettings.ttsEnabled ? 'primary' : 'default'}
               onClick={() => handleVoiceSettingChange('ttsEnabled', !voiceSettings.ttsEnabled)}
               variant={voiceSettings.ttsEnabled ? 'filled' : 'outlined'}
@@ -205,7 +245,7 @@ const VoiceSettingsContent = ({
               }}
             />
             <Chip
-              label="Microphone"
+              label={t("settingsSections.voice.microphone")}
               color={voiceSettings.micEnabled ? 'primary' : 'default'}
               onClick={() => handleVoiceSettingChange('micEnabled', !voiceSettings.micEnabled)}
               variant={voiceSettings.micEnabled ? 'filled' : 'outlined'}
@@ -217,7 +257,7 @@ const VoiceSettingsContent = ({
               }}
             />
             <Chip
-              label="Narrate Buttons"
+              label={t("settingsSections.voice.narrateButtons")}
               color={voiceSettings.showNarrateButtons !== false ? 'primary' : 'default'}
               onClick={() => handleVoiceSettingChange('showNarrateButtons', voiceSettings.showNarrateButtons === false)}
               variant={voiceSettings.showNarrateButtons !== false ? 'filled' : 'outlined'}
@@ -233,32 +273,50 @@ const VoiceSettingsContent = ({
           {/* Voice, Quality, and Audio in Grid */}
           <Grid container spacing={1.5} sx={{ mb: 3 }}>
             {/* Voice Selection */}
-            <Grid item xs={12}>
-              <Typography variant="body2" color="text.primary" sx={{ mb: 0.5, fontSize: '0.75rem' }}>Voice</Typography>
+            <Grid size={12}>
+              <Typography variant="body2" sx={{ color: "text.primary", mb: 0.5, fontSize: '0.75rem' }}>{t("common.voice")}</Typography>
+              {(myVoices.length > 0 || ownVoiceGone) && (
+                <Box sx={{ mb: 1 }}>
+                  <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 0.5 }}>
+                    {t("settingsSections.voice.myVoices")}
+                  </Typography>
+                  <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {ownVoiceGone && (
+                      <Chip
+                        label={t("settingsSections.voice.myVoiceGone", { name: savedVoiceClipName(voiceSettings.voice) })}
+                        size="small"
+                        color="primary"
+                        variant="filled"
+                        disabled
+                      />
+                    )}
+                    {myVoices.map((voice) => voiceChip(
+                      voice,
+                      t("settingsSections.voice.myVoiceNeedsPlugin", { name: voice.name }),
+                    ))}
+                  </Box>
+                  {ownVoiceGone && (
+                    <Typography variant="caption" sx={{ color: "warning.main", display: "block", mt: 0.5 }}>
+                      {t("settingsSections.voice.myVoiceGoneHelp")}
+                    </Typography>
+                  )}
+                  {ownVoiceStopped && (
+                    <Typography variant="caption" sx={{ color: "warning.main", display: "block", mt: 0.5 }}>
+                      {t("settingsSections.voice.myVoiceStoppedHelp", { name: chosenVoice.name })}
+                    </Typography>
+                  )}
+                  <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 1, mb: 0.5 }}>
+                    {t("settingsSections.voice.builtInVoices")}
+                  </Typography>
+                </Box>
+              )}
               <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap', alignItems: 'center' }}>
-                {availableVoices.map((voice) => {
-                  const isAvailable = voice.available !== false;
-                  const isSelected = voiceSettings.voice === voice.id;
-                  return (
-                    <Chip
-                      key={voice.id}
-                      label={voice.name + (isAvailable ? '' : ' (not installed)')}
-                      size="small"
-                      color={isSelected ? 'primary' : 'default'}
-                      onClick={() => isAvailable && handleVoiceSettingChange('voice', voice.id)}
-                      variant={isSelected ? 'filled' : 'outlined'}
-                      disabled={!voiceSettings.ttsEnabled || !isAvailable}
-                      sx={{
-                        '& .MuiChip-label': {
-                          color: isSelected ? 'inherit' : (isAvailable ? 'text.secondary' : 'text.disabled')
-                        },
-                        opacity: isAvailable ? 1 : 0.5
-                      }}
-                    />
-                  );
-                })}
+                {builtInVoices.map((voice) => voiceChip(
+                  voice,
+                  t("settingsSections.voice.voiceNotInstalled", { name: voice.name }),
+                ))}
                 <Chip
-                  label={isVoiceTestPlaying ? "..." : "Test"}
+                  label={isVoiceTestPlaying ? "..." : t("settingsSections.voice.test")}
                   onClick={() => testVoice(voiceSettings.voice)}
                   disabled={!voiceSettings.ttsEnabled || isVoiceTestPlaying}
                   size="small"
@@ -267,14 +325,21 @@ const VoiceSettingsContent = ({
                   sx={{ ml: 0.5 }}
                 />
               </Box>
+              <SystemVoiceRow replyVoice={chosenVoice} />
+              <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
+                <Trans
+                  i18nKey="settingsSections.voice.audioStudioHint"
+                  components={{ audioLink: <Link component={RouterLink} to="/audio" /> }}
+                />
+              </Typography>
             </Grid>
 
             {/* Quality and Audio in same row */}
-            <Grid item xs={6}>
-              <Typography variant="body2" color="text.primary" sx={{ mb: 0.5, fontSize: '0.75rem' }}>Quality</Typography>
+            <Grid size={6}>
+              <Typography variant="body2" sx={{ color: "text.primary", mb: 0.5, fontSize: '0.75rem' }}>{t("settingsSections.voice.quality")}</Typography>
               <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
                 <Chip
-                  label="Low"
+                  label={t("settingsSections.voice.low")}
                   size="small"
                   color={voiceSettings.recordingQuality === 'low' ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('recordingQuality', 'low')}
@@ -286,7 +351,7 @@ const VoiceSettingsContent = ({
                   }}
                 />
                 <Chip
-                  label="Med"
+                  label={t("settingsSections.voice.medium")}
                   size="small"
                   color={voiceSettings.recordingQuality === 'medium' ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('recordingQuality', 'medium')}
@@ -298,7 +363,7 @@ const VoiceSettingsContent = ({
                   }}
                 />
                 <Chip
-                  label="High"
+                  label={t("settingsSections.voice.high")}
                   size="small"
                   color={voiceSettings.recordingQuality === 'high' ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('recordingQuality', 'high')}
@@ -312,11 +377,11 @@ const VoiceSettingsContent = ({
               </Box>
             </Grid>
 
-            <Grid item xs={6}>
-              <Typography variant="body2" color="text.primary" sx={{ mb: 0.5, fontSize: '0.75rem' }}>Audio</Typography>
+            <Grid size={6}>
+              <Typography variant="body2" sx={{ color: "text.primary", mb: 0.5, fontSize: '0.75rem' }}>{t("settingsSections.voice.audio")}</Typography>
               <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
                 <Chip
-                  label="Gain"
+                  label={t("settingsSections.voice.gain")}
                   size="small"
                   color={voiceSettings.autoGainControl ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('autoGainControl', !voiceSettings.autoGainControl)}
@@ -328,7 +393,7 @@ const VoiceSettingsContent = ({
                   }}
                 />
                 <Chip
-                  label="Noise"
+                  label={t("settingsSections.voice.noise")}
                   size="small"
                   color={voiceSettings.noiseSuppression ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('noiseSuppression', !voiceSettings.noiseSuppression)}
@@ -340,7 +405,7 @@ const VoiceSettingsContent = ({
                   }}
                 />
                 <Chip
-                  label="Echo"
+                  label={t("settingsSections.voice.echo")}
                   size="small"
                   color={voiceSettings.echoCancellation ? 'primary' : 'default'}
                   onClick={() => handleVoiceSettingChange('echoCancellation', !voiceSettings.echoCancellation)}

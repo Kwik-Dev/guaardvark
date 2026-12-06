@@ -7,7 +7,8 @@ import React from "react";
 import { spacing } from "../theme/tokens";
 
 import DashboardIcon from "@mui/icons-material/Dashboard";
-import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutline";
+import ViewInArIcon from "@mui/icons-material/ViewInAr";
+import ChatBubbleOutlineIcon from "@mui/icons-material/ChatBubbleOutlineOutlined";
 import ArticleIcon from "@mui/icons-material/Article";
 import FolderIcon from "@mui/icons-material/Folder";
 import LanguageIcon from "@mui/icons-material/Language";
@@ -28,8 +29,10 @@ import RuleIcon from "@mui/icons-material/Rule";
 import HiveIcon from "@mui/icons-material/Hive";
 import CampaignIcon from "@mui/icons-material/Campaign";
 import TextFieldsIcon from "@mui/icons-material/TextFields";
+import GifBoxIcon from "@mui/icons-material/GifBox";
 import QueueIcon from "@mui/icons-material/Queue";
 import MonitorHeartIcon from "@mui/icons-material/MonitorHeart";
+import MovieCreationIcon from "@mui/icons-material/MovieCreation";
 import MovieFilterIcon from "@mui/icons-material/MovieFilter";
 import LocalMoviesIcon from "@mui/icons-material/LocalMovies";
 import MusicVideoIcon from "@mui/icons-material/MusicVideo";
@@ -40,6 +43,7 @@ import PhotoLibraryIcon from "@mui/icons-material/PhotoLibrary";
 import VideoCameraBackIcon from "@mui/icons-material/VideoCameraBack";
 import InsertChartOutlinedIcon from "@mui/icons-material/InsertChartOutlined";
 import AutoFixHighIcon from "@mui/icons-material/AutoFixHigh";
+import FaceRetouchingNaturalIcon from "@mui/icons-material/FaceRetouchingNatural";
 import RecordVoiceOverIcon from "@mui/icons-material/RecordVoiceOver";
 import MicNoneIcon from "@mui/icons-material/MicNone";
 import SchoolIcon from "@mui/icons-material/School";
@@ -61,10 +65,11 @@ export const NAV_CHROME = Object.freeze({
 
 export const SIDEBAR_GROUPS = Object.freeze([
   "Main",
-  "Code",
   "Studio",
-  "Management",
-  "Configuration",
+  "Work",
+  "Code",
+  "Agents",
+  "System",
 ]);
 
 export const WORKSPACES = Object.freeze([
@@ -146,6 +151,250 @@ export const CORE_NAV_CATALOG = Object.freeze([
   }),
 
   page({
+    id: "image-gen",
+    path: "/batch-images",
+    label: "Image Gen",
+    icon: <ImageIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 20,
+  }),
+  page({
+    id: "image-edit",
+    path: "/image-edit",
+    label: "Image Edit",
+    icon: <FaceRetouchingNaturalIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 25,
+  }),
+  page({
+    id: "image-to-3d",
+    path: "/image-to-3d",
+    label: "3D",
+    icon: <ViewInArIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 45,
+  }),
+  page({
+    id: "upscaling",
+    path: "/upscaling",
+    label: "Upscaling",
+    icon: <AutoFixHighIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 40,
+  }),
+  page({
+    id: "infographic",
+    path: "/infographic",
+    label: "Infographic",
+    icon: <InsertChartOutlinedIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 30,
+  }),
+  page({
+    id: "video-gen",
+    path: "/video",
+    label: "Video Gen",
+    icon: <VideoCameraBackIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 10,
+  }),
+  page({
+    id: "video-editor",
+    path: "/video-editor",
+    label: "Video Editor",
+    icon: <MovieFilterIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 60,
+  }),
+  page({
+    id: "video-text",
+    path: "/video-text-overlay",
+    label: "Video Text",
+    icon: <TextFieldsIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 70,
+  }),
+  page({
+    id: "video-gif",
+    path: "/video-to-gif",
+    label: "Video to GIF",
+    icon: <GifBoxIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 75,
+  }),
+  page({
+    id: "audio",
+    path: "/audio",
+    label: "Audio Studio",
+    icon: <GraphicEqIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 50,
+  }),
+  page({
+    id: "varkvid",
+    path: "/varkvid",
+    label: "VarkVid",
+    icon: <MovieCreationIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 58,
+  }),
+  page({
+    id: "music-video",
+    path: "/music-video",
+    label: "Music Video",
+    icon: <MusicVideoIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 100,
+  }),
+  page({
+    id: "film-crew",
+    path: "/film-crew",
+    label: "Film Crew",
+    icon: <LocalMoviesIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 80,
+  }),
+  page({
+    id: "cast",
+    path: "/cast",
+    label: "Cast & LoRA",
+    icon: <AccountBoxIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 90,
+  }),
+
+  page({
+    id: "clients",
+    path: "/clients",
+    label: "Clients",
+    icon: <AccountBoxIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 10,
+  }),
+  page({
+    id: "projects",
+    path: "/projects",
+    label: "Projects",
+    icon: <FolderIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 20,
+  }),
+  page({
+    id: "websites",
+    path: "/websites",
+    label: "Websites",
+    icon: <LanguageIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 30,
+  }),
+  // Next to WordPress Sites and Pages (40, 50) in the Work bar; listed in the
+  // sidebar too, which has no WordPress entries.
+  page({
+    id: "social-accounts",
+    path: "/social/accounts",
+    label: "Social Accounts",
+    icon: <AlternateEmailIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 52,
+  }),
+  page({
+    id: "social-posts",
+    path: "/social/posts",
+    label: "Social Posts",
+    icon: <DynamicFeedIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 54,
+  }),
+  page({
+    id: "outreach",
+    path: "/outreach",
+    label: "Outreach",
+    icon: <CampaignIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 80,
+  }),
+  page({
+    id: "filegen",
+    path: "/file-generation",
+    label: "File Gen",
+    icon: <PetsIcon />,
+    sidebarGroup: "Work",
+    menu: "Agents",
+    workspace: "agents",
+    stripOrder: 60,
+  }),
+  page({
+    id: "csvgen",
+    path: "/content-library",
+    label: "Content Output",
+    icon: <LibraryBooksIcon />,
+    sidebarGroup: "Work",
+    menu: "Library",
+    workspace: "library",
+    stripOrder: 30,
+  }),
+  page({
+    id: "jobs",
+    path: "/tasks",
+    label: "Jobs",
+    icon: <QueueIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 60,
+  }),
+  page({
+    id: "activity",
+    path: "/activity",
+    label: "Activity",
+    icon: <MonitorHeartIcon />,
+    sidebarGroup: "Work",
+    menu: "Work",
+    workspace: "work",
+    stripOrder: 70,
+  }),
+
+  page({
     id: "code-editor",
     path: "/code-editor",
     label: "Code Editor",
@@ -178,7 +427,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
   page({
     id: "self-improvement",
     path: "/self-improvement",
-    label: "Self-improvement",
+    label: "Self-Improvement",
     icon: <HealingIcon />,
     sidebarGroup: "Code",
     menu: "Agents",
@@ -188,215 +437,11 @@ export const CORE_NAV_CATALOG = Object.freeze([
   }),
 
   page({
-    id: "film-crew",
-    path: "/film-crew",
-    label: "Film Crew",
-    icon: <LocalMoviesIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 80,
-  }),
-  page({
-    id: "cast",
-    path: "/cast",
-    label: "Cast & LoRA",
-    icon: <AccountBoxIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 90,
-  }),
-  page({
-    id: "music-video",
-    path: "/music-video",
-    label: "Music Video",
-    icon: <MusicVideoIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 100,
-  }),
-  page({
-    id: "video-editor",
-    path: "/video-editor",
-    label: "Video Editor",
-    icon: <MovieFilterIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 60,
-  }),
-  page({
-    id: "video-gen",
-    path: "/video",
-    label: "Video Gen",
-    icon: <VideoCameraBackIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 10,
-  }),
-  page({
-    id: "image-gen",
-    path: "/batch-images",
-    label: "Image Gen",
-    icon: <ImageIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 20,
-  }),
-  page({
-    id: "infographic",
-    path: "/infographic",
-    label: "Infographic",
-    icon: <InsertChartOutlinedIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 30,
-  }),
-  page({
-    id: "upscaling",
-    path: "/upscaling",
-    label: "Upscaling",
-    icon: <AutoFixHighIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 40,
-  }),
-  page({
-    id: "audio",
-    path: "/audio",
-    label: "Audio Studio",
-    icon: <GraphicEqIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 50,
-  }),
-  page({
-    id: "video-text",
-    path: "/video-text-overlay",
-    label: "Video Text",
-    icon: <TextFieldsIcon />,
-    sidebarGroup: "Studio",
-    menu: "Studio",
-    workspace: "studio",
-    stripOrder: 70,
-  }),
-
-  page({
-    id: "clients",
-    path: "/clients",
-    label: "Clients",
-    icon: <AccountBoxIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 10,
-  }),
-  page({
-    id: "projects",
-    path: "/projects",
-    label: "Projects",
-    icon: <FolderIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 20,
-  }),
-  page({
-    id: "websites",
-    path: "/websites",
-    label: "Websites",
-    icon: <LanguageIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 30,
-  }),
-  page({
-    id: "jobs",
-    path: "/tasks",
-    label: "Jobs",
-    icon: <QueueIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 60,
-  }),
-  page({
-    id: "activity",
-    path: "/activity",
-    label: "Activity",
-    icon: <MonitorHeartIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 70,
-  }),
-  page({
-    id: "outreach",
-    path: "/outreach",
-    label: "Outreach",
-    icon: <CampaignIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 80,
-  }),
-  // Next to WordPress Sites and Pages (40, 50) in the Work bar; listed in the
-  // sidebar too, which has no WordPress entries.
-  page({
-    id: "social-accounts",
-    path: "/social/accounts",
-    label: "Social Accounts",
-    icon: <AlternateEmailIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 52,
-  }),
-  page({
-    id: "social-posts",
-    path: "/social/posts",
-    label: "Social Posts",
-    icon: <DynamicFeedIcon />,
-    sidebarGroup: "Management",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 54,
-  }),
-
-  page({
-    id: "rules",
-    path: "/rules",
-    label: "Rules & Prompts",
-    icon: <RuleFolderIcon />,
-    sidebarGroup: "Configuration",
-    menu: "Agents",
-    workspace: "agents",
-    stripOrder: 80,
-  }),
-  page({
-    id: "agent-tools",
-    path: "/tools",
-    label: "Agent Tools",
-    icon: <BuildIcon />,
-    sidebarGroup: "Configuration",
-    menu: "Agents",
-    workspace: "agents",
-    stripOrder: 20,
-  }),
-  page({
     id: "agents",
     path: "/agents",
     label: "Agents",
     icon: <SmartToyIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "Agents",
     menu: "Agents",
     workspace: "agents",
     stripOrder: 10,
@@ -406,47 +451,59 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/agents/memory",
     label: "Agent Memory",
     icon: <MemoryIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "Agents",
     menu: "Agents",
     workspace: "agents",
     stripOrder: 15,
   }),
   page({
-    id: "filegen",
-    path: "/file-generation",
-    label: "FileGen",
-    icon: <PetsIcon />,
-    sidebarGroup: "Configuration",
+    id: "agent-tools",
+    path: "/tools",
+    label: "Agent Tools",
+    icon: <BuildIcon />,
+    sidebarGroup: "Agents",
     menu: "Agents",
     workspace: "agents",
-    stripOrder: 60,
+    stripOrder: 20,
   }),
   page({
-    id: "csvgen",
-    path: "/content-library",
-    label: "CSVGen",
-    icon: <LibraryBooksIcon />,
-    sidebarGroup: "Configuration",
-    menu: "Library",
-    workspace: "library",
-    stripOrder: 30,
+    id: "rules",
+    path: "/rules",
+    label: "Rules & Prompts",
+    icon: <RuleFolderIcon />,
+    sidebarGroup: "Agents",
+    menu: "Agents",
+    workspace: "agents",
+    stripOrder: 80,
   }),
   page({
     id: "autoresearch",
     path: "/autoresearch",
     label: "Autoresearch",
     icon: <ScienceIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "Agents",
     menu: "Agents",
     workspace: "agents",
     stripOrder: 50,
   }),
   page({
+    id: "approvals",
+    path: "/approvals",
+    label: "Approvals",
+    icon: <RuleIcon />,
+    sidebarGroup: "Agents",
+    menu: "Agents",
+    workspace: "agents",
+    stripOrder: 70,
+    badge: "pendingApprovals",
+  }),
+
+  page({
     id: "plugins",
     path: "/plugins",
     label: "Plugins",
     icon: <ExtensionIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "System",
     menu: "View",
     workspace: "system",
     stripOrder: 20,
@@ -456,28 +513,17 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/connections",
     label: "Connections",
     icon: <HubIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "System",
     menu: "View",
     workspace: "system",
     stripOrder: 30,
-  }),
-  page({
-    id: "approvals",
-    path: "/approvals",
-    label: "Approvals",
-    icon: <RuleIcon />,
-    sidebarGroup: "Configuration",
-    menu: "Agents",
-    workspace: "agents",
-    stripOrder: 70,
-    badge: "pendingApprovals",
   }),
   page({
     id: "settings",
     path: "/settings",
     label: "Settings",
     icon: <SettingsIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "System",
     menu: "File",
     workspace: "system",
     stripOrder: 10,
@@ -499,7 +545,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/training",
     label: "Training",
     icon: <SchoolIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "Agents",
     menu: "Agents",
     workspace: "agents",
     stripOrder: 30,
@@ -507,7 +553,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
   softwarePage({
     id: "upload",
     path: "/upload",
-    label: "Upload",
+    label: "Import",
     icon: <UploadFileIcon />,
     sidebarGroup: "Main",
     menu: "File",
@@ -529,7 +575,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/wordpress/sites",
     label: "WordPress Sites",
     icon: <WebAssetIcon />,
-    sidebarGroup: "Management",
+    sidebarGroup: "Work",
     menu: "Work",
     workspace: "work",
     stripOrder: 40,
@@ -539,7 +585,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/wordpress/pages",
     label: "WordPress Pages",
     icon: <DescriptionIcon />,
-    sidebarGroup: "Management",
+    sidebarGroup: "Work",
     menu: "Work",
     workspace: "work",
     stripOrder: 50,
@@ -549,7 +595,7 @@ export const CORE_NAV_CATALOG = Object.freeze([
     path: "/dev-tools",
     label: "System Dashboard",
     icon: <BugReportIcon />,
-    sidebarGroup: "Configuration",
+    sidebarGroup: "System",
     menu: "View",
     workspace: "system",
     stripOrder: 50,
@@ -707,6 +753,34 @@ export function catalogToNavGroups(catalog) {
   }
 
   return groups;
+}
+
+/**
+ * Sidebar placement for extension groups. A group labelled like one of the
+ * brand's groups adds its items to the end of that group. Any other group
+ * sits just above the brand's last group, which holds settings, unless it
+ * sets `placement: "top"`: a vertical whose pages are the product lists first.
+ */
+export function mergeSidebarGroups(brandGroups, extensionGroups = []) {
+  if (!extensionGroups.length) return brandGroups;
+  const merged = brandGroups.map((group) => ({ ...group, items: [...group.items] }));
+  const top = [];
+  const middle = [];
+  const byLabel = new Map(merged.map((group) => [group.label, group]));
+  for (const group of extensionGroups) {
+    const items = group.items || [];
+    const existing = byLabel.get(group.label);
+    if (existing) {
+      existing.items.push(...items);
+      continue;
+    }
+    const added = { label: group.label, items: [...items] };
+    byLabel.set(group.label, added);
+    (group.placement === "top" ? top : middle).push(added);
+  }
+  const tail = merged.length > 1 ? merged.slice(-1) : [];
+  const head = merged.length > 1 ? merged.slice(0, -1) : merged;
+  return [...top, ...head, ...middle, ...tail];
 }
 
 /** Pages pinned to the right of the workspace bar, in catalog order. */

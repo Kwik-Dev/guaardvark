@@ -14,6 +14,8 @@ from pathlib import Path
 from celery import current_task
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
+from backend.utils import file_kinds
+from backend.services.code_retrieval import STORED_ON_DEMAND
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -93,6 +95,63 @@ def update_document_status(document_id, status, error_message=None):
 # Returned by enhanced_code_aware_indexing when the document was left PENDING
 # for a later attempt: not a success, and not the document's fault.
 DEFERRED = "deferred"
+# Audio and video: kept and shown, with nothing to search.
+STORED_ONLY = "stored_only"
+# Compiled or binary: the row is already marked ERROR with the reason.
+UNREADABLE = "unreadable"
+
+
+def _file_sha256(file_path):
+    digest = hashlib.sha256()
+    with open(file_path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _index_without_text(file_path, document, document_id, update_progress):
+    """Media, build output and binary files have no text to store. Images still go
+    to the vector index, whose image reader describes them; audio and video are
+    stored only; compiled and binary files are refused with the reason."""
+    kind = file_kinds.kind_of(file_path)
+    if kind not in (file_kinds.MEDIA, file_kinds.BUILD_ARTIFACT):
+        kind = 'binary'
+    metadata = {
+        'file_type': kind,
+        'language': 'unknown',
+        'content_hash': _file_sha256(file_path),
+        'processed_at': datetime.datetime.now().isoformat(),
+        'indexing_method': 'no_text',
+    }
+    session = get_db_session()
+    try:
+        session.execute(text("""
+            UPDATE documents
+            SET content = NULL, is_code_file = FALSE, file_metadata = :file_metadata, error_message = NULL
+            WHERE id = :document_id
+        """), {"file_metadata": json.dumps(metadata), "document_id": document_id})
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+    if file_kinds.is_image(file_path):
+        update_progress(90, f'Describing image for search: {document["filename"]}')
+        from backend.services.indexing_service import add_file_to_index_by_id, vector_store_fallback_reason
+        if add_file_to_index_by_id(file_path, document_id):
+            return True
+        reason = vector_store_fallback_reason()
+        if reason:
+            update_document_status(document_id, "PENDING", f"Waiting for the vector store: {reason}")
+            return DEFERRED
+        return False
+    if kind == file_kinds.MEDIA:
+        logger.info(f"Stored media document {document_id} ('{document['filename']}'): nothing to read as text")
+        return STORED_ONLY
+    update_document_status(document_id, "ERROR", "Compiled or binary file: there is no text to read")
+    return UNREADABLE
 
 
 def enhanced_code_aware_indexing(file_path, document, document_id, update_progress):
@@ -106,8 +165,18 @@ def enhanced_code_aware_indexing(file_path, document, document_id, update_progre
             logger.error(f"File not found: {file_path}")
             return False
 
-        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-            content = f.read()
+        if file_kinds.never_read_as_text(file_path):
+            return _index_without_text(file_path, document, document_id, update_progress)
+
+        # PDF and Office files are parsed from the file by the vector indexer.
+        # Their bytes are not text: decoded as UTF-8 they are mojibake, which
+        # must not be stored as the document's content or shown to a model.
+        parsed_format = os.path.splitext(file_path)[1].lower() in file_kinds.PARSED_DOCUMENT_EXTENSIONS
+        if parsed_format:
+            content = ""
+        else:
+            with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+                content = f.read()
 
         # Postgres text columns reject NUL (0x00) bytes ("A string literal cannot
         # contain NUL characters"), which silently failed the whole index for files
@@ -119,8 +188,7 @@ def enhanced_code_aware_indexing(file_path, document, document_id, update_progre
 
         # Determine file type and language
         file_ext = os.path.splitext(file_path)[1].lower()
-        code_extensions = {'.js', '.jsx', '.ts', '.tsx', '.py', '.java', '.cpp', '.c', '.h', '.cs', '.php', '.rb', '.go', '.rs', '.swift', '.kt', '.scala'}
-        is_code_file = file_ext in code_extensions
+        is_code_file = file_kinds.is_code(file_path)
 
         update_progress(80, f'Processing content using CodeChunker strategy for {document["filename"]}')
 
@@ -160,7 +228,8 @@ def enhanced_code_aware_indexing(file_path, document, document_id, update_progre
                     SET content = :content, is_code_file = :is_code_file, index_status = :index_status, indexed_at = :indexed_at,
                         file_metadata = :file_metadata, error_message = NULL
                     WHERE id = :document_id
-                """), {"content": content, "is_code_file": False, "index_status": 'INDEXING',
+                """), {"content": None if parsed_format else content,
+                       "is_code_file": False, "index_status": 'INDEXING',
                        "indexed_at": None,
                        "file_metadata": json.dumps(metadata), "document_id": document_id})
                 logger.info(f"Enhanced text file indexing completed for document {document_id}: {metadata['line_count']} lines")
@@ -188,10 +257,13 @@ def enhanced_code_aware_indexing(file_path, document, document_id, update_progre
                 # is not going to index better next time. The pipeline returns a plain
                 # boolean, so the emptiness check happens here against the content
                 # already read above.
-                if not (content or "").strip():
+                if not parsed_format and not (content or "").strip():
                     vector_outcome = "empty"
                     logger.info(f"Document {document_id} stored but had no content — nothing to vector-index")
-                elif add_file_to_index_by_id(file_path, document_id):
+                elif (added := add_file_to_index_by_id(file_path, document_id)) == STORED_ON_DEMAND:
+                    vector_outcome = "on_demand"
+                    logger.info(f"Document {document_id} is code: stored for reading in place, not embedded")
+                elif added:
                     vector_outcome = "indexed"
                     logger.info(f"Successfully added document {document_id} to vector index")
                     update_progress(95, f'Vector indexing complete for {document["filename"]}')
@@ -218,6 +290,8 @@ def enhanced_code_aware_indexing(file_path, document, document_id, update_progre
             if vector_outcome == "failed":
                 logger.error(f"Document {document_id}: content stored but vector indexing FAILED — not searchable")
                 return False
+            if vector_outcome == "on_demand":
+                return STORED_ONLY
             if vector_outcome == "deferred":
                 # Nothing is wrong with the document: the persisted vector store is
                 # not in use in this worker (embedding backend unreachable at start).
@@ -271,9 +345,7 @@ def simple_index_document(file_path, document_id):
         try:
             # Determine if this is a code file based on extension
             file_ext = os.path.splitext(file_path)[1].lower()
-            code_extensions = {'.js', '.jsx', '.ts', '.tsx', '.py', '.java', '.cpp', '.c', '.h', '.cs', '.php', '.rb', '.go', '.rs', '.swift', '.kt', '.scala'}
-
-            is_code_file = file_ext in code_extensions
+            is_code_file = file_kinds.is_code(file_path)
 
             if is_code_file:
                 logger.info(f"Processing as code file: {file_path}")
@@ -334,8 +406,66 @@ def simple_index_document(file_path, document_id):
 
 def ping():
     """Simple ping task for health checking"""
-    logger.info("Ping task received")
+    logger.debug("Ping task received")
     return "pong"
+
+def index_one_document(document_id, update_progress=None) -> dict:
+    """Index one document and leave its row in its final state.
+
+    The routine every indexing path shares: content, content hash and the
+    code-file flag are stored, media and binaries are kept without text, code is
+    read in place under code_retrieval=on_demand, and the rest is embedded.
+    Returns {"status", "message", "filename"}, status one of indexed, stored,
+    deferred (left PENDING for the vector store), unreadable or error.
+    """
+    update_progress = update_progress or (lambda *_args, **_kwargs: None)
+    document = get_document_by_id(document_id)
+    if not document:
+        return {"status": "error", "message": f"Document {document_id} not found", "filename": None}
+    filename = document["filename"]
+    update_progress(65, f'Document found: {filename}, starting indexing...')
+    upload_dir = os.environ.get('GUAARDVARK_UPLOAD_DIR', os.path.join(STORAGE_DIR, 'uploads'))
+    # document paths are uploads-relative; tolerate a stray leading slash,
+    # which os.path.join would otherwise treat as an absolute path
+    full_file_path = os.path.join(upload_dir, document['file_path'].lstrip('/'))
+
+    update_progress(70, f'Processing file content for {filename}')
+    fallback_reason = None
+    try:
+        outcome = enhanced_code_aware_indexing(full_file_path, document, document_id, update_progress)
+    except Exception as e:
+        logger.error(f"Enhanced indexing failed: {e}, falling back to simple indexing")
+        # The fallback records file metadata; it adds nothing to the vector
+        # index, so it never makes the document searchable.
+        simple_index_document(full_file_path, document_id)
+        outcome = False
+        fallback_reason = f"Indexing failed for {filename}: {e}"
+
+    if outcome == STORED_ONLY:
+        update_document_status(document_id, "STORED")
+        return {"status": "stored", "message": f"Stored {filename}", "filename": filename}
+    if outcome == UNREADABLE:
+        return {"status": "unreadable",
+                "message": f"{filename} is compiled or binary: there is no text to read",
+                "filename": filename}
+    if outcome == DEFERRED:
+        return {"status": "deferred",
+                "message": f"Indexing deferred for {filename}: vector store not in use; left PENDING",
+                "filename": filename}
+    if outcome:
+        update_progress(90, f'Finalizing indexing for {filename}')
+        update_document_status(document_id, "INDEXED")
+        return {"status": "indexed", "message": f"Indexed {filename}", "filename": filename}
+
+    try:
+        from backend.services.indexing_service import no_content_reason
+        reason = no_content_reason(document_id)
+    except Exception:
+        reason = None
+    error_msg = reason or fallback_reason or f"Indexing failed for document {document_id}"
+    update_document_status(document_id, "ERROR", error_msg)
+    return {"status": "error", "message": error_msg, "filename": filename, "no_content": bool(reason)}
+
 
 def index_document_task(document_id, process_id=None):
     """Index a document without any Flask dependencies"""
@@ -363,7 +493,7 @@ def index_document_task(document_id, process_id=None):
     from backend.services import job_arbiter
     job_arbiter.yield_point("indexing", document_id, label=f"Indexing document {document_id}")
 
-    logger.info(f"Starting isolated indexing task for document {document_id} with process ID: {process_id}")
+    logger.debug(f"Starting isolated indexing task for document {document_id} with process ID: {process_id}")
 
     # Get progress system for updates
     progress_system = None
@@ -393,7 +523,7 @@ def index_document_task(document_id, process_id=None):
                             {"document_id": document_id, "process_id": process_id},
                             process_id=process_id,
                         )
-                        logger.info(f"Successfully created process {process_id} in worker (created_id: {created_id})")
+                        logger.debug(f"Successfully created process {process_id} in worker (created_id: {created_id})")
                     except Exception as create_error:
                         logger.warning(f"Could not create process via API: {create_error}, will use updates directly")
                 else:
@@ -416,98 +546,38 @@ def index_document_task(document_id, process_id=None):
                 logger.warning(f"Failed to update progress: {e}")
 
     try:
-        # Update progress: Starting
         update_progress(55, f'Starting indexing for document {document_id}')
-        logger.info(f'Starting indexing for document {document_id}')
-        
-        # Get document from database
-        update_progress(60, f'Loading document metadata for {document_id}')
-        document = get_document_by_id(document_id)
-        if not document:
-            error_msg = f"Document {document_id} not found"
-            logger.error(error_msg)
+        outcome = index_one_document(document_id, update_progress)
+        filename = outcome.get("filename") or f"document {document_id}"
+        status = outcome["status"]
+
+        if status == "stored":
             if progress_system:
-                progress_system.error_process(process_id, error_msg)
-            return {'error': error_msg}
-
-        logger.info(f"Found document: {document['filename']}")
-
-        # Log progress
-        update_progress(65, f'Document found: {document["filename"]}, starting indexing...')
-        logger.info(f'Document found: {document["filename"]}, starting indexing...')
-        
-        # Construct full file path
-        upload_dir = os.environ.get('GUAARDVARK_UPLOAD_DIR', os.path.join(STORAGE_DIR, 'uploads'))
-        # document paths are uploads-relative; tolerate a stray leading slash,
-        # which os.path.join would otherwise treat as an absolute path
-        full_file_path = os.path.join(upload_dir, document['file_path'].lstrip('/'))
-        
-        # Index the document using enhanced code-aware processing
-        update_progress(70, f'Processing file content for {document["filename"]}')
-        fallback_reason = None
-        try:
-            # Use the enhanced indexing that works with the existing CodeChunker system
-            success = enhanced_code_aware_indexing(full_file_path, document, document_id, update_progress)
-        except Exception as e:
-            logger.error(f"Enhanced indexing failed: {e}, falling back to simple indexing")
-            update_progress(75, f'Using fallback indexing due to error for {document["filename"]}')
-            # The fallback records file metadata; it adds nothing to the vector
-            # index, so it never makes the document searchable.
-            simple_index_document(full_file_path, document_id)
-            success = False
-            fallback_reason = f"Indexing failed for {document['filename']}: {e}"
-
-        if success == DEFERRED:
-            message = f"Indexing deferred for {document['filename']}: vector store not in use; left PENDING"
-            logger.warning(message)
-            if progress_system:
-                progress_system.error_process(process_id, message)
+                progress_system.complete_process(process_id, f'Stored {filename} (nothing to search)')
             return {'process_id': process_id, 'document_id': document_id,
-                    'filename': document['filename'], 'status': 'deferred'}
+                    'filename': filename, 'status': 'stored'}
 
-        if success:
-            # Update progress: Finalizing
-            update_progress(90, f'Finalizing indexing for {document["filename"]}')
-            logger.info(f'Indexing completed for {document["filename"]}')
-
-            # Update document status in database
-            update_document_status(document_id, "INDEXED")
-
-            logger.info(f"Successfully indexed {document['filename']} for {process_id}")
-
-            # Complete the progress
-            update_progress(100, f'Indexing completed for {document["filename"]}', "complete")
+        if status == "deferred":
+            logger.warning(outcome["message"])
             if progress_system:
-                progress_system.complete_process(process_id, f'Successfully indexed {document["filename"]}')
+                progress_system.error_process(process_id, outcome["message"])
+            return {'process_id': process_id, 'document_id': document_id,
+                    'filename': filename, 'status': 'deferred'}
 
-            logger.info(f'Successfully indexed {document["filename"]}')
-
-            return {
-                'process_id': process_id,
-                'document_id': document_id,
-                'filename': document['filename'],
-                'status': 'completed'
-            }
-        else:
-            try:
-                from backend.services.indexing_service import no_content_reason
-                reason = no_content_reason(document_id)
-            except Exception:
-                reason = None
-            error_msg = reason or fallback_reason or f"Indexing failed for document {document_id}"
-            logger.error(error_msg)
-
-            # Update document status
-            update_document_status(document_id, "ERROR", error_msg)
-
-            # Complete with error
+        if status == "indexed":
+            update_progress(100, f'Indexing completed for {filename}', "complete")
             if progress_system:
-                progress_system.error_process(process_id, error_msg)
+                progress_system.complete_process(process_id, f'Successfully indexed {filename}')
+            logger.info(f'Successfully indexed {filename}')
+            return {'process_id': process_id, 'document_id': document_id,
+                    'filename': filename, 'status': 'completed'}
 
-            logger.error(f'Indexing failed: {error_msg}')
+        error_msg = outcome["message"]
+        logger.error(f'Indexing failed: {error_msg}')
+        if progress_system:
+            progress_system.error_process(process_id, error_msg)
+        return {'error': error_msg}
 
-            return {'error': error_msg}
-            
     except Exception as e:
         error_msg = f"Unexpected error during indexing: {str(e)}"
         logger.error(error_msg, exc_info=True)

@@ -3,7 +3,7 @@
 import typer
 
 from llx import output
-from llx.client import LlxConnectionError, LlxError, get_client
+from llx.client import LlxError, get_client
 from llx.global_opts import get_global_json, get_global_server
 from llx.media_preview import extract_media_path, play_audio
 from llx.theme import make_console
@@ -20,12 +20,32 @@ def _unwrap(data):
     return data.get("data", data) if isinstance(data, dict) else data
 
 
+def voice_rows(data) -> list[dict]:
+    """GET /api/audio-foundry/voices as table rows: the saved (cloned) voices
+    first, then Kokoro's built-in voices in catalog order."""
+    data = data if isinstance(data, dict) else {}
+    rows = []
+    for voice in data.get("saved") or []:
+        rows.append({"id": voice.get("id", ""), "name": voice.get("label", ""),
+                     "group": "My voices", "status": "saved voice"})
+    kokoro = data.get("kokoro") if isinstance(data.get("kokoro"), dict) else {}
+    for group in kokoro.get("groups") or []:
+        for voice in group.get("voices") or []:
+            if group.get("language_installed") is False:
+                status = f"install {group.get('language') or 'its language'} first"
+            else:
+                status = "not installed" if voice.get("installed") is False else "installed"
+            rows.append({"id": voice.get("id", ""), "name": voice.get("label", ""),
+                         "group": group.get("label", ""), "status": status})
+    return rows
+
+
 @audio_app.command("voices")
 def audio_voices(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
-    """List available TTS voices."""
+    """List the voices speech can use: your saved voices, then the built-in ones."""
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
     try:
@@ -33,41 +53,49 @@ def audio_voices(
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": data})
             return
-        voices = data.get("voices", data) if isinstance(data, dict) else data
-        if isinstance(voices, list):
-            rows = []
-            for v in voices:
-                if isinstance(v, dict):
-                    rows.append({"id": v.get("id", v.get("name", "")), "name": v.get("name", ""), "engine": v.get("engine", "")})
-                else:
-                    rows.append({"id": str(v), "name": str(v), "engine": ""})
-            output.print_table(rows, title="Voices")
-        else:
-            output.print_kv(data if isinstance(data, dict) else {"voices": voices})
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+        output.print_table(voice_rows(data), columns=["id", "name", "group", "status"], title="Voices")
+        output.print_hint('Speak with one: guaardvark audio tts "Hello" --voice <id>')
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
+
+
+def _system_voice(client) -> str:
+    """The system voice chosen in Settings, or '' when none is set or the
+    server does not have the setting."""
+    try:
+        data = _unwrap(client.get("/api/audio-foundry/system-voice"))
+    except LlxError:
+        return ""
+    return str(data.get("voice") or "") if isinstance(data, dict) else ""
 
 
 @audio_app.command("tts")
 def audio_tts(
     text: str = typer.Argument(..., help="Text to speak"),
-    no_play: bool = typer.Option(False, "--no-play"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    voice: str = typer.Option(None, "--voice", help="A voice id from 'guaardvark audio voices': "
+                              "a built-in voice (af_heart) or a saved voice (clone:my-voice.wav). "
+                              "Default: the system voice, when one is set"),
+    no_play: bool = typer.Option(False, "--no-play", help="Make the file without playing it"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
-    """Generate speech from text (Audio Foundry, falls back to /api/voice)."""
+    """Generate speech from text (Audio Foundry; with no voice chosen, falls back to /api/voice)."""
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
     client = _client(server)
     try:
-        try:
-            data = client.post("/api/audio-foundry/generate/voice", json={"text": text})
-        except LlxError:
-            data = client.post("/api/voice/text-to-speech", json={"text": text})
+        body = {"text": text}
+        voice_id = (voice or "").strip() or _system_voice(client)
+        if voice_id:
+            # The other speech route would answer in a different voice, so a
+            # chosen voice is spoken by Audio Foundry or reported as failed.
+            body["voice_id"] = voice_id
+            data = client.post("/api/audio-foundry/generate/voice", json=body)
+        else:
+            try:
+                data = client.post("/api/audio-foundry/generate/voice", json=body)
+            except LlxError:
+                data = client.post("/api/voice/text-to-speech", json=body)
         result = _unwrap(data)
         if json_out or output.is_pipe():
             output.print_json({"status": "success", "data": result})
@@ -81,12 +109,8 @@ def audio_tts(
                 console.print(f"[llx.dim]Playing with {player}[/llx.dim]")
         elif path:
             console.print(f"[llx.dim]{path}[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @audio_app.command("music")
@@ -97,8 +121,8 @@ def audio_music(
     instrumental: bool = typer.Option(False, "--instrumental", help="No vocals"),
     wait: bool = typer.Option(False, "--wait", "-w", help="Wait for the song, then play it"),
     no_play: bool = typer.Option(False, "--no-play", help="With --wait: do not play it"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Generate a song (ACE-Step in Audio Foundry)."""
     import time
@@ -134,30 +158,32 @@ def audio_music(
             while info["status"] not in TERMINAL:
                 time.sleep(2)
                 info = read_job(client, job_id)
+        failed = info["status"] != "completed" or not info.get("files")
         if json_out or output.is_pipe():
-            output.print_json({"status": "success", "data": {k: v for k, v in info.items() if k != "raw"}})
+            data = {k: v for k, v in info.items() if k != "raw"}
+            if failed:
+                from llx.commands.jobs import job_failure_json
+                output.print_json(job_failure_json(data))
+                raise typer.Exit(output.EXIT_JOB_FAILED)
+            output.print_json({"status": "success", "data": data})
             return
-        if info["status"] != "completed" or not info.get("files"):
+        if failed:
             output.print_error(str(info.get("error") or f"Song {info['status']}"), code="JOB_FAILED")
-            raise typer.Exit(1)
+            raise typer.Exit(output.EXIT_JOB_FAILED)
         path = info["files"][0]
         output.print_success(f"Song ready: {Path(path).name}")
         player = play_audio(path, no_play=no_play)
         if player:
             console.print(f"[llx.dim]Playing with {player}[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @audio_app.command("sfx")
 def audio_sfx(
     prompt: str = typer.Argument(..., help="SFX / ambience description"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Generate a sound effect."""
     json_out = json_out or get_global_json()
@@ -171,12 +197,8 @@ def audio_sfx(
         output.print_success("SFX generation started")
         if isinstance(result, dict) and result.get("job_id"):
             console.print(f"[llx.dim]Job: {result['job_id']}[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @audio_app.command("play")

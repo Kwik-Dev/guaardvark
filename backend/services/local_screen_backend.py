@@ -7,13 +7,15 @@ All operations target a specific X11 display (default :99 virtual display)
 so they never leak to the user's real screen.
 """
 
+import functools
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import mss
 from PIL import Image
@@ -21,6 +23,20 @@ from PIL import Image
 from backend.services.screen_interface import ScreenInterface
 
 logger = logging.getLogger(__name__)
+
+# Every backend instance in the process drives the same pointer. A gesture is
+# several xdotool calls (move, then press), so two callers interleaving (the
+# agent loop and a person using the Agent Screen) could press at each other's
+# position. One lock makes each gesture whole.
+_pointer_lock = threading.RLock()
+
+
+def _whole_gesture(method):
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with _pointer_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class LocalScreenBackend(ScreenInterface):
@@ -111,6 +127,7 @@ class LocalScreenBackend(ScreenInterface):
         cursor_pos = self.cursor_position()
         return image, cursor_pos
 
+    @_whole_gesture
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> Dict[str, Any]:
         """Click at coordinates on the virtual display."""
         try:
@@ -155,6 +172,34 @@ class LocalScreenBackend(ScreenInterface):
 
     _BTN_MAP = {"left": "1", "middle": "2", "right": "3"}
 
+    def mouse_down(self, x: int, y: int, button: str = "left") -> Dict[str, Any]:
+        """Move to (x, y) and press a button without releasing it.
+
+        The caller owns the release: a button left down wedges the X
+        session's input, so pair every call with mouse_up().
+        """
+        return self._press(x, y, button, "mousedown", "mouse_down")
+
+    def mouse_up(self, x: Optional[int], y: Optional[int], button: str = "left") -> Dict[str, Any]:
+        """Release a button, at (x, y) if given, else where the pointer is."""
+        return self._press(x, y, button, "mouseup", "mouse_up")
+
+    @_whole_gesture
+    def _press(self, x: Optional[int], y: Optional[int], button: str,
+               command: str, action_name: str) -> Dict[str, Any]:
+        try:
+            if x is not None and y is not None:
+                r = self._xdotool("mousemove", "--screen", "0", str(x), str(y))
+                if r.returncode != 0:
+                    return {"success": False, "error": r.stderr.strip() or "mousemove failed"}
+            r = self._xdotool(command, self._BTN_MAP.get(button, "1"))
+            if r.returncode != 0:
+                return {"success": False, "error": r.stderr.strip() or f"{command} failed"}
+            return {"success": True, "action": action_name, "x": x, "y": y, "button": button}
+        except Exception as e:
+            logger.error(f"{action_name} at ({x}, {y}) failed: {e}")
+            return {"success": False, "error": str(e)}
+
     def double_click(self, x: int, y: int, button: str = "left") -> Dict[str, Any]:
         """Native double-click via xdotool --repeat. Both clicks fire
         within the ~80ms window so JS `dblclick` listeners trigger.
@@ -166,6 +211,7 @@ class LocalScreenBackend(ScreenInterface):
         """Native triple-click via xdotool --repeat (line/paragraph select)."""
         return self._repeat_click(x, y, button=button, repeat=3, action_name="triple_click")
 
+    @_whole_gesture
     def _repeat_click(self, x: int, y: int, button: str, repeat: int,
                       action_name: str, delay_ms: int = 80) -> Dict[str, Any]:
         try:
@@ -185,6 +231,7 @@ class LocalScreenBackend(ScreenInterface):
             logger.error(f"{action_name} at ({x}, {y}) failed: {e}")
             return {"success": False, "error": str(e)}
 
+    @_whole_gesture
     def stroke(self, points, button: str = "left", step_px: int = 6) -> Dict[str, Any]:
         """Press at the first point, move through the rest, release.
 
@@ -222,6 +269,7 @@ class LocalScreenBackend(ScreenInterface):
             logger.error(f"Stroke failed: {e}")
             return {"success": False, "error": str(e)}
 
+    @_whole_gesture
     def drag(self, from_x: int, from_y: int, to_x: int, to_y: int,
              button: str = "left", duration_ms: int = 300) -> Dict[str, Any]:
         """Press at (from), interpolate smoothly to (to) over duration_ms,
@@ -336,14 +384,22 @@ class LocalScreenBackend(ScreenInterface):
             logger.error(f"Paste failed: {e}")
             return {"success": False, "error": str(e)}
 
-    def type_text(self, text: str, interval: float = 0.08) -> Dict[str, Any]:
+    def type_text(
+        self, text: str, interval: float = 0.08, key_delays: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
         """Type text on the virtual display.
 
         Long text takes the clipboard-paste path when xclip is available
         (sub-second, robust to rich editors). Otherwise, splits into chunks
         small enough to fit under the xdotool subprocess timeout.
+
+        ``key_delays`` (seconds to wait before each character, one per
+        character) types one key at a time at that rhythm instead, never by
+        paste: a caller that must look like a person typing passes it.
         """
         try:
+            if key_delays is not None and len(key_delays) == len(text):
+                return self._type_keys(text, key_delays)
             if len(text) >= self._PASTE_THRESHOLD and shutil.which("xclip"):
                 return self._paste_text(text)
 
@@ -355,23 +411,49 @@ class LocalScreenBackend(ScreenInterface):
             for chunk in chunks:
                 if not chunk:
                     continue
-                # `--` ends xdotool's option parsing so chunks starting with `-`
-                # (markdown bullets, hyphenated leads) don't get eaten as flags.
-                if wid:
-                    r = self._xdotool("type", "--window", wid, "--clearmodifiers", "--delay", delay_ms, "--", chunk)
-                else:
-                    r = self._xdotool("type", "--clearmodifiers", "--delay", delay_ms, "--", chunk)
-                if r.returncode != 0:
-                    err = r.stderr.strip() or f"xdotool type exited with code {r.returncode}"
-                    logger.error(f"Type failed at {typed}/{len(text)}: {err}")
-                    return {"success": False, "error": err, "typed": typed}
-                typed += len(chunk)
+                # A line break is pressed as Return: `xdotool type` does not
+                # deliver "\n" to Firefox's rich editors, which ran paragraphs
+                # together (measured 2026-11-11 in Reddit's comment box).
+                for piece in re.split(r"(\n)", chunk):
+                    if not piece:
+                        continue
+                    if piece == "\n":
+                        r = self._xdotool("key", "--clearmodifiers", "Return")
+                    # `--` ends xdotool's option parsing so pieces starting with `-`
+                    # (markdown bullets, hyphenated leads) don't get eaten as flags.
+                    elif wid:
+                        r = self._xdotool("type", "--window", wid, "--clearmodifiers", "--delay", delay_ms, "--", piece)
+                    else:
+                        r = self._xdotool("type", "--clearmodifiers", "--delay", delay_ms, "--", piece)
+                    if r.returncode != 0:
+                        err = r.stderr.strip() or f"xdotool type exited with code {r.returncode}"
+                        logger.error(f"Type failed at {typed}/{len(text)}: {err}")
+                        return {"success": False, "error": err, "typed": typed}
+                    typed += len(piece)
                 if len(chunks) > 1:
                     time.sleep(0.05)  # brief settle so rich editors digest each chunk
             return {"success": True, "action": "type", "length": len(text), "chunks": len(chunks)}
         except Exception as e:
             logger.error(f"Type failed: {e}")
             return {"success": False, "error": str(e)}
+
+    def _type_keys(self, text: str, key_delays: List[float]) -> Dict[str, Any]:
+        """Type ``text`` one key at a time, waiting ``key_delays[i]`` before key i."""
+        wid = self._get_window_id()
+        for typed, (char, wait) in enumerate(zip(text, key_delays)):
+            if wait > 0:
+                time.sleep(wait)
+            if char == "\n":
+                r = self._xdotool("key", "--clearmodifiers", "Return")
+            elif wid:
+                r = self._xdotool("type", "--window", wid, "--clearmodifiers", "--delay", "0", "--", char)
+            else:
+                r = self._xdotool("type", "--clearmodifiers", "--delay", "0", "--", char)
+            if r.returncode != 0:
+                err = r.stderr.strip() or f"xdotool exited with code {r.returncode}"
+                logger.error(f"Type failed at {typed}/{len(text)}: {err}")
+                return {"success": False, "error": err, "typed": typed}
+        return {"success": True, "action": "type", "length": len(text), "rhythm": True}
 
     def wait_until_settled(
         self,
@@ -508,6 +590,7 @@ class LocalScreenBackend(ScreenInterface):
             logger.error(f"Hotkey failed {keys}: {e}")
             return {"success": False, "error": str(e)}
 
+    @_whole_gesture
     def scroll(self, x: int, y: int, amount: int = -3) -> Dict[str, Any]:
         """Scroll at position on the virtual display."""
         try:
@@ -518,21 +601,30 @@ class LocalScreenBackend(ScreenInterface):
                 return {"success": False, "error": err}
 
             # xdotool: button 4 = scroll up, button 5 = scroll down
-            if amount < 0:
-                btn, count = "5", abs(amount)  # scroll down
-            else:
-                btn, count = "4", abs(amount)  # scroll up
-
-            for _ in range(count):
-                r = self._xdotool("click", btn)
+            btn = "5" if amount < 0 else "4"
+            count = abs(int(amount))
+            if count:
+                r = self._xdotool("click", "--repeat", str(count), "--delay", "15", btn)
                 if r.returncode != 0:
                     err = r.stderr.strip() or f"scroll click failed (rc={r.returncode})"
                     return {"success": False, "error": err}
 
-            return {"success": True, "action": "scroll", "amount": amount}
+            return {"success": True, "action": "scroll", "amount": amount, "x": x, "y": y}
         except Exception as e:
             logger.error(f"Scroll failed: {e}")
             return {"success": False, "error": str(e)}
+
+    def active_window_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        """(x, y, width, height) of the focused window, or None."""
+        try:
+            r = self._xdotool("getactivewindow", "getwindowgeometry", "--shell")
+            if r.returncode != 0:
+                return None
+            vals = dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+            rect = tuple(int(vals[k]) for k in ("X", "Y", "WIDTH", "HEIGHT"))
+            return rect if rect[2] > 0 and rect[3] > 0 else None
+        except Exception:
+            return None
 
     def screen_size(self) -> Tuple[int, int]:
         """Return virtual display dimensions."""

@@ -2,13 +2,14 @@ import React, { useEffect } from "react";
 import PropTypes from "prop-types";
 import { Link as RouterLink } from "react-router-dom";
 import {
-  Alert,
+
   Box,
   Button,
   Divider,
   FormControlLabel,
   LinearProgress,
   Link,
+  ListSubheader,
   MenuItem,
   Popover,
   Switch,
@@ -17,6 +18,7 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
+import CollapsibleAlert from "../common/CollapsibleAlert";
 import { useShallow } from "zustand/react/shallow";
 import { useVoice } from "../../contexts/VoiceContext";
 import { useVoiceSession, useVoiceSessionState } from "../../contexts/VoiceSessionContext";
@@ -26,10 +28,14 @@ import {
   ACTIVATION_MODES,
   ACTIVATION_MODE_HELP,
   ACTIVATION_MODE_LABELS,
+  groupReplyVoices,
+  isSavedVoiceId,
+  savedVoiceClipName,
   updateVoiceSettings,
 } from "../../config/voiceDefaults";
 import { describeVoicePhase, OUTCOME_LABELS } from "../../utils/voicePhase";
 import brand from "../../config/brand";
+import { useUiTranslation, Trans } from "../../i18n";
 
 // The worklet's RMS for ordinary speech sits well under 0.3; scale it to the bar.
 const LEVEL_SCALE = 300;
@@ -54,6 +60,7 @@ const PLACEMENTS = {
 };
 
 const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) => {
+  const { t } = useUiTranslation();
   const voice = useVoiceSession();
   const state = useVoiceSessionState(
     useShallow((s) => ({
@@ -80,14 +87,40 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
   useEffect(() => {
     if (open && refreshVoices) refreshVoices().catch(() => {});
   }, [open, refreshVoices]);
-  const installedVoices = availableVoices.filter((v) => v.available !== false);
+  // The person's own saved voices, then the voices of the engine that speaks now.
+  const { saved: myVoices, builtIn } = groupReplyVoices(availableVoices);
+  const installedVoices = builtIn.filter((v) => v.available !== false);
+  const selectableVoices = [...myVoices.filter((v) => v.available !== false), ...installedVoices];
   // /voices lists the engine that speaks replies now, so the choice reaches it.
   const engineLabel = ENGINE_LABELS[voiceEngine] || voiceEngine || null;
-  const savedVoiceListed = installedVoices.some((v) => v.id === settings.voice);
+  // A saved voice stays the choice while it cannot speak (Audio Foundry
+  // stopped, or the voice removed): the chooser says why instead of
+  // switching to another voice.
+  const ownVoiceChosen = isSavedVoiceId(settings.voice);
+  const ownVoice = ownVoiceChosen ? myVoices.find((v) => v.id === settings.voice) : null;
+  const ownVoiceGone = ownVoiceChosen && !ownVoice;
+  const ownVoiceStopped = Boolean(ownVoice) && ownVoice.available === false;
+  const savedVoiceListed = ownVoiceChosen || selectableVoices.some((v) => v.id === settings.voice);
   const effectiveVoice = savedVoiceListed
     ? settings.voice
     : installedVoices.some((v) => v.id === defaultVoice) ? defaultVoice : "";
   const effectiveVoiceName = installedVoices.find((v) => v.id === effectiveVoice)?.name || effectiveVoice;
+
+  const chooseVoice = (voiceId) => {
+    // A click on a group heading in the list carries no voice.
+    if (voiceId) updateVoiceSettings({ voice: voiceId });
+  };
+
+  let voiceHelp;
+  if (ownVoiceGone) {
+    voiceHelp = t("voice.session.ownVoiceGone", { name: savedVoiceClipName(settings.voice) });
+  } else if (ownVoiceStopped) {
+    voiceHelp = t("voice.session.ownVoiceStopped", { name: ownVoice.name || ownVoice.id });
+  } else if (!savedVoiceListed && effectiveVoice) {
+    voiceHelp = engineLabel
+      ? t("voice.session.savedVoiceMissing", { engine: engineLabel, voice: effectiveVoiceName })
+      : t("voice.session.savedVoiceMissingThisEngine", { voice: effectiveVoiceName });
+  }
   const { title, hint } = describeVoicePhase(state, { systemName, mode });
   const running = Boolean(state.session);
   const fixInSettings = state.errorCode === "model" || state.errorCode === "mic-off";
@@ -106,46 +139,48 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
         {title}
       </Typography>
       {hint && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
           {hint}
         </Typography>
       )}
       <LinearProgress
         variant="determinate"
         value={Math.min(100, level * LEVEL_SCALE)}
-        aria-label="Microphone level"
+        aria-label={t("voice.listening.meterLabel")}
         sx={{ my: 1.5, height: 6, borderRadius: 1 }}
       />
 
       {state.error && (
-        <Alert
+        <CollapsibleAlert
           severity={state.errorCode === "denied" ? "warning" : "error"}
           sx={{ mb: 1.5, py: 0 }}
           onClose={() => voice.clearError()}
           action={
             fixInSettings ? (
               <Button component={RouterLink} to="/settings#settings-voice" size="small" color="inherit" onClick={onClose}>
-                Settings
+                {t("voice.session.settings")}
               </Button>
             ) : undefined
           }
         >
           {state.error}
-        </Alert>
+        </CollapsibleAlert>
       )}
       {state.notice && !state.error && (
-        <Typography variant="caption" color="warning.main" sx={{ display: "block", mb: 1 }}>
+        <Typography variant="caption" sx={{ color: "warning.main", display: "block", mb: 1 }}>
           {state.notice.message}
         </Typography>
       )}
 
       {state.lastTranscript && (
         <Box sx={{ mb: 1.5 }}>
-          <Typography variant="caption" color="text.secondary">
-            Last heard ({OUTCOME_LABELS[state.lastTranscript.outcome] || state.lastTranscript.outcome})
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>
+            {t("voice.session.lastHeard", {
+              outcome: OUTCOME_LABELS[state.lastTranscript.outcome] || state.lastTranscript.outcome,
+            })}
           </Typography>
           <Typography variant="body2" sx={{ fontStyle: "italic", wordBreak: "break-word" }}>
-            “{state.lastTranscript.text}”
+            {t("voice.session.heardText", { text: state.lastTranscript.text })}
           </Typography>
         </Box>
       )}
@@ -153,7 +188,7 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
       <Box sx={{ display: "flex", gap: 1, mb: 1.5 }}>
         {running ? (
           <Button variant="contained" color="error" size="small" onClick={() => voice.stop()}>
-            Stop listening
+            {t("voice.session.stopListening")}
           </Button>
         ) : (
           <Button
@@ -161,20 +196,20 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
             size="small"
             onClick={() => voice.start(mode === "handsfree" ? "handsfree" : "utterance")}
           >
-            {mode === "handsfree" ? "Start listening" : "Talk now"}
+            {mode === "handsfree" ? t("voice.session.startListening") : t("voice.session.talkNow")}
           </Button>
         )}
         {state.speaking && (
           <Button variant="outlined" size="small" onClick={() => voice.stopSpeaking()}>
-            Stop speaking
+            {t("voice.session.stopSpeaking")}
           </Button>
         )}
       </Box>
 
       <Divider sx={{ mb: 1.5 }} />
 
-      <Typography variant="caption" color="text.secondary">
-        Mic button
+      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+        {t("voice.listening.micButton")}
       </Typography>
       <ToggleButtonGroup
         exclusive
@@ -190,7 +225,7 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
           </ToggleButton>
         ))}
       </ToggleButtonGroup>
-      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+      <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.5 }}>
         {ACTIVATION_MODE_HELP[mode]}
       </Typography>
 
@@ -204,7 +239,7 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
             onChange={(e) => updateVoiceSettings({ wakeWordEnabled: e.target.checked })}
           />
         }
-        label={<Typography variant="body2">Wait for “Hey {systemName}”</Typography>}
+        label={<Typography variant="body2">{t("voice.session.wakeToggle", { systemName })}</Typography>}
       />
       <FormControlLabel
         control={
@@ -214,25 +249,43 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
             onChange={(e) => updateVoiceSettings({ ttsEnabled: e.target.checked })}
           />
         }
-        label={<Typography variant="body2">Speak replies</Typography>}
+        label={<Typography variant="body2">{t("voice.session.speakReplies")}</Typography>}
       />
-      {installedVoices.length > 0 && (
+      {(selectableVoices.length > 0 || myVoices.length > 0 || ownVoiceChosen) && (
         <TextField
           select
           size="small"
           fullWidth
-          label={engineLabel ? `Reply voice (${engineLabel})` : "Reply voice"}
+          label={engineLabel && !ownVoiceChosen ? t("voice.session.replyVoiceEngine", { engine: engineLabel }) : t("voice.session.replyVoice")}
           value={effectiveVoice}
-          onChange={(e) => updateVoiceSettings({ voice: e.target.value })}
+          onChange={(e) => chooseVoice(e.target.value)}
           disabled={!settings.ttsEnabled}
-          helperText={
-            !savedVoiceListed && effectiveVoice
-              ? `Your saved voice is not one of ${engineLabel || "this engine"}'s; replies use ${effectiveVoiceName} until you pick one.`
-              : undefined
-          }
+          helperText={voiceHelp}
           sx={{ mt: 1 }}
-          SelectProps={{ MenuProps: { sx: { zIndex: 1600 } } }}
+          slotProps={{
+            select: { MenuProps: { sx: { zIndex: 1600 } } }
+          }}
         >
+          {(myVoices.length > 0 || ownVoiceGone) && (
+            <ListSubheader sx={{ lineHeight: "28px" }}>{t("voice.session.myVoices")}</ListSubheader>
+          )}
+          {ownVoiceGone && (
+            <MenuItem value={settings.voice} disabled>
+              {t("voice.session.ownVoiceGoneOption", { name: savedVoiceClipName(settings.voice) })}
+            </MenuItem>
+          )}
+          {myVoices.map((v) => (
+            <MenuItem key={v.id} value={v.id} disabled={v.available === false}>
+              {v.available === false
+                ? t("voice.session.ownVoiceStoppedOption", { name: v.name || v.id })
+                : v.name || v.id}
+            </MenuItem>
+          ))}
+          {(myVoices.length > 0 || ownVoiceGone) && installedVoices.length > 0 && (
+            <ListSubheader sx={{ lineHeight: "28px" }}>
+              {t("voice.session.builtInVoices")}
+            </ListSubheader>
+          )}
           {installedVoices.map((v) => (
             <MenuItem key={v.id} value={v.id}>
               {v.name || v.id}
@@ -240,32 +293,33 @@ const VoiceSessionPopover = ({ anchorEl, open, onClose, placement = "below" }) =
           ))}
         </TextField>
       )}
-      {settings.ttsEnabled && installedVoices.length === 0 && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
-          No voice is installed: replies cannot be spoken until one is installed in{" "}
-          <Link component={RouterLink} to="/settings#settings-voice" onClick={onClose}>
-            Voice settings
-          </Link>
-          , or Audio Foundry runs with a Kokoro voice pack installed.
+      {settings.ttsEnabled && selectableVoices.length === 0 && !ownVoiceChosen && (
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: 0.5 }}>
+          <Trans
+            i18nKey="voice.session.noVoiceInstalled"
+            components={{
+              settingsLink: <Link component={RouterLink} to="/settings#settings-voice" onClick={onClose} />,
+            }}
+          />
         </Typography>
       )}
       {speakError && (
-        <Alert severity="warning" sx={{ mt: 1, py: 0, fontSize: "0.75rem" }}>
+        <CollapsibleAlert severity="warning" sx={{ mt: 1, py: 0, fontSize: "0.75rem" }}>
           {speakError}
-        </Alert>
+        </CollapsibleAlert>
       )}
 
       <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mt: 1.5 }}>
-        <Typography variant="caption" color="text.secondary">
-          Ctrl+Shift+Space: tap to start or stop, hold to talk
+        <Typography variant="caption" sx={{ color: "text.secondary" }}>
+          {t("voice.session.shortcutHint")}
         </Typography>
       </Box>
       <Box sx={{ display: "flex", gap: 2, mt: 0.5 }}>
         <Link component={RouterLink} to="/voice-chat" variant="body2" onClick={onClose}>
-          Voice page
+          {t("voice.session.voicePage")}
         </Link>
         <Link component={RouterLink} to="/settings#settings-voice" variant="body2" onClick={onClose}>
-          Voice settings
+          {t("voice.session.voiceSettings")}
         </Link>
       </Box>
     </Popover>

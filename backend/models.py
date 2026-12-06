@@ -24,7 +24,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship  # Ensure relationship is imported
 
-from backend.utils.clock import utcnow
+from backend.utils.clock import iso_local, iso_utc, utcnow
+from backend.utils.display_paths import display_path, display_text
 
 logger = logging.getLogger(__name__)
 db = SQLAlchemy()
@@ -406,12 +407,10 @@ class Task(db.Model):
     target_website = db.Column(db.String(2048), nullable=True)  # Store target website URL
     competitor_url = db.Column(db.String(2048), nullable=True)  # Store competitor website URL for analysis
 
+    # created_at is local wall time like the other models; updated_at is naive
+    # UTC, which every status writer and the stuck-task sweep rely on.
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(), index=True)
-    updated_at = db.Column(
-        db.DateTime,
-        default=lambda: datetime.now(),
-        onupdate=lambda: datetime.now(),
-    )
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
     project_id = db.Column(
         db.Integer,
         db.ForeignKey("projects.id", name="fk_task_project_id", ondelete="SET NULL"),
@@ -449,6 +448,8 @@ class Task(db.Model):
     task_handler = db.Column(db.String(100), nullable=True, index=True)
     handler_config = db.Column(db.JSON, nullable=True)
     progress = db.Column(db.Integer, nullable=True, default=0)  # 0-100
+    # Place in the night shift's line, set by dragging; lowest runs first.
+    queue_rank = db.Column(db.Float, nullable=True)
     # Generated output from the task handler — LLM reply, tool output, etc.
     # Written by unified_task_executor.update_task_result() on successful runs.
     result = db.Column(db.Text, nullable=True)
@@ -505,6 +506,7 @@ class Task(db.Model):
             "competitor_url": self.competitor_url,
             # Scheduler fields
             "schedule_type": self.schedule_type,
+            "queue_rank": self.queue_rank,
             "cron_expression": self.cron_expression,
             "next_run_at": self.next_run_at.isoformat() if self.next_run_at else None,
             "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
@@ -538,6 +540,12 @@ class SocialOutreachLog(db.Model):
     status = db.Column(db.String(40), nullable=False, default="drafted", index=True)
     grade_score = db.Column(db.Float, nullable=True)
     abort_reason = db.Column(db.String(512), nullable=True)
+    # What the draft answers, as JSON ({title, text, author, community, why}),
+    # kept when the Content agent writes its text over the recon payload.
+    source_json = db.Column(db.Text, nullable=True)
+    # The image the draft posts with, as JSON ({document_id, path, alt});
+    # see social_outreach/infographics.media_for.
+    media_json = db.Column(db.Text, nullable=True)
     task_id = db.Column(
         db.Integer,
         db.ForeignKey("tasks.id", name="fk_social_outreach_task_id", ondelete="SET NULL"),
@@ -580,6 +588,10 @@ class Project(db.Model):
     content_strategy = db.Column(db.Text, nullable=True)  # Overall content approach
     deliverables = db.Column(db.Text, nullable=True)  # Expected outputs
     seo_strategy = db.Column(db.Text, nullable=True)  # SEO approach
+    # The project's folder on disk. Its code is listed, searched and read in
+    # place during the project's chats, and its GUAARDVARK.md is the project's
+    # instructions (backend/services/project_root.py).
+    root_path = db.Column(db.String(2048), nullable=True)
 
     created_at = db.Column(db.DateTime, default=lambda: datetime.now())
     updated_at = db.Column(
@@ -639,6 +651,7 @@ class Project(db.Model):
             "content_strategy": self.content_strategy,
             "deliverables": self.deliverables,
             "seo_strategy": self.seo_strategy,
+            "root_path": self.root_path,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "document_count": doc_count,
@@ -1017,6 +1030,9 @@ class LLMSession(db.Model):
     mode = db.Column(
         db.String(20), nullable=False, default="chat", server_default="chat"
     )
+    # Plan mode, independent of chat/agent mode: research with read-only
+    # tools, then act only on a plan the person approved (ChatPlan).
+    plan_mode = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_at = db.Column(db.DateTime, default=lambda: datetime.now())
     messages = db.relationship(
         "LLMMessage", backref="session", lazy="dynamic", cascade="all, delete-orphan"
@@ -1131,6 +1147,12 @@ class SymbolHit(db.Model):
         }
 
 
+def _shown_path(path):
+    """A stored path as a page prints it (checkout-relative or ``~/...``).
+    The sibling field keeps the real path for anything sent back."""
+    return display_path(path) if path else path
+
+
 class TrainingDataset(db.Model):
     __tablename__ = "training_datasets"
     id = db.Column(db.Integer, primary_key=True)
@@ -1153,6 +1175,7 @@ class TrainingDataset(db.Model):
             "name": self.name,
             "description": self.description,
             "path": self.path,
+            "display": {"path": _shown_path(self.path)},
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -1282,6 +1305,11 @@ class TrainingJob(db.Model):
             "checkpoint_path": self.checkpoint_path,
             "pid": self.pid,
             "is_resumable": self.is_resumable,
+            "display": {
+                "input_path": _shown_path(config.get("input_path")) if isinstance(config, dict) else None,
+                "gguf_path": _shown_path(self.gguf_path),
+                "error_message": display_text(self.error_message) if self.error_message else self.error_message,
+            },
         }
 
 
@@ -2990,7 +3018,7 @@ class AgentTaskRun(db.Model):
     brain = db.Column(db.String(128), nullable=True)
     eye = db.Column(db.String(128), nullable=True)
     unified = db.Column(db.Boolean, default=True)
-    mode = db.Column(db.String(16), default="api", index=True)  # chat | api | training
+    mode = db.Column(db.String(16), default="api", index=True)  # chat | lesson | api | training
     started_at = db.Column(db.DateTime, nullable=False)
     ended_at = db.Column(db.DateTime, nullable=False)
     total_seconds = db.Column(db.Float, default=0.0)
@@ -3953,6 +3981,81 @@ class WebsitePage(db.Model):
         return out
 
 
+class ChatPlan(db.Model):
+    """One revision of a plan written in plan mode, and how its run went.
+
+    A plan waits for the person (awaiting_approval) and then runs step by
+    step (executing). A revision supersedes the one before it; a run ends
+    done, or paused when a step failed, was stopped or the backend restarted.
+    Approving is an atomic status change, so two tabs cannot run one plan twice.
+    """
+    __tablename__ = "chat_plans"
+    id = db.Column(db.String(32), primary_key=True)
+    session_id = db.Column(
+        db.String(36),
+        db.ForeignKey("llm_sessions.id", name="fk_chatplan_session_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    project_id = db.Column(db.Integer, nullable=True)
+    parent_id = db.Column(db.String(32), nullable=True)
+    revision = db.Column(db.Integer, nullable=False, default=1)
+    # awaiting_approval | superseded | rejected | executing | paused | done
+    status = db.Column(db.String(24), nullable=False, default="awaiting_approval", index=True)
+    # step_failed | stopped | interrupted, while status is paused
+    paused_reason = db.Column(db.String(24), nullable=True)
+    objective = db.Column(db.Text, nullable=False)
+    goal = db.Column(db.Text, nullable=True)
+    # [{index, title, action, kind, tools, done_when, route, status, summary, error, request_id}]
+    steps = db.Column(db.JSON, nullable=False, default=list)
+    checks = db.Column(db.JSON, nullable=False, default=list)
+    risks = db.Column(db.JSON, nullable=False, default=list)
+    questions = db.Column(db.JSON, nullable=False, default=list)
+    warnings = db.Column(db.JSON, nullable=False, default=list)
+    markdown = db.Column(db.Text, nullable=True)
+    # Saved picture URLs the objective came with, so a step can use them after
+    # the approval wait.
+    attachments = db.Column(db.JSON, nullable=False, default=list)
+    options = db.Column(db.JSON, nullable=False, default=dict)
+    # ask | allow_plan_tools
+    approval_mode = db.Column(db.String(24), nullable=True)
+    granted_tools = db.Column(db.JSON, nullable=False, default=list)
+    model = db.Column(db.String(160), nullable=True)
+    wording_sha = db.Column(db.String(16), nullable=True)
+    # schema | json | repair | list | user_edit
+    compose_path = db.Column(db.String(16), nullable=True)
+    research = db.Column(db.JSON, nullable=False, default=dict)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    approved_at = db.Column(db.DateTime, nullable=True)
+    finished_at = db.Column(db.DateTime, nullable=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "parent_id": self.parent_id,
+            "revision": self.revision,
+            "status": self.status,
+            "paused_reason": self.paused_reason,
+            "objective": self.objective,
+            "goal": self.goal,
+            "steps": list(self.steps or []),
+            "checks": list(self.checks or []),
+            "risks": list(self.risks or []),
+            "questions": list(self.questions or []),
+            "warnings": list(self.warnings or []),
+            "markdown": self.markdown,
+            "approval_mode": self.approval_mode,
+            "granted_tools": list(self.granted_tools or []),
+            "model": self.model,
+            "wording_sha": self.wording_sha,
+            "compose_path": self.compose_path,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "approved_at": self.approved_at.isoformat() if self.approved_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+        }
+
+
 class SuspendedChatState(db.Model):
     """Holds ReACT loop state when blocked on HITL approval."""
     __tablename__ = "suspended_chat_state"
@@ -4001,13 +4104,14 @@ class InboundScan(db.Model):
     payload = db.Column(db.Text)
     pending_fix_id = db.Column(db.Integer, index=True)
     decided_by = db.Column(db.String(80))
-    decided_at = db.Column(db.DateTime)
+    decided_at = db.Column(db.DateTime)  # local wall time (datetime.now()); created_at is naive UTC
     decision_note = db.Column(db.Text)
 
     def to_dict(self, include_payload: bool = False) -> dict:
+        """The row for the API; every time carries an explicit offset."""
         out = {
             "id": self.id,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": iso_utc(self.created_at),
             "source": self.source,
             "subject": self.subject,
             "mode": self.mode,
@@ -4022,7 +4126,7 @@ class InboundScan(db.Model):
             "status": self.status,
             "pending_fix_id": self.pending_fix_id,
             "decided_by": self.decided_by,
-            "decided_at": self.decided_at.isoformat() if self.decided_at else None,
+            "decided_at": iso_local(self.decided_at),
             "decision_note": self.decision_note,
             "landable": bool(self.payload),
         }
@@ -4050,3 +4154,11 @@ class InboundBaseline(db.Model):
     accepted = db.Column(db.Text, nullable=False, default="[]")
     scan_id = db.Column(db.Integer)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
+
+
+# Pages that show these rows are told when they change (backend/utils/live_changes.py).
+from backend.utils import live_changes as _live_changes  # noqa: E402
+
+_live_changes.watch_model(SocialOutreachLog, "outreach")
+_live_changes.watch_model(PublishRecord, "publishes")
+_live_changes.watch_model(InboundScan, "inbound_scans")

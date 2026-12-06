@@ -74,12 +74,12 @@ def _resolve_path(target: str | Path, cwd: Path | None = None) -> Path:
 
 def _blocked_reason(path: Path) -> str | None:
     """Return human reason if path is unsafe to read/write, else None."""
-    try:
-        for root in BLOCKED_EXTERNAL_ROOTS:
+    for root in BLOCKED_EXTERNAL_ROOTS:
+        try:
             path.relative_to(root)
-            return f"blocked: inside system location '{root}'"
-    except ValueError:
-        pass
+        except ValueError:
+            continue
+        return f"blocked: inside system location '{root}'"
 
     parts = set(path.parts)
     for seg in BLOCKED_PATH_SEGMENTS:
@@ -355,6 +355,10 @@ def apply_search_replace(
 
     if old_text and old_text not in original:
         return {"success": False, "path": str(target), "error": "old_text not found in file (exact match required)"}
+    if old_text and not replace_all and original.count(old_text) > 1:
+        return {"success": False, "path": str(target), "error": (
+            f"old_text occurs {original.count(old_text)} times; quote more of the surrounding text so it "
+            "matches once")}
 
     # Create backup (even for new files, the "original" is empty)
     bak_path = target.with_name(target.name + f".bak-{int(time.time())}")

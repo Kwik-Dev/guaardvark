@@ -15,11 +15,11 @@ import {
   Stack,
 } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
-import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
+import DeleteOutlineIcon from "@mui/icons-material/DeleteOutlineOutlined";
 import MemoryIcon from "@mui/icons-material/Memory";
-import { io } from "socket.io-client";
-import { SOCKET_URL } from "../../api/apiClient";
+import { openSocket } from "../../api/sharedSocket";
 import { getGpuStatus, setGpuTier, evictGpuModel } from "../../api/gpuService";
+import { translate, useUiTranslation } from "../../i18n";
 
 // Color map for model types
 const MODEL_COLORS = {
@@ -30,18 +30,18 @@ const MODEL_COLORS = {
   whisper: "#ffd54f",
 };
 
-const TIERS = [
-  { value: "speed", label: "Speed" },
-  { value: "balanced", label: "Balanced" },
-  { value: "quality", label: "Quality" },
+const tierOptions = () => [
+  { value: "speed", menuLabel: translate("dashboard.gpu.tierMenu.speed") },
+  { value: "balanced", menuLabel: translate("dashboard.gpu.tierMenu.balanced") },
+  { value: "quality", menuLabel: translate("dashboard.gpu.tierMenu.quality") },
 ];
 
-const STATE_LABELS = {
-  loaded: "Loaded",
-  loading: "Loading...",
-  unloading: "Unloading...",
-  unloaded: "Idle",
-};
+const stateLabels = () => ({
+  loaded: translate("dashboard.gpu.states.loaded"),
+  loading: translate("dashboard.gpu.states.loading"),
+  unloading: translate("dashboard.gpu.states.unloading"),
+  unloaded: translate("dashboard.gpu.states.unloaded"),
+});
 
 const GpuStatusCard = React.forwardRef(
   (
@@ -55,6 +55,7 @@ const GpuStatusCard = React.forwardRef(
     },
     ref,
   ) => {
+    const { t } = useUiTranslation();
     const theme = useTheme();
     const [status, setStatus] = useState(null);
     const [tier, setTier] = useState("balanced");
@@ -70,7 +71,7 @@ const GpuStatusCard = React.forwardRef(
         setTier(data.quality_tier || "balanced");
         setError(null);
       } catch (e) {
-        setError("GPU status unavailable");
+        setError(t("dashboard.gpu.unavailable"));
       }
     }, []);
 
@@ -79,11 +80,7 @@ const GpuStatusCard = React.forwardRef(
       fetchStatus();
 
       try {
-        const socket = io(SOCKET_URL, {
-          reconnection: true,
-          reconnectionAttempts: 3,
-          transports: ["polling", "websocket"],
-        });
+        const socket = openSocket();
         socketRef.current = socket;
 
         socket.on("connect", () => {
@@ -141,15 +138,15 @@ const GpuStatusCard = React.forwardRef(
     const loadedModels = models.filter((m) => m.state === "loaded");
 
     const menuActions = [
-      { label: "Refresh", onClick: fetchStatus },
-      ...TIERS.map((t, idx) => ({
-        label: `${t.label} tier`,
-        checked: tier === t.value,
-        onClick: () => handleTierChange(null, t.value),
+      { label: t("common.refresh"), onClick: fetchStatus },
+      ...tierOptions().map((option, idx) => ({
+        label: option.menuLabel,
+        checked: tier === option.value,
+        onClick: () => handleTierChange(null, option.value),
         dividerBefore: idx === 0,
       })),
       ...loadedModels.map((m, idx) => ({
-        label: `Evict ${m.slot_id}`,
+        label: t("dashboard.gpu.evict", { model: m.slot_id }),
         onClick: () => handleEvict(m.slot_id),
         dividerBefore: idx === 0,
       })),
@@ -163,9 +160,9 @@ const GpuStatusCard = React.forwardRef(
         onToggleMinimize={onToggleMinimize}
         cardColor={cardColor}
         onCardColorChange={onCardColorChange}
-        title="GPU Memory"
+        title={t("dashboard.gpu.title")}
         titleBarActions={
-          <Tooltip title="Refresh">
+          <Tooltip title={t("common.refresh")}>
             <IconButton size="small" onClick={fetchStatus} sx={{ color: "inherit" }}>
               <MemoryIcon fontSize="small" />
             </IconButton>
@@ -185,10 +182,10 @@ const GpuStatusCard = React.forwardRef(
           {vram && (
             <Box sx={{ mb: 1.5 }}>
               <Box sx={{ display: "flex", justifyContent: "space-between", mb: 0.5 }}>
-                <Typography variant="caption" color="text.secondary">
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
                   VRAM
                 </Typography>
-                <Typography variant="caption" color="text.secondary">
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
                   {usedGb} / {totalGb} GB ({usedPct}%)
                 </Typography>
               </Box>
@@ -231,7 +228,7 @@ const GpuStatusCard = React.forwardRef(
                     })}
                   {/* Untracked / system */}
                   {vram && status?.untracked_vram_mb > 0 && (
-                    <Tooltip title={`System/Other: ${(status.untracked_vram_mb / 1024).toFixed(1)} GB`}>
+                    <Tooltip title={t("dashboard.gpu.systemOther", { size: (status.untracked_vram_mb / 1024).toFixed(1) })}>
                       <Box
                         sx={{
                           width: `${(status.untracked_vram_mb / vram.total_mb) * 100}%`,
@@ -248,8 +245,8 @@ const GpuStatusCard = React.forwardRef(
 
           {/* Quality Tier */}
           <Box sx={{ mb: 1.5 }}>
-            <Typography variant="caption" color="text.secondary" sx={{ mb: 0.5, display: "block" }}>
-              Quality Tier
+            <Typography variant="caption" sx={{ color: "text.secondary", mb: 0.5, display: "block" }}>
+              {t("dashboard.gpu.qualityTier")}
             </Typography>
             <ToggleButtonGroup
               value={tier}
@@ -260,13 +257,13 @@ const GpuStatusCard = React.forwardRef(
               sx={{ height: 28 }}
             >
               <ToggleButton value="speed" sx={{ fontSize: "0.7rem", py: 0 }}>
-                Speed
+                {t("dashboard.gpu.tiers.speed")}
               </ToggleButton>
               <ToggleButton value="balanced" sx={{ fontSize: "0.7rem", py: 0 }}>
-                Balanced
+                {t("dashboard.gpu.tiers.balanced")}
               </ToggleButton>
               <ToggleButton value="quality" sx={{ fontSize: "0.7rem", py: 0 }}>
-                Quality
+                {t("dashboard.gpu.tiers.quality")}
               </ToggleButton>
             </ToggleButtonGroup>
           </Box>
@@ -312,11 +309,11 @@ const GpuStatusCard = React.forwardRef(
                       size="small"
                       sx={{ height: 18, fontSize: "0.65rem", bgcolor: "transparent" }}
                     />
-                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.6rem" }}>
-                      {STATE_LABELS[m.state] || m.state}
+                    <Typography variant="caption" sx={{ color: "text.secondary", fontSize: "0.6rem" }}>
+                      {stateLabels()[m.state] || m.state}
                     </Typography>
                     {m.state === "loaded" && (
-                      <Tooltip title="Evict from GPU">
+                      <Tooltip title={t("dashboard.gpu.evictFromGpu")}>
                         <IconButton
                           size="small"
                           onClick={() => handleEvict(m.slot_id)}
@@ -330,8 +327,8 @@ const GpuStatusCard = React.forwardRef(
                 </Box>
               ))}
             {models.filter((m) => m.state !== "unloaded").length === 0 && (
-              <Typography variant="caption" color="text.secondary" sx={{ textAlign: "center", py: 1 }}>
-                No models loaded
+              <Typography variant="caption" sx={{ color: "text.secondary", textAlign: "center", py: 1 }}>
+                {t("dashboard.gpu.noModels")}
               </Typography>
             )}
           </Stack>

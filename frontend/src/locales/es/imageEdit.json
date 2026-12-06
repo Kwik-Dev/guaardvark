@@ -1,0 +1,233 @@
+{
+  "modes": {
+    "identity": "Nueva escena, mismo rostro",
+    "edit": "Editar la foto",
+    "expand": "Expandir",
+    "background": "Quitar fondo"
+  },
+  "modeHelp": {
+    "identity": "Conserva el rostro de tus fotos y sitúa a la persona en la escena que describas.",
+    "edit": "Cambia algo en la foto y mantiene el resto: misma imagen, misma pose.",
+    "expand": "Extiende la imagen más allá de sus bordes y rellena el área nueva para que coincida.",
+    "background": "Recorta al sujeto sobre un fondo transparente o sobre un color que elijas."
+  },
+  "unavailable": "No instalado",
+  "install": "Instalar",
+  "loading": "Leyendo lo que esta máquina puede hacer…",
+  "capabilitiesFailed": "No se pudo leer qué puede editar esta máquina: {{message}}",
+  "photos": {
+    "faces": "Fotos de rostros",
+    "facesHelp": "Hasta tres fotos de la misma persona. PuLID promedia sus rostros en un único parecido.",
+    "source": "Foto",
+    "editSource": "Foto a editar",
+    "references": "Fotos de referencia (opcional)",
+    "referencesHelp": "Otra persona, objeto o estilo para incluir en la edición. Solo Qwen-Image-Edit los utiliza.",
+    "add": "Añadir foto",
+    "addAnother": "Añadir otra",
+    "addReference": "Añadir una foto de referencia",
+    "drop": "Suelta una foto aquí, pega una o haz clic para elegir",
+    "uploading": "Subiendo…",
+    "remove": "Eliminar foto",
+    "uploadFailed": "No se pudo añadir la foto: {{message}}",
+    "notAnImage": "Ese archivo no es una imagen."
+  },
+  "people": {
+    "only": "Solo esta persona",
+    "onlyHelp": "Una sola renderización: todos en la imagen tendrán esta cara, así que describe una escena con esta persona sola.",
+    "others": "Con otras personas",
+    "othersHelp": "Primero se crea la escena. Luego haces clic en la cara que debe ser esta persona y solo esa cara cambia; los demás mantienen la suya.",
+    "second": "Segunda persona (opcional)",
+    "secondHelp": "Fotos de otra persona para poner en otra cara en la misma escena. Déjalo vacío para mantener a quien la escena genere.",
+    "addSecond": "Añadir foto de la segunda persona"
+  },
+  "scene": {
+    "title": "Elige las caras",
+    "help": "Haz clic en la cara que debe ser tu persona.",
+    "helpSecond": "Ahora haz clic en la cara de la segunda persona.",
+    "you": "Tu persona",
+    "second": "Segunda persona",
+    "pickFor": "Eligiendo:",
+    "apply": "Aplicar caras",
+    "newScene": "Nueva escena",
+    "noFaces": "No se encontraron caras en esta escena. Prueba con una nueva escena o con un plano más cercano en la descripción.",
+    "faceNumber": "Cara {{number}}"
+  },
+  "faces": {
+    "checking": "Buscando rostro…",
+    "found": "Rostro encontrado",
+    "foundMany": "{{count}} rostros: se usa el más grande",
+    "none": "No se encontró ningún rostro",
+    "noneHelp": "PuLID omitiría esta foto. Usa una donde el rostro sea más grande, esté enfocado y se vea de frente o en tres cuartos.",
+    "unavailable": "Verificación de rostro no disponible",
+    "showBox": "Mostrar el rostro encontrado"
+  },
+  "consent": {
+    "question": "¿Tienes derecho a usar la imagen de esta persona? Es tu propia foto o la persona aceptó este uso.",
+    "confirm": "Sí, puedo usarla",
+    "confirmed": "Permiso concedido",
+    "failed": "No se pudo guardar la confirmación: {{message}}"
+  },
+  "prompt": {
+    "identity": "La nueva escena",
+    "identityPlaceholder": "Un hombre conduciendo un convertible de los años 1950 por un bulevar de Los Ángeles, foto de película en blanco y negro",
+    "identityHelp": "Mantén el rostro a la vista: un plano medio o primer plano con el rostro hacia la cámara. En una vista amplia o trasera, la imagen no tiene dónde mostrarse.",
+    "edit": "Qué cambiar",
+    "editPlaceholder": "Ponle una bufanda roja al cuello",
+    "expand": "Qué muestra el área nueva (opcional)",
+    "expandPlaceholder": "Continúa la calle y las palmeras",
+    "framing": "Añadir a la escena:"
+  },
+  "framing": {
+    "faceToCamera": "rostro hacia la cámara",
+    "mediumCloseUp": "primer plano medio",
+    "threeQuarter": "vista en tres cuartos",
+    "lookingAtCamera": "mirando a la cámara"
+  },
+  "settings": {
+    "title": "Ajustes",
+    "size": "Tamaño",
+    "sizes": {
+      "portrait": "Retrato 768 × 1024",
+      "square": "Cuadrado 1024 × 1024",
+      "landscape": "Paisaje 1024 × 768",
+      "video": "Video 16:9 1360 × 768",
+      "fullhd": "Full HD 16:9 1920 × 1088",
+      "vertical": "Vertical Full HD 1088 × 1920"
+    },
+    "strength": "Fuerza de parecido",
+    "strengthHelp": "1.0 es el valor predeterminado. Un valor más alto mantiene el rostro con más fuerza y puede empezar a dominar la escena; uno más bajo permite que la escena cambie más el rostro.",
+    "seed": "Semilla",
+    "randomSeed": "Nueva semilla en cada ejecución",
+    "engine": "Modelo de edición",
+    "engineAuto": "Automático (mejor instalado)",
+    "steps": "Pasos",
+    "stepsHelp": "Deja en blanco para usar el recuento propio del modelo.",
+    "sides": "Píxeles a añadir",
+    "left": "Izquierda",
+    "right": "Derecha",
+    "top": "Superior",
+    "bottom": "Inferior",
+    "presetAll": "Todos los lados",
+    "presetWider": "Más ancho",
+    "presetTaller": "Más alto",
+    "insideFrame": "Solo FLUX.1 Kontext está instalado, por lo que la imagen mantiene su tamaño y la vista se ensancha en su interior. Qwen-Image-Edit añade lienzo real.",
+    "takes": "Tomas",
+    "takesHelp": "Cuántas versiones se encolan por ejecución. Cada una después de la primera recibe una semilla nueva.",
+    "takesTwoStep": "Con otras personas, crea una escena a la vez."
+  },
+  "run": {
+    "identity": "Generar",
+    "edit": "Aplicar edición",
+    "expand": "Expandir",
+    "background": "Eliminar fondo",
+    "needPhoto": "Añade una foto primero.",
+    "needFace": "Cada foto de rostro necesita un rostro que la comprobación pueda encontrar.",
+    "needConsent": "Confirma el parecido para cada foto de rostro.",
+    "needPrompt": "Describe lo que quieres.",
+    "needSides": "Elige cuánto extender al menos un lado.",
+    "startFailed": "No se pudo iniciar: {{message}}",
+    "identityScene": "Crear la escena"
+  },
+  "job": {
+    "running": "Trabajando… {{seconds}} s"
+  },
+  "result": {
+    "title": "Resultado",
+    "empty": "El resultado se muestra aquí. Tus fotos permanecen al lado para que puedas compararlas.",
+    "before": "Tu foto",
+    "beforeMany": "Tus fotos",
+    "after": "Resultado",
+    "failed": "No funcionó",
+    "open": "Abrir",
+    "download": "Descargar",
+    "useAsPhoto": "Editar este resultado",
+    "again": "Ejecutar de nuevo",
+    "reuseSeed": "Mantener semilla {{seed}}",
+    "seed": "Semilla {{seed}}",
+    "loras": "LoRAs: {{names}}",
+    "masked": "solo el área pintada"
+  },
+  "likeness": {
+    "strong": "Parecido {{score}}: fuerte",
+    "partial": "Parecido {{score}}: parcial",
+    "not_taken": "Parecido {{score}}: la cara no se aplicó",
+    "no_face": "No hay ninguna cara en el resultado para comparar",
+    "no_reference_face": "Sin medir: no se encontró ninguna cara en tus fotos",
+    "help": "Medido después de generar la imagen con el modelo de reconocimiento facial que usa PuLID: la cara del resultado frente a las fotos. Donde la cara se aplicó, las imágenes puntuaron entre 0.56 y 0.78; una persona distinta, 0.2 o menos.",
+    "onMany": "Esta cara acabó en {{count}} personas. Para ponerla en una sola, activa «Con otras personas».",
+    "retryPulid": "Reintentar con PuLID",
+    "retryPulidHelp": "Kontext cambió la cara. PuLID dibuja una nueva imagen alrededor de la cara en tus fotos."
+  },
+  "identityEngine": {
+    "pulid": "Imagen nueva (PuLID)",
+    "kontext": "Reescenificar la foto (Kontext)",
+    "pulidHelp": "Dibuja una nueva imagen alrededor de la cara. Ideal para disfraces y personajes.",
+    "kontextHelp": "Convierte tu foto en la nueva escena. Ideal para poner a la persona en un lugar nuevo o junto a otras personas. Usa la primera foto; describe a cualquier otra persona en la escena."
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "Tus LoRAs de {{family}}. Cada una está apagada hasta que la actives; el deslizador es su intensidad.",
+    "none": "No hay ningún LoRA de {{family}} instalado, y ese es el tipo que usa este modelo de edición.",
+    "add": "Añadir un LoRA",
+    "strengthOf": "Intensidad de {{name}}",
+    "max_one": "El máximo de LoRA que una edición admite es {{count}}.",
+    "max_other": "El máximo de LoRAs que una edición admite son {{count}}.",
+    "forOtherModels_one": "{{count}} LoRA más es para otro modelo, no para {{family}}.",
+    "forOtherModels_other": "{{count}} LoRAs más son para otros modelos, no para {{family}}."
+  },
+  "backdrop": {
+    "title": "Fondo",
+    "transparent": "Transparente",
+    "white": "Blanco",
+    "black": "Negro",
+    "custom": "Color",
+    "pick": "Color de fondo",
+    "help": "Transparente guarda un PNG sin fondo. Un color rellena el espacio detrás del sujeto."
+  },
+  "area": {
+    "paint": "Pinta el área a cambiar",
+    "change": "Repintar el área",
+    "remove": "Limpiar el área",
+    "off": "Sin un área pintada, la edición puede cambiar cualquier cosa en la foto.",
+    "on": "Solo cambia el área pintada. El resto de la foto se mantiene exactamente como está.",
+    "notThisModel": "El área pintada no es utilizada por este modelo de edición, por lo que se edita la foto completa. Qwen-Image-Edit sí la utiliza.",
+    "title": "Pinta el área a cambiar",
+    "help": "Pasa el pincel sobre la parte que la edición puede cambiar, un poco más allá de sus bordes. Di qué cambiar en el cuadro como de costumbre.",
+    "brush": "Pincel",
+    "eraser": "Borrador",
+    "size": "Tamaño del pincel",
+    "undo": "Deshacer",
+    "clear": "Limpiar",
+    "cancel": "Cancelar",
+    "done": "Usar esta área",
+    "canvas": "La foto sobre la que pintar",
+    "failed": "No se pudo guardar el área pintada: {{message}}"
+  },
+  "queue": {
+    "title": "Cola",
+    "active_one": "{{count}} activa",
+    "active_other": "{{count}} activas",
+    "waiting": "Esperando, posición {{position}} en la fila",
+    "stopping": "Deteniendo…",
+    "failed": "Fallido",
+    "cancelled": "Cancelado",
+    "retry": "Reintentar",
+    "cancel": "Sacar de la cola",
+    "stop": "Detener esta edición",
+    "dismiss": "Quitar de la lista",
+    "clear": "Limpiar fallidos y cancelados",
+    "listFailed": "No se pudo leer la lista de ediciones: {{message}}",
+    "cancelFailed": "No se pudo cancelar: {{message}}"
+  },
+  "history": {
+    "title": "Ediciones anteriores",
+    "help": "Haz clic en una para verla. Ajustar y reintentar devuelve sus fotos, palabras y Ajustes al formulario.",
+    "adjust": "Ajustar y reintentar",
+    "delete": "Eliminar esta edición",
+    "deleteConfirm": "¿Eliminar esta edición? Su imagen se borrará del disco.",
+    "deleteAction": "Eliminar",
+    "scene": "Escena",
+    "loaded": "Las fotos, palabras y Ajustes de esa edición están de nuevo en el formulario. Cambia lo que quieras y luego ejecútala.",
+    "loadFailed": "No se pudo cargar esa edición: {{message}}"
+  }
+}

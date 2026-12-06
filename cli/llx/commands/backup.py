@@ -3,7 +3,7 @@
 import typer
 from pathlib import Path
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.global_opts import get_global_server, get_global_json
 from llx.theme import make_console
 from llx import output
@@ -16,8 +16,8 @@ backup_app = typer.Typer(help="Backup and restore system data.", no_args_is_help
 def create_backup(
     backup_type: str = typer.Option("full", "--type", "-t", help="Backup type: full, data, code_release"),
     name: str = typer.Option(None, "--name", "-n", help="Custom backup name"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a system backup."""
     server = server or get_global_server()
@@ -46,18 +46,14 @@ def create_backup(
             filename = data.get("file", "?")
             output.print_success(f"Backup created: {filename}")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @backup_app.command("list")
 def list_backups(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List available backups on the server."""
     server = server or get_global_server()
@@ -75,25 +71,39 @@ def list_backups(
             console.print("[llx.dim]No backups found.[/llx.dim]")
         else:
             from llx.theme import make_table
-            table = make_table(title="Backups")
-            table.add_column("Filename")
-            for b in backups:
-                table.add_row(b)
-            console.print(table)
+            import time
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+            table = make_table(title=f"Backups ({len(backups)})")
+            table.add_column("Filename")
+            table.add_column("Type")
+            table.add_column("Size", justify="right")
+            table.add_column("Created")
+            total = 0
+            for b in backups:
+                if not isinstance(b, dict):
+                    table.add_row(str(b), "", "", "")
+                    continue
+                size = b.get("size") or 0
+                total += size
+                when = b.get("modified")
+                table.add_row(
+                    str(b.get("name", "")) + (" (pinned)" if b.get("pinned") else ""),
+                    str(b.get("type") or ""),
+                    f"{size / 1e9:.2f} GB" if size >= 1e8 else f"{size / 1e6:.1f} MB",
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(when)) if isinstance(when, (int, float)) else "",
+                )
+            console.print(table)
+            console.print(f"[llx.dim]{total / 1e9:.1f} GB in all[/llx.dim]")
+
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @backup_app.command("download")
 def download_backup(
     filename: str = typer.Argument(..., help="Backup filename to download"),
     dest: Path = typer.Option(Path("."), "--dest", "-d", help="Destination directory"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Download a backup file from the server."""
     server = server or get_global_server()
@@ -101,23 +111,19 @@ def download_backup(
     try:
         client = get_client(server)
         dest_file = dest / filename if dest.is_dir() else dest
-        client.download(f"/api/backups/{filename}/download", dest_file)
+        client.download(f"/api/backups/{filename}/download", dest_file, console=output.progress_console())
         output.print_success(f"Downloaded to {dest_file}")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @backup_app.command("restore")
 def restore_backup(
     file: Path = typer.Argument(..., help="Local backup ZIP file to restore"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Restore system from a backup file. This overwrites existing data."""
     server = server or get_global_server()
@@ -132,11 +138,7 @@ def restore_backup(
         output.print_error("Only .zip backup files are supported.", code="INVALID_ARGUMENT")
         raise typer.Exit(1)
 
-    if not force and not json_out:
-        confirm = typer.confirm(f"Restore from {file.name}? This will overwrite existing data")
-        if not confirm:
-            console.print("[llx.dim]Cancelled.[/llx.dim]")
-            raise typer.Exit(0)
+    output.confirm_destructive(f"Restore from {file.name}? This will overwrite existing data", force)
 
     try:
         client = get_client(server)
@@ -159,37 +161,25 @@ def restore_backup(
             if summary:
                 output.print_kv(summary, title="Restored Items")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @backup_app.command("delete")
 def delete_backup(
     filename: str = typer.Argument(..., help="Backup filename to delete"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a backup from the server."""
     server = server or get_global_server()
 
-    if not force:
-        confirm = typer.confirm(f"Delete backup {filename}?")
-        if not confirm:
-            console.print("[llx.dim]Cancelled.[/llx.dim]")
-            raise typer.Exit(0)
+    output.confirm_destructive(f"Delete backup {filename}?", force)
 
     try:
         client = get_client(server)
         client.delete(f"/api/backups/{filename}")
         output.print_success(f"Deleted {filename}")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

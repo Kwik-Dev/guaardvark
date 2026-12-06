@@ -5,7 +5,7 @@ from pathlib import Path
 import typer
 
 from llx import output
-from llx.client import LlxConnectionError, LlxError, get_client
+from llx.client import LlxError, get_client
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
 
@@ -35,8 +35,8 @@ def _script_text(script: str | None, file: str | None) -> str:
 
 @film_crew_app.command("list")
 def film_crew_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """List Film Crew productions."""
     json_out = json_out or get_global_json()
@@ -57,12 +57,8 @@ def film_crew_list(
         } for r in rows]
         output.print_table(table, columns=["id", "name", "stage", "status"],
                            title=f"Film Crew ({len(table)})")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @film_crew_app.command("create")
@@ -71,8 +67,8 @@ def film_crew_create(
     file: str = typer.Option(None, "--file", help="Path to a screenplay file"),
     name: str = typer.Option(None, "--name", "-n", help="Production name (default: first line)"),
     model: str = typer.Option(None, "--model", "-m", help="Scene / I2V model id (default: active video model)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Create a Film Crew production and start the screenwriter. Does not render shots."""
     json_out = json_out or get_global_json()
@@ -92,21 +88,21 @@ def film_crew_create(
         prod_id = result.get("id", "")
         stage = result.get("current_stage", "")
         output.print_success(f"Film Crew '{result.get('name', title)}' created (id {prod_id}, stage: {stage})")
-        console.print("[llx.dim]The screenwriter is running. Casting, storyboards and renders wait in Studio.[/llx.dim]")
+        if result.get("dispatched") is False:
+            # Created, but the first stage did not start (no worker, a busy GPU).
+            output.print_warning(result.get("warning") or "The screenwriter did not start. Start it from Studio.")
+        else:
+            console.print("[llx.dim]The screenwriter is running. Casting, storyboards and renders wait in Studio.[/llx.dim]")
         console.print("[llx.dim]Open: /film-crew    Status: guaardvark film-crew status " + str(prod_id) + "[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @film_crew_app.command("status")
 def film_crew_status(
     prod_id: int = typer.Argument(..., help="Production id"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Show one Film Crew production."""
     json_out = json_out or get_global_json()
@@ -129,29 +125,20 @@ def film_crew_status(
             console.print(f"[llx.dim]video_model: {settings['video_model']}[/llx.dim]")
         if data.get("current_stage") not in ("complete", "cancelled"):
             console.print("[llx.dim]Casting, storyboards and renders wait in Studio.[/llx.dim]")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @film_crew_app.command("delete")
 def film_crew_delete(
     prod_id: int = typer.Argument(..., help="Production id"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
-    server: str = typer.Option(None, "--server", "-s"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
 ):
     """Delete a production and its shots. Subjects are kept."""
-    if not force:
-        typer.confirm(f"Delete Film Crew production {prod_id}?", abort=True)
+    output.confirm_destructive(f"Delete Film Crew production {prod_id}?", force)
     try:
         _client(server).delete(f"/api/production/{prod_id}")
         output.print_success(f"Deleted production {prod_id}")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

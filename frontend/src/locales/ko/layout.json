@@ -1,0 +1,171 @@
+{
+  "notAvailable": "N/A",
+  "modelStatus": {
+    "loaded": "로드됨",
+    "notLoaded": "로드되지 않음",
+    "textModel": "텍스트 모델: {{model}}",
+    "textNotAvailable": "텍스트: N/A",
+    "visionModel": "비전 모델: {{model}} ({{status}})",
+    "vision": "비전",
+    "imageGenModel": "이미지 생성 모델: {{model}} ({{status}})",
+    "imageGen": "이미지 생성"
+  },
+  "progressFooter": {
+    "types": {
+      "production": "생산",
+      "lora_train": "학습 대상",
+      "indexing": "인덱싱",
+      "image_generation": "이미지 생성",
+      "video_gen": "비디오 생성",
+      "video_render": "비디오 생성",
+      "upscale": "업스케일",
+      "model_download": "모델 다운로드",
+      "csv_processing": "CSV 생성",
+      "file_generation": "파일 생성",
+      "analysis": "분석",
+      "upload": "업로드",
+      "llm_processing": "LLM",
+      "web_scraping": "웹 스크래핑",
+      "backup": "백업",
+      "training": "학습",
+      "task_processing": "작업",
+      "voice_processing": "음성",
+      "document_processing": "문서",
+      "wordpress_pull": "WP 풀",
+      "wordpress_push": "WP 푸시",
+      "wordpress_processing": "WordPress",
+      "outreach": "아웃리치",
+      "code": "코드",
+      "processing": "처리 중",
+      "unknown": "작업 중"
+    },
+    "chips": {
+      "image": "이미지",
+      "video": "비디오",
+      "upscale": "업스케일"
+    },
+    "rendering": "렌더링 중",
+    "waitingForGpu": "GPU 대기 중",
+    "queued": "대기열 추가됨",
+    "processing": "처리 중...",
+    "indexingRunning": "{{text}} ({{running}} 실행 중, {{waiting}} 대기 중)",
+    "documentsWaiting": "시작 대기 중인 문서 {{count}}개",
+    "labelled": "{{label}}: {{text}}",
+    "chipWaitingGpu": "{{label}}: GPU 대기 중",
+    "chipWaitingSystem": "{{label}}: 시스템 대기 중",
+    "chipQueued": "{{label}}: 대기열 추가됨",
+    "chipProgress": "{{label}}: {{text}} · {{percent}}%",
+    "idle": "대기 중",
+    "failedWithReason": "{{label}}: 실패 — {{reason}}",
+    "failedNoReason": "{{label}}: 실패 — 사유 없음",
+    "complete": "{{label}}: 완료",
+    "itemCount": "{{current}} / {{total}} ({{percent}}%)",
+    "showJobs": "진행 중인 모든 작업 표시",
+    "entryNamed": "{{label}} · {{name}}",
+    "entryWaiting": "{{entry}} — 대기 중",
+    "downloadProgress": "{{name}} · {{done}} / {{total}}",
+    "downloadStarting": "{{name}} · 시작 중",
+    "downloadInstalling": "{{name}} · 설정 중",
+    "renderError": "진행 표시줄 오류 - 콘솔 확인"
+  },
+  "systemMetrics": {
+    "fetchFailed": "시스템 메트릭을 가져오지 못했습니다: {{message}}",
+    "connecting": "연결 중...",
+    "memory": "메모리",
+    "utilization": "사용률",
+    "temperature": "온도",
+    "noGpuTools": "GPU 도구 없음"
+  },
+  "taskQueue": {
+    "fetchFailed": "대기열 데이터를 가져오지 못했습니다",
+    "summary": "작업 대기열: {{running}} 실행 중, {{pending}} 대기 중",
+    "runningCount": "{{count}} 실행 중",
+    "title": "작업 대기열",
+    "runningChip": "{{count}} 실행 중",
+    "pendingChip": "{{count}} 대기 중",
+    "todayChip": "{{count}} 오늘",
+    "failedChip": "{{count}} 실패",
+    "activeTasks": "활성 작업",
+    "nextScheduled": "다음 예정: {{handler}} {{time}}",
+    "byHandler": "핸들러별",
+    "empty": "대기열에 활성 작업이 없습니다"
+  },
+  "windowControls": {
+    "closeHint": "애플리케이션을 닫으려면 Alt+F4를 누르거나 시스템 창 제어를 사용하십시오.",
+    "restore": "클릭하여 창 복원",
+    "exitKiosk": "키오스크 모드 종료 (F11)",
+    "minimize": "창 최소화 (콘텐츠 숨기기)",
+    "close": "애플리케이션 닫기 (Ctrl+Q 또는 Alt+F4)"
+  },
+  "board": {
+    "resetLayout": "카드 레이아웃 초기화",
+    "layout": "레이아웃",
+    "cards": {
+      "prompt": "프롬프트",
+      "settings": "설정",
+      "queue": "대기열",
+      "results": "결과",
+      "status": "상태"
+    },
+    "queueEmpty": "대기열이 비어 있거나 렌더링 중이 아닙니다.",
+    "useLayout": "레이아웃: {{name}}",
+    "layouts": {
+      "columns": "열",
+      "library": "와이드 라이브러리",
+      "compose": "구성",
+      "tiles": "타일",
+      "stacked": "스택"
+    },
+    "status": {
+      "model": "모델",
+      "size": "크기",
+      "steps": "단계",
+      "queue": "대기열",
+      "idle": "대기 중",
+      "active": "{{count}} 활성",
+      "running": "실행 중",
+      "queued": "대기 중",
+      "none": "선택 안 함"
+    },
+    "fullScreen": "전체 화면",
+    "exitFullScreen": "전체 화면 종료"
+  },
+  "power": {
+    "button": "전원",
+    "runningNow": "현재 실행 중",
+    "gpuJob": "GPU를 사용하는 작업이 있습니다",
+    "failed": "실행할 수 없습니다",
+    "keeps": "문서, 채팅, 미디어, 규칙 및 설정.",
+    "shutdown": {
+      "label": "종료",
+      "hint": "모든 서비스 중지",
+      "title": "Guaardvark 종료",
+      "description": "백엔드, 워커, ComfyUI와 이 인터페이스를 중지합니다. 진행 중인 모든 생성, 인덱싱 작업, 채팅 응답이 사라집니다. 터미널에서 다시 시작하기 전까지 Guaardvark는 꺼진 상태로 유지됩니다.",
+      "confirm": "지금 종료"
+    },
+    "restart": {
+      "label": "다시 시작",
+      "hint": "전체 재시작: 패키지를 확인하고 인터페이스를 다시 빌드",
+      "title": "Guaardvark 다시 시작",
+      "description": "백엔드, 워커, ComfyUI를 다시 시작하며, 시작하는 동안 패키지를 확인하고 인터페이스를 다시 빌드합니다. 진행 중인 모든 생성, 인덱싱 작업, 채팅 응답이 사라지며, 서비스가 돌아올 때까지 이 페이지의 연결이 끊깁니다.",
+      "confirm": "지금 다시 시작"
+    },
+    "fast": {
+      "label": "빠른 재시작",
+      "hint": "패키지 확인과 인터페이스 빌드를 건너뜀",
+      "title": "빠른 재시작",
+      "description": "설치된 패키지를 그대로 두고 인터페이스 빌드 없이 백엔드, 워커, ComfyUI를 다시 시작합니다. 진행 중인 모든 생성, 인덱싱 작업, 채팅 응답이 사라지며, 서비스가 돌아올 때까지 이 페이지의 연결이 끊깁니다.",
+      "confirm": "지금 다시 시작"
+    },
+    "stopped": {
+      "title": "Guaardvark가 종료되었습니다",
+      "description": "모든 서비스가 중지되었습니다. 다시 시작하려면 이 서비스를 호스팅하는 컴퓨터의 터미널에서 다음을 실행하세요:",
+      "reload": "실행되면 이 페이지를 새로고침하세요."
+    }
+  },
+  "savedSettings": {
+    "reset": "설정 초기화",
+    "resetHint": "이 페이지의 설정을 기본값으로 되돌립니다. 초기화하기 전까지 여기서 선택한 내용이 기억됩니다.",
+    "resetDone": "설정이 기본값으로 돌아갔습니다."
+  }
+}

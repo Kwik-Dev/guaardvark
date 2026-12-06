@@ -7,6 +7,7 @@ contract (~/.guaardvark/config.json) is a different file and is not touched.
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,11 @@ def save_config(config: dict):
     ensure_config_dir()
     with open(CONFIG_FILE, "w") as f:
         json.dump(config, f, indent=2)
+    # The file can hold the API key.
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 RUNTIME_FILE = Path.home() / ".guaardvark" / "runtime.json"
@@ -88,6 +94,55 @@ def _health_check_port(port: int, timeout: float = 1.5) -> bool:
         return False
 
 
+def _windows_pid_running(pid: int) -> bool:
+    """Windows has no signal 0: os.kill(pid, 0) sends CTRL_C_EVENT to a process
+    group. Open the process and ask whether it has exited instead."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        synchronize, query_limited = 0x00100000, 0x1000
+        handle = kernel32.OpenProcess(synchronize | query_limited, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it exists
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - cannot tell: never signal, report not running
+        return False
+
+
+def _pid_running(pid: int) -> bool:
+    """True while ``pid`` runs. Signal 0 also succeeds for a zombie (exited,
+    not yet collected by its parent), which has stopped running."""
+    if os.name == "nt":
+        return _windows_pid_running(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read().decode("ascii", "replace")
+        state = stat[stat.rfind(")") + 1:].split()[0]
+    except (OSError, IndexError):
+        try:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                                   text=True, timeout=5).stdout.strip()[:1]
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return state not in ("Z", "X")
+
+
 def _discover_runtime_server() -> str | None:
     """Auto-discover the running Guaardvark backend from runtime state file."""
     if not RUNTIME_FILE.exists():
@@ -104,12 +159,8 @@ def _discover_runtime_server() -> str | None:
             return f"http://localhost:{port}"
         pid = runtime.get("backend_pid", 0)
         if pid and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if not _pid_running(pid):
                 return None
-            except PermissionError:
-                pass
             return f"http://localhost:{port}"
         return None
     except (json.JSONDecodeError, OSError, KeyError, ValueError, TypeError):
@@ -174,7 +225,12 @@ def resolve_timeout() -> tuple[float, str]:
             except ValueError:
                 pass
     value, source = _saved_or_default("timeout")
-    return float(value if value is not None else 60), source
+    try:
+        seconds = float(value if value is not None else 60)
+    except (TypeError, ValueError):
+        # A bad saved value must not stop every command, the one that fixes it included.
+        return 60.0, f"default (saved value {value!r} is not a number)"
+    return (seconds, source) if seconds > 0 else (60.0, "default (saved value was not above zero)")
 
 
 def get_timeout() -> float:
@@ -194,13 +250,42 @@ def _is_loopback_url(url: str | None) -> bool:
     return host in ("localhost", "127.0.0.1", "::1")
 
 
-def _install_env_api_key() -> str | None:
+def running_install_root(server_url: str | None = None) -> Path | None:
+    """The folder of the install whose backend start.sh last started, from the
+    runtime file. With a server URL, only when that file's port is the URL's:
+    a second install on another port keeps its own key and logs."""
+    try:
+        runtime = json.loads(RUNTIME_FILE.read_text())
+        root = Path(runtime.get("root") or "")
+        if not runtime.get("root") or not root.is_dir():
+            return None
+        if server_url:
+            from urllib.parse import urlparse
+
+            if urlparse(server_url).port != int(runtime.get("backend_port") or 0):
+                return None
+        return root
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def install_root(server_url: str | None = None) -> Path | None:
+    """The install this CLI works with: GUAARDVARK_ROOT when set, else the one
+    running the server, else the one found from this file or the saved config.
+    The running install comes first because a CLI started from another folder
+    (a pip install, a second checkout) would otherwise read the wrong .env."""
+    from llx.launch_config import resolve_guaardvark_root
+
+    if os.environ.get("GUAARDVARK_ROOT"):
+        return resolve_guaardvark_root()
+    return running_install_root(server_url) or resolve_guaardvark_root()
+
+
+def _install_env_api_key(server_url: str | None = None) -> str | None:
     """GUAARDVARK_API_KEY from the local install's .env, where start.sh and
     Settings → Access keep it."""
     try:
-        from llx.launch_config import resolve_guaardvark_root
-
-        root = resolve_guaardvark_root()
+        root = install_root(server_url)
         if root is None:
             return None
         value = None
@@ -224,7 +309,7 @@ def resolve_api_key(server_url: str | None = None) -> tuple[str | None, str]:
     if saved.get("api_key"):
         return saved["api_key"], f"saved file ({path})"
     if _is_loopback_url(server_url):
-        key = _install_env_api_key()
+        key = _install_env_api_key(server_url)
         if key:
             return key, "install .env (GUAARDVARK_API_KEY)"
     return None, "not set"
@@ -302,6 +387,12 @@ def ensure_history_file() -> Path:
             HISTORY_FILE.write_text(LEGACY_HISTORY_FILE.read_text(encoding="utf-8"), encoding="utf-8")
         except OSError:
             pass
+    # Typed lines can hold a key (/config api_key ...): the owner's eyes only.
+    try:
+        HISTORY_FILE.touch(mode=0o600, exist_ok=True)
+        os.chmod(HISTORY_FILE, 0o600)
+    except OSError:
+        pass
     return HISTORY_FILE
 
 
@@ -345,6 +436,11 @@ def save_session(session_id: str, preview: str, message_count: int = 1, working_
     sessions = sessions[:max_history]
     with open(SESSIONS_FILE, "w") as f:
         json.dump(sessions, f, indent=2)
+    # Chat previews are private: the owner's eyes only.
+    try:
+        os.chmod(SESSIONS_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def get_last_session_id() -> str | None:

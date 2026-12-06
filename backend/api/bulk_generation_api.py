@@ -325,7 +325,7 @@ class EnhancedBulkCSVGenerator(BulkCSVGenerator):
         context_vars = task.get_context_variables() if hasattr(task, 'get_context_variables') else {
             "client": getattr(task, 'client', 'Professional Services'),
             "project": getattr(task, 'project', 'Content Generation'),
-            "website": getattr(task, 'website', 'website.com'),
+            "website": getattr(task, 'website', 'example.com'),
             "topic": getattr(task, 'topic', 'content topic'),
             "word_count": getattr(task, 'target_word_count', self.target_word_count),
             "item_id": getattr(task, 'item_id', 'unknown')
@@ -672,7 +672,6 @@ def start_bulk_csv_job(data):
                 geographic_coverage = client_obj.geographic_coverage
 
                 # Parse JSON fields
-                import json
                 keywords = []
                 if client_obj.keywords:
                     try:
@@ -871,7 +870,8 @@ def start_bulk_csv_job(data):
         # together (chat can run tools in parallel), so a short random suffix follows.
         import time
         import uuid
-        job_id = f"bulk_gen_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        from backend.services.csv_job import WRITER_JOB_PREFIX
+        job_id = f"{WRITER_JOB_PREFIX}{int(time.time())}_{uuid.uuid4().hex[:6]}"
         logger.info(f"Starting bulk CSV generation. Job ID: {job_id}")
         
         # Use existing task or create new database Task for job management
@@ -881,16 +881,27 @@ def start_bulk_csv_job(data):
                 # Update existing task instead of creating new one
                 database_task = db.session.get(Task, existing_task_id)
                 if database_task:
+                    try:
+                        saved_config = json.loads(database_task.workflow_config or "{}")
+                    except (TypeError, ValueError):
+                        saved_config = {}
+                    if not isinstance(saved_config, dict):
+                        saved_config = {}
+                    # The saved items and settings stay for the next start; the
+                    # name asked for stays too, while the row points at this run's file.
+                    saved_config.setdefault("output_filename", database_task.output_filename or output_filename)
                     database_task.job_id = job_id
-                    database_task.status = "pending"
-                    database_task.model_name = get_active_model_name()
+                    database_task.status = "in-progress"
+                    database_task.model_name = model_name
+                    database_task.output_filename = secure_output_filename
                     database_task.workflow_config = json.dumps({
+                        **saved_config,
                         "type": "bulk_csv_generation",
                         "items_count": len(tasks),
                         "client": client,
                         "project": project,
                         "website": website,
-                        "target_word_count": target_word_count
+                        "target_word_count": target_word_count,
                     })
                     db.session.commit()
                     logger.info(f"Updated existing Task {database_task.id} for bulk CSV job {job_id}")
@@ -1040,7 +1051,8 @@ def start_bulk_csv_job(data):
                     logger.error(f"[{thread_name}] Full traceback:\n{traceback.format_exc()}")
                     # Mark progress as error on failure
                     progress_system.error_process(job_id, f"CSV generation failed: {str(e)}")
-                    # Note: Database Task status updates removed to avoid application context errors in background thread
+                    # Not every failure inside the writer fails the row itself.
+                    generator._update_task_status("failed", f"CSV generation failed: {e}")
                 finally:
                     _release_bulk_name(secure_output_filename)
                     logger.info(f"[{thread_name}] CSV generation thread exiting for job {job_id}")
@@ -1085,7 +1097,7 @@ def generate_bulk_csv_original():
         "output_filename": "my_content.csv",
         "client": "Professional Services",
         "project": "Legal Services Marketing", 
-        "website": "datacenterknowledge.com/business",
+        "website": "example.com",
         "topics": ["topic1", "topic2", ...] or "auto",
         "num_items": 100,
         "concurrent_workers": 10,
@@ -1120,6 +1132,9 @@ def generate_bulk_csv_original():
         natural_language = data.get("natural_language")
         context_template_name = data.get("context_template")
         context_variables = data.get("context_variables", {})
+        # Read for every branch below: the task builder takes it whichever
+        # way the request describes the job.
+        client_notes = data.get("client_notes")
         
         if natural_language:
             # Extract context from natural language
@@ -1181,7 +1196,7 @@ def generate_bulk_csv_original():
             logger.info("Using legacy parameter extraction")
             client = data.get("client", "Professional Services")  # Removed hardcoded "Professional Services"
             project = data.get("project", "Content Generation")
-            website = data.get("website", "professional-website.com")  # Removed hardcoded datacenter site
+            website = data.get("website", "example.com")
             topics_input = data.get("topics")
             num_items = data.get("num_items", 20)  # Reduced default from 100
             concurrent_workers = data.get("concurrent_workers", 10)
@@ -1654,8 +1669,12 @@ def retry_failed_rows():
         if not tracking_file:
             return jsonify({"error": "tracking_file is required"}), 400
         
-        # Validate tracking file exists
-        tracking_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'outputs', 'tracking')
+        output_dir = current_app.config.get("OUTPUT_DIR")
+        if not output_dir:
+            return jsonify({"error": "Server configuration error: Output directory not set"}), 500
+
+        # Validate tracking file exists; the writer keeps its logs in OUTPUT_DIR/tracking.
+        tracking_dir = os.path.join(output_dir, 'tracking')
         try:
             tracking_path = contained_path(tracking_dir, tracking_file)
         except PathEscapesRoot:
@@ -1685,8 +1704,6 @@ def retry_failed_rows():
         logger.info(f"Found {len(failed_topics)} failed topics to retry")
         logger.info(f"Original job context: {job_context}")
         
-        # Create output directory
-        output_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'outputs')
         os.makedirs(output_dir, exist_ok=True)
         
         # Generate unique filename
@@ -1705,7 +1722,7 @@ def retry_failed_rows():
                 topic=topic_data['topic'],
                 client=job_context.get('client', 'Professional Services'),
                 project=job_context.get('project', 'Content Generation'),
-                website=job_context.get('website', 'website.com'),
+                website=job_context.get('website', 'example.com'),
                 client_notes=job_context.get('client_notes', ''),
                 target_keywords=[],
                 phone=job_context.get('client_phone', ''),

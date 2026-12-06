@@ -9,6 +9,11 @@
 #   GUAARDVARK_AGENT_RESOLUTION - Display resolution (default: 1280x960x24, 4:3)
 
 GUAARDVARK_ROOT="${GUAARDVARK_ROOT:-$(dirname $(dirname $(readlink -f $0)))}"
+# Exported so the display processes started here can be told apart from another
+# install's (scripts/lib/proc_owner.sh reads it from their environment).
+export GUAARDVARK_ROOT
+# shellcheck source=scripts/lib/proc_owner.sh
+. "$(dirname "$(readlink -f "$0")")/lib/proc_owner.sh"
 DISPLAY_NUM="${GUAARDVARK_AGENT_DISPLAY:-99}"
 # 1000x1000 matches Gemma4's internal coordinate grid (Google's box_2d normalizes
 # to 1000; identity mapping — no scaling drift). A 2026-08-01 trial at 1280x960
@@ -55,6 +60,11 @@ log_filter_xfce() {
         /Activating service name=.org\.freedesktop\.portal\.Desktop./ { next }
         /Activated service .org\.freedesktop\.portal\.Desktop. failed/ { next }
         /\(org\.gnome\.DejaDup:/             { next }
+        /A connection to the bus can.t be made/   { next }
+        /Failed to fetch _NET_CURRENT_DESKTOP/  { next }
+        /gpg-agent is already running/         { next }
+        /Successfully activated service .org\.xfce\.Xfconf./ { next }
+        /Activating service name=.org\.xfce\.Xfconf./ { next }
         { print strftime("[%Y-%m-%d %H:%M:%S]"), $0; fflush() }
     '
 }
@@ -250,6 +260,24 @@ XFWM4XML
     fi
 }
 
+ensure_xfwm4_no_wheel_shortcuts() {
+    # xfwm4 gives the wheel three jobs of its own: over a title bar it rolls
+    # the window up to its title, over the desktop it switches workspace, and
+    # with Alt held it zooms the whole desktop. A scroll that lands a few
+    # pixels off the page then changes the desktop instead of the page, and
+    # the screen looks broken. The agent has no use for any of them.
+    local channel_file="$1/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+    [ -f "$channel_file" ] || return 0
+    local name
+    for name in mousewheel_rollup scroll_workspaces zoom_desktop; do
+        if grep -q "name=\"$name\"" "$channel_file"; then
+            sed -i "s|<property name=\"$name\" type=\"bool\" value=\"true\"/>|<property name=\"$name\" type=\"bool\" value=\"false\"/>|" "$channel_file"
+        else
+            sed -i "0,/<property name=\"general\" type=\"empty\">/s||<property name=\"general\" type=\"empty\">\n    <property name=\"$name\" type=\"bool\" value=\"false\"/>|" "$channel_file"
+        fi
+    done
+}
+
 seed_agent_autostart_overrides() {
     # /etc/xdg/autostart/*.desktop entries fire when xfce4-session starts.
     # Drop Hidden=true overrides into the agent's XDG_CONFIG_HOME/autostart/
@@ -438,6 +466,7 @@ start_xfce_session() {
     seed_xfconf_from_template "$agent_config_home"
     ensure_xfdesktop_single_click "$agent_config_home"
     ensure_xfwm4_no_compositing "$agent_config_home"
+    ensure_xfwm4_no_wheel_shortcuts "$agent_config_home"
 
     # env -i wipes the inherited environment; we re-inject only what XFCE
     # legitimately needs. Notably absent: DBUS_SESSION_BUS_ADDRESS,
@@ -879,8 +908,74 @@ start() {
     echo "Connect TigerVNC to localhost:$VNC_PORT to watch the agent."
 }
 
+# True when PID's environment has exactly VAR=VALUE.
+_env_is() {
+    tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qxF -- "$2"
+}
+
+# The install PID belongs to, when that is an install other than this one.
+_other_install() {
+    local root
+    root=$(proc_install_root "$1")
+    [ -n "$root" ] && [ "$root" != "$(cd "$GUAARDVARK_ROOT" 2>/dev/null && pwd -P)" ] && printf '%s' "$root"
+    return 0
+}
+
+# Who runs the X server for :$DISPLAY_NUM. Sets DISPLAY_OWNER to "ours", "none", the
+# path of another install, or "unknown" (an Xvfb no install claims), and OUR_XVFB
+# to this install's Xvfb PIDs. The display number is one per machine, so every
+# program on it belongs to whoever runs its X server.
+find_display_owner() {
+    local pid root pidfile_pid=""
+    DISPLAY_OWNER=none; DISPLAY_OWNER_PID=""; OUR_XVFB=""
+    [ -f "$PID_DIR/xvfb.pid" ] && pidfile_pid=$(tr -dc '0-9' < "$PID_DIR/xvfb.pid" 2>/dev/null)
+    for pid in $(pgrep -f "Xvfb :$DISPLAY_NUM( |$)" 2>/dev/null); do
+        root=$(proc_install_root "$pid")
+        if proc_in_install "$pid" "$GUAARDVARK_ROOT" || { [ -z "$root" ] && [ "$pid" = "$pidfile_pid" ]; }; then
+            DISPLAY_OWNER=ours; OUR_XVFB="$OUR_XVFB $pid"
+        elif [ "$DISPLAY_OWNER" != ours ]; then
+            DISPLAY_OWNER=${root:-unknown}; DISPLAY_OWNER_PID=$pid
+        fi
+    done
+}
+
+# True when PID is a program on this install's agent display. With no X server
+# left, a leftover counts only when it carries this install's agent XFCE config.
+on_our_display() {
+    _env_is "$1" "DISPLAY=:$DISPLAY_NUM" || return 1
+    [ -z "$(_other_install "$1")" ] || return 1
+    case "$DISPLAY_OWNER" in
+        ours) return 0 ;;
+        none) proc_in_install "$1" "$GUAARDVARK_ROOT" \
+                  || _env_is "$1" "XDG_CONFIG_HOME=$DATA_DIR/xfce_config" ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when PID is the agent browser running this install's profile, named by
+# the path as given or with symlinks resolved.
+runs_our_profile() {
+    local args dir
+    args=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || args=""
+    [ -n "$args" ] || args=$(ps -o args= -p "$1" 2>/dev/null)
+    for dir in "$DATA_DIR" "$(cd "$DATA_DIR" 2>/dev/null && pwd -P)"; do
+        [ -n "$dir" ] || continue
+        case "$args " in
+            *" $dir/firefox_profile "*|*" $dir/firefox_profile/"*) return 0 ;;
+            *"=$dir/chromium_profile "*|*"=$dir/chromium_profile/"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 stop() {
     echo "Stopping Agent Virtual Display..."
+    find_display_owner
+    case "$DISPLAY_OWNER" in
+        ours|none) ;;
+        unknown) echo "  Xvfb :$DISPLAY_NUM (PID $DISPLAY_OWNER_PID) was not started by this install; leaving it and the programs on it running." ;;
+        *) echo "  Display :$DISPLAY_NUM belongs to the Guaardvark install at $DISPLAY_OWNER (Xvfb PID $DISPLAY_OWNER_PID); leaving it running." ;;
+    esac
 
     # Helper: kill processes by pattern only when they're on OUR display.
     # Each process gets its own /proc/$pid/environ scan so we don't touch
@@ -889,19 +984,27 @@ stop() {
     kill_on_agent_display() {
         local pattern="$1" label="$2"
         for pid in $(pgrep -f "$pattern" 2>/dev/null); do
-            if grep -qaz "DISPLAY=:$DISPLAY_NUM" /proc/$pid/environ 2>/dev/null; then
-                kill $pid 2>/dev/null && echo "  Killed $label (PID $pid)"
+            if on_our_display "$pid"; then
+                kill "$pid" 2>/dev/null && echo "  Killed $label (PID $pid)"
             fi
         done
     }
 
-    # 1. PID files first (clean shutdown path).
+    # 1. PID files first (clean shutdown path). A number in them may since have been
+    # reused by another process, so it is signalled only while it is still ours.
     for proc in xfce agent_browser agent_firefox \
                 pcmanfm nautilus tint2 openbox matchbox xvfb; do
         pid_file="$PID_DIR/${proc}.pid"
         if [ -f "$pid_file" ]; then
-            pid=$(cat "$pid_file")
-            kill $pid 2>/dev/null && echo "  Stopped $proc (PID $pid)" || true
+            pid=$(tr -dc '0-9' < "$pid_file" 2>/dev/null)
+            if [ -n "$pid" ] && proc_alive "$pid"; then
+                if proc_in_install "$pid" "$GUAARDVARK_ROOT" || on_our_display "$pid" \
+                        || runs_our_profile "$pid" || [[ " $OUR_XVFB " == *" $pid "* ]]; then
+                    kill "$pid" 2>/dev/null && echo "  Stopped $proc (PID $pid)" || true
+                else
+                    echo "  $proc: PID $pid is not this install's; leaving it running."
+                fi
+            fi
             rm -f "$pid_file"
         fi
     done
@@ -932,16 +1035,33 @@ stop() {
     kill_on_agent_display "pcmanfm.*--desktop" "orphan pcmanfm"
 
     # 4. Browser + display server + VNC.
-    pkill -f "firefox.*firefox_profile" 2>/dev/null && echo "  Stopped agent Firefox" || true
-    pkill -f "chrom.*chromium_profile" 2>/dev/null
-    pkill -f "Xvfb :$DISPLAY_NUM" 2>/dev/null && echo "  Killed Xvfb :$DISPLAY_NUM" || true
-    pkill -f "x11vnc.*-rfbport $VNC_PORT" 2>/dev/null && echo "  Stopped x11vnc" || echo "  x11vnc not running"
+    local pid stopped_browser=0
+    for pid in $(pgrep -f "firefox.*firefox_profile|chrom.*chromium_profile" 2>/dev/null); do
+        runs_our_profile "$pid" && kill "$pid" 2>/dev/null && stopped_browser=1
+    done
+    [ "$stopped_browser" = 1 ] && echo "  Stopped agent browser"
+    for pid in $OUR_XVFB; do
+        kill "$pid" 2>/dev/null && echo "  Killed Xvfb :$DISPLAY_NUM (PID $pid)"
+    done
+    local vnc_found=0
+    for pid in $(pgrep -f "x11vnc.*-rfbport $VNC_PORT( |$)" 2>/dev/null); do
+        vnc_found=1
+        if proc_in_install "$pid" "$GUAARDVARK_ROOT" || on_our_display "$pid"; then
+            kill "$pid" 2>/dev/null && echo "  Stopped x11vnc (PID $pid)"
+        else
+            echo "  x11vnc on port $VNC_PORT (PID $pid) is not this install's; leaving it running."
+        fi
+    done
+    [ "$vnc_found" = 1 ] || echo "  x11vnc not running"
 
-    # 5. Last resort: free the VNC port if anything still holds it.
-    local port_holder=$(lsof -ti TCP:$VNC_PORT -sTCP:LISTEN 2>/dev/null)
-    if [ -n "$port_holder" ]; then
-        kill $port_holder 2>/dev/null && echo "  Killed process holding port $VNC_PORT (PID $port_holder)"
-    fi
+    # 5. Last resort: free the VNC port if this install's process still holds it.
+    for pid in $(port_listener_pids "$VNC_PORT"); do
+        if proc_in_install "$pid" "$GUAARDVARK_ROOT" || on_our_display "$pid"; then
+            kill "$pid" 2>/dev/null && echo "  Killed process holding port $VNC_PORT (PID $pid)"
+        else
+            echo "  Port $VNC_PORT is held by PID $pid outside this install; leaving it running."
+        fi
+    done
 
     echo "Agent Virtual Display stopped."
 }
@@ -999,12 +1119,50 @@ if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
     esac
 fi
 
+# The desktop is built from system packages a lean install may not carry (the
+# Windows app's Linux image and the default container image leave them out).
+# Without this check Xvfb or the session failed in the background and the
+# caller saw exit 0 with nothing on the display.
+missing_display_tools() {
+    local tool missing=""
+    for tool in Xvfb x11vnc startxfce4 dbus-run-session; do
+        command -v "$tool" > /dev/null 2>&1 || missing="$missing $tool"
+    done
+    echo "${missing# }"
+}
 case "${1:-start}" in
-    start)  start ;;
+    start|restart)
+        MISSING_TOOLS="$(missing_display_tools)"
+        if [ -n "$MISSING_TOOLS" ]; then
+            echo "The agent desktop is not installed on this system (missing: $MISSING_TOOLS)." >&2
+            echo "Install it with: sudo apt install xvfb x11vnc xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings thunar dbus-x11 xdotool scrot" >&2
+            exit 3
+        fi
+        ;;
+esac
+
+# Two starters can ask at the same moment: start.sh when a plugin needs the
+# display, and the backend when the Agent Screen or an agent tool does. Each
+# found no session on the display and launched one, and the second session's
+# xfdesktop and at-spi-bus-launcher aborted ("another desktop manager is
+# already running"), which the host showed as crash reports. Starts take
+# turns; the second finds the session running. -o keeps the session's
+# long-lived children from holding the lock.
+locked_start() {
+    if [ -n "$AGENT_DISPLAY_START_LOCKED" ] || ! command -v flock > /dev/null 2>&1; then
+        start
+        return
+    fi
+    mkdir -p "$PID_DIR"
+    AGENT_DISPLAY_START_LOCKED=1 flock -o -w 180 "$PID_DIR/agent_display.start.lock" bash "$0" start
+}
+
+case "${1:-start}" in
+    start)  locked_start ;;
     stop)   stop ;;
     status) status ;;
     sync)   sync_only ;;
-    restart) stop; sleep 2; start ;;
+    restart) stop; sleep 2; locked_start ;;
     *) echo "Usage: $0 {start|stop|status|sync|restart}" ;;
 esac
 

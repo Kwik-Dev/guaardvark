@@ -2,7 +2,10 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
+
 import typer
+from rich.markup import escape
 
 from llx.client import get_client, LlxError, LlxConnectionError
 from llx.config import load_config, save_config, CONFIG_FILE
@@ -40,25 +43,27 @@ def _find_project_root(path: str) -> str:
     return os.path.abspath(path)
 
 
+BACKEND_ONLY_UNAVAILABLE = (
+    "--backend-only is not available: start.sh has no backend-only mode. It starts "
+    "the whole stack: Redis, PostgreSQL, Ollama, the backend, Celery, the frontend "
+    "and the plugins set to start automatically. Run `guaardvark start` for that."
+)
+
+
 def start(
     path: str | None = typer.Option(None, "--path", "-p", help="Project path (default: GUAARDVARK_ROOT or cwd)"),
-    backend_only: bool = typer.Option(
-        False,
-        "--backend-only",
-        help="Start Postgres, Redis, and Flask only (no Celery/Vite/plugins)",
-    ),
+    backend_only: bool = typer.Option(False, "--backend-only", hidden=True),
+    json_out: bool = typer.Option(False, "--json", "-j",
+                                  help="Send start.sh's output to stderr and report what was started as JSON"),
 ):
     """Start Guaardvark services."""
+    if json_out or get_global_json():
+        output.set_json_mode(True)
+        _start_json(path, backend_only)
+        return
     if backend_only:
-        from llx.backend_bootstrap import ensure_backend_running
-        from llx.theme import make_console
-
-        try:
-            ensure_backend_running(make_console())
-        except RuntimeError as e:
-            output.print_error(str(e))
-            raise typer.Exit(1)
-        raise typer.Exit(0)
+        output.print_error(BACKEND_ONLY_UNAVAILABLE)
+        raise typer.Exit(2)
 
     target = path or os.environ.get("GUAARDVARK_ROOT") or os.getcwd()
     target = _find_project_root(target)
@@ -70,7 +75,55 @@ def start(
     raise typer.Exit(result.returncode)
 
 
-def _doctor_cli_check() -> None:
+@contextmanager
+def _stdout_to_stderr():
+    """Point fd 1 at stderr so child scripts cannot write into the JSON document."""
+    sys.stdout.flush()
+    saved = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def _start_json(path: str | None, backend_only: bool) -> None:
+    if backend_only:
+        output.print_json({"status": "error", "data": {"action": "start", "backend_only": True},
+                           "error": {"code": "BACKEND_ONLY_UNAVAILABLE",
+                                     "message": BACKEND_ONLY_UNAVAILABLE}})
+        raise typer.Exit(2)
+    _run_script_json("start", path)
+
+
+def _run_script_json(action: str, path: str | None) -> None:
+    """Run start.sh or stop.sh with its output on stderr, then report the exit
+    code and whether the backend answers afterwards."""
+    from pathlib import Path
+
+    from llx.backend_bootstrap import is_backend_healthy, resolve_flask_port, server_url_for_port
+
+    target = _find_project_root(path or os.environ.get("GUAARDVARK_ROOT") or os.getcwd())
+    script = os.path.join(target, f"{action}.sh")
+    if not os.path.isfile(script):
+        output.print_json({"status": "error", "error": {
+            "code": "SCRIPT_NOT_FOUND", "message": f"{action}.sh not found at {script}"}})
+        raise typer.Exit(1)
+    sys.stdout.flush()
+    result = subprocess.run([script], cwd=target, stdout=2)
+    server_url = server_url_for_port(resolve_flask_port(Path(target)))
+    data = {"action": action, "root": target, "script": script, "returncode": result.returncode,
+            "server_url": server_url, "backend_responding": is_backend_healthy(server_url)}
+    if result.returncode:
+        output.print_json({"status": "error", "data": data, "error": {
+            "code": f"{action.upper()}_FAILED", "message": f"{action}.sh exited {result.returncode}"}})
+        raise typer.Exit(result.returncode)
+    output.print_json({"status": "success", "data": data})
+
+
+def _doctor_cli_check(json_out: bool = False) -> None:
     """Validate CLI-side config and backend reachability."""
     from pathlib import Path
 
@@ -129,17 +182,26 @@ def _doctor_cli_check() -> None:
     except Exception:
         pass
 
+    failed = [label for label, ok, _ in checks
+              if label not in ("lite/full note", "launch mode", "terminal", "tmux") and not ok]
+    if json_out:
+        data = {"checks": [{"name": label, "ok": ok, "detail": detail} for label, ok, detail in checks],
+                "failed": failed}
+        if failed:
+            output.print_json({"status": "error", "data": data, "error": {
+                "code": "CHECKS_FAILED", "message": f"Failed: {', '.join(failed)}"}})
+            raise typer.Exit(1)
+        output.print_json({"status": "success", "data": data})
+        return
+
     console.print("[llx.brand]CLI Doctor[/llx.brand]\n")
-    failed = []
     for label, ok, detail in checks:
         icon = ICON_ONLINE if ok else ICON_OFFLINE
         style = "llx.status.online" if ok else "llx.status.offline"
         console.print(f"  [{style}]{icon}[/{style}] [llx.kv.key]{label}:[/llx.kv.key] {detail}")
-        if label not in ("lite/full note", "launch mode", "terminal", "tmux") and not ok:
-            failed.append(label)
 
     if failed:
-        hints = {"backend health": "guaardvark start --backend-only",
+        hints = {"backend health": "guaardvark start",
                  "install root (start.sh)": "run from the install folder or set GUAARDVARK_ROOT"}
         tries = [hints[label] for label in failed if label in hints]
         console.print(f"\n[llx.warning]Failed: {', '.join(failed)}."
@@ -150,8 +212,14 @@ def _doctor_cli_check() -> None:
 
 def stop(
     path: str | None = typer.Option(None, "--path", "-p", help="Project path (default: GUAARDVARK_ROOT or cwd)"),
+    json_out: bool = typer.Option(False, "--json", "-j",
+                                  help="Send stop.sh's output to stderr and report what was stopped as JSON"),
 ):
     """Stop Guaardvark services."""
+    if json_out or get_global_json():
+        output.set_json_mode(True)
+        _run_script_json("stop", path)
+        return
     target = path or os.environ.get("GUAARDVARK_ROOT") or os.getcwd()
     target = _find_project_root(target)
     stop_script = os.path.join(target, "stop.sh")
@@ -169,10 +237,13 @@ def doctor(
     path: str | None = typer.Option(None, "--path", "-p", help="Project path (default: GUAARDVARK_ROOT or cwd)"),
     repair: bool = typer.Option(False, "--repair", "-r", help="Run repair instead of check"),
     cli_check: bool = typer.Option(False, "--cli", help="Validate CLI config, ports, and mode (no system-manager)"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Run environment health check (or repair) via system-manager."""
+    json_out = json_out or get_global_json()
+    output.set_json_mode(json_out)
     if cli_check:
-        _doctor_cli_check()
+        _doctor_cli_check(json_out)
         raise typer.Exit(0)
 
     target = path or os.environ.get("GUAARDVARK_ROOT") or os.getcwd()
@@ -182,6 +253,16 @@ def doctor(
         output.print_error(f"System manager not found at {manager_script}")
         raise typer.Exit(1)
     cmd = [manager_script, "repair" if repair else "check", target]
+    if json_out:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        data = {"command": "repair" if repair else "check", "returncode": result.returncode,
+                "output": _ANSI_ESCAPE.sub("", result.stdout), "errors": _ANSI_ESCAPE.sub("", result.stderr)}
+        if result.returncode:
+            output.print_json({"status": "error", "data": data, "error": {
+                "code": "CHECK_FAILED", "message": f"system-manager exited {result.returncode}"}})
+        else:
+            output.print_json({"status": "success", "data": data})
+        raise typer.Exit(result.returncode)
     if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
         result = subprocess.run(cmd)
     else:
@@ -214,9 +295,29 @@ def health(
             uptime = int(data.get("uptime_seconds", 0))
             h, m = divmod(uptime // 60, 60)
             console.print(f"[{style}]{icon} {status}[/{style}]  [llx.dim]|[/llx.dim]  Version: {version}  [llx.dim]|[/llx.dim]  Uptime: {h}h {m}m")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
+    except LlxError as e:
+        raise output.fail(e)
+
+
+def _sub_check(client, path: str) -> dict:
+    """One row of `status` beyond the server itself.
+
+    A check the backend answers with an error still says what it said: a 503 from
+    /api/health/celery carries a body ("down", "busy" + the error), and that body is
+    what a script running `status` is looking for. Only a leg that gave no body at
+    all comes back as `{"status": "unknown", ...}`, so the other rows still print
+    and "no worker" stays distinguishable from "could not ask"."""
+    try:
+        return client.get(path)
+    except LlxConnectionError:
+        raise
+    except LlxError as e:
+        body = e.data if isinstance(e.data, dict) else {}
+        # The API envelope keeps the interesting part under `data`.
+        inner = body.get("data") if isinstance(body.get("data"), dict) else body
+        if isinstance(inner, dict) and inner.get("status"):
+            return dict(inner)
+        return {"status": "unknown", "error": e.message}
 
 
 def status(
@@ -230,19 +331,8 @@ def status(
     try:
         client = get_client(server)
         health_data = client.get("/api/health")
-        model_data = client.get("/api/model/status")
-
-        # Fork divergence (CLI_SPEC §11): a worker that is stopped, busy or on the wrong queue
-        # answers this leg with 503 -- which is precisely what someone runs `status` to find
-        # out, so the refusal must not cost them the rest of the panel. Degrade to an explicit
-        # offline record (not an empty dict) so a script can tell "no workers" from "could not
-        # ask". A connection failure means the server itself is gone, and still exits 1.
-        try:
-            celery_data = client.get("/api/health/celery")
-        except LlxConnectionError:
-            raise
-        except LlxError as e:
-            celery_data = {"status": "down", "error": e.message}
+        model_data = _sub_check(client, "/api/model/status")
+        celery_data = _sub_check(client, "/api/health/celery")
 
         try:
             metrics_data = client.get("/api/meta/metrics")
@@ -275,25 +365,28 @@ def status(
         server_line = f"[llx.kv.key]Server:[/llx.kv.key]  {server_url}  [{s_style}]{s_icon} {'Online' if status_ok else 'Offline'}[/{s_style}]"
 
         model_info = _payload(model_data)
-        text_model = model_info.get("text_model", "none")
-        model_line = f"[llx.kv.key]Model:[/llx.kv.key]   [llx.accent]{text_model}[/llx.accent]"
+        if model_data.get("status") == "unknown":
+            model_line = ("[llx.kv.key]Model:[/llx.kv.key]   [llx.dim]unknown "
+                          f"({escape(str(model_data.get('error', '')))})[/llx.dim]")
+        else:
+            text_model = model_info.get("text_model", "none")
+            model_line = f"[llx.kv.key]Model:[/llx.kv.key]   [llx.accent]{text_model}[/llx.accent]"
 
         celery_status = celery_data.get("status", "unknown")
         workers = celery_data.get("workers", [])
         celery_error = celery_data.get("error")
         c_icon = ICON_ONLINE if celery_status == "up" else ICON_OFFLINE
         c_style = "llx.status.online" if celery_status == "up" else "llx.status.offline"
-        if "workers" not in celery_data:
-            # Only the guard above synthesizes a celery body without a `workers` key; the
-            # backend's own 503 and busy bodies always carry one. So this is the leg that
-            # refused outright -- no count is known, and "0 workers" would be a lie.
-            celery_line = (f"[llx.kv.key]Celery:[/llx.kv.key]  [{c_style}]{c_icon} {celery_status}[/{c_style}]"
-                           f"  [llx.dim]{celery_error}[/llx.dim]")
+        if celery_status == "unknown" or "workers" not in celery_data:
+            # The leg refused outright, so no count is known and "0 workers" would be a
+            # lie: say the status and the backend's own words instead.
+            celery_line = (f"[llx.kv.key]Celery:[/llx.kv.key]  [{c_style}]{c_icon} {celery_status}[/{c_style}]  "
+                           f"[llx.dim]{escape(str(celery_error or ''))}[/llx.dim]")
         else:
             celery_line = f"[llx.kv.key]Celery:[/llx.kv.key]  {len(workers)} workers  [{c_style}]{c_icon} {celery_status}[/{c_style}]"
             if celery_error:
-                # A busy worker is a 200 with both a real count and an error; show both.
-                celery_line += f"  [llx.dim]{celery_error}[/llx.dim]"
+                # A busy worker answers with both a real count and the reason.
+                celery_line += f"  [llx.dim]{escape(str(celery_error))}[/llx.dim]"
 
         metrics = metrics_data.get("data", metrics_data) if metrics_data else {}
         gpu_mem = metrics.get("gpu_mem")
@@ -317,20 +410,27 @@ def status(
         content = "\n".join([server_line, model_line, celery_line, gpu_line, cpu_line, mcp_line, ver_line])
         console.print(make_panel(content, title="System Status"))
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
-def init():
+def init(
+    server: str = typer.Option(None, "--server", "-s", help="Server URL (default: the saved one)"),
+    api_key: str = typer.Option(None, "--api-key", help="API key to save; an empty value clears it"),
+    json_out: bool = typer.Option(False, "--json", "-j",
+                                  help="No prompts: test the server, save it, and report as JSON"),
+):
     """Point the CLI at a Guaardvark server and save it (asks for the URL and API key)."""
+    server = server or get_global_server()
+    if json_out or get_global_json():
+        output.set_json_mode(True)
+        _setup_json(server, api_key)
+        return
+
     console.print("[llx.brand]Guaardvark Setup[/llx.brand]\n")
 
     config = load_config()
-    server = typer.prompt("Server URL", default=config["server"])
+    server = typer.prompt("Server URL", default=server or config["server"])
 
     console.print(f"\nTesting connection to [bold]{server}[/bold]...")
     try:
@@ -350,7 +450,8 @@ def init():
     except LlxError:
         pass
 
-    api_key = typer.prompt("API key (leave blank for none)", default="", show_default=False)
+    if api_key is None:
+        api_key = typer.prompt("API key (leave blank for none)", default="", show_default=False)
 
     config["server"] = server
     config["api_key"] = api_key if api_key else None
@@ -360,12 +461,43 @@ def init():
     console.print("Run [bold]guaardvark --install-completion[/bold] for tab completions.")
 
 
+def _setup_json(server: str | None, api_key: str | None) -> None:
+    """setup without prompts. The server is saved only when it answers; the API
+    key changes only when --api-key is given. The key itself is never printed."""
+    config = load_config()
+    server = server or config["server"]
+    data = {"server": server, "saved": False, "config_file": str(CONFIG_FILE)}
+    client = get_client(server)
+    try:
+        health = client.get("/api/health")
+    except (LlxConnectionError, LlxError) as e:
+        output.print_json({"status": "error", "data": data, "error": {
+            "code": "CONNECTION_ERROR", "message": e.message,
+            "hint": "Start the server (guaardvark start) and run setup again; nothing was saved."}})
+        raise typer.Exit(output.EXIT_UNREACHABLE)
+    data["version"] = health.get("version")
+    try:
+        data["active_model"] = _payload(client.get("/api/model/status")).get("text_model")
+    except LlxError:
+        data["active_model"] = None
+
+    config["server"] = server
+    if api_key is not None:
+        config["api_key"] = api_key or None
+    save_config(config)
+    data["saved"] = True
+    data["api_key"] = "set" if config.get("api_key") else "none"
+    data["api_key_changed"] = api_key is not None
+    output.print_json({"status": "success", "data": data})
+
+
 @models_app.command("list")
 def models_list(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
     refresh: bool = typer.Option(False, "--refresh", help="Bypass model cache"),
 ):
+    """List the chat models installed in Ollama."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
@@ -379,22 +511,35 @@ def models_list(
             output.print_json({"status": "success", "data": {"models": models}})
             return
 
-        rows = [{"name": m.get("name", "?"), "id": m.get("id", m.get("full_name", "?"))} for m in models]
-        output.print_table(rows, columns=["name", "id"], title=f"Available Models ({len(rows)})")
+        try:
+            active = _payload(client.get("/api/model/status")).get("text_model")
+        except LlxError:
+            active = None
+        rows = []
+        for m in models:
+            details = m.get("details") or {}
+            size = m.get("size")
+            rows.append({
+                "name": m.get("name", "?"),
+                "size": f"{size / 1e9:.1f} GB" if isinstance(size, (int, float)) and size else "",
+                "parameters": details.get("parameter_size") or "",
+                "can do": ", ".join(c for c in (m.get("capabilities") or []) if c != "completion"),
+                "in use": "yes" if active and m.get("name") == active else "",
+            })
+        output.print_table(rows, columns=["name", "size", "parameters", "can do", "in use"],
+                           title=f"Chat Models ({len(rows)})")
+        output.print_hint("Switch with: guaardvark models set <name>")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @models_app.command("active")
 def models_active(
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
+    """Show the chat, vision and image models in use."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
@@ -414,20 +559,17 @@ def models_active(
             "Image gen model": info.get("image_gen_model", "none"),
         }, title="Active Models")
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 @models_app.command("set")
 def models_set(
     model: str = typer.Argument(help="Model name to switch to"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
+    """Switch the chat model (a name from: guaardvark models list)."""
     server = server or get_global_server()
     json_out = json_out or get_global_json()
     output.set_json_mode(json_out)
@@ -446,9 +588,5 @@ def models_set(
             )
         else:
             output.print_success(f"Switching to {model}... (this may take a moment)")
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(str(e), code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

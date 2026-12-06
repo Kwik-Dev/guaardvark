@@ -30,6 +30,9 @@ export function createFullTheme(config) {
     // Route prefix -> colour, so each area of the app can carry its own hue.
     // Themes that omit it simply get no accent rule.
     moduleAccents = {},
+    // Px of page left showing round each card on an edge-to-edge (TILED)
+    // board, so the cards read as separate; 0 tiles them flush.
+    boardCardInset = 0,
   } = config;
 
   const dividerColor = divider || (mode === "light" ? "rgba(0, 0, 0, 0.08)" : "rgba(255, 255, 255, 0.08)");
@@ -39,6 +42,7 @@ export function createFullTheme(config) {
   const infoColor = info || accent;
 
   const base = muiCreateTheme({
+    board: { cardInset: boardCardInset },
     palette: {
       mode,
       primary: {
@@ -89,7 +93,11 @@ export function createFullTheme(config) {
       MuiCssBaseline: {
         styleOverrides: {
           body: {
-            scrollbarColor: `${dividerColor} transparent`,
+            // Firefox only: in Chromium a scrollbar-color replaces the
+            // ::-webkit-scrollbar rules and its hover thumb turns near-black.
+            "@supports not selector(::-webkit-scrollbar)": {
+              scrollbarColor: `${dividerColor} transparent`,
+            },
             "&::-webkit-scrollbar": { width: 8, height: 8 },
             "&::-webkit-scrollbar-thumb": {
               backgroundColor: dividerColor,
@@ -131,25 +139,41 @@ export function createFullTheme(config) {
       },
       MuiAlert: {
         styleOverrides: {
-          filledInfo: {
-            backgroundColor: bgPaper,
-            color: textPrimary,
-            border: `1px solid ${infoColor}`,
-          },
-          filledSuccess: {
-            backgroundColor: bgPaper,
-            color: textPrimary,
-            border: `1px solid ${successColor}`,
-          },
-          filledWarning: {
-            backgroundColor: bgPaper,
-            color: textPrimary,
-            border: `1px solid ${warningColor}`,
-          },
-          filledError: {
-            backgroundColor: bgPaper,
-            color: textPrimary,
-            border: `1px solid ${errorColor}`,
+          root: {
+            variants: [
+              {
+                props: { variant: "filled", colorSeverity: "info" },
+                style: {
+                  backgroundColor: bgPaper,
+                  color: textPrimary,
+                  border: `1px solid ${infoColor}`,
+                },
+              },
+              {
+                props: { variant: "filled", colorSeverity: "success" },
+                style: {
+                  backgroundColor: bgPaper,
+                  color: textPrimary,
+                  border: `1px solid ${successColor}`,
+                },
+              },
+              {
+                props: { variant: "filled", colorSeverity: "warning" },
+                style: {
+                  backgroundColor: bgPaper,
+                  color: textPrimary,
+                  border: `1px solid ${warningColor}`,
+                },
+              },
+              {
+                props: { variant: "filled", colorSeverity: "error" },
+                style: {
+                  backgroundColor: bgPaper,
+                  color: textPrimary,
+                  border: `1px solid ${errorColor}`,
+                },
+              },
+            ],
           },
         },
       },
@@ -199,6 +223,16 @@ export function createFullTheme(config) {
           },
         },
       },
+      // The summary row became a <button> in MUI 6, and a button does not
+      // inherit its font from the page the way the old <div> did.
+      MuiAccordionSummary: {
+        styleOverrides: {
+          root: {
+            font: "inherit",
+            letterSpacing: "inherit",
+          },
+        },
+      },
       MuiIconButton: {
         styleOverrides: {
           root: {
@@ -209,6 +243,15 @@ export function createFullTheme(config) {
       MuiTooltip: {
         defaultProps: {
           arrow: true,
+        },
+      },
+      // MUI 9 narrowed the icon column of a list row to 36px; lists here were
+      // laid out for 56px. Menus set their own 36px and are unaffected.
+      MuiListItemIcon: {
+        styleOverrides: {
+          root: {
+            minWidth: 56,
+          },
         },
       },
       // Merge any per-theme overrides

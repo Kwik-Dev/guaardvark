@@ -8,7 +8,7 @@ from celery import Celery
 from flask import current_app
 
 from backend.models import db, Production, Subject, ProductionShot, ProductionShotSubject, ProductionSubject, SwarmMessage, Document
-from backend.services.production_service import ProductionService
+from backend.services.production_service import ProductionService, record_gpu_wait
 from backend.services.swarm.agents.screenwriter import Screenwriter
 from backend.services.swarm.agents.cinematographer import Cinematographer, ShotPlan, ShotPlanList
 from backend.services.swarm.agents.casting_director import CastingDirector
@@ -84,6 +84,9 @@ def _agent_run(prod_id: int, *, agent_name: str, expected_stage: str, next_agent
     except Exception as e:
         # Catch all other exceptions, fail stage, and absorb.
         # Absorbing is safer because Celery retry behavior is default, which WILL retry.
+        # A stage that died in a flush or commit leaves the session unusable;
+        # without the rollback the failure itself could not be recorded.
+        db.session.rollback()
         ProductionService(db.session).fail_stage(prod_id, stage=expected_stage, error=str(e), kind=_render_kind(e))
         pass
     else:
@@ -94,7 +97,11 @@ def _agent_run(prod_id: int, *, agent_name: str, expected_stage: str, next_agent
             celery.send_task(f"production.run_{next_agent}", args=[prod_id])
 
 
-def _default_ollama_llm(*, system: str, user: str, model: str = "gemma4:e4b") -> str:
+# The chat model the agents ask for; resolve_chat_model maps it to the tag installed.
+_AGENT_CHAT_MODEL = "gemma4:e4b"
+
+
+def _default_ollama_llm(*, system: str, user: str, model: str = _AGENT_CHAT_MODEL) -> str:
     from backend.services.plugin_bridge import ensure_plugins_for_stage
     from backend.services.ollama_chat_model import resolve_chat_model
     ensure_plugins_for_stage("film-crew", "screenwriting")  # or cinematography etc.; uses phased non-persist
@@ -155,26 +162,99 @@ def _film_autocurate_enabled() -> bool:
     return value not in ("0", "false", "False", "")
 
 
+# Seconds before a stage that found the GPU taken is asked for again.
+_GPU_TURN_RETRY_S = 10
+# How long a stage keeps asking. The longest job it queues behind is a render
+# or a LoRA training run; past this the card is taken by something that is not
+# going to finish, and the stage fails with the reason instead of sitting.
+_GPU_TURN_MAX_WAIT_S = 2 * 3600
+
+
+def _gpu_turn_wait_reason(needs_chat_model: bool) -> str | None:
+    """Why a stage has to wait for the GPU, or None when it can run now.
+
+    A render or training job sizes itself for the card it finds. A chat model
+    that loads beside it afterwards takes that memory and the render runs out
+    (seen with a Wan 2.2 render and the screenwriter's model). A stage that
+    only needs the chat model runs anyway when that model is already on the
+    card; one that draws stills always waits, since its own claim on the card
+    is refused while another process holds it.
+    """
+    from backend.utils.gpu_check import gpu_reserved_reason
+    reason = gpu_reserved_reason()
+    if reason is None or not needs_chat_model:
+        return reason
+    try:
+        from backend.services.ollama_chat_model import resolve_chat_model
+        from backend.utils.ollama_resource_manager import resident_entry
+        if resident_entry(resolve_chat_model(_AGENT_CHAT_MODEL)) is not None:
+            return None
+    except Exception:  # noqa: BLE001 - when Ollama cannot say, wait
+        pass
+    return reason
+
+
 def create_production_swarm_tasks(celery_app: Celery):
-    
+
+    def _put_off(task_name: str, args: list, waited: int, *, stage: str | None = None,
+                 needs_chat_model: bool = True) -> bool:
+        """Queue the stage again shortly when the GPU is taken; True when put off.
+
+        Asking again through the queue leaves the worker free for other tasks
+        in the meantime, which a wait inside the task would not. ``waited`` is
+        the seconds this stage has been put off so far; at the ceiling a
+        production stage (``stage``, with the production id first in ``args``)
+        is failed with the reason, so the page says why and offers Retry.
+        """
+        reason = _gpu_turn_wait_reason(needs_chat_model)
+        if reason is None:
+            if stage:
+                record_gpu_wait(db.session, args[0], stage, None)
+            return False
+        import logging
+        log = logging.getLogger(__name__)
+        if waited >= _GPU_TURN_MAX_WAIT_S:
+            message = (f"The GPU stayed busy for {waited // 60} minutes ({reason}). "
+                       "Start this stage again when it is free.")
+            log.warning("%s%s gave up waiting for the GPU: %s", task_name, tuple(args), reason)
+            if stage:
+                record_gpu_wait(db.session, args[0], stage, None)
+                ProductionService(db.session).fail_stage(args[0], stage=stage, error=message)
+            return True
+        if stage:
+            record_gpu_wait(db.session, args[0], stage, reason)
+        log.info("%s%s waits for the GPU (%s); asking again in %ss",
+                 task_name, tuple(args), reason, _GPU_TURN_RETRY_S)
+        celery_app.send_task(task_name, args=args, kwargs={"waited": waited + _GPU_TURN_RETRY_S},
+                             countdown=_GPU_TURN_RETRY_S)
+        return True
+
     @celery_app.task(name="production.run_screenwriter")
-    def run_screenwriter_task(prod_id: int):
+    def run_screenwriter_task(prod_id: int, waited: int = 0):
         with current_app.app_context():
+            if _put_off("production.run_screenwriter", [prod_id], waited, stage="screenwriting"):
+                return
             run_screenwriter(prod_id)
 
     @celery_app.task(name="production.run_casting_director")
-    def run_casting_director_task(prod_id: int):
+    def run_casting_director_task(prod_id: int, waited: int = 0):
         with current_app.app_context():
+            if _put_off("production.run_casting_director", [prod_id], waited, stage="casting"):
+                return
             run_casting_director(prod_id)
 
     @celery_app.task(name="production.run_cinematographer")
-    def run_cinematographer_task(prod_id: int):
+    def run_cinematographer_task(prod_id: int, waited: int = 0):
         with current_app.app_context():
+            if _put_off("production.run_cinematographer", [prod_id], waited, stage="cinematography"):
+                return
             run_cinematographer(prod_id)
 
     @celery_app.task(name="production.run_storyboard_artist")
-    def run_storyboard_artist_task(prod_id: int):
+    def run_storyboard_artist_task(prod_id: int, waited: int = 0):
         with current_app.app_context():
+            if _put_off("production.run_storyboard_artist", [prod_id], waited, stage="storyboard_gen", needs_chat_model=False):
+                return
             run_storyboard_artist(prod_id)
             # The curator only pre-ticks cards; the approval gate stays with the
             # person. run_curator no-ops unless the production reached
@@ -209,8 +289,10 @@ def create_production_swarm_tasks(celery_app: Celery):
                                      args=[shot_id, prompt_override], countdown=_REGEN_RETRY_S)
 
     @celery_app.task(name="production.regen_shot_plan")
-    def regen_shot_plan_task(shot_id: int, feedback: str):
+    def regen_shot_plan_task(shot_id: int, feedback: str, waited: int = 0):
         with current_app.app_context():
+            if _put_off("production.regen_shot_plan", [shot_id, feedback], waited):
+                return
             run_regen_shot_plan(shot_id, feedback)
         # The new image prompt only shows once the still is drawn from it.
         celery_app.send_task("production.regen_storyboard_shot", args=[shot_id, None])
@@ -671,6 +753,36 @@ def _still_canvas(production) -> dict:
 # gate's cooldown between jobs is shorter.
 _REGEN_RETRY_S = 15
 
+# Most a storyboard session books, whatever its keyframe model's price.
+_STORYBOARD_VRAM_CEILING_MB = 11000
+
+
+def _shot_keyframe_model(shot, image_generator=None) -> str | None:
+    """The model a shot's storyboard still renders on: its cast LoRAs' base,
+    else Z-Image Turbo. None when that cannot be told (an injected generator,
+    LoRAs whose base cannot be read)."""
+    lora_paths, _prompt = _shot_loras_and_prompt(shot)
+    if not lora_paths:
+        return None if image_generator is not None else "zimage-turbo"
+    try:
+        from backend.services.media_model_registry import resolve_inference_for_loras
+        route = resolve_inference_for_loras(list(lora_paths))
+    except Exception:  # noqa: BLE001 — an unread base is booked at the ceiling
+        return None
+    return route.get("offline_model_key") or route.get("comfy_model_tag")
+
+
+def _storyboard_vram_mb(models, canvas: dict | None = None) -> int:
+    """VRAM a storyboard session books on this card: the registry price of its
+    heaviest keyframe model (None for one without a price), at most the ceiling."""
+    from backend.services.image_render_limits import still_vram_mb
+    ceiling = _STORYBOARD_VRAM_CEILING_MB
+    prices = [
+        still_vram_mb(m, default=ceiling, **(canvas or {}))
+        for m in set(models)
+    ]
+    return min(max(prices, default=ceiling), ceiling)
+
 
 def _storyboard_path(prod_id: int, scene_number: int, shot_number: int) -> str:
     from backend.config import STORAGE_DIR
@@ -724,43 +836,55 @@ def run_storyboard_artist(prod_id: int, image_generator=None):
         from backend.services.job_types import JobKind
         from backend.services.gpu_resource_policy import gpu_session
         from backend.services.character_still_pipeline import render_character_still
+        vram_mb = _storyboard_vram_mb(
+            [_shot_keyframe_model(shot, image_generator) for shot in shots],
+            _still_canvas(ctx.production),
+        )
         with gpu_session(
             JobKind.VIDEO_RENDER,
             f"storyboard_{prod_id}",
             evict_ollama=True,
             free_comfyui=True,
-            vram_estimate_mb=11000,
+            vram_estimate_mb=vram_mb,
             require_fit=True,
             cross_process=True,
         ):
-            _update_progress(0, f"Starting storyboard generation for {total} shots")
-            for i, shot in enumerate(shots):
-                lora_paths, subjects, prompt = _shot_loras_and_prompt(shot)
-                output_path = _storyboard_path(
-                    prod_id,
-                    shot.scene_number or 1,
-                    shot.shot_number or (i + 1),
-                )
-                _update_progress(i, f"Generating storyboard shot {i + 1}/{total}")
-                subjects = _shot_identity_subjects(shot)
-                if lora_paths or image_generator is None:
-                    still = render_character_still(
-                        prompt,
-                        subjects=subjects,
-                        include_bible=True,
-                        source="filmcrew",
-                        output_path=output_path,
-                        keep_pipeline=True,
-                        **_still_canvas(ctx.production),
+            kept_pipeline = False
+            try:
+                _update_progress(0, f"Starting storyboard generation for {total} shots")
+                for i, shot in enumerate(shots):
+                    lora_paths, prompt = _shot_loras_and_prompt(shot)
+                    output_path = _storyboard_path(
+                        prod_id,
+                        shot.scene_number or 1,
+                        shot.shot_number or (i + 1),
                     )
-                    if not still.success:
-                        raise RuntimeError(still.error or f"storyboard still failed for shot {shot.shot_number}")
-                    shot.storyboard_image_path = still.image_path
-                else:
-                    # Injected test double (legacy Comfy generator).
-                    shot.storyboard_image_path = image_generator.generate_image(
-                        prompt=prompt, loras=lora_paths, output_path=output_path,
-                    )
+                    _update_progress(i, f"Generating storyboard shot {i + 1}/{total}")
+                    subjects = _shot_identity_subjects(shot)
+                    if lora_paths or image_generator is None:
+                        kept_pipeline = True
+                        still = render_character_still(
+                            prompt,
+                            subjects=subjects,
+                            include_bible=True,
+                            source="filmcrew",
+                            output_path=output_path,
+                            keep_pipeline=True,
+                            **_still_canvas(ctx.production),
+                        )
+                        if not still.success:
+                            raise RuntimeError(still.error or f"storyboard still failed for shot {shot.shot_number}")
+                        shot.storyboard_image_path = still.image_path
+                    else:
+                        # Injected test double (legacy Comfy generator).
+                        shot.storyboard_image_path = image_generator.generate_image(
+                            prompt=prompt, loras=lora_paths, output_path=output_path,
+                        )
+            finally:
+                # The stills keep the pipeline loaded from shot to shot; nothing
+                # later in a production uses it, and its weights are system RAM.
+                if kept_pipeline:
+                    _unload_still_pipeline()
 
             db.session.commit()
             _update_progress(total, f"Storyboard complete: {total} shots")
@@ -770,6 +894,20 @@ def run_storyboard_artist(prod_id: int, image_generator=None):
                     get_unified_progress().complete_process(progress_id, f"Storyboard complete: {total} shots")
                 except Exception:
                     pass
+
+
+
+def _unload_still_pipeline() -> None:
+    """Unload this process's image pipeline after a run of stills that kept it loaded."""
+    try:
+        from backend.services import offline_image_generator
+        # The generator this process already made, if any; never make one to unload it.
+        generator = offline_image_generator._generator_instance
+        if generator is not None and getattr(generator, "_pipeline", None) is not None:
+            generator._unload_pipeline()
+    except Exception as e:  # noqa: BLE001 - freeing memory must not fail the stage
+        import logging
+        logging.getLogger(__name__).warning("storyboard image pipeline not unloaded: %s", e)
 
 
 def run_curator(prod_id: int) -> dict:
@@ -801,7 +939,7 @@ def run_editor(prod_id: int, i2v=None, audio_foundry=None, ffmpeg=None):
         scene_renderer = None
         vram_estimate_mb = 14000
         from backend.services.video_model_registry import (
-            resolve_active_video_model, model_capabilities, vram_mb_for_model,
+            resolve_active_video_model, model_capabilities, admission_vram_mb,
         )
         resolved, resolve_err = resolve_active_video_model(
             "i2v", video_model, surface="film-crew",
@@ -824,8 +962,9 @@ def run_editor(prod_id: int, i2v=None, audio_foundry=None, ffmpeg=None):
             ctx.fail(comfyui_down_failure(resolve_err, "film-crew"))
             return
         caps = model_capabilities(resolved)
-        vram_estimate_mb = vram_mb_for_model(resolved, default=14000)
-        if caps.get("audio_out") and (caps.get("supports_i2v") or "ref2v" in caps.get("modes", [])):
+        vram_estimate_mb = admission_vram_mb(resolved, default=14000)
+        from backend.services.film_render_plan import film_clip_generator, renders_scene_windows
+        if renders_scene_windows(caps):
             from backend.services.comfyui_video_generator import MiniMaxH3SceneGenerator
             scene_renderer = MiniMaxH3SceneGenerator(model=resolved)
 
@@ -833,19 +972,8 @@ def run_editor(prod_id: int, i2v=None, audio_foundry=None, ffmpeg=None):
             # Animate each LoRA-consistent storyboard frame into a clip. Identity
             # rides in the frame either way. GUAARDVARK_FILM_I2V=cogvideox reverts
             # to the CogVideoX-backed adapter. Otherwise the resolved registry id.
-            engine = os.environ.get("GUAARDVARK_FILM_I2V", "").strip().lower()
-            if engine in ("cogvideox", "cog", "svd"):
-                from backend.services.comfyui_video_generator import SvdI2VGenerator
-                i2v = SvdI2VGenerator()
-            else:
-                from backend.services.comfyui_video_generator import Wan22I2VGenerator
-                from backend.services.production_service import film_frame_shape
-                shape = film_frame_shape(settings)
-                i2v = Wan22I2VGenerator(
-                    model=resolved,
-                    fps=int(caps.get("native_fps") or 24),
-                    canvas=shape["clip"] if shape else None,
-                )
+            # Built by the function the storyboard gate's render plan uses.
+            i2v = film_clip_generator(resolved, settings)
 
         # Real service clients with graceful degradation: ffmpeg always present
         # (system binary), audio only when the plugin is up, timeline compose
@@ -1080,12 +1208,16 @@ def regen_storyboard_shot(shot_id: int, prompt_override: str | None = None, imag
     from backend.services.job_types import JobKind
     from backend.services.gpu_resource_policy import gpu_session
     from backend.services.character_still_pipeline import render_character_still
+    vram_mb = _storyboard_vram_mb(
+        [None if image_generator is not None else _shot_keyframe_model(shot)],
+        _still_canvas(db.session.get(Production, shot.production_id)),
+    )
     with gpu_session(
         JobKind.VIDEO_RENDER,
         f"storyboard_{shot.production_id}",
         evict_ollama=True,
         free_comfyui=True,
-        vram_estimate_mb=11000,
+        vram_estimate_mb=vram_mb,
         require_fit=True,
         cross_process=True,
     ):

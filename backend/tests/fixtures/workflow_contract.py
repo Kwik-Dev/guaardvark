@@ -482,13 +482,23 @@ def loader_files(workflow: dict) -> dict:
 # ── ComfyUI at the HTTP seam ─────────────────────────────────────────────────
 
 class _Response:
-    def __init__(self, status: int, payload=None):
+    def __init__(self, status: int, payload=None, content: bytes = b""):
         self.status_code = status
         self._payload = payload if payload is not None else {}
         self.text = json.dumps(self._payload)
+        self.content = content
 
     def json(self):
         return self._payload
+
+    def iter_content(self, chunk_size=1):
+        yield self.content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -499,7 +509,7 @@ class _Response:
 
 class FakeComfyUI:
     """What generate_video talks to: /, /object_info, /system_stats,
-    /upload/image, /prompt, /history, /queue. /prompt records the graph; the
+    /upload/image, /prompt, /history, /queue, /view. /prompt records the graph; the
     history entry then reports an execution error, which ends the wait loop at
     once so no render is ever waited on."""
 
@@ -508,6 +518,7 @@ class FakeComfyUI:
     def __init__(self, info: Optional[dict] = None):
         self.info = info if info is not None else object_info()
         self.prompts: list = []
+        self.extra_data: list = []       # each queued prompt's extra_data (owner tag)
         self.uploads: list = []
         # Scripted replies for the failure tests; the defaults are the above.
         self.alive = True                # False: every request fails to connect
@@ -542,14 +553,22 @@ class FakeComfyUI:
                 "messages": [["execution_error", {"exception_message": self.STOP}]],
             }}})
         if path.startswith("queue"):
-            running = [[0, f"contract-{len(self.prompts)}"]] if self.running and self.prompts else []
+            # Items as ComfyUI lists them: [number, prompt_id, prompt, extra_data, outputs].
+            running = ([[0, f"contract-{len(self.prompts)}", {}, self.extra_data[-1], []]]
+                       if self.running and self.prompts else [])
             return _Response(200, {"queue_running": running, "queue_pending": []})
+        if path.startswith("view"):
+            name = (kwargs.get("params") or {}).get("filename", "")
+            if name not in self.files:
+                return _Response(404, {})
+            return _Response(200, content=self.files[name])
         return _Response(404, {})
 
     def post(self, url, json=None, files=None, data=None, **kwargs):
         self._connect()
         if url.endswith("/prompt"):
             self.prompts.append(json["prompt"])
+            self.extra_data.append(dict(json.get("extra_data") or {}))
             if self.prompt_reply is not None:
                 return _Response(*self.prompt_reply)
             if self.die_after_prompt:
@@ -589,17 +608,6 @@ class FakeComfyUI:
                                         for name in files]}},
         }
 
-    def urlretrieve(self, url, destination):
-        """urllib.request.urlretrieve, which _download_file uses for /view."""
-        self._connect()
-        from urllib.parse import parse_qs
-
-        name = parse_qs(urlsplit(url).query).get("filename", [""])[0]
-        if name not in self.files:
-            raise OSError(f"HTTP Error 404: {name} not found")
-        Path(destination).write_bytes(self.files[name])
-        return str(destination), None
-
 
 def install_fake_comfyui(monkeypatch, tmp_path, *, total_vram_mb: int = 16376, info: Optional[dict] = None):
     """Patch the seams generate_video reads at call time and return
@@ -607,6 +615,7 @@ def install_fake_comfyui(monkeypatch, tmp_path, *, total_vram_mb: int = 16376, i
     orchestrator booking accepts; the ComfyUI models tree is not local."""
     import requests as _requests
 
+    from backend.services import comfyui_prompt_owner
     from backend.services import comfyui_video_generator as cvg
     from backend.services import gpu_memory_orchestrator, gpu_resource_coordinator
 
@@ -628,7 +637,7 @@ def install_fake_comfyui(monkeypatch, tmp_path, *, total_vram_mb: int = 16376, i
             return None
 
     monkeypatch.setattr(cvg, "requests", _Requests)
-    monkeypatch.setattr(cvg.urllib.request, "urlretrieve", fake.urlretrieve)
+    monkeypatch.setattr(comfyui_prompt_owner, "requests", _Requests)
     monkeypatch.setattr(cvg, "COMFYUI_DIR", "", raising=False)
     monkeypatch.setattr(
         gpu_resource_coordinator, "get_available_vram",

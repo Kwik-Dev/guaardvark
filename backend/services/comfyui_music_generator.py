@@ -96,6 +96,10 @@ class ComfyUIMusicGenerator:
         floor = int(caps.get("min_steps") or 30)
         steps = max(int(steps or caps.get("default_steps") or 30), floor)
         job_id = uuid.uuid4().hex[:8]
+        # Chosen here rather than inside the workflow builder so the result
+        # (and the Library record) carries the seed the song was made with.
+        if seed is None:
+            seed = int(time.time() * 1000) % (2**31)
         workflow = build_music_workflow(
             caption=caption, lyrics=lyrics, seconds=seconds, seed=seed, steps=steps,
             filename_prefix=f"audio/minimax_music3_{job_id}", model_id=model_id,
@@ -111,13 +115,21 @@ class ComfyUIMusicGenerator:
                          vram_estimate_mb=vram_mb_for_model(model_id), require_fit=True):
             prompt_id = self.vg._queue_prompt(workflow)
             if not prompt_id:
+                queue_error = getattr(self.vg, "_last_queue_error", None)
+                # A Commercial-safe models refusal arrives as a failure of its own kind.
+                if getattr(queue_error, "kind", None) == RenderErrorKind.LICENSE_NOT_COMMERCIAL:
+                    return {"success": False, "error": queue_error}
                 return {"success": False, "error": RenderFailure(
-                    RenderErrorKind.NODE_ERROR,
-                    getattr(self.vg, "_last_queue_error", None) or "ComfyUI refused the song")}
+                    RenderErrorKind.NODE_ERROR, queue_error or "ComfyUI refused the song")}
             # The plan stage is an 8B language model writing the whole song
             # before diffusion starts; budget on the song's length, not steps.
             timeout = int(max(600, float(seconds) * 12))
-            outputs = self.vg._wait_for_completion(prompt_id, timeout=timeout, hard_ceiling_s=max(timeout * 2, 3600))
+            try:
+                outputs = self.vg._wait_for_completion(prompt_id, timeout=timeout, hard_ceiling_s=max(timeout * 2, 3600))
+            finally:
+                # A remembered id that is no longer running would keep a later
+                # cancel from reaching prompts the Celery worker queued.
+                self.vg._forget_prompt(prompt_id)
         if not outputs:
             return {"success": False, "error": "ComfyUI song generation timed out or failed"}
         paths = []
@@ -157,6 +169,7 @@ def start_job(**params) -> str:
             app = params.pop("app", None)
             result = ComfyUIMusicGenerator().generate(**params)
             if result.get("success") and app is not None:
+                result["path"] = _move_to_audio_folder(result["path"])
                 result["document_id"] = _register(app, result, params)
             kind = None if result.get("success") else failure_kind(result.get("error"))
             with _JOBS_LOCK:
@@ -183,22 +196,51 @@ def job_status(job_id: str) -> Optional[Dict[str, Any]]:
         return dict(job) if job else None
 
 
+def _move_to_audio_folder(path: str) -> str:
+    """Move the finished song out of the video cache and return its new path:
+    into uploads/Audio, where the Library files it, or into the audio output
+    folder when uploads refuses it. Songs are registered and served only from
+    those folders, never from the cache."""
+    import shutil
+    from backend.config import OUTPUT_DIR, UPLOAD_DIR
+    src = Path(path)
+    for dest_dir in (Path(UPLOAD_DIR) / "Audio", Path(OUTPUT_DIR) / "audio"):
+        dest = dest_dir / src.name
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest = dest_dir / f"{src.stem}_{uuid.uuid4().hex[:6]}{src.suffix}"
+            shutil.move(str(src), dest)
+            return str(dest)
+        except OSError as e:
+            logger.warning("Music 3 song not moved to %s: %s", dest_dir, e)
+            # A move across disks copies first; drop a partial copy.
+            if src.exists() and dest.exists():
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+    logger.warning("Music 3 song left in %s", src.parent)
+    return path
+
+
 def _register(app, result: Dict[str, Any], params: Dict[str, Any]) -> Optional[int]:
     """Register the song as a Document under Audio with the same metadata
     shape ACE-Step writes, so the music video director reads one format."""
     try:
         with app.app_context():
+            from backend.services.audio_key_estimate import with_key_fields
             from backend.services.output_registration import register_file
             doc = register_file(
                 physical_path=result["path"],
                 folder_name="Audio",
-                file_metadata={
+                file_metadata=with_key_fields({
                     "source": "music_generation", "model": result.get("model"),
                     "attribution": result.get("attribution"), "caption": params.get("caption"),
                     "style_prompt": params.get("caption"), "lyrics": params.get("lyrics") or "",
                     "instrumental_only": not bool((params.get("lyrics") or "").strip()),
                     "duration_s": result.get("seconds"), "seed": result.get("seed"), "steps": result.get("steps"),
-                },
+                }, result["path"]),
             )
             return getattr(doc, "id", None)
     except Exception as e:  # noqa: BLE001 — the file exists even if the row does not

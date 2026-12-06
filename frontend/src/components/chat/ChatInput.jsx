@@ -1,11 +1,12 @@
 // frontend/src/components/chat/ChatInput.jsx
 // Version 2.0: Unified API service integration
 import AttachFileIcon from "@mui/icons-material/AttachFile";
+import ChecklistIcon from "@mui/icons-material/Checklist";
 import CloseIcon from "@mui/icons-material/Close";
 import SendIcon from "@mui/icons-material/Send";
 import StopIcon from "@mui/icons-material/Stop";
 import {
-  Alert,
+
   Box,
   Card,
   CardMedia,
@@ -27,6 +28,9 @@ import React, {
 } from "react";
 
 import GlobalMicButton from "../voice/GlobalMicButton";
+import GlobalCameraButton from "../voice/GlobalCameraButton";
+import { registerChatAttachTarget } from "../../utils/chatAttachTarget";
+import ChatFeatureMenu from "./ChatFeatureMenu";
 import { useAppStore } from "../../stores/useAppStore";
 import { useVoiceSession, useVoiceSessionState } from "../../contexts/VoiceSessionContext";
 import useSlashCommands from "../../hooks/useSlashCommands";
@@ -47,12 +51,18 @@ import {
   splitChatFiles,
   uploadChatDocument,
 } from "../../utils/chatDocumentUpload";
+import { useUiTranslation } from "../../i18n";
+import { setPlanMode } from "../../api/planModeService";
 
 const ChatInput = forwardRef(
   ({ onSendMessage, onStop, disabled = false, chimeIn = false, onChimeIn, sessionId = "default", codeGenMode = false, onVoiceStateChange = () => { }, onAddMessage, onUpdateMessage, onClearMessages, onPlanCreated, projectId, composerError, onClearComposerError }, ref) => {
+    const { t } = useUiTranslation();
     const [inputText, setInputText] = useState("");
     const fileRef = useRef(null);
     const inputRef = useRef(null);
+    // Hands the composer's attached pictures to a photo slash command
+    // (/removebg, /inpaint, /outpaint, /identity); set once the image state exists.
+    const attachedImagesRef = useRef(null);
 
     // Terminal-style sent-message history. Up/Down navigate when the cursor
     // is at the very start/end of the input and the slash-command popup
@@ -146,6 +156,33 @@ const ChatInput = forwardRef(
     const setSessionMode = useAppStore((s) => s.setSessionMode);
     const agentModeActive = sessionMode === "agent";
 
+    // Plan mode: research with read-only tools, act only on an approved plan.
+    // Independent of agent mode (a screen task can be planned too).
+    const planModeActive = useAppStore((s) => Boolean(s.sessionPlanModes[sessionId]));
+    const setSessionPlanMode = useAppStore((s) => s.setSessionPlanMode);
+    const [planModeNote, setPlanModeNote] = useState("");
+    const togglePlanMode = useCallback(async () => {
+      if (!sessionId) return;
+      setPlanModeNote("");
+      try {
+        const data = await setPlanMode(sessionId, !planModeActive);
+        setSessionPlanMode(sessionId, Boolean(data?.plan_mode));
+      } catch (err) {
+        setPlanModeNote(err.message || String(err));
+      }
+    }, [sessionId, planModeActive, setSessionPlanMode]);
+
+    // A feature tile's text goes in the box with the cursor after it.
+    const prefillInput = useCallback((text) => {
+      setInputText(text);
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(text.length, text.length);
+      });
+    }, []);
+
     useEffect(() => {
       if (!sessionId) return;
       let cancelled = false;
@@ -159,12 +196,15 @@ const ChatInput = forwardRef(
           if (!cancelled && data?.success && data.mode) {
             setSessionMode(sessionId, data.mode);
           }
+          if (!cancelled && data?.success && typeof data.plan_mode === "boolean") {
+            setSessionPlanMode(sessionId, data.plan_mode);
+          }
         } catch {
           // Network failure → leave the cached value (or "chat" default).
         }
       })();
       return () => { cancelled = true; };
-    }, [sessionId, setSessionMode]);
+    }, [sessionId, setSessionMode, setSessionPlanMode]);
 
     // Slash command hook — popup state, filtering, keyboard nav, command execution
     const slashCmds = useSlashCommands({
@@ -179,8 +219,17 @@ const ChatInput = forwardRef(
         clearMessages: onClearMessages,
         onPlanCreated,
         voiceContext: { toggleVoice: voiceSession.toggleHandsFree, isVoiceActive: voiceListening },
+        takeAttachedImages: () => attachedImagesRef.current?.() ?? null,
       },
     });
+
+    // A mode tile in the feature grid: plan mode switches quietly, as its
+    // chip does; agent mode goes through /agent and /chat like typing them.
+    const { executeCommand } = slashCmds;
+    const switchMode = useCallback((mode) => {
+      if (mode === "plan") togglePlanMode();
+      else if (mode === "agent") executeCommand(agentModeActive ? "/chat" : "/agent");
+    }, [togglePlanMode, executeCommand, agentModeActive]);
 
     // Voice state for the page's background waveform.
     useEffect(() => {
@@ -196,10 +245,7 @@ const ChatInput = forwardRef(
       if (window.showMessage) {
         setTimeout(() => {
           // Show initial status for Universal RAG (no specific mode active)
-          window.showMessage(
-            `Chat interface ready - **UNIVERSAL RAG** active (all data accessible, no mode restrictions)`,
-            "info"
-          );
+          window.showMessage(t("chat.input.readyNotice"), "info");
         }, 1000); // Delay to ensure other startup messages are shown first
       }
     }, []); // Only run on mount
@@ -271,7 +317,8 @@ const ChatInput = forwardRef(
             setFileUploadState((prev) => ({
               ...prev,
               progress,
-              fileName: indexing ? `${file.name} (indexing...)` : file.name,
+              fileName: file.name,
+              indexing: Boolean(indexing),
             })),
         });
         if (!result.ok) {
@@ -296,6 +343,11 @@ const ChatInput = forwardRef(
         inputRef.current?.focus();
       },
       addFiles,
+      // Put text in the box for the person to finish, e.g. feedback on a plan.
+      setText: (text) => {
+        setInputText(text || "");
+        inputRef.current?.focus();
+      },
     }));
 
     const handleFileSelect = (event) => {
@@ -320,7 +372,7 @@ const ChatInput = forwardRef(
       if (!file.type.startsWith("image/")) {
         setImageState((prev) => ({
           ...prev,
-          error: "Please select an image file",
+          error: { kind: "notImage" },
         }));
         return;
       }
@@ -328,7 +380,7 @@ const ChatInput = forwardRef(
       const id = `img_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       setImageState((prev) => {
         if (prev.images.length >= MAX_IMAGES) {
-          return { ...prev, error: `Maximum ${MAX_IMAGES} images allowed` };
+          return { ...prev, error: { kind: "tooMany" } };
         }
         return {
           ...prev,
@@ -363,7 +415,7 @@ const ChatInput = forwardRef(
         setImageState((prev) => ({
           ...prev,
           images: prev.images.filter((img) => img.id !== id),
-          error: err?.message || "Could not prepare this image",
+          error: err?.message || { kind: "prepareFailed" },
         }));
       }
     };
@@ -398,6 +450,28 @@ const ChatInput = forwardRef(
         setImageState({ images: [], analyzing: false, error: null });
       }
     };
+
+    // The attached pictures in the fields a picture message sends (see
+    // analyzeImage), taken out of the composer; null when there are none or
+    // one is still being prepared.
+    const takeAttachedImages = () => {
+      const images = imageState.images;
+      if (!images.length || images.some((img) => img.pending)) return null;
+      const base64s = images.map((img) => img.preview.split(",")[1]);
+      clearImage();
+      return {
+        isImageAnalysis: true,
+        imageBase64: base64s[0],
+        imagesBase64: base64s,
+        imageFileName: images[0].file.name,
+        imageFileNames: images.map((img) => img.file.name),
+        imagePreview: images[0].preview,
+        imagePreviews: images.map((img) => img.preview),
+      };
+    };
+    useEffect(() => {
+      attachedImagesRef.current = takeAttachedImages;
+    });
 
     // True while a dropped or pasted picture is still being resized: it is
     // not in the send yet, so Send waits for it instead of dropping it.
@@ -529,6 +603,13 @@ Please try a different image or check if the vision model is properly loaded.`;
       };
     }, []);
 
+    // The camera's "Use this frame" attaches here like a pasted picture.
+    const addFilesRef = useRef(addFiles);
+    useEffect(() => {
+      addFilesRef.current = addFiles;
+    });
+    useEffect(() => registerChatAttachTarget((files) => addFilesRef.current(files)), []);
+
     // While the screen agent is working, the box stays open and what is
     // typed goes to the running task as a note instead of a new message.
     const noteMode = disabled && chimeIn && typeof onChimeIn === "function";
@@ -588,12 +669,6 @@ Please try a different image or check if the vision model is properly loaded.`;
         return;
       }
 
-      // Check if there are images to analyze
-      if (imageState.images.length > 0) {
-        await analyzeImage();
-        return;
-      }
-
       // Fallback: If programmatic input bypassed React state, grab from DOM
       let currentText = inputText;
       if (!currentText && inputRef.current && inputRef.current.value) {
@@ -601,8 +676,10 @@ Please try a different image or check if the vision model is properly loaded.`;
       }
 
       // Slash commands run through their registry handlers before any other
-      // logic. The text is checked as well as isCommand, which only follows
-      // typing: a command recalled from history (Up arrow) must run the same way.
+      // logic, attached pictures included: /outpaint typed with a photo attached
+      // takes the photo through chatState.takeAttachedImages. The text is checked
+      // as well as isCommand, which only follows typing: a command recalled from
+      // history (Up arrow) must run the same way.
       if (slashCmds.isCommand || currentText.trim().startsWith("/")) {
         const result = await slashCmds.executeCommand(currentText);
         if (result?.handled) {
@@ -613,6 +690,12 @@ Please try a different image or check if the vision model is properly loaded.`;
           }
           return;
         }
+      }
+
+      // Check if there are images to analyze
+      if (imageState.images.length > 0) {
+        await analyzeImage();
+        return;
       }
 
       const file = fileRef.current?.files?.[0] || null;
@@ -630,10 +713,14 @@ Please try a different image or check if the vision model is properly loaded.`;
       const maxLength = 100000; // 100k character limit for file analysis
 
       if (sanitizedInput.length > maxLength) {
-        onSendMessage(
-          `Message too long. Please limit to ${maxLength} characters. Current length: ${sanitizedInput.length}`,
-          null
-        );
+        // A notice in the thread, not a turn: sending it would have the model
+        // answer the error text. The typed text stays in the box.
+        const notice = `Message too long. Please limit to ${maxLength} characters. Current length: ${sanitizedInput.length}`;
+        if (onAddMessage) {
+          onAddMessage({ role: "system", content: notice, tempId: `too-long-${Date.now()}`, type: "command" });
+        } else {
+          onSendMessage(notice, null);
+        }
         return;
       }
 
@@ -645,6 +732,15 @@ Please try a different image or check if the vision model is properly loaded.`;
         inputRef.current.value = "";
         inputRef.current.focus();
       }
+    };
+
+    // Our own image errors are kept as a kind and worded here; messages from
+    // the attachment helpers arrive as text.
+    const imageErrorText = (error) => {
+      if (typeof error === "string") return error;
+      if (error.kind === "notImage") return t("chat.input.notImage");
+      if (error.kind === "tooMany") return t("chat.input.tooManyImages", { count: MAX_IMAGES });
+      return t("chat.input.prepareFailed");
     };
 
     const handleKeyPress = (e) => {
@@ -668,8 +764,12 @@ Please try a different image or check if the vision model is properly loaded.`;
       >
         {fileUploadState.uploading && (
           <Box data-testid="chat-upload-progress">
-            <Typography variant="caption" color="text.secondary">
-              Uploading {fileUploadState.fileName}
+            <Typography variant="caption" sx={{ color: "text.secondary" }}>
+              {t("chat.input.uploading", {
+                name: fileUploadState.indexing
+                  ? t("chat.input.fileIndexing", { name: fileUploadState.fileName })
+                  : fileUploadState.fileName,
+              })}
             </Typography>
             <LinearProgress
               variant="determinate"
@@ -688,7 +788,7 @@ Please try a different image or check if the vision model is properly loaded.`;
               setFileUploadState((prev) => ({ ...prev, error: null }))
             }
           >
-            Upload failed: {fileUploadState.error}
+            {t("chat.input.uploadFailed", { error: fileUploadState.error })}
           </CollapsibleAlert>
         )}
 
@@ -702,7 +802,7 @@ Please try a different image or check if the vision model is properly loaded.`;
                     {img.pending ? (
                       <Box
                         role="img"
-                        aria-label={`Preparing ${img.file.name}`}
+                        aria-label={t("chat.input.preparingNamed", { name: img.file.name })}
                         sx={{
                           width: 80,
                           height: 80,
@@ -749,7 +849,7 @@ Please try a different image or check if the vision model is properly loaded.`;
                     </IconButton>
                   </Box>
                   {img.pending ? (
-                    <StatusPill label="Preparing" tone="neutral" tooltip="Resizing before it is sent" />
+                    <StatusPill label={t("chat.input.preparing")} tone="neutral" tooltip={t("chat.input.preparingTooltip")} />
                   ) : (
                     <StatusPill
                       label={formatAttachmentSize(img.byteLength)}
@@ -757,7 +857,7 @@ Please try a different image or check if the vision model is properly loaded.`;
                       tooltip={
                         attachmentExceedsLimit(img.byteLength, attachmentMaxBytes)
                           ? refuseAttachmentMessage(img.byteLength, attachmentMaxBytes)
-                          : "Size after resize, as it will be sent"
+                          : t("chat.input.sizeTooltip")
                       }
                     />
                   )}
@@ -765,14 +865,14 @@ Please try a different image or check if the vision model is properly loaded.`;
               ))}
             </Box>
             {imageState.images.length > 1 && legacyVisionPath && (
-              <Alert severity="info" sx={{ mt: 1, py: 0 }}>
-                The legacy vision endpoint takes one picture: only the first image is sent. Remove it to send another one.
-              </Alert>
+              <CollapsibleAlert severity="info" sx={{ mt: 1, py: 0 }}>
+                {t("chat.input.legacyVisionOneImage")}
+              </CollapsibleAlert>
             )}
             <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mt: 1 }}>
               <Chip
                 icon={<AttachFileIcon />}
-                label={`${imageState.images.length} image${imageState.images.length > 1 ? "s" : ""} selected`}
+                label={t("chat.input.imagesSelected", { count: imageState.images.length })}
                 size="small"
                 variant="outlined"
               />
@@ -794,7 +894,7 @@ Please try a different image or check if the vision model is properly loaded.`;
                     mt: 0.5,
                   }}
                 >
-                  {imageState.images.length > 1 ? "Analyzing images..." : "Analyzing image..."}
+                  {imageState.images.length > 1 ? t("chat.input.analyzingImages") : t("chat.input.analyzingImage")}
                 </Box>
               </Box>
             )}
@@ -808,18 +908,18 @@ Please try a different image or check if the vision model is properly loaded.`;
             sx={{ mb: 1 }}
             onClose={() => setImageState((prev) => ({ ...prev, error: null }))}
           >
-            {imageState.error}
+            {imageErrorText(imageState.error)}
           </CollapsibleAlert>
         )}
 
         {composerError && (
-          <Alert
+          <CollapsibleAlert
             severity="error"
             sx={{ mb: 1, py: 0 }}
             onClose={() => onClearComposerError?.()}
           >
             {composerError}
-          </Alert>
+          </CollapsibleAlert>
         )}
 
         <Box sx={{ display: "flex", gap: 1, alignItems: "flex-end" }}>
@@ -832,7 +932,7 @@ Please try a different image or check if the vision model is properly loaded.`;
           />
 
           {/* File attachment button */}
-          <Tooltip title="Attach file or image">
+          <Tooltip title={t("chat.input.attach")}>
             {disabled ? (
               <span>
                 <IconButton
@@ -854,9 +954,39 @@ Please try a different image or check if the vision model is properly loaded.`;
             )}
           </Tooltip>
 
+          {/* The feature grid: images, video, files, plan mode and the rest. */}
+          <ChatFeatureMenu
+            onPrefill={prefillInput}
+            onAttach={() => fileRef.current?.click()}
+            onMode={switchMode}
+            modes={{ plan: planModeActive, agent: agentModeActive }}
+            disabled={!sessionId}
+          />
+
+          {/* Plan mode, while on, reads as a labelled chip in the row so the
+              mode is never missed; clicking it (or /plan) turns it off. */}
+          {(planModeActive || planModeNote) && (
+            <Tooltip title={planModeNote || t("chat.input.planModeOff")}>
+              <span style={{ alignSelf: "center" }}>
+                <Chip
+                  icon={<ChecklistIcon />}
+                  label={t("chat.input.planModeBadge")}
+                  color={planModeActive ? "primary" : "default"}
+                  size="small"
+                  onClick={togglePlanMode}
+                  aria-pressed={planModeActive}
+                  aria-label={t("chat.input.planModeToggle")}
+                  data-testid="plan-mode-toggle"
+                  sx={{ fontWeight: 600, letterSpacing: 0.5 }}
+                />
+              </span>
+            </Tooltip>
+          )}
+
           {/* The global mic: hold to talk, click per the activation mode. */}
           <Box sx={{ display: "flex", alignItems: "center", alignSelf: "center" }}>
-            <GlobalMicButton variant="inline" label="Voice" showMenu={false} />
+            <GlobalMicButton variant="inline" label={t("common.voice")} showMenu={false} />
+            <GlobalCameraButton variant="inline" />
           </Box>
 
           {/* Slash command autocomplete popup */}
@@ -871,7 +1001,7 @@ Please try a different image or check if the vision model is properly loaded.`;
           {/* Agent mode badge — sits above the input when active */}
           {agentModeActive && (
             <Chip
-              label="AGENT MODE — type /chat to exit"
+              label={t("chat.input.agentModeBadge")}
               color="warning"
               size="small"
               sx={{
@@ -891,12 +1021,14 @@ Please try a different image or check if the vision model is properly loaded.`;
             size="small"
             placeholder={
               noteMode
-                ? "Add a note for the agent — it reads it at its next step and keeps going"
+                ? t("chat.input.placeholderNote")
+                : planModeActive
+                ? t("chat.input.placeholderPlan")
                 : agentModeActive
-                ? "Describe a screen action — every message is a task while in agent mode"
+                ? t("chat.input.placeholderAgent")
                 : imageState.images.length > 0
-                  ? "Ask about this image..."
-                  : "Type your message, paste an image, or use voice..."
+                  ? t("chat.input.placeholderImage")
+                  : t("chat.input.placeholder")
             }
             value={inputText}
             onChange={(e) => {
@@ -919,6 +1051,13 @@ Please try a different image or check if the vision model is properly loaded.`;
             disabled={(disabled && !noteMode) || imageState.analyzing}
             sx={{ 
               minHeight: "40px",
+              ...(planModeActive && !agentModeActive && {
+                '& .MuiOutlinedInput-root': {
+                  '& fieldset': { borderColor: 'primary.main', borderWidth: 2 },
+                  '&:hover fieldset': { borderColor: 'primary.main' },
+                  '&.Mui-focused fieldset': { borderColor: 'primary.main' },
+                }
+              }),
               ...(agentModeActive && {
                 '& .MuiOutlinedInput-root': {
                   '& fieldset': {
@@ -938,7 +1077,7 @@ Please try a different image or check if the vision model is properly loaded.`;
 
           {/* Send-note button, beside Stop, while the agent is working */}
           {noteMode && (
-            <Tooltip title="Send note to the agent (it keeps working)">
+            <Tooltip title={t("chat.input.sendNote")}>
               <span>
                 <IconButton
                   color="warning"
@@ -955,14 +1094,14 @@ Please try a different image or check if the vision model is properly loaded.`;
           <Tooltip
             title={
               disabled
-                ? "Stop (Esc)"
+                ? t("chat.input.stop")
                 : imageState.analyzing
-                  ? "Analyzing image..."
+                  ? t("chat.input.analyzingImage")
                   : preparingImage
-                    ? "Preparing image..."
+                    ? t("chat.input.preparingImage")
                     : imageState.images.length > 0
-                      ? "Analyze image"
-                      : "Send message"
+                      ? t("chat.input.analyzeImage")
+                      : t("chat.input.send")
             }
           >
             {imageState.analyzing || (preparingImage && !disabled) ? (

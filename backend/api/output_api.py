@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from flask import Blueprint, current_app, jsonify, request, send_file, abort
+from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 # Import existing converters
@@ -173,6 +174,24 @@ def serve_generated_animation(filename):
         abort(404, "Animation not found")
 
 
+@output_bp.route('/generated_3d/<filename>', methods=['GET'])
+def serve_generated_3d(filename):
+    """Serve an image-to-3D result's GLB or preview PNG. The sidecar JSON is
+    read through /api/image-to-3d/models, which leaves the graph out."""
+    from backend.services import image_to_3d
+    safe_name = secure_filename(filename)
+    mimetype = image_to_3d.mimetype_for(safe_name or "")
+    if not safe_name or safe_name != filename or mimetype not in ("model/gltf-binary", "image/png"):
+        abort(404)
+    try:
+        path = contained(image_to_3d.output_dir(), safe_name)
+    except PathEscapesRoot:
+        abort(404)
+    if not path.is_file():
+        abort(404)
+    return send_file(str(path), mimetype=mimetype, download_name=safe_name)
+
+
 @output_bp.route('/', methods=['GET'])
 def list_outputs():
     """List all tracking files with metadata."""
@@ -209,6 +228,8 @@ def get_output_details(filename):
             'success': True,
             'data': data
         })
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting output details for {filename}: {e}")
         return jsonify({
@@ -245,6 +266,8 @@ def download_csv(filename):
             download_name=base_name,
             mimetype='text/csv'
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error downloading CSV for {filename}: {e}")
         return jsonify({
@@ -281,6 +304,8 @@ def download_xml(filename):
             download_name=base_name,
             mimetype='application/xml'
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error downloading XML for {filename}: {e}")
         return jsonify({
@@ -308,6 +333,8 @@ def delete_output(filename):
             'success': True,
             'message': f'Tracking file {filename} deleted successfully'
         })
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error deleting output {filename}: {e}")
         return jsonify({
@@ -386,6 +413,8 @@ def get_merged_csv(filename):
             mimetype='text/csv'
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error generating merged CSV for {filename}: {e}")
         return jsonify({

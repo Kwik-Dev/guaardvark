@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 from rich.markdown import Markdown
 
-from llx.client import get_client, LlxError, LlxConnectionError
+from llx.client import get_client, LlxError
 from llx.config import save_session, get_last_session_id, load_sessions
 from llx.global_opts import get_global_json, get_global_server
 from llx.theme import make_console
@@ -17,6 +17,17 @@ from llx.working import working
 from llx import output
 
 console = make_console()
+
+
+def _stdin_has_data(wait_s: float = 0.2) -> bool:
+    """True when stdin has data or has ended; False when it is open and silent."""
+    import select
+
+    try:
+        return bool(select.select([sys.stdin], [], [], wait_s)[0])
+    except (OSError, ValueError):
+        # Not selectable, as under pytest's captured stdin: nothing to wait on.
+        return False
 
 
 def chat(
@@ -28,9 +39,9 @@ def chat(
     output_file: Path | None = typer.Option(None, "--output", "-o", help="Write export to file (default: stdout)"),
     project: int = typer.Option(None, "--project", "-p", help="Scope RAG context to a project ID"),
     no_rag: bool = typer.Option(False, "--no-rag", help="Disable RAG context"),
-    stream: bool = typer.Option(False, "--stream", help="Use Socket.IO streaming (experimental)"),
-    server: str = typer.Option(None, "--server", "-s"),
-    json_out: bool = typer.Option(False, "--json", "-j"),
+    stream: bool = typer.Option(False, "--stream", help="Stream the reply live through the agent path, where tools and web search are available"),
+    server: str = typer.Option(None, "--server", "-s", help="Override server URL"),
+    json_out: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
 ):
     """Chat with the LLM. Supports piped input and session management."""
     server = server or get_global_server()
@@ -67,9 +78,10 @@ def chat(
     else:
         session_id = str(uuid.uuid4())
 
-    # Read piped input
+    # Read piped input. An agent or service often runs this with stdin left open and
+    # nothing coming, so a message on the command line never waits on it.
     piped_input = ""
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() and (not message or _stdin_has_data()):
         piped_input = sys.stdin.read()
 
     # Build final message
@@ -103,8 +115,10 @@ def chat(
                 os.chdir(Path(candidate).expanduser().resolve())
             except:
                 pass
-            rest = path_match.group(2).strip() or "analyze this project"
-            full_message = rest
+            # The sentence stays whole ("/tmp is full, what can go?"); only a
+            # bare path becomes a request.
+            if not path_match.group(2).strip():
+                full_message = "analyze this project"
             project_root = str(find_project_root())
             # Populate for local context if needed
             try:
@@ -180,12 +194,8 @@ def _chat_sync(session_id: str, message: str, no_rag: bool, server: str | None, 
 
         save_session(session_id, message[:80])
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 def _chat_export(session_id: str, server: str | None, output_file: Path | None, json_out: bool):
@@ -197,7 +207,8 @@ def _chat_export(session_id: str, server: str | None, output_file: Path | None, 
         if isinstance(messages, dict):
             messages = []
 
-        if json_out or output.is_pipe():
+        # With -o the file is the output, piped or not; JSON is for --json or a bare pipe.
+        if json_out or (output.is_pipe() and not output_file):
             output.print_json(
                 {"status": "success", "data": {"session_id": session_id, "messages": messages}}
             )
@@ -214,7 +225,7 @@ def _chat_export(session_id: str, server: str | None, output_file: Path | None, 
             else:
                 lines.append(prefix)
             lines.append("")
-            lines.append(content.strip())
+            lines.append((content or "").strip())
             lines.append("")
 
         markdown = "\n".join(lines)
@@ -224,12 +235,8 @@ def _chat_export(session_id: str, server: str | None, output_file: Path | None, 
         else:
             print(markdown)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)
 
 
 def _chat_streaming(session_id: str, message: str, no_rag: bool, server: str | None, json_out: bool, project_id: int | None = None, project_root: str | None = None):
@@ -306,6 +313,7 @@ def _chat_streaming(session_id: str, message: str, no_rag: bool, server: str | N
                         continue
                     raise
 
+            stream_failed = False
             if not interactive:
                 completed = streamer.wait_for_completion(approval_handler=None)
                 if not completed:
@@ -313,10 +321,12 @@ def _chat_streaming(session_id: str, message: str, no_rag: bool, server: str | N
                 full_response = turn.text
                 if turn.error:
                     full_response += f"\n[ERROR] {turn.error}"
+                # A script reading the exit code or "status" must see the failure.
+                stream_failed = bool(turn.error) or not completed
                 if json_out:
                     output.print_json(
                         {
-                            "status": "success" if completed else "timeout",
+                            "status": "error" if turn.error else ("success" if completed else "timeout"),
                             "data": {
                                 "session_id": session_id,
                                 "response": full_response,
@@ -341,6 +351,7 @@ def _chat_streaming(session_id: str, message: str, no_rag: bool, server: str | N
                     turn.stop()
 
                 if not completed:
+                    stream_failed = True
                     streamer.hard_abort(session_id, client)
                     console.print(
                         "\n[llx.error]No response after 5 minutes of silence — session aborted.[/llx.error]"
@@ -354,10 +365,8 @@ def _chat_streaming(session_id: str, message: str, no_rag: bool, server: str | N
 
         save_session(session_id, message[:80])
         streamer.disconnect()
+        if stream_failed:
+            raise typer.Exit(1)
 
-    except LlxConnectionError as e:
-        output.print_error(str(e), code="CONNECTION_ERROR")
-        raise typer.Exit(1)
     except LlxError as e:
-        output.print_error(e.message, code="API_ERROR")
-        raise typer.Exit(1)
+        raise output.fail(e)

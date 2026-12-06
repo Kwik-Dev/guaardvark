@@ -6,7 +6,6 @@ import CollapsibleAlertSnackbar from "../components/common/CollapsibleAlertSnack
 import {
   Box,
   Typography,
-  Grid,
   Button,
   CircularProgress,
   Card,
@@ -51,7 +50,7 @@ import DiagnosticsPanel from "../components/system/DiagnosticsPanel";
 import RAGDebugSection from "../components/settings/RAGDebugSection";
 import SystemMetricsBar from "../components/layout/SystemMetricsBar";
 import { activateResourceManager } from "../utils/resource_manager";
-import { io } from "socket.io-client";
+import { openSocket } from "../api/sharedSocket";
 import { useStatus } from "../contexts/StatusContext";
 import PageLayout from "../components/layout/PageLayout";
 import SelfImprovementRuns from "../components/selfImprovement/SelfImprovementRuns";
@@ -62,11 +61,18 @@ import {
   Psychology as PsychologyIcon,
   Hub as HubIcon,
 } from "@mui/icons-material";
+import { CardWorkspace, groupCards } from "../components/board";
+import { useUiTranslation, uiLocale } from "../i18n";
+
+// A failed check that brought no message of its own; worded where it renders.
+const UNKNOWN_ERROR = "unknown_error";
+const SERVICE_DOWN = "service_down";
 
 // SECURITY DISABLED: Token authentication removed for single-user system
 // const DEV_SECRET_KEY = import.meta.env.VITE_DEV_TOKEN || "dev-secret-key-change-in-production";
 
 const DevToolsPage = () => {
+  const { t } = useUiTranslation();
   const { activeModel, isLoadingModel, modelError } = useStatus();
   const [health, setHealth] = useState(null);
   const [dbHealth, setDbHealth] = useState(null);
@@ -105,10 +111,7 @@ const DevToolsPage = () => {
     activateResourceManager();
     
     // Initialize WebSocket connection for health updates
-    socketRef.current = io(SOCKET_URL, {
-      reconnection: true,
-      reconnectionAttempts: 5,
-    });
+    socketRef.current = openSocket();
 
     socketRef.current.on("connect", () => {
       console.log("DevTools: Connected to health monitoring WebSocket");
@@ -124,7 +127,7 @@ const DevToolsPage = () => {
           setCeleryError(null);
         } else {
           setCeleryHealth(null);
-          setCeleryError(data.details?.error || "Service down");
+          setCeleryError(data.details?.error || SERVICE_DOWN);
         }
       }
     });
@@ -139,6 +142,13 @@ const DevToolsPage = () => {
       }
     };
   }, []);
+
+  const errorText = (error) =>
+    error === UNKNOWN_ERROR
+      ? t("devTools.errors.unknown")
+      : error === SERVICE_DOWN
+        ? t("devTools.errors.serviceDown")
+        : error;
 
   const handleCloseSnackbar = () =>
     setSnackbar((prev) => ({ ...prev, open: false }));
@@ -160,7 +170,7 @@ const DevToolsPage = () => {
     try {
       setSnackbar({
         open: true,
-        message: "Running progress jobs cleanup...",
+        message: t("devTools.cleanup.running"),
         severity: "info",
       });
 
@@ -169,7 +179,11 @@ const DevToolsPage = () => {
       
       setSnackbar({
         open: true,
-        message: `${result.message}: ${result.cleaned_count} stuck jobs cleaned up (${result.stuck_jobs_found} found)`,
+        message: t("devTools.cleanup.result", {
+          message: result.message,
+          cleaned: result.cleaned_count,
+          found: result.stuck_jobs_found,
+        }),
         severity: result.cleaned_count > 0 ? "success" : "info",
       });
 
@@ -180,7 +194,7 @@ const DevToolsPage = () => {
       console.error("Progress jobs cleanup failed:", error);
       setSnackbar({
         open: true,
-        message: `Cleanup failed: ${error.message}`,
+        message: t("devTools.cleanup.failed", { error: error.message }),
         severity: "error",
       });
     } finally {
@@ -193,7 +207,7 @@ const DevToolsPage = () => {
     try {
       setSnackbar({
         open: true,
-        message: "Indexing entities for universal RAG access...",
+        message: t("devTools.entityIndexing.running"),
         severity: "info",
       });
 
@@ -213,13 +227,15 @@ const DevToolsPage = () => {
         const total = clients + projects + websites + tasks;
         setSnackbar({
           open: true,
-          message: `Entity indexing completed: ${total} entities indexed (${clients} clients, ${projects} projects, ${websites} websites, ${tasks} tasks)${errors > 0 ? `, ${errors} errors` : ''}`,
+          message: errors > 0
+            ? t("devTools.entityIndexing.completedWithErrors", { total, clients, projects, websites, tasks, errors })
+            : t("devTools.entityIndexing.completed", { total, clients, projects, websites, tasks }),
           severity: errors > 0 ? "warning" : "success"
         });
       } else {
         setSnackbar({
           open: true,
-          message: result.error || 'Entity indexing failed',
+          message: result.error || t("devTools.entityIndexing.failed"),
           severity: "error"
         });
       }
@@ -227,7 +243,7 @@ const DevToolsPage = () => {
       console.error('Entity indexing error:', error);
       setSnackbar({
         open: true,
-        message: `Entity indexing failed: ${error.message}`,
+        message: t("devTools.entityIndexing.failedWithError", { error: error.message }),
         severity: "error"
       });
     } finally {
@@ -239,7 +255,7 @@ const DevToolsPage = () => {
     try {
       setSnackbar({
         open: true,
-        message: "Initiating service restart...",
+        message: t("devTools.restart.starting"),
         severity: "info",
       });
       
@@ -247,7 +263,7 @@ const DevToolsPage = () => {
       
       setSnackbar({
         open: true,
-        message: result.message || "Service restart initiated successfully",
+        message: result.message || t("devTools.restart.started"),
         severity: "success",
       });
       
@@ -257,7 +273,7 @@ const DevToolsPage = () => {
         if (document.contains(document.querySelector('[data-component="devtools"]'))) {
           setSnackbar({
             open: true,
-            message: "Services are restarting. The page may disconnect temporarily.",
+            message: t("devTools.restart.restarting"),
             severity: "warning",
           });
         }
@@ -267,7 +283,7 @@ const DevToolsPage = () => {
       console.error("Service restart failed:", error);
       setSnackbar({
         open: true,
-        message: `Service restart failed: ${error.message}`,
+        message: t("devTools.restart.failed", { error: error.message }),
         severity: "error",
       });
     }
@@ -291,7 +307,7 @@ const DevToolsPage = () => {
       setHealthError(null);
     } else {
       console.error("Backend health fetch error:", hRes.reason);
-      setHealthError(hRes.reason?.message || "Error");
+      setHealthError(hRes.reason?.message || UNKNOWN_ERROR);
       setHealth(null);
     }
 
@@ -300,7 +316,7 @@ const DevToolsPage = () => {
       setDbError(null);
     } else {
       console.error("DB health fetch error:", dbRes.reason);
-      setDbError(dbRes.reason?.message || "Error");
+      setDbError(dbRes.reason?.message || UNKNOWN_ERROR);
       setDbHealth(null);
     }
 
@@ -309,7 +325,7 @@ const DevToolsPage = () => {
       setCeleryError(null);
     } else {
       console.error("Celery health fetch error:", celRes.reason);
-      setCeleryError(celRes.reason?.message || "Error");
+      setCeleryError(celRes.reason?.message || UNKNOWN_ERROR);
       setCeleryHealth(null);
     }
 
@@ -318,7 +334,7 @@ const DevToolsPage = () => {
       setRedisError(null);
     } else {
       console.error("Redis health fetch error:", redisRes.reason);
-      setRedisError(redisRes.reason?.message || "Error");
+      setRedisError(redisRes.reason?.message || UNKNOWN_ERROR);
       setRedisHealth(null);
     }
 
@@ -409,14 +425,14 @@ const DevToolsPage = () => {
       setSelfTestResults(res.results || res);
       setSnackbar({
         open: true,
-        message: "Self-test complete",
+        message: t("devTools.selfTest.complete"),
         severity: "success",
       });
     } catch (err) {
       console.error("Self-test failed:", err);
       setSnackbar({
         open: true,
-        message: `Self-test failed: ${err.message}`,
+        message: t("devTools.selfTest.failed", { error: err.message }),
         severity: "error",
       });
     } finally {
@@ -433,7 +449,7 @@ const DevToolsPage = () => {
       const resp = await fetch(`/api/logs/tail?lines=100`);
       
       if (!resp.ok) {
-        throw new Error(`Failed to fetch logs (${resp.status})`);
+        throw new Error(t("devTools.logs.fetchFailed", { status: resp.status }));
       }
       
       const text = await resp.text();
@@ -489,58 +505,99 @@ const DevToolsPage = () => {
     }
   });
 
+  // The sections were cards of their own on the old page; in a card frame they are plain sections.
+  const cardBodySx = {
+    p: 0.5,
+    "& > .MuiCard-root": { boxShadow: "none", backgroundColor: "transparent", backgroundImage: "none", mb: 0 },
+  };
+
+  // Fourteen sections do not fit a screen as cards of their own, so related
+  // ones share a card behind tabs.
+  const cardGroups = [
+    { id: "summary", layout: { x: 0, y: 0, w: 175, h: 22 } },
+    {
+      id: "services",
+      title: t("devTools.groups.services"),
+      layout: { x: 0, y: 22, w: 58, h: 35 },
+      tabs: ["backend", "database", "celery", "redis"],
+    },
+    { id: "failedTasks", layout: { x: 58, y: 22, w: 58, h: 35 } },
+    { id: "controls", layout: { x: 116, y: 22, w: 59, h: 35 } },
+    {
+      id: "activity",
+      title: t("devTools.groups.activity"),
+      layout: { x: 0, y: 57, w: 105, h: 43 },
+      tabs: ["jobs", "logs"],
+    },
+    {
+      id: "checks",
+      title: t("devTools.groups.checks"),
+      layout: { x: 105, y: 57, w: 70, h: 43 },
+      tabs: ["performance", "metrics", "selfTest", "diagnostics", "retrievalDebug"],
+    },
+  ];
+
   return (
     <PageLayout
-      title="System Dashboard"
+      title={t("devTools.title")}
       variant="standard"
       modelStatus
-      activeModel={isLoadingModel ? "Loading..." : modelError ? "Error" : activeModel || "Default"}
+      activeModel={isLoadingModel ? t("devTools.loading") : modelError ? t("devTools.status.error") : activeModel || t("devTools.model.default")}
     >
       <Box data-component="devtools">
-      {/* System Status Summary */}
+      {/* Each section is a card on the shared board. */}
+      <CardWorkspace
+        boardKey="dev-tools"
+        version={2}
+        cards={groupCards([
+          {
+            id: "summary",
+            title: t("devTools.summary.heading"),
+            body: (
+              <Box sx={cardBodySx}>
       <Card sx={{ mb: 3 }}>
         <CardContent>
-          <Typography variant="h6" gutterBottom>
-            System Status Summary
-          </Typography>
-          <Box display="flex" gap={2} flexWrap="wrap">
+          <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap" }}>
             <Chip
               icon={health && !healthError ? <CheckCircle /> : <ErrorIcon />}
-              label={`Backend: ${health && !healthError ? 'Healthy' : 'Error'}`}
+              label={t("devTools.summary.backend", { state: health && !healthError ? t("devTools.status.healthy") : t("devTools.status.error") })}
               color={health && !healthError ? 'success' : 'error'}
               variant="outlined"
             />
             <Chip
               icon={dbHealth && !dbError ? <CheckCircle /> : <ErrorIcon />}
-              label={`Database: ${dbHealth && !dbError ? 'Healthy' : 'Error'}`}
+              label={t("devTools.summary.database", { state: dbHealth && !dbError ? t("devTools.status.healthy") : t("devTools.status.error") })}
               color={dbHealth && !dbError ? 'success' : 'error'}
               variant="outlined"
             />
             <Chip
               icon={celeryHealth && !celeryError ? <CheckCircle /> : <ErrorIcon />}
-              label={`Celery: ${celeryHealth && !celeryError ? 'Healthy' : 'Error'}`}
+              label={t("devTools.summary.celery", { state: celeryHealth && !celeryError ? t("devTools.status.healthy") : t("devTools.status.error") })}
               color={celeryHealth && !celeryError ? 'success' : 'error'}
               variant="outlined"
             />
             <Chip
               icon={redisHealth && !redisError ? <CheckCircle /> : <ErrorIcon />}
-              label={`Redis: ${redisHealth && !redisError ? 'Healthy' : 'Error'}`}
+              label={t("devTools.summary.redis", { state: redisHealth && !redisError ? t("devTools.status.healthy") : t("devTools.status.error") })}
               color={redisHealth && !redisError ? 'success' : 'error'}
               variant="outlined"
             />
           </Box>
         </CardContent>
       </Card>
-
-      <Grid container spacing={2}>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "backend",
+            title: t("devTools.backend.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Box display="flex" justifyContent="space-between" alignItems="center" mb={1}>
-                <Typography variant="h6">
-                  Backend
-                </Typography>
-                <Tooltip title="Refresh">
+              <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1 }}>
+                <Box />
+                <Tooltip title={t("devTools.actions.refresh")}>
                   <IconButton size="small" onClick={handleRetry}>
                     <Refresh />
                   </IconButton>
@@ -548,171 +605,185 @@ const DevToolsPage = () => {
               </Box>
               {health && !healthError ? (
                 <>
-                  <Box display="flex" alignItems="center" mb={1}>
+                  <Box sx={{ display: "flex", alignItems: "center", mb: 1 }}>
                     <CheckCircle color="success" sx={{ mr: 1 }} />
                     <Chip label={health.status} color="success" size="small" />
                   </Box>
-                  <Typography variant="body2">Version: {health.version}</Typography>
-                  <Typography variant="body2">Uptime: {Math.round(health.uptime_seconds)}s</Typography>
+                  <Typography variant="body2">{t("devTools.backend.version", { version: health.version })}</Typography>
+                  <Typography variant="body2">{t("devTools.backend.uptime", { seconds: Math.round(health.uptime_seconds) })}</Typography>
                   {health.index_loaded && (
-                    <Typography variant="body2" color="success.main">
-                      ✓ Index loaded
+                    <Typography variant="body2" sx={{ color: "success.main" }}>
+                      {t("devTools.backend.indexLoaded")}
                     </Typography>
                   )}
                 </>
               ) : healthError ? (
                 <CollapsibleAlert severity="error" action={
                   <Button color="inherit" size="small" onClick={handleRetry}>
-                    Retry
+                    {t("devTools.actions.retry")}
                   </Button>
                 }>
-                  {healthError}
+                  {errorText(healthError)}
                 </CollapsibleAlert>
               ) : (
-                <Box display="flex" alignItems="center">
+                <Box sx={{ display: "flex", alignItems: "center" }}>
                   <CircularProgress size={20} sx={{ mr: 1 }} />
-                  <Typography variant="body2">Checking...</Typography>
+                  <Typography variant="body2">{t("devTools.checking")}</Typography>
                 </Box>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "database",
+            title: t("devTools.database.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Database / Migrations
-              </Typography>
               {dbHealth && !dbError ? (
                 <>
-                  <Box display="flex" alignItems="center" mb={1}>
+                  <Box sx={{ display: "flex", alignItems: "center", mb: 1 }}>
                     {dbHealth.status === "ok" ? (
                       <CheckCircle color="success" sx={{ mr: 1 }} />
                     ) : (
                       <Warning color="warning" sx={{ mr: 1 }} />
                     )}
                     <Chip
-                      label={dbHealth.status === "ok" ? "Up to date" : "Needs update"}
+                      label={dbHealth.status === "ok" ? t("devTools.database.upToDate") : t("devTools.database.needsUpdate")}
                       color={dbHealth.status === "ok" ? "success" : "warning"}
                       size="small"
                     />
                   </Box>
-                  <Typography variant="body2">Current: {dbHealth.db_revision || "none"}</Typography>
+                  <Typography variant="body2">{t("devTools.database.current", { revision: dbHealth.db_revision || t("devTools.database.noRevision") })}</Typography>
                   <Typography variant="body2">
-                    Heads: {(dbHealth.heads || [dbHealth.head]).filter(Boolean).join(", ")}
+                    {t("devTools.database.heads", { heads: (dbHealth.heads || [dbHealth.head]).filter(Boolean).join(", ") })}
                   </Typography>
                   {dbHealth.status === "multiple_heads" && (
                     <CollapsibleAlert severity="error" sx={{ mt: 1 }}>
-                      Multiple heads detected
+                      {t("devTools.database.multipleHeads")}
                     </CollapsibleAlert>
                   )}
                 </>
               ) : dbError ? (
                 <CollapsibleAlert severity="error" action={
                   <Button color="inherit" size="small" onClick={handleRetry}>
-                    Retry
+                    {t("devTools.actions.retry")}
                   </Button>
                 }>
-                  {dbError}
+                  {errorText(dbError)}
                 </CollapsibleAlert>
               ) : (
-                <Box display="flex" alignItems="center">
+                <Box sx={{ display: "flex", alignItems: "center" }}>
                   <CircularProgress size={20} sx={{ mr: 1 }} />
-                  <Typography variant="body2">Checking...</Typography>
+                  <Typography variant="body2">{t("devTools.checking")}</Typography>
                 </Box>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "celery",
+            title: t("devTools.celery.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Celery Worker
-              </Typography>
               {celeryHealth && !celeryError ? (
                 <>
-                  <Box display="flex" alignItems="center" mb={1}>
+                  <Box sx={{ display: "flex", alignItems: "center", mb: 1 }}>
                     <CheckCircle color="success" sx={{ mr: 1 }} />
                     <Chip label={celeryHealth.status} color="success" size="small" />
                   </Box>
                   {celeryHealth.result && (
-                    <Typography variant="body2" color="success.main">
-                      ✓ Ping: {celeryHealth.result}
+                    <Typography variant="body2" sx={{ color: "success.main" }}>
+                      {t("devTools.celery.ping", { result: celeryHealth.result })}
                     </Typography>
                   )}
                   {celeryTasks && (
-                    <Box mt={1}>
+                    <Box sx={{ mt: 1 }}>
                       <Typography variant="body2">
-                        Active: {Object.keys(celeryTasks.active || {}).length}
+                        {t("devTools.celery.active", { count: Object.keys(celeryTasks.active || {}).length })}
                       </Typography>
                       <Typography variant="body2">
-                        Queued: {Object.keys(celeryTasks.reserved || {}).length}
+                        {t("devTools.celery.queued", { count: Object.keys(celeryTasks.reserved || {}).length })}
                       </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        Debug: {JSON.stringify(celeryTasks.active || {})}
-                      </Typography>
+                      {Object.keys(celeryTasks.active || {}).length > 0 && (
+                        <Typography variant="caption" sx={{ color: "text.secondary", wordBreak: "break-all" }}>
+                          {t("devTools.celery.debug", { tasks: JSON.stringify(celeryTasks.active) })}
+                        </Typography>
+                      )}
                     </Box>
                   )}
                 </>
               ) : celeryError ? (
                 <CollapsibleAlert severity="error" action={
                   <Button color="inherit" size="small" onClick={handleRetry}>
-                    Retry
+                    {t("devTools.actions.retry")}
                   </Button>
                 }>
-                  {celeryError}
+                  {errorText(celeryError)}
                 </CollapsibleAlert>
               ) : (
-                <Box display="flex" alignItems="center">
+                <Box sx={{ display: "flex", alignItems: "center" }}>
                   <CircularProgress size={20} sx={{ mr: 1 }} />
-                  <Typography variant="body2">Checking...</Typography>
+                  <Typography variant="body2">{t("devTools.checking")}</Typography>
                 </Box>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "redis",
+            title: t("devTools.redis.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Redis Cache
-              </Typography>
               {redisHealth && !redisError ? (
                 <>
-                  <Box display="flex" alignItems="center" mb={1}>
+                  <Box sx={{ display: "flex", alignItems: "center", mb: 1 }}>
                     <CheckCircle color="success" sx={{ mr: 1 }} />
                     <Chip label={redisHealth.status} color="success" size="small" />
                   </Box>
-                  <Typography variant="body2" color="success.main">
-                    ✓ Connection established
+                  <Typography variant="body2" sx={{ color: "success.main" }}>
+                    {t("devTools.redis.connected")}
                   </Typography>
                 </>
               ) : redisError ? (
                 <CollapsibleAlert severity="error" action={
                   <Button color="inherit" size="small" onClick={handleRetry}>
-                    Retry
+                    {t("devTools.actions.retry")}
                   </Button>
                 }>
-                  {redisError}
+                  {errorText(redisError)}
                 </CollapsibleAlert>
               ) : (
-                <Box display="flex" alignItems="center">
+                <Box sx={{ display: "flex", alignItems: "center" }}>
                   <CircularProgress size={20} sx={{ mr: 1 }} />
-                  <Typography variant="body2">Checking...</Typography>
+                  <Typography variant="body2">{t("devTools.checking")}</Typography>
                 </Box>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "failedTasks",
+            title: t("devTools.failedTasks.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Recent Failed Tasks
-              </Typography>
               {failedTasks.length === 0 ? (
-                <Typography>No recent failures.</Typography>
+                <Typography>{t("devTools.failedTasks.none")}</Typography>
               ) : (
                 failedTasks.map((t) => (
                   <Typography key={t.id}>
@@ -722,21 +793,24 @@ const DevToolsPage = () => {
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "controls",
+            title: t("devTools.controls.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                System Controls
-              </Typography>
-              <Box display="flex" gap={1} flexWrap="wrap">
+              <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
                 <Button
                   variant="outlined"
                   size="small"
                   onClick={handleRetry}
                   startIcon={<Refresh />}
                 >
-                  Refresh All
+                  {t("devTools.controls.refreshAll")}
                 </Button>
                 <Button
                   variant="outlined"
@@ -744,7 +818,7 @@ const DevToolsPage = () => {
                   onClick={handleSelfTest}
                   disabled={loadingSelfTest}
                 >
-                  {loadingSelfTest ? "Running..." : "Self Test"}
+                  {loadingSelfTest ? t("devTools.controls.running") : t("devTools.controls.selfTest")}
                 </Button>
                 <Button
                   variant="outlined"
@@ -752,46 +826,49 @@ const DevToolsPage = () => {
                   onClick={handleRestartServices}
                   color="warning"
                 >
-                  Restart Services
+                  {t("devTools.controls.restartServices")}
                 </Button>
               </Box>
-              <Box mt={2}>
-                <Typography variant="body2" color="text.secondary">
-                  Auto-refresh every 5 seconds
+              <Box sx={{ mt: 2 }}>
+                <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                  {t("devTools.controls.autoRefresh")}
                 </Typography>
               </Box>
             </CardContent>
           </Card>
-        </Grid>
-        {/* NEW: Progress Jobs Management Section */}
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "jobs",
+            title: t("devTools.jobs.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
-                <Typography variant="h6">
-                  Progress Jobs Management
-                </Typography>
-                <Box display="flex" gap={1}>
+              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2 }}>
+                <Box />
+                <Box sx={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 1 }}>
                   <Chip 
-                    label={`${incompleteJobs.length} Active`} 
+                    label={t("devTools.jobs.activeCount", { count: incompleteJobs.length })} 
                     color={incompleteJobs.length > 5 ? 'warning' : 'success'} 
                     size="small" 
                   />
                   <Chip 
-                    label={`${completedJobs.length} Completed`} 
+                    label={t("devTools.jobs.completedCount", { count: completedJobs.length })} 
                     color="info" 
                     size="small" 
                   />
                   {stuckJobsCount > 0 && (
                     <Chip 
-                      label={`${stuckJobsCount} Stuck`} 
+                      label={t("devTools.jobs.stuckCount", { count: stuckJobsCount })} 
                       color="error" 
                       size="small" 
                     />
                   )}
                   {!progressSystemHealthy && (
                     <Chip 
-                      label="System Unhealthy" 
+                      label={t("devTools.jobs.systemUnhealthy")} 
                       color="error" 
                       size="small" 
                     />
@@ -799,7 +876,7 @@ const DevToolsPage = () => {
                 </Box>
               </Box>
               
-              <Box display="flex" gap={1} mb={2}>
+              <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, mb: 2, "& > .MuiButton-root": { flexShrink: 0 } }}>
                 <Button
                   variant="outlined"
                   size="small"
@@ -808,7 +885,11 @@ const DevToolsPage = () => {
                   startIcon={loadingCleanup ? <CircularProgress size={16} /> : <CleaningServices />}
                   color={stuckJobsCount > 0 ? 'warning' : 'primary'}
                 >
-                  {loadingCleanup ? 'Cleaning...' : `Clean Stuck Jobs${stuckJobsCount > 0 ? ` (${stuckJobsCount})` : ''}`}
+                  {loadingCleanup
+                    ? t("devTools.jobs.cleaning")
+                    : stuckJobsCount > 0
+                      ? t("devTools.jobs.cleanStuckCount", { count: stuckJobsCount })
+                      : t("devTools.jobs.cleanStuck")}
                 </Button>
                 <Button
                   variant="outlined"
@@ -818,7 +899,7 @@ const DevToolsPage = () => {
                   startIcon={loadingEntityIndexing ? <CircularProgress size={16} /> : <CheckCircle />}
                   color="secondary"
                 >
-                  {loadingEntityIndexing ? 'Indexing...' : 'Index Entities'}
+                  {loadingEntityIndexing ? t("devTools.jobs.indexing") : t("devTools.jobs.indexEntities")}
                 </Button>
                 <Button
                   variant="outlined"
@@ -826,41 +907,41 @@ const DevToolsPage = () => {
                   onClick={fetchData}
                   startIcon={<Refresh />}
                 >
-                  Refresh
+                  {t("devTools.actions.refresh")}
                 </Button>
               </Box>
 
               {stuckJobsCount > 0 && (
                 <CollapsibleAlert severity="warning" sx={{ mb: 2 }}>
-                  {stuckJobsCount} jobs appear to be stuck (no active Celery tasks or stale timestamps). Consider running cleanup.
+                  {t("devTools.jobs.stuckWarning", { count: stuckJobsCount })}
                 </CollapsibleAlert>
               )}
               {!progressSystemHealthy && (
                 <CollapsibleAlert severity="error" sx={{ mb: 2 }}>
-                  Progress system detected issues. Some jobs may not be functioning properly.
+                  {t("devTools.jobs.systemIssues")}
                 </CollapsibleAlert>
               )}
 
               <Accordion>
                 <AccordionSummary expandIcon={<ExpandMore />}>
                   <Typography variant="subtitle1">
-                    Job Details ({progressJobs.length} total)
+                    {t("devTools.jobs.details", { count: progressJobs.length })}
                   </Typography>
                 </AccordionSummary>
                 <AccordionDetails>
                   {progressJobs.length === 0 ? (
-                    <Typography color="text.secondary">No active jobs</Typography>
+                    <Typography sx={{ color: "text.secondary" }}>{t("devTools.jobs.noActive")}</Typography>
                   ) : (
                     <TableContainer component={Paper} variant="outlined">
                       <Table size="small">
                         <TableHead>
                           <TableRow>
-                            <TableCell>Job ID</TableCell>
-                            <TableCell>Type</TableCell>
-                            <TableCell>Status</TableCell>
-                            <TableCell>Progress</TableCell>
-                            <TableCell>Last Update</TableCell>
-                            <TableCell>Message</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.jobId")}</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.type")}</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.status")}</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.progress")}</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.lastUpdate")}</TableCell>
+                            <TableCell>{t("devTools.jobs.columns.message")}</TableCell>
                           </TableRow>
                         </TableHead>
                         <TableBody>
@@ -882,10 +963,10 @@ const DevToolsPage = () => {
                                 }}
                               >
                                 <TableCell>
-                                  <Box display="flex" alignItems="center">
+                                  <Box sx={{ display: "flex", alignItems: "center" }}>
                                     {job.id || job.job_id || `job_${index + 1}`}
                                     {isStale && (
-                                      <Tooltip title="Stale job (>1 hour without update)">
+                                      <Tooltip title={t("devTools.jobs.staleTooltip")}>
                                         <Warning color="warning" sx={{ ml: 1, fontSize: 16 }} />
                                       </Tooltip>
                                     )}
@@ -893,37 +974,36 @@ const DevToolsPage = () => {
                                 </TableCell>
                                 <TableCell>
                                   <Chip 
-                                    label={job.process_type || job.type || 'Unknown'} 
+                                    label={job.process_type || job.type || t("devTools.jobs.unknownType")} 
                                     size="small" 
                                     variant="outlined"
                                   />
                                 </TableCell>
                                 <TableCell>
                                   <Chip 
-                                    label={job.is_complete ? 'Complete' : (job.status || 'Processing')}
+                                    label={job.is_complete ? t("devTools.jobs.complete") : (job.status || t("devTools.jobs.processing"))}
                                     color={job.is_complete ? 'success' : (isStale ? 'warning' : 'info')}
                                     size="small"
                                   />
                                 </TableCell>
                                 <TableCell>{job.progress || 0}%</TableCell>
                                 <TableCell>
-                                  <Typography variant="body2" color="text.secondary">
-                                    {isValidDate ? lastUpdate.toLocaleString() : (rawTimestamp ? 'Invalid Date' : 'No timestamp')}
+                                  <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                                    {isValidDate ? lastUpdate.toLocaleString(uiLocale()) : (rawTimestamp ? t("devTools.jobs.invalidDate") : t("devTools.jobs.noTimestamp"))}
                                     {isValidDate && hoursSinceUpdate > 1 && (
                                       <Typography 
                                         component="span" 
-                                        variant="body2" 
-                                        color="warning.main"
-                                        sx={{ ml: 0.5 }}
+                                        variant="body2"
+                                        sx={{ color: "warning.main", ml: 0.5 }}
                                       >
-                                        {` (${Math.round(hoursSinceUpdate)}h ago)`}
+                                        {" "}{t("devTools.jobs.hoursAgo", { hours: Math.round(hoursSinceUpdate) })}
                                       </Typography>
                                     )}
                                   </Typography>
                                 </TableCell>
                                 <TableCell>
                                   <Typography variant="body2" noWrap title={job.message || job.description}>
-                                    {(job.message || job.description || 'No message').substring(0, 50)}
+                                    {(job.message || job.description || t("devTools.jobs.noMessage")).substring(0, 50)}
                                     {(job.message || job.description || '').length > 50 ? '...' : ''}
                                   </Typography>
                                 </TableCell>
@@ -935,20 +1015,22 @@ const DevToolsPage = () => {
                     </TableContainer>
                   )}
                   {progressJobs.length > 10 && (
-                    <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-                      ... and {progressJobs.length - 10} more jobs
+                    <Typography variant="body2" sx={{ color: "text.secondary", mt: 1 }}>
+                      {t("devTools.jobs.moreJobs", { count: progressJobs.length - 10 })}
                     </Typography>
                   )}
                 </AccordionDetails>
               </Accordion>
 
               {/* Self-improvement log */}
-              <Accordion TransitionProps={{ unmountOnExit: true }}>
+              <Accordion slotProps={{
+                transition: { unmountOnExit: true }
+              }}>
                 <AccordionSummary expandIcon={<ExpandMore />}>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                     <FixIcon sx={{ color: "success.main" }} />
-                    <Typography variant="subtitle1">Self-improvement log</Typography>
-                    <Chip label={`${siRunsTotal} runs`} size="small" variant="outlined" />
+                    <Typography variant="subtitle1">{t("devTools.selfImprovement.heading")}</Typography>
+                    <Chip label={t("devTools.selfImprovement.runs", { count: siRunsTotal })} size="small" variant="outlined" />
                   </Box>
                 </AccordionSummary>
                 <AccordionDetails>
@@ -962,22 +1044,22 @@ const DevToolsPage = () => {
                 <AccordionSummary expandIcon={<ExpandMore />} onClick={() => { if (familyNodes.length === 0 && !uncleStatus) fetchFamilyNetwork(); }}>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                     <HubIcon sx={{ color: FAMILY_BLUE }} />
-                    <Typography variant="subtitle1">Family Network</Typography>
+                    <Typography variant="subtitle1">{t("devTools.family.heading")}</Typography>
                   </Box>
                 </AccordionSummary>
                 <AccordionDetails>
                   <Button size="small" onClick={fetchFamilyNetwork} startIcon={<Refresh />} sx={{ mb: 2 }}>
-                    Refresh
+                    {t("devTools.actions.refresh")}
                   </Button>
 
                   {/* Uncle Claude Status Card */}
                   <Paper variant="outlined" sx={{ p: 2, mb: 2, borderColor: UNCLE_GOLD, borderWidth: 2 }}>
-                    <Stack direction="row" spacing={2} alignItems="center">
+                    <Stack direction="row" spacing={2} sx={{ alignItems: "center" }}>
                       <PsychologyIcon sx={{ color: UNCLE_GOLD, fontSize: 32 }} />
                       <Box sx={{ flex: 1 }}>
                         <Typography variant="subtitle2" sx={{ color: UNCLE_GOLD }}>Uncle Claude</Typography>
-                        <Typography variant="caption" color="text.secondary">
-                          {uncleStatus?.model || "Not configured"} | {uncleStatus?.available ? "Online" : "Offline"}
+                        <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                          {uncleStatus?.model || t("devTools.family.notConfigured")} | {uncleStatus?.available ? t("devTools.family.online") : t("devTools.family.offline")}
                         </Typography>
                         {uncleStatus?.usage && (
                           <LinearProgress
@@ -1004,18 +1086,23 @@ const DevToolsPage = () => {
                   {familyLoading ? (
                     <CircularProgress size={24} />
                   ) : familyNodes.length === 0 ? (
-                    <Typography variant="body2" color="text.secondary">
-                      No family nodes connected. Configure the Interconnector in Settings.
+                    <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                      {t("devTools.family.noNodes")}
                     </Typography>
                   ) : (
                     <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
                       {familyNodes.map((node) => (
                         <Paper key={node.node_id} variant="outlined" sx={{ p: 1.5 }}>
-                          <Stack direction="row" spacing={2} alignItems="center">
+                          <Stack direction="row" spacing={2} sx={{ alignItems: "center" }}>
                             <HubIcon sx={{ color: FAMILY_BLUE }} />
                             <Box sx={{ flex: 1 }}>
                               <Typography variant="subtitle2">{node.node_name || node.node_id}</Typography>
-                              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ mt: 0.5 }}>
+                              <Stack
+                                direction="row"
+                                spacing={0.5}
+                                useFlexGap
+                                sx={{ flexWrap: "wrap", mt: 0.5 }}
+                              >
                                 {node.model_name && <Chip label={node.model_name} size="small" variant="outlined" />}
                                 {node.specialties && JSON.parse(node.specialties || "[]").map((s, i) => (
                                   <Chip key={i} label={s} size="small" variant="outlined" sx={{ fontSize: "0.6rem" }} />
@@ -1023,8 +1110,8 @@ const DevToolsPage = () => {
                               </Stack>
                               {node.vram_total > 0 && (
                                 <Box sx={{ mt: 0.5 }}>
-                                  <Typography variant="caption" color="text.secondary">
-                                    VRAM: {node.vram_free || 0} / {node.vram_total} MB
+                                  <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                                    {t("devTools.family.vram", { free: node.vram_free || 0, total: node.vram_total })}
                                   </Typography>
                                   <LinearProgress
                                     variant="determinate"
@@ -1035,7 +1122,7 @@ const DevToolsPage = () => {
                               )}
                             </Box>
                             <Chip
-                              label={node.status || "unknown"}
+                              label={node.status || t("devTools.family.unknownStatus")}
                               size="small"
                               color={node.status === "active" ? "success" : "default"}
                             />
@@ -1048,21 +1135,24 @@ const DevToolsPage = () => {
               </Accordion>
             </CardContent>
           </Card>
-        </Grid>
-        {/* Log Viewer Section */}
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "logs",
+            title: t("devTools.logs.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Box display="flex" alignItems="center" justifyContent="space-between" mb={1}>
-                <Typography variant="h6" gutterBottom>
-                  Backend Logs (last 100 lines)
-                </Typography>
+              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 1 }}>
+                <Box />
                 <Button size="small" onClick={fetchLogs} disabled={logsLoading}>
-                  {logsLoading ? "Loading..." : "Refresh"}
+                  {logsLoading ? t("devTools.loading") : t("devTools.actions.refresh")}
                 </Button>
               </Box>
               {logsError ? (
-                <CollapsibleAlert severity="error">Failed to load logs: {logsError}</CollapsibleAlert>
+                <CollapsibleAlert severity="error">{t("devTools.logs.loadFailed", { error: logsError })}</CollapsibleAlert>
               ) : (
                 <Box
                   sx={{
@@ -1077,53 +1167,62 @@ const DevToolsPage = () => {
                   }}
                   component="pre"
                 >
-                  {logs || (logsLoading ? "Loading..." : "No log output.")}
+                  {logs || (logsLoading ? t("devTools.loading") : t("devTools.logs.empty"))}
                 </Box>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12} md={6}>
+              </Box>
+            ),
+          },
+          {
+            id: "performance",
+            title: t("devTools.performance.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Performance Overview
-              </Typography>
               <Box>
                 <Typography variant="body2">
-                  Backend Uptime: {health ? Math.round(health.uptime_seconds) : 'N/A'}s
+                  {t("devTools.performance.backendUptime", { seconds: health ? Math.round(health.uptime_seconds) : t("devTools.performance.notAvailable") })}
                 </Typography>
                 <Typography variant="body2">
-                  Celery Tasks: {celeryTasks ? Object.keys(celeryTasks.active || {}).length : 'N/A'} active
+                  {t("devTools.performance.celeryTasks", { tasks: celeryTasks ? Object.keys(celeryTasks.active || {}).length : t("devTools.performance.notAvailable") })}
                 </Typography>
                 <Typography variant="body2">
-                  Active Jobs: {incompleteJobs.length}
+                  {t("devTools.performance.activeJobs", { count: incompleteJobs.length })}
                 </Typography>
                 <Typography variant="body2">
-                  Failed Tasks: {failedTasks.length}
+                  {t("devTools.performance.failedTasks", { count: failedTasks.length })}
                 </Typography>
               </Box>
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "metrics",
+            title: t("devTools.metrics.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                System Metrics
-              </Typography>
               <Box sx={{ maxWidth: 300 }}>
                 <SystemMetricsBar />
               </Box>
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "selfTest",
+            title: t("devTools.selfTest.resultsHeading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Self-Test Results
-              </Typography>
               {selfTestResults ? (
                 <Box sx={{ mt: 2 }}>
                   <pre style={{ fontSize: "0.75rem", whiteSpace: "pre-wrap" }}>
@@ -1131,34 +1230,43 @@ const DevToolsPage = () => {
                   </pre>
                 </Box>
               ) : (
-                <Typography variant="body2" color="text.secondary">
-                  Run a self-test to see detailed system diagnostics
+                <Typography variant="body2" sx={{ color: "text.secondary" }}>
+                  {t("devTools.selfTest.resultsEmpty")}
                 </Typography>
               )}
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "diagnostics",
+            title: t("devTools.diagnostics.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Diagnostics
-              </Typography>
               <DiagnosticsPanel showMessage={showMessage} />
             </CardContent>
           </Card>
-        </Grid>
-        <Grid item xs={12}>
+              </Box>
+            ),
+          },
+          {
+            id: "retrievalDebug",
+            title: t("devTools.retrievalDebug.heading"),
+            body: (
+              <Box sx={cardBodySx}>
           <Card>
             <CardContent>
-              <Typography variant="h6" gutterBottom>
-                Retrieval debug
-              </Typography>
               <RAGDebugSection />
             </CardContent>
           </Card>
-        </Grid>
-      </Grid>
+              </Box>
+            ),
+          },
+        ], cardGroups)}
+      />
       <CollapsibleAlertSnackbar
         open={snackbar.open}
         onClose={handleCloseSnackbar}

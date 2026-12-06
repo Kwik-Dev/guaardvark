@@ -12,6 +12,8 @@ GET  /api/social-outreach/audit?limit=200     — recent log rows
 GET  /api/social-outreach/queue               — drafts waiting for a person's approval
 POST /api/social-outreach/drafts              — create a draft manually from the UI
 PATCH /api/social-outreach/drafts/<id>        — save edits to a draft (status='drafted' only)
+GET  /api/social-outreach/drafts?ids=1,2      — those rows as a person reads them (text = the words that would post)
+GET  /api/social-outreach/run-result          — where a run started by /intent stands: tasks, plain notes, its drafts
 POST /api/social-outreach/approve/<id>        — approve a queued draft (409 with the reason for X and LinkedIn)
 POST /api/social-outreach/reject/<id>         — reject and mark won't-post (409 once the post is being submitted)
 GET  /api/social-outreach/post-now            — Agent Screen presence, the watched post running, approved drafts waiting for one
@@ -22,6 +24,10 @@ POST /api/social-outreach/thread-fit          — internal: ask the thread-fit j
 POST /api/social-outreach/draft-comment       — internal: draft a reply via the LLM, with grade
 POST /api/social-outreach/scout-url           — agent fetches OP + comments for a URL so the human doesn't paste them
 POST /api/social-outreach/run-pass            — fire a Reddit / self-share pass on demand instead of waiting for the cron
+GET  /api/social-outreach/infographics        — the infographics a post may carry ({items}); ?keepers=1 for keepers only
+POST /api/social-outreach/infographics/<id>/keep      — mark or unmark a keeper; a new keeper's text is read back
+POST /api/social-outreach/infographics/<id>/readback  — read the image's text back again
+GET  /api/social-outreach/infographics/<id>/image     — the image file
 
 The draft-comment endpoint is the LLM call site for both the Discord cog and
 the Reddit browser loop. It uses Ollama directly with the persona block — no
@@ -43,8 +49,10 @@ from backend.services.social_outreach import (
     kill_switch,
     persona,
     platforms,
+    post_guard,
     profile,
 )
+from backend.utils import network_access as na
 from backend.utils.hosts import host_matches
 
 logger = logging.getLogger(__name__)
@@ -99,7 +107,9 @@ def get_audit():
         .limit(limit)
         .all()
     )
-    return jsonify([r.to_dict() for r in rows])
+    from backend.services.social_outreach import run_result
+
+    return jsonify([run_result.presentable(r) for r in rows])
 
 
 @social_outreach_bp.get("/queue")
@@ -113,7 +123,9 @@ def get_queue():
         .limit(200)
         .all()
     )
-    return jsonify([r.to_dict() for r in rows])
+    from backend.services.social_outreach import run_result
+
+    return jsonify([run_result.presentable(r) for r in rows])
 
 
 @social_outreach_bp.get("/approved")
@@ -128,7 +140,9 @@ def get_approved():
         .limit(50)
         .all()
     )
-    return jsonify([r.to_dict() for r in rows])
+    from backend.services.social_outreach import run_result
+
+    return jsonify([run_result.presentable(r) for r in rows])
 
 
 @social_outreach_bp.post("/drafts")
@@ -136,8 +150,13 @@ def create_draft():
     """Create a new draft from manual UI input. Lands in the queue as status='drafted'.
 
     Body: {platform, action?, target_url?, target_thread_id?, draft_text?, grade_score?,
-           source?, reason?}
+           source?, reason?, follow_up?}
     Returns the new SocialOutreachLog row.
+
+    409 with the reason when the draft would answer the account's own post or
+    comment, when the account already commented in that thread (send
+    ``follow_up: true`` to ask for another comment there), or when its links
+    fail post_guard.link_problems.
     """
     body = request.get_json(silent=True) or {}
     platform = (body.get("platform") or "").strip()
@@ -150,6 +169,17 @@ def create_draft():
     draft_text = body.get("draft_text") or ""
     target_url = body.get("target_url") or None
     target_thread_id = body.get("target_thread_id") or None
+    follow_up = body.get("follow_up") is True
+
+    guarded = post_guard.record_refusal(
+        platform, action, target_url, target_thread_id, follow_up=follow_up,
+    )
+    if guarded:
+        return jsonify({"error": guarded.message, "abort_reason": guarded.reason}), 409
+    link_problems = post_guard.link_problems(post_guard.draft_strings(draft_text), thread_url=target_url)
+    if link_problems:
+        refused = post_guard.Refusal(post_guard.LINK_CHECK_FAILED, "; ".join(link_problems))
+        return jsonify({"error": refused.message, "abort_reason": refused.reason}), 409
 
     grade_score = body.get("grade_score")
     if grade_score is not None:
@@ -177,6 +207,8 @@ def create_draft():
     )
     if audit_id is None:
         return jsonify({"error": "failed to persist draft"}), 500
+    if follow_up:
+        post_guard.allow_follow_up(audit_id)
 
     from backend.models import SocialOutreachLog
     row = SocialOutreachLog.query.get(audit_id)
@@ -189,8 +221,11 @@ def create_draft():
 def update_draft(event_id: int):
     """Save edits to a draft without approving it. Only valid while status='drafted'.
 
-    Body: {draft_text?, target_url?, target_thread_id?, platform?, action?}
+    Body: {draft_text?, target_url?, target_thread_id?, platform?, action?, follow_up?}
     Approved/posted/rejected rows are immutable — edit before you ship.
+    An edit whose links fail post_guard.link_problems is refused (409) and
+    nothing is saved. ``follow_up: true`` marks the draft as a second comment
+    a person asked for in a thread the account already commented in.
     """
     from backend.models import SocialOutreachLog, db
     row = SocialOutreachLog.query.get(event_id)
@@ -204,7 +239,18 @@ def update_draft(event_id: int):
     if refusal:
         return jsonify({"error": refusal}), 400
     if "draft_text" in body:
-        row.draft_text = body["draft_text"] or ""
+        from backend.services.social_outreach import transitions
+
+        link_problems = post_guard.link_problems(
+            post_guard.draft_strings(body["draft_text"] or ""),
+            thread_url=body.get("target_url") or row.target_url,
+        )
+        if link_problems:
+            refused = post_guard.Refusal(post_guard.LINK_CHECK_FAILED, "; ".join(link_problems))
+            return jsonify({"error": refused.message, "abort_reason": refused.reason}), 409
+        edited = transitions.edited_fields(event_id, body["draft_text"] or "")
+        for field, value in edited.items():
+            setattr(row, field, value)
     if "target_url" in body:
         row.target_url = body["target_url"] or None
     if "target_thread_id" in body:
@@ -214,7 +260,204 @@ def update_draft(event_id: int):
     if body.get("action"):
         row.action = body["action"]
     db.session.commit()
+    if body.get("follow_up") is True:
+        post_guard.allow_follow_up(event_id)
     return jsonify(row.to_dict())
+
+
+@social_outreach_bp.get("/drafts")
+def drafts_by_id():
+    """The outreach rows named in ``?ids=1,2,3``, as a person reads them
+    (``text`` is the words that would post). Unknown ids are left out."""
+    from backend.models import SocialOutreachLog
+    from backend.services.social_outreach import run_result
+
+    try:
+        ids = [int(part) for part in (request.args.get("ids") or "").split(",") if part.strip()][:50]
+    except ValueError:
+        return jsonify({"error": "ids must be integers"}), 400
+    if not ids:
+        return jsonify([])
+    rows = SocialOutreachLog.query.filter(SocialOutreachLog.id.in_(ids)).order_by(SocialOutreachLog.id.asc()).all()
+    return jsonify([run_result.presentable(r) for r in rows])
+
+
+@social_outreach_bp.get("/run-result")
+def outreach_run_result():
+    """Where a run started by /intent stands: ``{done, tasks, notes, drafts,
+    older_waiting}`` for its ``task_ids`` and ``after_id`` (the ``follow``
+    values /intent returned)."""
+    from backend.services.social_outreach import run_result
+
+    try:
+        task_ids = [int(part) for part in (request.args.get("task_ids") or "").split(",") if part.strip()][:20]
+        after_id = int(request.args.get("after_id") or 0)
+    except ValueError:
+        return jsonify({"error": "task_ids and after_id must be integers"}), 400
+    platform = (request.args.get("platform") or "").strip().lower() or None
+    return jsonify(run_result.run_result(task_ids, after_id, platform))
+
+
+# --- Infographics a post may carry ---------------------------------------
+
+@social_outreach_bp.get("/infographics")
+def infographics_list():
+    """``{items}``: every infographic in the Library, newest first, with its
+    keeper mark and read-back; ``?keepers=1`` lists keepers only."""
+    from backend.services.social_outreach import infographics
+
+    keepers = (request.args.get("keepers") or "").strip().lower() in ("1", "true", "yes")
+    return jsonify({"items": infographics.items(keepers_only=keepers)})
+
+
+@social_outreach_bp.post("/infographics/<int:document_id>/keep")
+def infographic_keep(document_id: int):
+    """Mark (``{keep: true}``) or unmark a keeper; ``topics`` (a list of
+    strings) is saved when sent. A new keeper that was never read back comes
+    back with its read-back "reading". Returns the item."""
+    from backend.services.social_outreach import infographics
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("keep"), bool):
+        return jsonify({"error": "keep must be true or false"}), 400
+    topics = body.get("topics")
+    if topics is not None and not isinstance(topics, list):
+        return jsonify({"error": "topics must be a list"}), 400
+    try:
+        return jsonify(infographics.mark(document_id, body["keep"], topics))
+    except infographics.InfographicNotFound:
+        return jsonify({"error": "not found"}), 404
+
+
+@social_outreach_bp.post("/infographics/<int:document_id>/readback")
+def infographic_readback(document_id: int):
+    """Queue a read-back of the image's text, replacing any earlier result.
+    Returns the item at once with its read-back "reading"."""
+    from backend.services.social_outreach import infographics
+
+    try:
+        return jsonify(infographics.queue_readback(document_id)), 202
+    except infographics.InfographicNotFound:
+        return jsonify({"error": "not found"}), 404
+
+
+@social_outreach_bp.get("/infographics/<int:document_id>/image")
+def infographic_image(document_id: int):
+    """The image of an infographic document, from the uploads folder."""
+    from flask import send_file
+
+    from backend.services.social_outreach import infographics
+
+    try:
+        path = infographics.file_path(document_id)
+    except (infographics.InfographicNotFound, infographics.InfographicFileMissing):
+        return jsonify({"error": "not found"}), 404
+    return send_file(path)
+
+
+# --- Typing rhythm: how a watched post is typed --------------------------------
+
+@social_outreach_bp.get("/typing-rhythm")
+def typing_rhythm_status():
+    """The rhythm watched posts are typed with: {recorded, recorded_at, keys,
+    median_letter_ms, min_keys}. ``recorded`` false means the built-in default."""
+    from backend.services.social_outreach import typing_rhythm
+
+    return jsonify(typing_rhythm.summary())
+
+
+@social_outreach_bp.post("/typing-rhythm")
+def typing_rhythm_record():
+    """Learn the rhythm from a recording of a person typing.
+
+    Body: {events: [{c: "letter"|"space"|"punct"|"newline"|"other", t: ms}]},
+    the class and time of each key in order. What was typed is not sent or
+    kept. 400 when the recording is too short to learn from.
+    """
+    from backend.services.social_outreach import typing_rhythm
+
+    events = (request.get_json(silent=True) or {}).get("events")
+    profile = typing_rhythm.from_keystrokes(events) if isinstance(events, list) else None
+    if profile is None:
+        return jsonify({
+            "error": f"Too short to learn from; type at least {typing_rhythm.MIN_KEYS} keys.",
+        }), 400
+    typing_rhythm.save(profile)
+    return jsonify(typing_rhythm.summary())
+
+
+@social_outreach_bp.delete("/typing-rhythm")
+def typing_rhythm_clear():
+    """Forget the recorded rhythm and go back to the built-in default."""
+    from backend.services.social_outreach import typing_rhythm
+
+    typing_rhythm.clear()
+    return jsonify(typing_rhythm.summary())
+
+
+# --- Review in chat: one draft at a time, answered in words -------------------
+
+@social_outreach_bp.post("/review/start")
+def review_start():
+    """Open a one-at-a-time review for a chat session.
+
+    Body: {session_id, follow?: {task_ids, after_id, platform} (from /intent),
+    draft_ids?: [..], waiting?: true, platform?}. Answers with the review's
+    view (see GET /review).
+    """
+    from backend.services.social_outreach import review
+
+    body = request.get_json(silent=True) or {}
+    out = review.start(
+        str(body.get("session_id") or ""),
+        follow=body.get("follow") if isinstance(body.get("follow"), dict) else None,
+        draft_ids=body.get("draft_ids") if isinstance(body.get("draft_ids"), list) else None,
+        waiting=bool(body.get("waiting")),
+        platform=body.get("platform"),
+    )
+    return jsonify(out), (400 if out.get("error") else 200)
+
+
+@social_outreach_bp.get("/review")
+def review_view():
+    """Where a chat's review stands: {open, waiting, tasks, posting, pending,
+    current, remaining, last}. ``current`` is the draft to answer, with the
+    post or comment it answers in ``source``."""
+    from backend.services.social_outreach import review
+
+    return jsonify(review.view(request.args.get("session_id") or ""))
+
+
+@social_outreach_bp.post("/review/answer")
+def review_answer():
+    """Read a chat message as the answer to the draft on show.
+
+    Body: {session_id, text, spoken?}. ``handled`` false means no review is
+    open and the message is the chat's. A "yes" answers with ``post`` ({id,
+    delay_ms, needs_screen}); nothing is approved or posted until
+    POST /review/post is called for that draft.
+    """
+    from backend.services.social_outreach import review
+
+    body = request.get_json(silent=True) or {}
+    return jsonify(review.answer(
+        str(body.get("session_id") or ""), str(body.get("text") or ""), spoken=bool(body.get("spoken")),
+    ))
+
+
+@social_outreach_bp.post("/review/post")
+def review_post():
+    """Approve and post the draft the last "yes" marked. Body: {session_id,
+    draft_id}. Posts nothing unless that draft is the one a "yes" marked in
+    this chat; a "stop" in between takes the yes back."""
+    from backend.services.social_outreach import review
+
+    body = request.get_json(silent=True) or {}
+    try:
+        draft_id = int(body.get("draft_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "draft_id must be an integer"}), 400
+    return jsonify(review.post(str(body.get("session_id") or ""), draft_id))
 
 
 @social_outreach_bp.post("/approve/<int:event_id>")
@@ -270,7 +513,7 @@ def watched_post_status():
     from sqlalchemy import func
 
     from backend.models import SocialOutreachLog
-    from backend.services.social_outreach import watched_post
+    from backend.services.social_outreach import api_post, watched_post
 
     rows = (
         SocialOutreachLog.query
@@ -280,20 +523,37 @@ def watched_post_status():
         .limit(50)
         .all()
     )
-    waiting = [r.to_dict() for r in rows if platforms.posts(r.platform, r.action)]
-    return jsonify({**watched_post.status(), "waiting": waiting})
+    from backend.services.social_outreach import run_result
+
+    waiting = []
+    for r in rows:
+        if not platforms.posts(r.platform, r.action):
+            continue
+        shown = run_result.presentable(r)
+        # Why pressing Post now would be refused whatever the switches say:
+        # it answers the account's own content, or its links fail.
+        guarded = post_guard.queue_refusal(r)
+        shown["post_refusal"] = guarded.message if guarded else None
+        waiting.append(shown)
+    return jsonify({**watched_post.status(), "waiting": waiting, "api_platforms": api_post.ready_platforms()})
 
 
 @social_outreach_bp.post("/post-now/<int:event_id>")
 def post_now(event_id: int):
-    """Start the one browser post for an approved draft ("Post now, I'm watching").
+    """Start the one post for an approved draft ("Post now, I'm watching").
 
     202 when it is queued; the agent then drives its browser on the Agent
-    Screen. 409 with the reason when it may not start (the Agent Screen is not
-    open, another post is running, a limit or switch says no).
+    Screen. A YouTube account connected for comments has already posted by
+    then, through the official API. 409 with the reason when it may not start
+    (the Agent Screen is not open, another post is running, a limit or switch
+    says no, or post_guard refuses the draft: it answers the account's own
+    content, its links fail, or the account already commented in the thread).
+    Body ``{"follow_up": true}`` is a person asking for that second comment.
     """
     from backend.services.social_outreach import watched_post
 
+    if (request.get_json(silent=True) or {}).get("follow_up") is True:
+        post_guard.allow_follow_up(event_id)
     outcome = watched_post.start(event_id)
     if outcome.status is None:
         return jsonify({"error": "not found"}), 404
@@ -339,6 +599,12 @@ def _poster_step(event_id: int, step, verb: str, needs: str):
     refusal = _bot_only_refusal(event_id)
     if refusal:
         return jsonify({"error": refusal, "status": transitions.current_status(event_id)}), 409
+    if step is transitions.claim:
+        # The bot's claim is the moment its draft would post.
+        row = SocialOutreachLog.query.get(event_id)
+        turned_away = post_guard.turn_away(row) if row is not None else None
+        if turned_away:
+            return jsonify({"error": turned_away, "status": transitions.current_status(event_id)}), 409
     if not step(event_id):
         status = transitions.current_status(event_id)
         if status is None:
@@ -435,8 +701,15 @@ def draft_comment():
         "share_target": "r/SideProject",  # required for share mode
         "share_link": "https://example.com",  # share mode; defaults to the profile's site
         "relevance_unchecked": true,   # optional: the thread-fit judge could not run
+        "author": "someone",           # optional: who wrote the post or message
+        "follow_up": true,             # optional: a person asks for a second comment in the thread
     }
-    Returns: {draft, grade, reason, audit_id, would_post, gates}
+    Returns: {draft, grade, reason, audit_id, would_post, rejected_reason, gates}
+
+    409 with ``error`` and ``abort_reason`` when nothing was drafted because
+    the target is the account's own post or comment, or the account already
+    commented in that thread (post_guard.record_refusal). A draft whose links
+    fail post_guard.link_problems is recorded as rejected, not queued.
 
     Every draft is queued as drafted for a person's approval; ``would_post``
     is always false and stays in the answer for the callers that read it.
@@ -458,6 +731,17 @@ def draft_comment():
     target_url = body.get("target_url")
     target_thread_id = body.get("target_thread_id")
     relevance_unchecked = bool(body.get("relevance_unchecked"))
+
+    guarded = post_guard.record_refusal(
+        platform, action, target_url, target_thread_id,
+        author=str(body.get("author") or ""), follow_up=body.get("follow_up") is True,
+    )
+    if guarded:
+        audit_id = audit.log_outreach_event(
+            platform=platform, action=action, target_url=target_url, target_thread_id=target_thread_id,
+            status="rejected", abort_reason=guarded.reason, task_id=task_id,
+        )
+        return jsonify({"error": guarded.message, "abort_reason": guarded.reason, "audit_id": audit_id}), 409
 
     if mode == "share":
         context = {
@@ -493,10 +777,14 @@ def draft_comment():
     # Second opinion from a different model, blind to the self-grade. An empty
     # draft cannot post, so it is not sent to the grader. The rubric judges a
     # reply to a thread; a share has none, so it is not graded and gates holds it.
+    link_problems: list[str] = []
     if action == "share":
+        link_problems = post_guard.link_problems(post_guard.draft_strings(draft_text), thread_url=target_url)
         ext = {"grade": 0.0, "checked": False, "skipped": True, "model": None, "reason": "share_not_graded"}
     elif has_draft:
-        ext = external_grader.grade_draft_externally(draft_text, context["thread_context"])
+        ext = external_grader.grade_draft_externally(draft_text, context["thread_context"], target_url=target_url)
+        if ext.get(external_grader.LINKS_QUESTION) == 0:
+            link_problems = [ext.get("reason") or "links"]
     else:
         ext = {"grade": 0.0, "checked": False, "skipped": True, "model": None, "reason": "empty_draft"}
     independent_pass, independent_reason = gates.independent_ok(
@@ -505,8 +793,11 @@ def draft_comment():
     independent_check = gates.independent_check_label(ext)
     hold_reason = None if independent_pass else independent_reason
 
-    # Every draft waits for a person; nothing here approves one.
+    # Every draft waits for a person; nothing here approves one. A draft with
+    # a link that is not ours, or the product's name misspelled, is kept as
+    # rejected so it never reaches the queue.
     would_post = False
+    link_refusal = f"{post_guard.LINK_CHECK_FAILED}: {'; '.join(link_problems)}"[:512] if link_problems else None
 
     audit_id = audit.log_outreach_event(
         platform=platform,
@@ -515,9 +806,9 @@ def draft_comment():
         target_thread_id=target_thread_id,
         draft_text=draft_text,
         posted_text=None,
-        status="drafted",
+        status="rejected" if link_refusal else "drafted",
         grade_score=grade,
-        abort_reason=None,
+        abort_reason=link_refusal,
         task_id=task_id,
         extra={
             "reason": reason,
@@ -541,6 +832,8 @@ def draft_comment():
         "grade": grade,
         "reason": reason,
         "would_post": would_post,
+        # Set when the draft was kept as rejected instead of queued.
+        "rejected_reason": link_refusal,
         "gates": {
             "enabled": enabled,
             "supervised": True,
@@ -550,6 +843,8 @@ def draft_comment():
             "has_draft": has_draft,
             "independent_check": independent_check,
             "independent_reason": independent_reason,
+            "links_ok": not link_problems,
+            "link_problems": link_problems,
         },
     })
 
@@ -626,6 +921,8 @@ def fetch_meta():
     host = parsed.hostname
     if not host:
         return jsonify({"error": "url has no hostname"}), 400
+    # Before the DNS lookup below, which itself leaves the machine.
+    na.require(url, "web-fetch")
     try:
         addr_infos = socket.getaddrinfo(host, None)
         for info in addr_infos:
@@ -729,7 +1026,8 @@ def _reddit_thread_path(url: str) -> Optional[str]:
 
 
 def _scout_reddit_url(url: str) -> Optional[Dict[str, Any]]:
-    """For a Reddit thread URL, pull OP + top-5 comments via the public JSON API.
+    """For a Reddit thread URL, pull OP + top-5 comments from Reddit's JSON
+    (through the agent browser where Reddit refuses a direct request).
 
     Reuses fetch_thread_comments-style parsing so the agent ends up with the
     same context the cron loop already gets — no humans pasting OPs into the
@@ -743,14 +1041,12 @@ def _scout_reddit_url(url: str) -> Optional[Dict[str, Any]]:
     path = _reddit_thread_path(url)
     if path is None:
         return None
-    json_url = "https://www.reddit.com" + path.rstrip("/") + ".json?limit=10&depth=1"
-    headers = {"User-Agent": "guaardvark-outreach/0.1 scout"}
+    from backend.services.social_outreach import reddit_outreach
+
+    json_url = reddit_outreach.REDDIT_BASE + path.rstrip("/") + ".json?limit=10&depth=1"
     try:
-        resp = requests.get(json_url, headers=headers, timeout=10, allow_redirects=False)
-        if not resp.ok:
-            return None
-        data = resp.json()
-    except Exception as e:  # network/JSON failure — caller falls back to generic scrape
+        data = reddit_outreach.read_json(json_url)
+    except Exception as e:  # the caller falls back to the generic scrape
         logger.warning("reddit scout failed for %s: %s", url, e)
         return None
 
@@ -934,6 +1230,9 @@ def scout_url():
     refusal = platforms.refusal_for_url(url)
     if refusal:
         return jsonify({"error": refusal}), 400
+    # Every path below (Reddit JSON, the agent's Firefox, a page scrape) reaches
+    # a public site; the private addresses the scrape would refuse need no less.
+    na.require(url, "web-fetch")
 
     parsed_host = ""
     try:
@@ -986,9 +1285,15 @@ def execute_intent():
     }
 
     Freeform text is LLM-classified (status / list_queue / approve / reject /
-    scout_and_draft / refuse). Scout jobs are queued only for scout_and_draft
-    with real topics + confidence. Refuse and status answers do not queue.
-    Explicit platform+topics skip the classifier (structured override).
+    post / scout_and_draft / reply_comments / refuse); a link in the text and
+    "post draft N" are read without the model. A scout names the person's
+    topics, or the outreach profile's keywords when they named none. Refuse
+    and status answers do not queue. Explicit platform+topics skip the
+    classifier (structured override).
+
+    A queued run answers with ``follow`` ({task_ids, after_id, platform}),
+    which GET /run-result takes to show its drafts once the tasks end; a
+    request that drafts at once answers with ``draft_ids``.
     """
     body = request.get_json(silent=True) or {}
     from backend.services.social_outreach.intent import execute_outreach_intent
@@ -1021,8 +1326,10 @@ def run_pass():
     """Trigger an outreach pass on demand instead of waiting for the cron.
 
     Body: {platform: "reddit"|"self_share"|"youtube"|"recon"|"draft",
-           subreddit?, keyword_profiles?, topics?, chain_draft?}
+           subreddit?, keyword_profiles?, topics?, chain_draft?,
+           when?: "night_shift"|"at", at?: ISO time}
     Returns a Task-backed job id; the actual run is async on the worker.
+    With ``when`` the run is held for the night shift or for ``at``.
     """
     body = request.get_json(silent=True) or {}
     platform = (body.get("platform") or "").strip().lower()
@@ -1030,6 +1337,15 @@ def run_pass():
     link_url = (body.get("link_url") or body.get("share_link") or "").strip() or None
     profiles = body.get("keyword_profiles") or body.get("topics") or None
     chain_draft = bool(body.get("chain_draft", False))
+    when = body.get("when") or None
+    at = None
+    if when == "at":
+        from backend.api.night_shift_api import _parse_time
+
+        try:
+            at = _parse_time(body.get("at"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "at must be an ISO date and time"}), 400
 
     try:
         from backend.services.social_outreach.job_service import queue_outreach_run
@@ -1042,6 +1358,8 @@ def run_pass():
             keyword_profiles=profiles,
             chain_draft=chain_draft,
             created_by="outreach_page",
+            when=when,
+            at=at,
         )
         return jsonify(queued), 202
     except ValueError as e:

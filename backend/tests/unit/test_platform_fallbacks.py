@@ -44,14 +44,6 @@ def test_comfyui_url_falls_back_to_the_manifest_default(monkeypatch):
     assert comfyui_url.get_comfyui_url() == "http://localhost:8188"
 
 
-def test_infographic_generator_uses_the_effective_port(monkeypatch):
-    monkeypatch.setenv("GUAARDVARK_COMFYUI_URL", "http://127.0.0.1:8000")
-    from backend.services.infographic_generator import InfographicGenerator
-
-    assert InfographicGenerator().comfy_url == "http://127.0.0.1:8000"
-    assert InfographicGenerator("http://10.0.0.5:8188/").comfy_url == "http://10.0.0.5:8188"
-
-
 def test_font_override_and_candidates(monkeypatch, tmp_path):
     from backend.services import video_text_overlay as vto
 
@@ -87,6 +79,42 @@ def test_preflight_names_the_failing_reconciler(monkeypatch, tmp_path, capsys):
     msg = pc.errors[0]
     assert "plugin_bundle: pip failed for plugin 'audio_foundry'" in msg
     assert "Full log: logs/dep_reconciler/20260824.log" in msg
+
+
+def test_preflight_frontend_check_passes_in_the_docker_backend_image(monkeypatch, tmp_path):
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    import preflight_check as pc
+
+    monkeypatch.setattr(pc, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(pc, "errors", [])
+    monkeypatch.setattr(pc, "warnings", [])
+    monkeypatch.setenv("GUAARDVARK_DOCKER", "1")
+    assert pc.check_frontend() is True
+    assert pc.errors == [] and pc.warnings == []
+
+    monkeypatch.delenv("GUAARDVARK_DOCKER")
+    pc.check_frontend()
+    assert pc.errors == ["package.json exists failed"]
+
+
+def test_preflight_survives_a_service_that_exits_on_import(monkeypatch, tmp_path):
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    import preflight_check as pc
+
+    services = tmp_path / "backend" / "services"
+    services.mkdir(parents=True)
+    (services / "standalone_tool.py").write_text("")
+    monkeypatch.setattr(pc, "BACKEND_DIR", str(tmp_path / "backend"))
+    monkeypatch.setattr(pc, "errors", [])
+    monkeypatch.setattr(pc, "warnings", [])
+
+    def fake_import(name):
+        raise SystemExit(3)
+
+    monkeypatch.setattr(pc.importlib, "import_module", fake_import)
+    assert pc.check_service_modules() is True
+    assert pc.errors == []
+    assert pc.warnings == ["exited on import (status 3); it runs as its own program"]
 
 
 def test_screen_agent_explains_itself_on_macos(monkeypatch):

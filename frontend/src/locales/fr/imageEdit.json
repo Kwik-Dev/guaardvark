@@ -1,0 +1,233 @@
+{
+  "modes": {
+    "identity": "Nouvelle scène, même visage",
+    "edit": "Modifier la photo",
+    "expand": "Agrandir",
+    "background": "Supprimer l'arrière-plan"
+  },
+  "modeHelp": {
+    "identity": "Conserve le visage de vos photos et place la personne dans une scène que vous décrivez.",
+    "edit": "Modifie un élément de la photo tout en gardant le reste : même image, même pose.",
+    "expand": "Étend l'image au-delà de ses bords et remplit la nouvelle zone pour correspondre.",
+    "background": "Détoure le sujet sur un fond transparent ou sur une couleur de votre choix."
+  },
+  "unavailable": "Non installé",
+  "install": "Installer",
+  "loading": "Lecture des capacités de cette machine…",
+  "capabilitiesFailed": "Impossible de lire ce que cette machine peut modifier : {{message}}",
+  "photos": {
+    "faces": "Photos de visages",
+    "facesHelp": "Jusqu'à trois photos de la même personne. PuLID fait la moyenne de leurs visages pour obtenir une seule ressemblance.",
+    "source": "Photo",
+    "editSource": "Photo à modifier",
+    "references": "Photos de référence (facultatif)",
+    "referencesHelp": "Une autre personne, un objet ou un style à intégrer dans la modification. Seul Qwen-Image-Edit les utilise.",
+    "add": "Ajouter une photo",
+    "addAnother": "En ajouter une autre",
+    "addReference": "Ajouter une photo de référence",
+    "drop": "Déposez une photo ici, collez-en une ou cliquez pour en choisir",
+    "uploading": "Téléchargement…",
+    "remove": "Supprimer la photo",
+    "uploadFailed": "La photo n'a pas pu être ajoutée : {{message}}",
+    "notAnImage": "Ce fichier n'est pas une image."
+  },
+  "people": {
+    "only": "Uniquement cette personne",
+    "onlyHelp": "Un seul rendu : tout le monde sur l'image aura ce visage, alors décrivez une scène avec cette personne seule.",
+    "others": "Avec d'autres personnes",
+    "othersHelp": "La scène est créée en premier. Ensuite, vous cliquez sur le visage qui doit être cette personne, et seul ce visage change ; les autres gardent les leurs.",
+    "second": "Deuxième personne (optionnel)",
+    "secondHelp": "Photos d'une autre personne à placer sur un autre visage dans la même scène. Laissez vide pour conserver le personnage généré par la scène.",
+    "addSecond": "Ajouter une photo de la deuxième personne"
+  },
+  "scene": {
+    "title": "Choisir les visages",
+    "help": "Cliquez sur le visage qui doit être votre personne.",
+    "helpSecond": "Cliquez maintenant sur le visage de la deuxième personne.",
+    "you": "Votre personne",
+    "second": "Deuxième personne",
+    "pickFor": "Sélection pour :",
+    "apply": "Appliquer les visages",
+    "newScene": "Nouvelle scène",
+    "noFaces": "Aucun visage n'a été trouvé dans cette scène. Essayez une nouvelle scène ou un plan plus rapproché dans la description.",
+    "faceNumber": "Visage {{number}}"
+  },
+  "faces": {
+    "checking": "Recherche d'un visage…",
+    "found": "Visage trouvé",
+    "foundMany": "{{count}} visages : le plus grand est utilisé",
+    "none": "Aucun visage trouvé",
+    "noneHelp": "PuLID ignorerait cette photo. Utilisez-en une où le visage est plus grand, net, et vu de face ou de trois-quarts.",
+    "unavailable": "Vérification du visage indisponible",
+    "showBox": "Afficher le visage trouvé"
+  },
+  "consent": {
+    "question": "Avez-vous le droit d'utiliser l'image de cette personne ? Il s'agit de votre propre photo, ou la personne a accepté cette utilisation.",
+    "confirm": "Oui, je peux l'utiliser",
+    "confirmed": "Autorisation accordée",
+    "failed": "La confirmation n'a pas pu être enregistrée : {{message}}"
+  },
+  "prompt": {
+    "identity": "La nouvelle scène",
+    "identityPlaceholder": "Un homme conduisant une décapotable des années 1950 sur un boulevard de Los Angeles, photo en noir et blanc",
+    "identityHelp": "Gardez le visage en vue : un plan moyen ou rapproché avec le visage tourné vers la caméra. Dans une vue large ou arrière, l'identité n'a aucun endroit où s'afficher.",
+    "edit": "Ce qu'il faut changer",
+    "editPlaceholder": "Mettre une écharpe rouge autour de son cou",
+    "expand": "Ce que la nouvelle zone montre (optionnel)",
+    "expandPlaceholder": "Continuer la rue et les palmiers",
+    "framing": "Ajouter à la scène :"
+  },
+  "framing": {
+    "faceToCamera": "visage tourné vers la caméra",
+    "mediumCloseUp": "plan rapproché",
+    "threeQuarter": "vue de trois-quarts",
+    "lookingAtCamera": "regardant la caméra"
+  },
+  "settings": {
+    "title": "Paramètres",
+    "size": "Taille",
+    "sizes": {
+      "portrait": "Portrait 768 × 1024",
+      "square": "Carré 1024 × 1024",
+      "landscape": "Paysage 1024 × 768",
+      "video": "Vidéo 16:9 1360 × 768",
+      "fullhd": "Full HD 16:9 1920 × 1088",
+      "vertical": "Vertical Full HD 1088 × 1920"
+    },
+    "strength": "Force de la ressemblance",
+    "strengthHelp": "1.0 est la valeur par défaut. Plus elle est élevée, plus le visage est maintenu fidèlement et peut finir par dominer la scène ; plus elle est basse, plus la scène peut modifier le visage.",
+    "seed": "Graine",
+    "randomSeed": "Nouvelle graine à chaque exécution",
+    "engine": "Modèle d'édition",
+    "engineAuto": "Automatique (meilleur installé)",
+    "steps": "Étapes",
+    "stepsHelp": "Laissez vide pour utiliser le nombre par défaut du modèle.",
+    "sides": "Pixels à ajouter",
+    "left": "Gauche",
+    "right": "Droite",
+    "top": "Haut",
+    "bottom": "Bas",
+    "presetAll": "Tous les côtés",
+    "presetWider": "Plus large",
+    "presetTaller": "Plus haut",
+    "insideFrame": "Seul FLUX.1 Kontext est installé, la photo garde sa taille et la vue s'élargit à l'intérieur. Qwen-Image-Edit ajoute une toile réelle.",
+    "takes": "Prises",
+    "takesHelp": "Nombre de versions qu'une exécution met en file d'attente. Chaque prise après la première reçoit une nouvelle graine.",
+    "takesTwoStep": "Avec d'autres personnes, crée une scène à la fois."
+  },
+  "run": {
+    "identity": "Générer",
+    "edit": "Appliquer l'édition",
+    "expand": "Étendre",
+    "background": "Supprimer l'arrière-plan",
+    "needPhoto": "Ajoutez d'abord une photo.",
+    "needFace": "Chaque photo de visage doit comporter un visage que la vérification peut trouver.",
+    "needConsent": "Confirmez la ressemblance pour chaque photo de visage.",
+    "needPrompt": "Décrivez ce que vous voulez.",
+    "needSides": "Choisissez jusqu'à quel point étendre au moins un côté.",
+    "startFailed": "Impossible de démarrer : {{message}}",
+    "identityScene": "Générer la scène"
+  },
+  "job": {
+    "running": "Travail en cours… {{seconds}} s"
+  },
+  "result": {
+    "title": "Résultat",
+    "empty": "Le résultat s'affiche ici. Vos photos restent à côté pour comparaison.",
+    "before": "Votre photo",
+    "beforeMany": "Vos photos",
+    "after": "Résultat",
+    "failed": "Le travail n'a pas fonctionné",
+    "open": "Ouvrir",
+    "download": "Télécharger",
+    "useAsPhoto": "Modifier ce résultat",
+    "again": "Relancer",
+    "reuseSeed": "Conserver la graine {{seed}}",
+    "seed": "Graine {{seed}}",
+    "loras": "LoRAs : {{names}}",
+    "masked": "zone peinte uniquement"
+  },
+  "likeness": {
+    "strong": "Ressemblance {{score}} : forte",
+    "partial": "Ressemblance {{score}} : partielle",
+    "not_taken": "Ressemblance {{score}} : le visage n'a pas pris",
+    "no_face": "Aucun visage à comparer dans le résultat",
+    "no_reference_face": "Non mesurée : aucun visage trouvé dans vos photos",
+    "help": "Mesurée après le rendu avec le modèle de reconnaissance faciale qu'utilise PuLID : le visage du résultat comparé aux photos. Quand le visage a pris, les rendus ont obtenu de 0.56 à 0.78 ; une autre personne, 0.2 ou moins.",
+    "onMany": "Ce visage s'est retrouvé sur {{count}} personnes. Pour le mettre sur une seule, activez « Avec d'autres personnes ».",
+    "retryPulid": "Réessayer avec PuLID",
+    "retryPulidHelp": "Kontext a modifié le visage. PuLID dessine une nouvelle image autour du visage dans vos photos."
+  },
+  "identityEngine": {
+    "pulid": "Nouvelle image (PuLID)",
+    "kontext": "Remettre en scène la photo (Kontext)",
+    "pulidHelp": "Dessine une nouvelle image autour du visage. Idéal pour les costumes et les personnages.",
+    "kontextHelp": "Transforme votre photo en une nouvelle scène. Idéal pour placer la personne ailleurs ou à côté d'autres personnes. Utilise la première photo ; décrivez toute autre personne dans la scène."
+  },
+  "loras": {
+    "title": "LoRAs",
+    "help": "Vos LoRAs {{family}}. Chacun est désactivé jusqu'à ce que vous l'activiez ; le curseur en définit l'intensité.",
+    "none": "Aucun LoRA {{family}} n'est installé, et c'est le type que ce modèle d'édition utilise.",
+    "add": "Ajouter un LoRA",
+    "strengthOf": "Intensité de {{name}}",
+    "max_one": "Le maximum de LoRA qu'une édition peut empiler est {{count}}.",
+    "max_other": "Le maximum de LoRAs qu'une édition peut empiler est {{count}}.",
+    "forOtherModels_one": "{{count}} LoRA supplémentaire est pour un autre modèle, pas pour {{family}}.",
+    "forOtherModels_other": "{{count}} LoRAs supplémentaires sont pour d'autres modèles, pas pour {{family}}."
+  },
+  "backdrop": {
+    "title": "Arrière-plan",
+    "transparent": "Transparent",
+    "white": "Blanc",
+    "black": "Noir",
+    "custom": "Couleur",
+    "pick": "Couleur d'arrière-plan",
+    "help": "Transparent enregistre un PNG sans arrière-plan. Une couleur remplit l'espace derrière le sujet."
+  },
+  "area": {
+    "paint": "Peindre la zone à modifier",
+    "change": "Repeindre la zone",
+    "remove": "Effacer la zone",
+    "off": "Sans zone peinte, la modification peut changer n'importe quoi dans la photo.",
+    "on": "Seule la zone peinte est modifiée. Le reste de la photo reste exactement tel quel.",
+    "notThisModel": "La zone peinte n'est pas utilisée par ce modèle de modification, donc toute la photo est modifiée. Qwen-Image-Edit l'utilise.",
+    "title": "Peindre la zone à modifier",
+    "help": "Passez le pinceau sur la partie à modifier, un peu au-delà de ses bords. Indiquez ce qu'il faut changer dans la boîte comme d'habitude.",
+    "brush": "Pinceau",
+    "eraser": "Gomme",
+    "size": "Taille du pinceau",
+    "undo": "Annuler",
+    "clear": "Effacer",
+    "cancel": "Annuler",
+    "done": "Utiliser cette zone",
+    "canvas": "La photo, sur laquelle peindre",
+    "failed": "La zone peinte n'a pas pu être enregistrée : {{message}}"
+  },
+  "queue": {
+    "title": "File d'attente",
+    "active_one": "{{count}} actif",
+    "active_other": "{{count}} actifs",
+    "waiting": "En attente, position {{position}} dans la file",
+    "stopping": "Arrêt en cours…",
+    "failed": "Échoué",
+    "cancelled": "Annulé",
+    "retry": "Réessayer",
+    "cancel": "Retirer de la file d'attente",
+    "stop": "Arrêter cette édition",
+    "dismiss": "Retirer de la liste",
+    "clear": "Effacer les échecs et annulations",
+    "listFailed": "La liste des éditions n'a pas pu être lue : {{message}}",
+    "cancelFailed": "Impossible d'annuler : {{message}}"
+  },
+  "history": {
+    "title": "Éditions précédentes",
+    "help": "Cliquez sur l'une d'elles pour la voir. Ajuster & réessayer remet ses photos, mots et Paramètres dans le formulaire.",
+    "adjust": "Ajuster & réessayer",
+    "delete": "Supprimer cette édition",
+    "deleteConfirm": "Supprimer cette édition ? Son image est retirée du disque.",
+    "deleteAction": "Supprimer",
+    "scene": "Scène",
+    "loaded": "Les photos, mots et Paramètres de cette édition sont de retour dans le formulaire. Modifiez ce que vous voulez, puis lancez-la.",
+    "loadFailed": "Cette édition n'a pas pu être chargée : {{message}}"
+  }
+}

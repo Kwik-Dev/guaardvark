@@ -35,10 +35,7 @@ from typing import Iterator, Optional
 
 log = logging.getLogger(__name__)
 
-try:
-    from backend.config import COMFYUI_URL
-except Exception:
-    COMFYUI_URL = "http://127.0.0.1:8188"
+from backend.config import COMFYUI_URL
 
 
 def compositor_vram_reserve_mb() -> int:
@@ -175,17 +172,20 @@ def schedule_free_comfyui_vram(delay_s: Optional[float] = None) -> None:
         log.warning("could not schedule the ComfyUI idle model unload: %s", e)
 
 
-def evict_ollama_models() -> bool:
+def evict_ollama_models(keep=None) -> bool:
     """Evict Ollama's resident models so a render gets the card. Best-effort.
 
     Delegates to the proven ``GPUResourceCoordinator.unload_ollama_models`` (keep_alive=0
     with num_ctx=1 to avoid a large KV-cache alloc during unload) — one canonical call
     meant to converge the 4 ad-hoc copies (bark / unified_chat_engine / coordinator /
-    orchestrator). Never raises.
+    orchestrator). ``keep``: model names left loaded. Never raises.
     """
     try:
         from backend.services.gpu_resource_coordinator import unload_ollama_models as _unload
-        _unload()
+        if keep:
+            _unload(keep=keep)
+        else:
+            _unload()
         return True
     except Exception as e:  # noqa: BLE001
         log.warning("ollama eviction failed (non-fatal): %s", e)
@@ -323,6 +323,89 @@ def reclaim_in_process_vram(needed_mb: int = 0) -> int:
         return 0
 
 
+def empty_own_cuda_cache() -> bool:
+    """Hand this process's cached but unused CUDA blocks back to the driver. Never raises.
+
+    Fit checks read free memory for the whole card, so blocks PyTorch's caching
+    allocator keeps for this process count as taken even though its own next
+    load would reuse them. Only a process that has already started CUDA is
+    touched; this never imports torch or creates a context. True when the cache
+    was emptied.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    try:
+        if not torch.cuda.is_initialized():
+            return False
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("empty_cache failed (non-fatal): %s", e)
+        return False
+
+
+BACKEND_AUX_RELEASE_PATH = "/api/gpu/memory/release-auxiliary"
+
+
+def release_backend_auxiliary_models() -> int:
+    """Ask the backend to unload its auxiliary GPU models. Returns the MB it gave back. Never raises.
+
+    The retrieval cross-encoder, docling and faster-whisper load themselves in
+    whichever process uses them, and for chat and search that is the backend.
+    A worker's in-process reclaim reaches only its own copies, so without this a
+    cross-encoder a chat query put on the card (~1.3 GB in fp16) stays there
+    while a render in the worker is refused for want of a few hundred MB. Only
+    a Celery worker asks; the backend reclaims its own memory in-process.
+    """
+    if os.environ.get("CELERY_WORKER_MODE", "").strip().lower() != "true":
+        return 0
+    try:
+        from backend.utils.backend_http import request_json
+
+        resp = request_json(
+            "POST", BACKEND_AUX_RELEASE_PATH, payload={},
+            connect_timeout=2.0, read_timeout=30.0, own_backend=True,
+        )
+        data = resp.data if isinstance(resp.data, dict) else {}
+        freed = max(0, int(data.get("freed_mb") or 0))
+        log.info("Reclaim: backend gave back ~%sMB of auxiliary models and cache", freed)
+        return freed
+    except Exception as e:  # noqa: BLE001
+        log.warning("backend auxiliary-model release failed (non-fatal): %s", e)
+        return 0
+
+
+def release_auxiliary_models_here() -> int:
+    """Unload this process's auxiliary GPU models, empty its CUDA cache, and
+    return the MB it gave back. Never raises.
+
+    What the backend does when a worker asks (``release_backend_auxiliary_models``).
+    The figure is measured from this process's reserved CUDA memory before and
+    after when CUDA runs here, otherwise it is what the unloads reported. A
+    model in the middle of a call is left loaded by its own unload.
+    """
+    torch = sys.modules.get("torch")
+
+    def _reserved_mb() -> Optional[int]:
+        try:
+            if torch is not None and torch.cuda.is_initialized():
+                return int(torch.cuda.memory_reserved() // (1024 * 1024))
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    before = _reserved_mb()
+    reported = reclaim_in_process_vram()
+    empty_own_cuda_cache()
+    after = _reserved_mb()
+    if before is not None and after is not None:
+        return max(0, before - after)
+    return max(0, int(reported or 0))
+
+
 _RECLAIM_POLL_S = 0.5
 _RECLAIM_POLLS = 34  # with the 3 s settle: up to 20 s for a freed model to leave the card
 _REEVICT_EVERY = 4   # polls between checks for an Ollama model that loaded while a job waits
@@ -337,6 +420,28 @@ def _ollama_has_loaded_model() -> bool:
         return bool(r.ok and r.json().get("models"))
     except Exception:  # noqa: BLE001 — a probe; the fit check decides
         return False
+
+
+def gpu_holder_now() -> Optional[str]:
+    """The job holding the GPU exclusively right now ("video_render:VideoBatch_x"),
+    or None. Reads the in-process job gate, then the cross-process lease file,
+    the two places a render or training run claims the card. Never raises."""
+    try:
+        from backend.services.job_operation_gate import get_gate
+        held = get_gate().snapshot().get("gpu_holder")
+        if held:
+            return f"{held.get('kind')}:{held.get('native_id')}"
+    except Exception as e:  # noqa: BLE001
+        log.debug("gpu holder: gate unreadable (%s)", e)
+    try:
+        from backend.services.gpu_resource_coordinator import get_gpu_coordinator
+        coord = get_gpu_coordinator()
+        if coord.lock_held():
+            info = coord.get_gpu_status().get("lock_info") or {}
+            return str(info.get("owner") or "another job")
+    except Exception as e:  # noqa: BLE001
+        log.debug("gpu holder: lease unreadable (%s)", e)
+    return None
 
 
 def vram_holders_text(*, limit: int = 6) -> str:
@@ -423,6 +528,7 @@ def reclaim_gpu(
         evict_audio_foundry_backends()
         evict_upscaler_model(keep=upscale_model)
         reclaim_in_process_vram(needed_mb)
+        release_backend_auxiliary_models()
 
 
 # --- Image pipeline kept loaded between batches ------------------------------
@@ -435,15 +541,9 @@ def kept_image_pipeline_marker() -> Path:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from backend.utils.proc_alive import pid_alive
+
+    return pid_alive(pid)
 
 
 def release_kept_image_pipeline(image_model: Optional[str] = None) -> bool:
@@ -545,32 +645,55 @@ class Fit:
     need_mb: int
     headroom: bool = False
     reason: str = ""
+    # Free VRAM minus the reserve: what the job could actually use.
+    usable_mb: int = 0
 
 
-def fit_verdict(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: int = 1024) -> Fit:
+def _lighter_model_hint(total_mb: int) -> str:
+    """" (e.g. <the default video model>, booked at ~N MB on this card)", from
+    its registry entry; empty when the registry cannot be read."""
+    try:
+        from backend.services.video_model_registry import (
+            VIDEO_MODEL_REGISTRY,
+            admission_vram_mb,
+        )
+        model_id = "wan22-5b"
+        name = VIDEO_MODEL_REGISTRY[model_id]["name"]
+        booked = admission_vram_mb(model_id, total_vram_mb=total_mb or None)
+    except Exception:  # noqa: BLE001 — the hint is optional text
+        return ""
+    return f" (e.g. {name}, booked at ~{booked}MB on this card)"
+
+
+def fit_verdict(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: Optional[int] = None) -> Fit:
     """Decide whether ``estimate_mb`` fits the card right now — the one fit check.
 
     Probes physical free VRAM through the coordinator, which already counts
     ComfyUI and sidecar allocations the in-process registry cannot see. A
     failed or absent probe admits (advisory; never blocks). ``reserve_mb`` is
-    treated as not free. A mostly idle card (at least 85% free) admits an
+    treated as not free. ``margin_mb`` defaults to the orchestrator's
+    admission_margin_mb for this card, so a session that fits here is not
+    refused by a booking inside it. A mostly idle card (at least 85% free) admits an
     estimate that fits the card minus the reserve even when the margin alone
     spills past the total — near-full-card video models depend on this.
     """
+    from backend.services.gpu_memory_orchestrator import admission_margin_mb
+
     estimate_mb = int(estimate_mb)
-    margin_mb = int(margin_mb)
     reserve_mb = max(0, int(reserve_mb))
-    need = estimate_mb + margin_mb
     try:
         from backend.services.gpu_resource_coordinator import get_gpu_coordinator
         info = get_gpu_coordinator().get_available_vram()
     except Exception as e:  # noqa: BLE001
         log.warning("VRAM fit-check probe failed (%s); admitting (advisory)", e)
-        return Fit(ok=True, capacity=False, free_mb=0, total_mb=0, need_mb=need)
-    if not info.get("success"):
+        info = None
+    if not info or not info.get("success"):
+        need = estimate_mb + (int(margin_mb) if margin_mb is not None else admission_margin_mb(0))
         return Fit(ok=True, capacity=False, free_mb=0, total_mb=0, need_mb=need)
     free = int(info.get("available_mb") or 0)
     total = int(info.get("total_mb") or 0)
+    margin_mb = int(margin_mb) if margin_mb is not None else admission_margin_mb(total)
+    need = estimate_mb + margin_mb
     free_eff = max(0, free - reserve_mb)
     # mostly_free is judged on raw free: it detects an idle card, which the
     # reserve cannot change.
@@ -583,8 +706,8 @@ def fit_verdict(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: int = 1024)
     capacity_reason = (
         f"Not enough free VRAM for {{slot}}: estimate exceeds GPU capacity "
         f"(~{need}MB needed = est {estimate_mb} + {margin_mb} headroom, "
-        f"card total ~{total}MB, free ~{free}MB). Pick a lighter model "
-        f"(e.g. Wan 2.2 5B on 16GB cards) or lower the estimate."
+        f"card total ~{total}MB, free ~{free}MB). Pick a lighter model"
+        f"{_lighter_model_hint(total)} or lower the estimate."
     )
     if total > 0 and estimate_mb > total:
         return Fit(
@@ -617,7 +740,7 @@ def fit_verdict(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: int = 1024)
     )
     return Fit(
         ok=False, capacity=False, free_mb=free, total_mb=total, need_mb=need,
-        reason=resident_reason,
+        reason=resident_reason, usable_mb=free_eff,
     )
 
 
@@ -628,17 +751,25 @@ def _raise_unless_fits(fit: Fit, slot: str) -> None:
         return
     from backend.services.job_operation_gate import GpuBusyError, GpuCapacityError
     text = fit.reason.format(slot=slot)
-    raise (GpuCapacityError if fit.capacity else GpuBusyError)(text)
+    exc = (GpuCapacityError if fit.capacity else GpuBusyError)(text)
+    # Callers that word their own refusal read the figures from here.
+    exc.fit = fit
+    raise exc
 
 
 def _ensure_fits_or_busy(
-    estimate_mb: int, slot: str, *, margin_mb: int = 1024, reserve_mb: int = 0
+    estimate_mb: int, slot: str, *, margin_mb: Optional[int] = None, reserve_mb: int = 0
 ) -> None:
     """Raise unless ``estimate_mb`` fits the card (``fit_verdict`` + ``_raise_unless_fits``)."""
     _raise_unless_fits(fit_verdict(estimate_mb, reserve_mb=reserve_mb, margin_mb=margin_mb), slot)
 
 
-def vram_probe_snapshot(*, margin_mb: int = 1024, reserve_mb: int = 0) -> dict:
+def _admission_margin(total_mb: int) -> int:
+    from backend.services.gpu_memory_orchestrator import admission_margin_mb
+    return admission_margin_mb(total_mb)
+
+
+def vram_probe_snapshot(*, margin_mb: Optional[int] = None, reserve_mb: int = 0) -> dict:
     """Best-effort free/need snapshot for UI gpu_wait messaging. Never raises."""
     out = {"free_mb": None, "total_mb": None, "util_pct": None, "success": False}
     try:
@@ -655,7 +786,7 @@ def vram_probe_snapshot(*, margin_mb: int = 1024, reserve_mb: int = 0) -> dict:
             "free_eff_mb": max(0, free - reserve_mb),
             "total_mb": total,
             "util_pct": float(info.get("utilization_percent") or 0),
-            "margin_mb": int(margin_mb),
+            "margin_mb": int(margin_mb) if margin_mb is not None else _admission_margin(total),
             "reserve_mb": reserve_mb,
         })
     except Exception as e:  # noqa: BLE001
@@ -674,6 +805,13 @@ import threading as _threading
 # gpu_session on the same thread becomes a pass-through instead of dead-locking on the
 # (process-wide) in-PID gate or double-acquiring the cross-process lease.
 _session_tls = _threading.local()
+
+
+def session_booking() -> Optional[tuple]:
+    """(slot_id, MB) the gpu_session held by this thread booked in the
+    orchestrator, or None. A booking made inside it for the same job is
+    covered by it (GPUMemoryOrchestrator.request_model)."""
+    return getattr(_session_tls, "booking", None)
 
 
 @contextlib.contextmanager
@@ -749,7 +887,7 @@ def _start_lease_heartbeat(slot: str, lease_seconds: int) -> "threading.Event":
     return stop
 
 
-def _reclaim_needed(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: int = 1024) -> bool:
+def _reclaim_needed(estimate_mb: int, *, reserve_mb: int = 0, margin_mb: Optional[int] = None) -> bool:
     """Decide whether evicting residents can help before doing it.
 
     Returns False when the estimate already fits with headroom (nothing to
@@ -805,6 +943,20 @@ def _load_admit_or_busy(slot: str, *, ram_gb: float = 2.0):
         return None
 
 
+def _raise_if_ram_can_never_fit(ram_gb: float) -> None:
+    """Raise SystemRamCapacityError when ``ram_gb`` plus the RAM floor exceeds
+    all the RAM this system has. Fail-open when RAM cannot be read."""
+    try:
+        from backend.services.system_load_gate import ram_capacity_refusal
+        reason = ram_capacity_refusal(ram_gb)
+    except Exception as e:  # noqa: BLE001 - probe unavailable -> never block gen
+        log.warning("RAM capacity check unavailable (%s); proceeding", e)
+        return
+    if reason:
+        from backend.services.job_operation_gate import SystemRamCapacityError
+        raise SystemRamCapacityError(reason)
+
+
 def _load_release(weight) -> None:
     if weight is None:
         return
@@ -831,6 +983,37 @@ def _noting_wait(admission, on_wait):
 
 
 # --- The front door -----------------------------------------------------------
+
+# The footer type for each job type (job_priority_data.JOB_TYPES); anything not
+# named here shows as plain processing.
+_FOOTER_TYPES = {
+    "chat_picture": "image_generation", "picture": "image_generation",
+    "image_batch": "image_generation", "infographic": "image_generation",
+    "character_pictures": "image_generation", "storyboard": "image_generation",
+    "video_batch": "video_render", "video_render": "video_render",
+    "film_crew": "video_render", "music_video": "video_render",
+    "upscale": "upscale", "lora_train": "training", "training": "training",
+}
+
+
+def _footer_for_session(kind, op_id: str, slot_id: Optional[str]):
+    """Every GPU claim shows in the progress footer.
+
+    Work that already opened its own entry on this thread keeps it
+    (footer_jobs.ensure); anything else gets a fallback entry named for its job
+    type, which the footer shows while nothing else is showing, so no GPU job
+    runs with an empty footer.
+    """
+    try:
+        from backend.services import footer_jobs
+        from backend.services.job_priority_data import JOB_TYPES, job_type_for_session
+        job_type = job_type_for_session(kind, op_id, slot_id)
+        label = (JOB_TYPES.get(job_type) or {}).get("label") or "GPU job"
+        return footer_jobs.ensure(_FOOTER_TYPES.get(job_type, "processing"), label, fallback=True)
+    except Exception:  # noqa: BLE001 - the footer never blocks a GPU claim
+        log.debug("no footer entry for gpu_session(%s)", op_id, exc_info=True)
+        return contextlib.nullcontext()
+
 
 @contextlib.contextmanager
 def gpu_session(
@@ -897,6 +1080,12 @@ def gpu_session(
     from backend.services import job_arbiter
     from backend.services.job_operation_gate import GpuBusyError, get_gate
 
+    # A RAM need no wait can meet is refused before the claim, so it neither
+    # evicts residents nor sits in line, and callers that retry a busy refusal
+    # fail at once (SystemRamCapacityError is a GpuCapacityError).
+    if ram_estimate_gb is not None:
+        _raise_if_ram_can_never_fit(ram_estimate_gb)
+
     gate = get_gate()
     _slot = slot_id or f"{getattr(kind, 'value', kind)}:{op_id}"
     # The caller's place in line; None while job order is off.
@@ -930,6 +1119,7 @@ def gpu_session(
         #      its full term (3600s video, 14400s training), refusing every other
         #      process with "GPU is held by another process".
         nonlocal load_weight, heartbeat_stop, lease_held, booked
+        _session_tls.booking = None
         if heartbeat_stop is not None:
             heartbeat_stop.set()
             heartbeat_stop = None
@@ -968,6 +1158,14 @@ def gpu_session(
                     if lease_held:
                         heartbeat_stop = _start_lease_heartbeat(_slot, lease_len)
                 release_kept_image_pipeline(image_model)
+                if evict_ollama and require_fit:
+                    # A Keep ready load that started before this claim is not on
+                    # the card yet; measure after it lands so the eviction sees it.
+                    try:
+                        from backend.services.chat_keep_ready import wait_for_load
+                        wait_for_load()
+                    except Exception:  # noqa: BLE001 — never block a claim on this
+                        pass
                 # Evict residents only when the estimate does not already fit and
                 # the card could hold it at all; otherwise the refusal would have
                 # cost the user their chat model for nothing.
@@ -1012,6 +1210,7 @@ def gpu_session(
                         _slot, vram_estimate_mb, vram_reserve_mb=vram_reserve_mb
                     )
                     booked = True
+                    _session_tls.booking = (_slot, int(vram_estimate_mb))
             except GpuBusyError:
                 _session_tls.held = False
                 _teardown()
@@ -1024,7 +1223,8 @@ def gpu_session(
         if admission is not None:
             admission.started()
         try:
-            yield acquired
+            with _footer_for_session(kind, op_id, slot_id):
+                yield acquired
             # Clean exit: LOADING -> LOADED so the orchestrator's tracked VRAM
             # and eviction scoring stay accurate.
             if acquired and vram_estimate_mb:
@@ -1093,7 +1293,7 @@ def gpu_session_when_free(
     """
     from backend.services import job_arbiter
     from backend.services.job_operation_gate import (
-        GpuBusyError, GpuCapacityError, GpuQueuedError, gpu_holder_label,
+        GpuBusyError, GpuCapacityError, GpuQueuedError, get_gate, gpu_holder_label,
     )
     from backend.services.job_priority_data import POLL_S
 
@@ -1107,7 +1307,12 @@ def gpu_session_when_free(
             kind, op_id, evicts_ollama=bool(session_kwargs.get("evict_ollama")),
             slot_id=session_kwargs.get("slot_id"), keep_on_refusal=False,
         )
-    with admission_cm as admission:
+    # From the first refusal until the claim the job is on the gate's waiting
+    # list, so nothing loads into the gap between the holder's release and this
+    # job's next try (backoff sleeps reach 15 s with job order off).
+    waiting = contextlib.ExitStack()
+    on_list = False
+    with admission_cm as admission, waiting:
         deadline = time.monotonic() + max(0.0, float(wait_s))
         backoff = 2.0
         while True:
@@ -1124,6 +1329,9 @@ def gpu_session_when_free(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
+                if not on_list:
+                    waiting.enter_context(get_gate().waiting_for_gpu(kind, op_id))
+                    on_list = True
                 if on_wait:
                     try:
                         on_wait(str(e))
@@ -1150,6 +1358,7 @@ def gpu_session_when_free(
                 if not queued:
                     backoff = min(15.0, backoff * 1.5)
                 continue
+            waiting.close()
             with stack:
                 yield held
             return
