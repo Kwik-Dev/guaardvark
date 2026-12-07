@@ -26,6 +26,7 @@ import {
 import GpuGateBanner from "../../common/GpuGateBanner";
 import { SettingChip, ChoiceChips, ActionButton, Line, Sep, Hint } from "../../settings/ui";
 import ChangedDot from "../../settings/ui/ChangedDot";
+import CollapsibleAlert from "../../common/CollapsibleAlert";
 import {
   WAN5B_SAMPLER_PROFILES,
   MOTION_PRESETS,
@@ -236,6 +237,19 @@ function VideoSettingsCard({
       label: glyph ? stripGlyph(preset.label) : preset.label,
       tooltip: preset.description,
     }));
+
+  // FFmpeg stills are made on the CPU from the camera settings in the Prompt card:
+  // no model, pipeline stage or GPU switch here applies, so say so rather than
+  // showing a card of controls that would do nothing.
+  if (inputMode === "ffmpeg") {
+    return (
+      <Box sx={{ ...composeCardSx(controlsDisabled), gap: 1, p: 1.5 }}>
+        <CollapsibleAlert severity="info" variant="outlined">
+          {t("videoGenerator.ffmpeg.settingsNote")}
+        </CollapsibleAlert>
+      </Box>
+    );
+  }
 
   return (
     <Box sx={{ ...composeCardSx(controlsDisabled), gap: 2, p: 1.5 }}>

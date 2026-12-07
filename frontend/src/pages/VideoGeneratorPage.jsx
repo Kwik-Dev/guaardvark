@@ -215,7 +215,7 @@ const openingSettings = () => {
   Object.entries(SETTING_DEFAULTS).forEach(([key, fallback]) => {
     settings[key] = savedValue(saved, key, fallback);
   });
-  if (!["text", "image", "references"].includes(settings.inputMode)) settings.inputMode = SETTING_DEFAULTS.inputMode;
+  if (!["text", "image", "references", "ffmpeg"].includes(settings.inputMode)) settings.inputMode = SETTING_DEFAULTS.inputMode;
   // "from-lora" belongs to a cast pick, and the cast is not kept.
   if (settings.keyframeModel === "from-lora") settings.keyframeModel = DEFAULT_KEYFRAME_MODEL;
   const advanced = saved?.advancedParams;
@@ -238,6 +238,24 @@ const VideoGeneratorPage = ({ embedded = false }) => {
 
   // Image selection state
   const [selectedImages, setSelectedImages] = useState([]); // Array of {id, path, thumbnailUrl, name}
+
+  // FFmpeg still-clip mode (no GPU, no AI model): each still becomes a clip whose
+  // motion is the camera only. Sent to POST /api/batch-video/ffmpeg/stills.
+  const [ffConfig, setFfConfig] = useState({
+    pattern: "ken_burns_zoom",
+    duration_s: 5,
+    fps: 25,
+    width: 1280,
+    height: 720,
+    framing: "fit",
+    min_size: "",
+    focus_x: 0.5,
+    focus_y: 0.5,
+    pan_direction: "left-to-right",
+  });
+  const [ffGenerating, setFfGenerating] = useState(false);
+  const [ffResults, setFfResults] = useState(null); // { created, failed, results: [] }
+  const [ffError, setFfError] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const fileInputRef = useRef(null);
@@ -1607,6 +1625,52 @@ const VideoGeneratorPage = ({ embedded = false }) => {
   const handleGenerate = () => submitBatch(null);
   const handleSchedule = (schedule) => submitBatch(schedule);
 
+  // FFmpeg stills: one clip per still, camera motion only, registered as Documents
+  // by the route. No batch, no queue and no GPU, so it does not go through
+  // submitBatch.
+  const handleFfmpegGenerate = async () => {
+    setFfError("");
+    setFfResults(null);
+    const imagePaths = selectedImages.map((img) => img.path).filter(Boolean);
+    if (imagePaths.length === 0) {
+      setFfError(t("videoGenerator.ffmpeg.needStills", { defaultValue: "Pick at least one still above." }));
+      return;
+    }
+    setFfGenerating(true);
+    try {
+      const res = await fetch(`${API_BASE}/batch-video/ffmpeg/stills`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image_paths: imagePaths,
+          pattern: ffConfig.pattern,
+          duration_s: Number(ffConfig.duration_s),
+          fps: Number(ffConfig.fps),
+          width: Number(ffConfig.width),
+          height: Number(ffConfig.height),
+          framing: ffConfig.framing,
+          min_size: ffConfig.min_size || null,
+          focus_x: Number(ffConfig.focus_x),
+          focus_y: Number(ffConfig.focus_y),
+          pan_direction: ffConfig.pan_direction,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setFfError(
+          formatUiError(data?.error || data?.message)
+          || t("videoGenerator.ffmpeg.failedHttp", { status: res.status, defaultValue: "Generation failed (HTTP {{status}})." }),
+        );
+        return;
+      }
+      setFfResults(data.data);
+    } catch (e) {
+      setFfError(formatUiError(e?.message) || String(e));
+    } finally {
+      setFfGenerating(false);
+    }
+  };
+
   const submitBatch = async (schedule) => {
     setError("");
     setSuccess("");
@@ -2019,7 +2083,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     return batchStatus.results;
   }, [batchStatus]);
 
-  const controlsDisabled = isGenerating;
+  const controlsDisabled = isGenerating || ffGenerating;
   const canQueue =
     !isGenerating && (
       inputMode === "text" ? parsedPrompts.length > 0
@@ -2187,6 +2251,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
     handleDragOver,
     handleDrop,
     handleEndFrameUpload,
+    handleFfmpegGenerate,
     handleFileUpload,
     handleGenerate,
     handleSchedule,
@@ -2298,6 +2363,9 @@ const VideoGeneratorPage = ({ embedded = false }) => {
         </PageStatus>
         <ResetSettingsButton onReset={resetSettings} disabled={controlsDisabled} />
         <PagePrimaryAction>
+          {/* FFmpeg stills are not a batch: the panel in the Prompt card runs them
+              and owns its own Generate, so Add to queue / Schedule would be dead. */}
+          {inputMode !== "ffmpeg" && (
           <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
           {/* The span takes the tooltip while the button is disabled. */}
           <Tooltip arrow title={queueBlockedWhy}>
@@ -2316,6 +2384,7 @@ const VideoGeneratorPage = ({ embedded = false }) => {
           </Tooltip>
           <ScheduleButton onSchedule={actions.handleSchedule} disabled={!canQueue || controlsDisabled} />
           </Box>
+          )}
         </PagePrimaryAction>
         <CardWorkspace
           boardKey="video-gen"
@@ -2334,6 +2403,10 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                   endFrame={endFrame}
                   endFrameModes={endFrameModes}
                   fetchPromptPreview={actions.fetchPromptPreview}
+                  ffConfig={ffConfig}
+                  ffError={ffError}
+                  ffGenerating={ffGenerating}
+                  ffResults={ffResults}
                   fidelityMode={fidelityMode}
                   fileInputRef={fileInputRef}
                   handleDragLeave={actions.handleDragLeave}
@@ -2371,6 +2444,8 @@ const VideoGeneratorPage = ({ embedded = false }) => {
                   selectedPromptPreset={selectedPromptPreset}
                   setEndFrame={setEndFrame}
                   setError={setError}
+                  setFfConfig={setFfConfig}
+                  setFfResults={setFfResults}
                   setFidelityMode={setFidelityMode}
                   setInputMode={setInputMode}
                   setLookAndFeel={setLookAndFeel}

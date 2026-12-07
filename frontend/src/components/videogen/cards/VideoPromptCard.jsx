@@ -21,6 +21,7 @@ import { SettingChip, Hint } from "../../settings/ui";
 import { isMinimaxModel } from "../../../constants/videoGeneratorPresets";
 import { previewLabel } from "../../../utils/videoPreviewPrompts";
 import ReferenceBoard from "../ReferenceBoard";
+import FfmpegStillPanel from "../FfmpegStillPanel";
 import FrameSlot from "../FrameSlot";
 import PromptWandButton from "../../common/PromptWandButton";
 import { rewriteVideoPrompts } from "../../../api/promptWandService";
@@ -62,6 +63,10 @@ function VideoPromptCard({
   endFrame,
   endFrameModes,
   fetchPromptPreview,
+  ffConfig,
+  ffError,
+  ffGenerating,
+  ffResults,
   fidelityMode,
   fileInputRef,
   handleDragLeave,
@@ -69,6 +74,7 @@ function VideoPromptCard({
   handleDrop,
   handleEndFrameUpload,
   handleFileUpload,
+  handleFfmpegGenerate,
   inputMode,
   insertPromptTag,
   isUploading,
@@ -99,6 +105,8 @@ function VideoPromptCard({
   selectedPromptPreset,
   setEndFrame,
   setError,
+  setFfConfig,
+  setFfResults,
   setFidelityMode,
   setInputMode,
   setLookAndFeel,
@@ -191,6 +199,12 @@ function VideoPromptCard({
       >
         <ToggleButton value="text">{t("videoGenerator.prompt.modeText")}</ToggleButton>
         <ToggleButton value="image">{t("videoGenerator.prompt.modeImage")}</ToggleButton>
+        {/* FFmpeg needs no model and no GPU: a still becomes a moving clip on the CPU. */}
+        <ToggleButton value="ffmpeg" title={t("videoGenerator.prompt.modeFfmpegTooltip", {
+          defaultValue: "Turn a still into a clip with camera-only motion. No GPU, no AI model.",
+        })}>
+          {t("videoGenerator.prompt.modeFfmpeg", { defaultValue: "FFmpeg" })}
+        </ToggleButton>
         {refModelIds.length > 0 && (
           <ToggleButton value="references" title={t("videoGenerator.prompt.modeReferencesTooltip")}>
             {t("videoGenerator.prompt.modeReferences")}
@@ -244,8 +258,9 @@ function VideoPromptCard({
         </Box>
       )}
 
-      {/* Start and end frames. */}
-      {inputMode === "image" && (
+      {/* Stills. Start and end frames for image mode; the FFmpeg panel turns each
+          still into a clip instead. */}
+      {(inputMode === "image" || inputMode === "ffmpeg") && (
         <Box sx={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: 1 }}>
           <Box sx={{ display: "flex", gap: 0.75, alignItems: "stretch" }}>
             <Box
@@ -308,7 +323,7 @@ function VideoPromptCard({
               ))}
             </Box>
           )}
-          {endFrameModes.length > 0 && (
+          {inputMode === "image" && endFrameModes.length > 0 && (
             <FrameSlot
               label={t("videoGenerator.prompt.endFrame")}
               frameName={t("videoGenerator.prompt.endFrameName")}
@@ -324,9 +339,25 @@ function VideoPromptCard({
         </Box>
       )}
 
-      {promptField}
+      {inputMode === "ffmpeg" && (
+        <FfmpegStillPanel
+          config={ffConfig}
+          setConfig={setFfConfig}
+          selectedImages={selectedImages}
+          generating={ffGenerating}
+          disabled={controlsDisabled}
+          error={ffError}
+          results={ffResults}
+          canGenerate={selectedImages.length > 0}
+          onGenerate={handleFfmpegGenerate}
+          onClearResults={() => setFfResults(null)}
+        />
+      )}
+
+      {inputMode !== "ffmpeg" && promptField}
 
       {/* One line under the prompt: what was typed, and the prompt tools. */}
+      {inputMode !== "ffmpeg" && (
       <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 0.75, rowGap: 0.5, mt: -0.25, flexShrink: 0 }}>
         {promptNote && <Hint sx={{ flex: "1 1 100%" }}>{promptNote}</Hint>}
         <SettingChip
@@ -379,11 +410,13 @@ function VideoPromptCard({
           </span>
         </Tooltip>
       </Box>
+      )}
 
       {inputMode === "references" && refProblems.length > 0 && (refBoard.images.length + refBoard.videos.length + refBoard.audios.length) > 0 && (
         <Hint sx={{ color: "warning.main" }}>{refProblems.join(" ")}</Hint>
       )}
 
+      {inputMode !== "ffmpeg" && (
       <TextField
         label={t("videoGenerator.prompt.lookAndFeel")}
         multiline
@@ -398,8 +431,9 @@ function VideoPromptCard({
         slotProps={shrinkLabel}
         sx={{ flexShrink: 0 }}
       />
+      )}
       {/* Shown only for models that read a negative prompt. */}
-      {!negativeUnused && (
+      {inputMode !== "ffmpeg" && !negativeUnused && (
         <TextField
           label={t("videoGenerator.prompt.negative")}
           multiline
