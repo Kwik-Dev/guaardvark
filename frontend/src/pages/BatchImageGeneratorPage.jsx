@@ -47,7 +47,6 @@ import {
   ZIMAGE_PRESET_STEPS,
   ZIMAGE_STEPS,
   parseImageSeed,
-  IMAGE_MAX_SEED,
   buildFinalPrompts,
   controlsModelFor,
   ignoresNegativeAndAnatomy,
@@ -78,10 +77,6 @@ import { createScheduledBatch, WHEN } from '../api/nightShiftService';
 // Recent Batches cards drawn at first and per Show more.
 import useStableCallbacks from '../hooks/useStableCallbacks';
 import { API_BASE, HISTORY_PAGE, encodeFilename } from '../components/images/imageGenPage';
-import usePageFileDrop from '../hooks/usePageFileDrop';
-import RecipeDropOverlay from '../components/share/RecipeDropOverlay';
-import { firstRecipeAmong, takeStashedRecipe } from '../api/embeddedRecipeService';
-import { matchModelId, splitLoras } from '../utils/embeddedRecipe';
 import ImagePromptCard from "../components/images/cards/ImagePromptCard";
 import ImageSettingsCard from "../components/images/cards/ImageSettingsCard";
 import ImageLibraryCard from "../components/images/cards/ImageLibraryCard";
@@ -239,7 +234,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
   const [lightboxImage, setLightboxImage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  // Set with an error that Commercial-safe models can lift once a licence is confirmed.
+  // Set with an error that Commercial-safe models can lift once a license is confirmed.
   const [licenceAsk, setLicenceAsk] = useState(null);
   const [success, setSuccess] = useState('');
   // Confirmations go to the app's toast, so they do not push the cards down.
@@ -471,6 +466,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
   const isQwenImage21 = controlsFamily === 'qwen-image-21';
   const isMossImage = controlsFamily === 'moss-image';
   const isFlux3Klein = controlsFamily === 'flux3-klein';
+  const isIdeogram4 = controlsFamily === 'ideogram4';
   const isH3Still = controlsFamily === 'minimax-h3-t2i';
   // Stills rendered by a ComfyUI graph: one picture at a time, 1K native, and a
   // guidance scale that is not SD-era CFG.
@@ -520,7 +516,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
   const oneAtATime = generatorDevice === 'cuda' || comfyStills;
   const effectiveWorkers = oneAtATime ? 1 : params.max_workers;
   const oneAtATimeNote = comfyStills && generatorDevice !== 'cuda'
-    ? t('imagesBatch.workers.oneAtATimeModel', { model: isFlux ? 'FLUX' : isMossImage ? 'MOSS-Image' : isFlux3Klein ? 'FLUX 3 Klein' : isH3Still ? 'MiniMax H3' : 'Qwen-Image 2.1' })
+    ? t('imagesBatch.workers.oneAtATimeModel', { model: isFlux ? 'FLUX' : isMossImage ? 'MOSS-Image' : isIdeogram4 ? 'Ideogram 4' : isFlux3Klein ? 'FLUX 3 Klein' : isH3Still ? 'MiniMax H3' : 'Qwen-Image 2.1' })
     : t('imagesBatch.workers.oneAtATimeGpu');
 
   // Generating never downloads a model. A picked model that is not installed
@@ -1331,7 +1327,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
           // Non-JSON body: keep the HTTP status text.
         }
         setError(errorMessage);
-        // A licence the person can confirm: the alert offers it and sends this request again.
+        // A license the person can confirm: the alert offers it and sends this request again.
         setLicenceAsk(ack ? { ack, forError: errorMessage, retry: () => submitBatch(schedule) } : null);
         setLoading(false);
         return;
@@ -1532,67 +1528,6 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
     }
   }, []);
 
-  // Load the settings a picture made here carries inside it
-  // (backend/utils/embedded_recipe.py), the way Adjust & Retry loads a batch's.
-  // The latest lists are read through a ref so the drop handler stays stable.
-  const recipeContextRef = useRef({});
-  recipeContextRef.current = { rows: fetchedModelRows, adapters: userAdapters };
-  const applyEmbeddedRecipe = useCallback((recipe) => {
-    if (!recipe || recipe.kind !== 'image') return false;
-    const ctx = recipeContextRef.current;
-    const modelId = matchModelId(recipe.model, ctx.rows);
-    const notes = [];
-    if (recipe.model && !modelId) notes.push(t('share.recipe.modelUnknown', { model: recipe.model }));
-
-    setInputMode('single');
-    setBatchItems(recipe.prompt || '');
-    setQuantity(1);
-    // The prompt in the file already carries the Look & Feel it rendered with.
-    setLookAndFeel('');
-    setNegativePrompt(recipe.negative_prompt || '');
-    setSeedText(recipe.seed != null && recipe.seed <= IMAGE_MAX_SEED ? String(recipe.seed) : '');
-    setParams((prev) => {
-      // Switch model first, so its own defaults are in place under the file's values.
-      const base = modelId && modelId !== prev.model ? paramsForModel(prev, modelId, null) : prev;
-      const steps = recipe.steps || base.steps;
-      return {
-        ...base,
-        style: recipe.style || base.style,
-        width: recipe.width || base.width,
-        height: recipe.height || base.height,
-        steps,
-        // Steps that differ from the model's preset were this picture's own.
-        steps_explicit: steps !== base.steps ? true : base.steps_explicit,
-        guidance: recipe.guidance ?? base.guidance,
-      };
-    });
-    const { found, missing } = splitLoras(recipe, ctx.adapters);
-    setSelectedAdapters(found.map((l) => l.name));
-    if (missing.length) notes.push(t('share.recipe.lorasMissing', { names: missing.map((l) => l.name).join(', ') }));
-
-    // A model that is not installed shows the page's own Install notice.
-    setError('');
-    setSuccess([t('share.recipe.loaded'), ...notes].join(' '));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    return true;
-  }, [t]);
-
-  const handleDroppedFiles = useCallback(async (files) => {
-    const hit = await firstRecipeAmong(files);
-    if (hit && applyEmbeddedRecipe(hit.recipe)) return;
-    setError(hit ? t('share.recipe.videoOnImagePage') : t('share.recipe.noneInFile'));
-  }, [applyEmbeddedRecipe, t]);
-
-  const pageDrop = usePageFileDrop({ onFiles: handleDroppedFiles });
-
-  // A recipe handed over from another page (the chat's "Open in Image Gen"),
-  // loaded once the model list is known so its model can be matched.
-  useEffect(() => {
-    if (!modelsChecked) return;
-    const recipe = takeStashedRecipe('image');
-    if (recipe) applyEmbeddedRecipe(recipe);
-  }, [modelsChecked, applyEmbeddedRecipe]);
-
   // Adjust & Retry from the Media page: ?retry=<batch>[&doc=<image>], loaded
   // once, then dropped from the address so a reload does not load it again.
   useEffect(() => {
@@ -1682,6 +1617,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
     setLightboxImage({
       url,
       name: img.prompt || img.imageFilename || '',
+      prompt: img.prompt || '',
       rewrittenPrompt: img.rewrittenPrompt || '',
       seed: img.metadata?.seed_used ?? null,
       // Steps a floor or Auto's model changed from what was asked for.
@@ -1804,12 +1740,6 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
         ) : null
       }
     >
-
-      <RecipeDropOverlay
-        active={pageDrop.isDragActive}
-        label={t('share.recipe.dropImageLabel')}
-        hint={t('share.recipe.dropImageHint')}
-      />
 
       {/* Error/Success Messages */}
       {error && (
@@ -1957,6 +1887,7 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
                 isFlux={isFlux}
                 isFlux3Klein={isFlux3Klein}
                 isH3Still={isH3Still}
+                isIdeogram4={isIdeogram4}
                 isModernDit={isModernDit}
                 isMossImage={isMossImage}
                 isQwenImage21={isQwenImage21}
@@ -2032,6 +1963,8 @@ const BatchImageGeneratorPage = ({ embedded = false }) => {
             }),
             lightboxImage.rewrittenPrompt && t('imagesBatch.lightbox.sentToModel', { prompt: lightboxImage.rewrittenPrompt }),
           ].filter(Boolean).join(' · ')}
+          prompt={lightboxImage.prompt}
+          sentPrompt={lightboxImage.rewrittenPrompt}
           seed={lightboxImage.seed}
           onUseSeed={(s) => {
             setSeedText(String(s));

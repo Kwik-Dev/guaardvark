@@ -3,12 +3,12 @@
 Every draft waits for a person's approval; nothing posts on a grade alone.
 What happens after the approval depends on the platform's ``mode``:
 
-``WATCHED``  Reddit, YouTube, Facebook. The agent browser posts there, so an
-             approved draft goes out only when a person presses "Post now, I'm
-             watching" for it with the Agent Screen open (watched_post). One
-             click starts one post; nothing drains a queue of them, on a
-             schedule or otherwise. A YouTube account connected for comments
-             takes the same click through the official API instead (api_post).
+``WATCHED``  Reddit, YouTube, Facebook. The agent browser posts there, where
+             the Agent Screen shows it. Approved drafts are a queue
+             (watched_post): they post one at a time, spaced by the posting
+             limits, with nobody pressing anything. A YouTube account
+             connected for comments posts through the official API instead
+             (api_post).
 ``BOT``      Discord. The Discord bot plugin sends approved replies through
              the bot API, claiming each one through /claim and /submit.
 ``REFUSED``  X (Twitter) and LinkedIn. Both forbid driving an account with
@@ -16,7 +16,10 @@ What happens after the approval depends on the platform's ``mode``:
              there, so outreach never does: a draft is refused when it is
              created or approved, and a URL on them is not scouted. A person's
              own LinkedIn posts go through the official API instead, as a
-             Social Accounts connection (connections/providers/linkedin.py).
+             connection under Accounts (connections/providers/linkedin.py).
+
+A WATCHED platform that declares ``sign_in`` is listed in the Accounts dialog
+page: connecting it is signing the agent browser in (browser_accounts.py).
 
 A platform missing from the table (an "internal" note, for one) has no poster;
 its approved drafts are left alone. Platform names are compared lowercased.
@@ -34,6 +37,16 @@ REFUSED = "refused"
 
 
 @dataclass(frozen=True)
+class BrowserSignIn:
+    """How the agent browser signs in to a platform, and how to tell it is."""
+    # The page the person signs in on, opened in the agent browser.
+    url: str
+    # The cookie domain and the cookies that exist only while signed in.
+    cookie_host: str
+    session_cookies: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class PlatformPolicy:
     mode: str
     label: str
@@ -43,6 +56,8 @@ class PlatformPolicy:
     hosts: tuple[str, ...] = ()
     # Why nothing posts here, shown wherever a REFUSED draft is turned away.
     refusal: str = ""
+    # Set for a WATCHED platform the Accounts dialog lists.
+    sign_in: Optional[BrowserSignIn] = None
 
     def to_dict(self) -> dict:
         return {
@@ -60,14 +75,22 @@ _X_REFUSAL = (
 _LINKEDIN_REFUSAL = (
     "Outreach does not post to LinkedIn. LinkedIn's terms forbid bots and browser "
     "automation on member accounts, so the agent browser never posts or replies "
-    "there. To post to your own LinkedIn, connect it under Social Accounts: that "
+    "there. To post to your own LinkedIn, connect it under Accounts on the Outreach page: that "
     "uses LinkedIn's official API, and each post waits for your approval."
 )
 
 POLICIES: dict[str, PlatformPolicy] = {
-    "reddit": PlatformPolicy(WATCHED, "Reddit", actions=("comment", "share", "post")),
+    # YouTube is left out of sign_in: its panel in the Accounts dialog is the
+    # official API connection, and a second YouTube panel would read as a duplicate.
+    "reddit": PlatformPolicy(
+        WATCHED, "Reddit", actions=("comment", "share", "post"),
+        sign_in=BrowserSignIn("https://www.reddit.com/login/", "reddit.com", ("reddit_session",)),
+    ),
     "youtube": PlatformPolicy(WATCHED, "YouTube", actions=("comment", "reply")),
-    "facebook": PlatformPolicy(WATCHED, "Facebook", actions=("comment", "post")),
+    "facebook": PlatformPolicy(
+        WATCHED, "Facebook", actions=("comment", "post"),
+        sign_in=BrowserSignIn("https://www.facebook.com/login/", "facebook.com", ("c_user", "xs")),
+    ),
     "discord": PlatformPolicy(BOT, "Discord", actions=("comment",)),
     "x": PlatformPolicy(REFUSED, "X", hosts=("x.com", "twitter.com"), refusal=_X_REFUSAL),
     "twitter": PlatformPolicy(REFUSED, "X", hosts=("x.com", "twitter.com"), refusal=_X_REFUSAL),
@@ -108,13 +131,9 @@ def after_approval(platform: Optional[str]) -> str:
     """What happens to an approved draft on ``platform``, in words for the person."""
     policy = policy_for(platform)
     if policy and policy.mode == WATCHED:
-        from backend.services.social_outreach import api_post
-
-        if api_post.platform_ready(platform):
-            return "It posts when you press Post now on the Approvals page."
         return (
-            "It posts when you press Post now on the Approvals page with the "
-            "Agent Screen open."
+            "It is in the posting queue and posts on its own, one draft at a "
+            "time, as the posting limits allow."
         )
     if policy and policy.mode == BOT:
         return f"The {policy.label} bot sends it on its next poll."

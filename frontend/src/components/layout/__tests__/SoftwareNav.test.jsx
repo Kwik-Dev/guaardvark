@@ -37,7 +37,7 @@ vi.mock("../../../config/navBadges", () => ({
 }));
 
 vi.mock("../../../hooks/usePendingApprovals", () => ({
-  usePendingApprovals: () => ({ count: 0 }),
+  usePendingApprovals: () => ({ count: 0, outreachCount: 0, heldCount: 0 }),
 }));
 
 vi.mock("../../modals/SystemMetricsModal", () => ({
@@ -169,8 +169,8 @@ describe("SoftwareNav", () => {
   });
 
   it("surfaces pages the sidebar does not list", () => {
-    renderNav("/chat");
-    expect(screen.getByRole("tab", { name: /^Voice$/ })).toBeInTheDocument();
+    renderNav("/agents");
+    expect(screen.getByRole("tab", { name: /^Training$/ })).toBeInTheDocument();
   });
 
   it("puts the global mic immediately left of the floating-chat button", () => {

@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 
 from flask import Blueprint, current_app, jsonify
-from backend.utils.clock import utcnow
+from backend.utils.clock import iso_utc, utcnow
 from backend.utils.path_guard import PathEscapesRoot, contained, contained_path
 
 try:
@@ -255,8 +255,8 @@ def get_active_jobs_route():
                             "process_type": "training",
                             "status": tj.status.upper(),
                             "progress": tj.progress or 0,
-                            "last_update": tj.started_at.isoformat() if tj.started_at else None,
-                            "last_update_utc": tj.started_at.isoformat() if tj.started_at else None,
+                            "last_update": iso_utc(tj.started_at),
+                            "last_update_utc": iso_utc(tj.started_at),
                             "is_complete": False,
                             "message": f"{tj.pipeline_stage or 'training'}: {tj.name or tj.job_id}",
                             "description": f"{tj.pipeline_stage or 'training'}: {tj.name or tj.job_id}",
@@ -342,7 +342,7 @@ def cleanup_stuck_jobs_route():
                     if not any(j.get('job_id') == tj.job_id for j in active_jobs):
                         training_jobs_in_progress.append({
                             "job_id": tj.job_id,
-                            "last_update_utc": tj.started_at.isoformat() if tj.started_at else None,
+                            "last_update_utc": iso_utc(tj.started_at),
                             "is_complete": False,
                             "additional_data": {"training_job_id": tj.id}
                         })
@@ -426,6 +426,9 @@ def cleanup_stuck_jobs_route():
         logger.error(f"Error cleaning up stuck jobs: {e}", exc_info=True)
         return jsonify({"error": "Failed to clean up stuck jobs."}), 500
 
+_TASK_ENDED = frozenset({"completed", "complete", "failed", "error", "cancelled", "canceled"})
+
+
 @jobs_bp.route("/cancel_job/<string:job_id>", methods=["POST"])
 def cancel_job_route(job_id):
     """Cancel a running job and update any linked Task."""
@@ -440,17 +443,26 @@ def cancel_job_route(job_id):
         )
 
     try:
-        # Use unified progress system to cancel the process
         progress_system = get_unified_progress()
-        progress_system.cancel_process(job_id, "CANCELLED")
+        # A job that already ended is not cancelled again: its record would be
+        # rewritten as cancelled and the caller told it was stopped.
+        state = progress_system.get_job_status(job_id)
+        ended = bool(state and state.get("is_complete"))
+        cancelled = False if ended else progress_system.cancel_process(job_id, "CANCELLED")
 
         if db and Task:
             task_entry = db.session.query(Task).filter_by(job_id=job_id).first()
-            if task_entry:
+            if task_entry and str(task_entry.status or "").lower() not in _TASK_ENDED:
                 task_entry.status = "cancelled"
                 db.session.commit()
+                cancelled = True
 
-        return jsonify({"message": f"Job {job_id} cancelled."}), 200
+        if cancelled:
+            return jsonify({"id": job_id, "cancelled": True, "message": f"Job {job_id} cancelled."}), 200
+        if ended:
+            return jsonify({"id": job_id, "cancelled": False,
+                            "error": f"Job {job_id} already ended ({state.get('status')}); nothing to cancel."}), 409
+        return jsonify({"id": job_id, "cancelled": False, "error": f"No running job with id {job_id}."}), 404
     except Exception as e:
         logger.error(f"Error cancelling job {job_id}: {e}", exc_info=True)
         return jsonify({"error": "Failed to cancel job."}), 500

@@ -1,0 +1,197 @@
+{
+  "title": "Long Take",
+  "subtitle": "Eine durchgehende Aufnahme, gerendert in einem einzigen Durchgang zwischen fixierten Keyframes",
+  "cards": {
+    "take": "Take",
+    "player": "Take fertig",
+    "filmstrip": "Keyframes"
+  },
+  "picker": {
+    "label": "Take",
+    "new": "Neuer Take",
+    "untitled": "Unbenannter Take",
+    "seconds": "{{seconds}} s"
+  },
+  "form": {
+    "brief": "Kurzbeschreibung",
+    "briefHelp": "Was die Aufnahme vom ersten bis zum letzten Frame zeigt",
+    "duration": "Länge (s)",
+    "durationHelp": "{{min}} bis {{max}} s; ein Keyframe alle {{step}} s",
+    "look": "Look",
+    "lookHelp": "Optional: Licht, Palette, Kunststil",
+    "camera": "Kamera",
+    "plan": "Take planen",
+    "planning": "Planung …",
+    "replan": "Erneut planen",
+    "motion": "Bewegung, ein Text für die gesamte Einstellung",
+    "motionHelp": "Was bewegt sich während der Einstellung, zuerst die Kamera. Das Videomodell erhält diesen einen Text für die gesamte Einstellung.",
+    "opensOn": "Öffnet auf",
+    "endsOn": "Endet auf",
+    "choosePicture": "Bild auswählen…",
+    "clearPicture": "Dieses Bild entfernen",
+    "endsOnHelp": "Ein Push-in wird rückwärts vom Bild aufgebaut, auf dem es endet, sodass eine Einstellung, die hineinzoomt, sauber ansetzt.",
+    "opensOnHelp": "Ein Pull-back wird vorwärts vom Bild aufgebaut, auf dem es öffnet.",
+    "pickOpening": "Wähle das Bild, auf dem die Einstellung öffnet",
+    "pickClosing": "Wähle das Bild, auf dem die Einstellung endet",
+    "shape": "Form"
+  },
+  "facts": "{{seconds}} s · {{keyframes}} Keyframes · {{width}}×{{height}}",
+  "speed": {
+    "label": "Render-Geschwindigkeit",
+    "lightning": "Lightning",
+    "standard": "Standard",
+    "lightningMissing": "Die Lightning LoRAs sind nicht installiert, daher wird ein Lightning Take mit Standard-Schritten gerendert."
+  },
+  "keyframeModel": {
+    "label": "Keyframe-Modell",
+    "noLora": "Die gewählte Besetzung hat kein LoRA für dieses Modell",
+    "nestNote": "Diese Kamerabewegung baut ihre Keyframes von einem Bild aus nach außen auf: {{model}} rendert dieses Bild, und {{painter}} malt die Umgebung in den anderen."
+  },
+  "cast": {
+    "label": "Besetzung",
+    "none": "Keine",
+    "empty": "Kein Mitglied der Besetzungs-Bibliothek hat ein trainiertes LoRA",
+    "noSharedModel": "Hat kein LoRA für ein Modell, das die gewählte Besetzung gemeinsam nutzt",
+    "note": "Cast LoRAs formen die Keyframes. Das Videomodell hat kein LoRA für ein Gesicht, daher kann es zwischen den Keyframes abweichen."
+  },
+  "actions": {
+    "makeKeyframes": "Keyframes erstellen",
+    "renderTake": "Take rendern",
+    "keyframesNeeded_one": "{{count}} Keyframe benötigt noch sein Bild.",
+    "keyframesNeeded_other": "{{count}} Keyframes benötigen noch ihre Bilder.",
+    "keyframesReady": "Jeder Keyframe hat sein Bild.",
+    "download": "Herunterladen",
+    "stop": "Stopp",
+    "replan": "Neu planen",
+    "replanConfirm": "Noch einmal vom Brief aus planen? Der Plan und seine generierten Keyframes werden ersetzt. Bilder, die du am Anfang oder Ende platziert hast, bleiben erhalten.",
+    "replanConfirmLabel": "Neu planen",
+    "deleteTake": "Take löschen",
+    "deleteTakeConfirm": "Diesen Take löschen? Sein Plan, die Keyframes und das gerenderte Video werden von der Festplatte gelöscht."
+  },
+  "status": {
+    "new": "Noch nicht geplant",
+    "planned": "Geplant",
+    "keyframes_ready": "Keyframes bereit",
+    "ready": "Bereit",
+    "done": "Take gerendert",
+    "failed": "Fehlgeschlagen",
+    "running": "Läuft",
+    "stopped": "Gestoppt"
+  },
+  "progress": {
+    "plan": "Shot wird geplant · {{elapsed}}",
+    "keyframes": "Keyframes werden erstellt: {{done}} von {{total}} haben ein Bild · {{elapsed}}",
+    "segments": "Take wird gerendert · {{elapsed}}",
+    "join": "Clips werden zusammengefügt · {{elapsed}}",
+    "segmentsOf": "Einstellung wird gerendert · {{elapsed}} von ca. {{estimate}}",
+    "queued": "Wartet auf einen Worker · {{elapsed}}",
+    "phase": {
+      "gpu_wait": "Warte auf die GPU",
+      "sampling": "Das Videomodell führt das Sampling aus",
+      "tone": "Helligkeit ausgleichen",
+      "retime": "Zoom ausgleichen",
+      "measure": "Sprünge messen"
+    }
+  },
+  "player": {
+    "empty": "Der Take wird hier abgespielt, sobald er gerendert ist.",
+    "cleared": "Der Plan hat sich seit dem letzten Render geändert. Render den Take erneut, um ihn zu sehen.",
+    "stale": "Der Plan hat sich nach diesem Render geändert. Dies ist der letzte gerenderte Take.",
+    "staleChip": "Veraltet",
+    "jump": "Sprung bei {{time}}: {{ratio}}× die Bewegung darum herum",
+    "join": "Keyframe-Verbindung bei {{time}}: {{ratio}}× die Bewegung darum herum",
+    "jumpsNone": "Markierungen zeigen Keyframe-Verbindungen und die härtesten Sprünge, die in diesem Take gemessen wurden. Keiner liegt über {{ratio}}×.",
+    "jumpsSome_one": "Markierungen zeigen Keyframe-Verbindungen und die härtesten Sprünge, die in diesem Take gemessen wurden. {{count}} liegt über {{ratio}}×.",
+    "jumpsSome_other": "Markierungen zeigen Keyframe-Verbindungen und die härtesten Sprünge, die in diesem Take gemessen wurden. {{count}} liegen über {{ratio}}×."
+  },
+  "strip": {
+    "empty": "Plane einen Take oder wähle einen aus, um seine Keyframes zu sehen.",
+    "noPlan": "Dieser Take hat noch keinen Plan.",
+    "noPicture": "Noch kein Bild",
+    "at": "{{seconds}} s",
+    "stretch": "{{seconds}} s",
+    "noMotion": "Keine Bewegung geschrieben",
+    "editMotion": "Klicke, um zu bearbeiten, was in diesem Stretch sich bewegt",
+    "menu": "Keyframe-Aktionen",
+    "hint": "Ziehe einen Keyframe, um ihn zu verschieben. Rechtsklick auf einen für mehr.",
+    "note": "Die Notiz des Planers für diesen Abschnitt. Der Take wird aus dem Motion-Text gerendert."
+  },
+  "keyframeStatus": {
+    "done": "Bereit",
+    "pending": "Bild benötigt",
+    "stale": "Veraltet",
+    "running": "Wird erstellt",
+    "failed": "Fehlgeschlagen"
+  },
+  "source": {
+    "file": "Dein Bild",
+    "render": "Generiert",
+    "nest": "Um seinen Nachbarn herum generiert"
+  },
+  "menu": {
+    "changePicture": "Bild ändern…",
+    "editDescription": "Beschreibung bearbeiten…",
+    "regenerate": "Neu generieren",
+    "generate": "Aus Beschreibung generieren",
+    "insertBefore": "Keyframe davor einfügen…",
+    "insertAfter": "Keyframe danach einfügen…",
+    "delete": "Löschen…"
+  },
+  "dialogs": {
+    "pickPicture": "Wähle ein Bild für Keyframe {{number}}",
+    "descriptionTitle": "Beschreibung von Keyframe {{number}}",
+    "descriptionLabel": "Was das Bild in diesem Moment zeigt",
+    "motionTitle": "Bewegung von {{from}} s bis {{to}} s",
+    "motionLabel": "Was sich in diesem Abschnitt bewegt, zuerst die Kamera",
+    "insertTitle": "Neuer Keyframe bei {{seconds}} s",
+    "insertNote": "Der Take wird {{seconds}} s lang.",
+    "save": "Speichern",
+    "insert": "Einfügen",
+    "deleteWithFile": "Keyframe {{number}} Löschen? Die Bilddatei wird von der Festplatte gelöscht und der Take wird {{seconds}} s lang.",
+    "deleteNoFile": "Keyframe {{number}} Löschen? Der Take wird {{seconds}} s lang.",
+    "deleteConfirm": "Keyframe Löschen"
+  },
+  "errors": {
+    "list": "Die Takes konnten nicht geladen werden",
+    "load": "Dieser Take konnte nicht geladen werden"
+  },
+  "estimate": {
+    "minutes": "{{count}} min",
+    "hours": "{{hours}} h {{minutes}} min",
+    "measured": "Etwa {{time}} auf einer {{vram}} GB Karte: Diese Länge wurde mit dieser Geschwindigkeit gerendert.",
+    "scaled": "Etwa {{time}} auf einer {{vram}} GB Karte, skaliert von gerenderten Takes. Diese Länge wurde noch nicht in dieser Größe gerendert.",
+    "standard": "Etwa {{time}} auf einer {{vram}} GB Karte. Kein Take wurde in Standard gerendert; der Wert ist von Einzelclips skaliert.",
+    "rendered": "{{seconds}} s ist die längste bereits gerenderte Einstellung",
+    "renderReplaces": "Das Rendering ersetzt den gesamten Take."
+  },
+  "zoom": {
+    "label": "Näher pro Keyframe (×)",
+    "help": "{{total}}× über diesen Take. Nur {{default}} wurde gerendert.",
+    "anchor": "Bewegt sich zu",
+    "anchors": {
+      "center": "Mitte",
+      "top": "Oben",
+      "bottom": "Unten",
+      "left": "Links",
+      "right": "Rechts",
+      "topLeft": "Oben links",
+      "topRight": "Oben rechts",
+      "bottomLeft": "Unten links",
+      "bottomRight": "Unten rechts",
+      "custom": "Benutzerdefiniert ({{x}}, {{y}})"
+    }
+  },
+  "shift": {
+    "label": "Fortschritt pro Keyframe (Anteil des Frames)",
+    "help": "{{total}}× der Frame über diesen Take. Nur {{default}} wurde gerendert."
+  },
+  "size": {
+    "label": "Größe",
+    "quick": "Schnell",
+    "draft": "Entwurf",
+    "full": "Vollständig",
+    "quickHelp": "{{width}}×{{height}}: der schnellste Blick auf die Bewegung. Ein Take kann auf eine größere Größe umgestellt und von denselben Keyframes erneut gerendert werden.",
+    "draftHelp": "{{width}}×{{height}}: ein schneller Blick auf die Bewegung. Ein Take kann auf eine größere Größe umgestellt und von denselben Keyframes erneut gerendert werden.",
+    "fullHelp": "{{width}}×{{height}}: die finale Größe."
+  }
+}

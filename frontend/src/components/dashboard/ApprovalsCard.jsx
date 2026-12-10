@@ -1,7 +1,8 @@
-// Waiting for You Dashboard Card - what the Approvals page holds, at a glance.
-// Outreach drafts are approved or rejected here, as on that page. Publishes,
-// held code changes and approved drafts waiting for "Post now" need what that
-// page shows (the revision, the diff, the Agent Screen), so they open it.
+// Waiting for You Dashboard Card - everything waiting on a person, at a glance.
+// Outreach drafts are approved or rejected here, as on the Outreach page.
+// Posts to connected accounts and held code changes need what their page
+// shows (the revision, the diff), so they open it: Outreach for posts and the
+// posting queue, Self-Improvement for held code.
 
 import React, { useState } from "react";
 import { Box, Button, Chip, CircularProgress, IconButton, Link, Stack, Tooltip, Typography } from "@mui/material";
@@ -16,10 +17,16 @@ import { useSnackbar } from "../common/SnackbarProvider";
 import { translate, uiLocale, useUiTranslation } from "../../i18n";
 import { draftWords, shareParts } from "../../utils/outreachDraftText";
 
-export const APPROVALS_PATH = "/approvals";
-const tabPath = (tab) => `${APPROVALS_PATH}?tab=${tab}`;
+// The page that acts on each section.
+const SECTION_PATH = {
+  outreach: "/outreach",
+  queue: "/outreach?view=queue",
+  pending: "/outreach",
+  code: "/self-improvement",
+};
+const tabPath = (tab) => SECTION_PATH[tab];
 
-/** Rows a section shows before it points at the Approvals page for the rest. */
+/** Rows a section shows before it points at its page for the rest. */
 export const SECTION_LIMIT = 4;
 
 const formatWhen = (iso) => {
@@ -57,7 +64,7 @@ const SectionHeading = ({ label, count }) => (
   </Typography>
 );
 
-// A row that opens the Approvals page on the tab that can act on it.
+// A row that opens the page that can act on it.
 const ReviewRow = ({ chip, chipColor = "default", text, when, onOpen, label }) => (
   <Box
     component="button"
@@ -190,7 +197,7 @@ const ApprovalsCard = React.forwardRef(
         )}
 
         {count === 0 && stillLoading && <CircularProgress size={22} sx={{ display: "block", mx: "auto", my: 2 }} />}
-        {count === 0 && !stillLoading && !error && (
+        {count === 0 && outreachWaiting.length === 0 && !stillLoading && !error && (
           <Typography variant="body2" sx={{ color: "text.secondary", mt: 2, textAlign: "center" }}>
             {t("dashboard.approvals.empty")}
           </Typography>
@@ -304,7 +311,7 @@ const ApprovalsCard = React.forwardRef(
 
         {outreachWaiting.length > 0 && (
           <>
-            <SectionHeading label={t("dashboard.approvals.sections.ready")} count={outreachWaiting.length} />
+            <SectionHeading label={t("dashboard.approvals.sections.postingQueue")} count={outreachWaiting.length} />
             {outreachWaiting.slice(0, SECTION_LIMIT).map((draft) => (
               <ReviewRow
                 key={draft.id}
@@ -312,8 +319,8 @@ const ApprovalsCard = React.forwardRef(
                 chipColor="info"
                 text={draftWords(draft) || t("approvals.noText")}
                 when={formatWhen(draft.created_at)}
-                label={t("dashboard.approvals.openOn", { tab: t("approvals.tabs.outreach") })}
-                onOpen={() => navigate(tabPath("outreach"))}
+                label={t("dashboard.approvals.openOn", { page: t("outreach.header.title") })}
+                onOpen={() => navigate(tabPath("queue"))}
               />
             ))}
             {more(outreachWaiting, "outreach")}
@@ -330,7 +337,7 @@ const ApprovalsCard = React.forwardRef(
                 chipColor="warning"
                 text={record.title || record.body || t("approvals.noText")}
                 when={formatWhen(record.created_at)}
-                label={t("dashboard.approvals.openOn", { tab: t("approvals.tabs.publishes") })}
+                label={t("dashboard.approvals.openOn", { page: t("outreach.header.title") })}
                 onOpen={() => navigate(tabPath("pending"))}
               />
             ))}
@@ -348,7 +355,7 @@ const ApprovalsCard = React.forwardRef(
                 chipColor={scan.verdict === "block" ? "error" : "warning"}
                 text={scan.subject || t("approvals.noText")}
                 when={formatWhen(scan.created_at)}
-                label={t("dashboard.approvals.openOn", { tab: t("approvals.tabs.code") })}
+                label={t("dashboard.approvals.openOn", { page: t("selfImprovement.page.title") })}
                 onOpen={() => navigate(tabPath("code"))}
               />
             ))}

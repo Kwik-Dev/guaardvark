@@ -13,6 +13,7 @@
     "factsToggle": "Aggiungi fatti o cifre",
     "facts": "Fatti che il video potrebbe usare",
     "factsHelp": "Incolla Note o numeri. Un numero appare solo in una statistica o in un grafico se è qui o nel tuo brief.",
+    "count": "{{used}} di {{limit}} caratteri",
     "length": "Durata",
     "shape": "Formato",
     "look": "Stile",
@@ -27,12 +28,26 @@
     "tall": "Alto 9:16"
   },
   "looks": {
-    "midnight": "Mezzanotte",
-    "ember": "Braciola",
-    "forest": "Foresta",
-    "paper": "Carta",
-    "signal": "Segnale",
-    "tide": "Marea"
+    "high-tech": "High-Tech",
+    "cool": "Cool",
+    "calm": "Calmo",
+    "badass": "Tosto",
+    "suave": "Elegante",
+    "inspiration": "Ispirazione",
+    "motivation": "Motivazione",
+    "fun": "Divertente",
+    "serious": "Serio"
+  },
+  "lookBlurbs": {
+    "high-tech": "Griglia, segni HUD, testo che si digita e sfarfalla",
+    "cool": "Sfumature neon, archi che ruotano, scivolate morbide",
+    "calm": "Colline morbide, dissolvenze lente, niente di brusco",
+    "badass": "Nero, rosso e grinta; le parole irrompono e tremano",
+    "suave": "Antracite e oro, righe svelate da dietro una maschera",
+    "inspiration": "Un'alba, raggi di luce che ruotano, parole che sbocciano",
+    "motivation": "Linee di velocità e chevron; ogni parola arriva quando viene detta",
+    "fun": "Forme vivaci e lettere tonde che cadono e rimbalzano",
+    "serious": "Ardesia, una linea ambra, semplice e stabile"
   },
   "plan": {
     "title": "Titolo",
@@ -143,7 +158,8 @@
     "voice": "Lettura ad alta voce dello script",
     "draw": "Disegno delle inquadrature",
     "render": "Rendering del video",
-    "done": "Fatto"
+    "done": "Fatto",
+    "planning": "Scrittura del piano"
   },
   "stageOf": "{{shape}} ({{position}} di {{count}}): {{stage}}",
   "cards": {
@@ -188,5 +204,17 @@
     "replanText": "Hai modificato questo piano manualmente. Il planner ne scriverà uno nuovo al suo posto.",
     "replan": "Scrivi il piano",
     "keeps": "i tuoi video finiti"
-  }
+  },
+  "chatCard": {
+    "render": "Render",
+    "edit": "Modifica in VarkVid",
+    "open": "Apri in VarkVid",
+    "gone": "Questo VarkVid non è più su questa macchina.",
+    "sheetAlt": "Le {{count}} inquadrature del piano, numerate in ordine"
+  },
+  "schedule": {
+    "name": "VarkVid: {{title}}",
+    "noPlan": "Scrivi prima un piano."
+  },
+  "runMissing": "L'esecuzione di quel VarkVid non è su questa macchina."
 }

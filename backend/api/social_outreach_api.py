@@ -8,7 +8,12 @@ POST /api/social-outreach/enable              — flip global on
 POST /api/social-outreach/kill                — flip global off (hard stop)
 POST /api/social-outreach/stop-posting        — stop ALL public posting (outreach + Connections), hold what is queued
 POST /api/social-outreach/resume-posting      — lift that stop; held items still need their usual approval
-GET  /api/social-outreach/audit?limit=200     — recent log rows
+GET  /api/social-outreach/audit?limit=200     — recent log rows; hide_cleared=1 leaves out history Clear removed
+GET  /api/social-outreach/materials           — the materials bin with each item's use counts
+PUT  /api/social-outreach/materials           — replace the bin
+POST /api/social-outreach/materials/pick      — which item the picker would choose for a discussion (writes nothing)
+POST /api/social-outreach/reject-all          — reject every draft waiting on a person (scope: drafted | approved | all)
+POST /api/social-outreach/clear-history       — take finished rows off the history list; nothing is deleted
 GET  /api/social-outreach/queue               — drafts waiting for a person's approval
 POST /api/social-outreach/drafts              — create a draft manually from the UI
 PATCH /api/social-outreach/drafts/<id>        — save edits to a draft (status='drafted' only)
@@ -16,8 +21,10 @@ GET  /api/social-outreach/drafts?ids=1,2      — those rows as a person reads t
 GET  /api/social-outreach/run-result          — where a run started by /intent stands: tasks, plain notes, its drafts
 POST /api/social-outreach/approve/<id>        — approve a queued draft (409 with the reason for X and LinkedIn)
 POST /api/social-outreach/reject/<id>         — reject and mark won't-post (409 once the post is being submitted)
-GET  /api/social-outreach/post-now            — Agent Screen presence, the watched post running, approved drafts waiting for one
-POST /api/social-outreach/post-now/<id>       — "Post now, I'm watching": start the one browser post for an approved draft
+GET  /api/social-outreach/post-now            — the posting queue: the post running, the last outcome, approved drafts in line
+POST /api/social-outreach/post-now/<id>       — "Post now": post one approved draft ahead of the queue
+GET  /api/social-outreach/browser-accounts    — platforms posted through the agent browser and whether it is signed in
+POST /api/social-outreach/browser-accounts/<platform>/sign-in — open that platform's sign-in page in the agent browser
 POST /api/social-outreach/claim/<id>          — the Discord bot takes an approved Discord draft (approved → processing)
 POST /api/social-outreach/submit/<id>         — the Discord bot is about to send (processing → submitting); 409 means do not send
 POST /api/social-outreach/thread-fit          — internal: ask the thread-fit judge whether a message is worth a reply
@@ -52,6 +59,7 @@ from backend.services.social_outreach import (
     post_guard,
     profile,
 )
+from backend.utils import live_changes
 from backend.utils import network_access as na
 from backend.utils.hosts import host_matches
 
@@ -97,12 +105,36 @@ def resume_posting():
 
 # --- Audit / queue / approve ---------------------------------------------
 
+# Finished rows the Outreach page lists as history.
+HISTORY_STATUSES = ("posted", "aborted", "rejected", "unsupported")
+# SystemSetting holding the highest row id Clear took off the history list.
+HISTORY_CLEARED_SETTING = "outreach_history_cleared_through"
+
+
+def _history_cleared_through() -> int:
+    from backend.models import SystemSetting, db
+
+    row = db.session.get(SystemSetting, HISTORY_CLEARED_SETTING)
+    try:
+        return int(row.value) if row is not None and row.value else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 @social_outreach_bp.get("/audit")
 def get_audit():
+    """Recent log rows, newest first. With ``hide_cleared=1`` the finished
+    rows Clear took off the history list are left out."""
     limit = min(int(request.args.get("limit", 200)), 1000)
     from backend.models import SocialOutreachLog
+    query = SocialOutreachLog.query
+    if request.args.get("hide_cleared", "").lower() in ("1", "true"):
+        through = _history_cleared_through()
+        if through:
+            query = query.filter(
+                (SocialOutreachLog.id > through) | SocialOutreachLog.status.notin_(HISTORY_STATUSES))
     rows = (
-        SocialOutreachLog.query
+        query
         .order_by(SocialOutreachLog.created_at.desc())
         .limit(limit)
         .all()
@@ -131,7 +163,7 @@ def get_queue():
 @social_outreach_bp.get("/approved")
 def get_approved():
     """Approved drafts not posted yet: Discord ones wait for the Discord bot,
-    Reddit, YouTube and Facebook ones for a person's "Post now" (/post-now)."""
+    Reddit, YouTube and Facebook ones for their turn in the posting queue."""
     from backend.models import SocialOutreachLog
     rows = (
         SocialOutreachLog.query
@@ -219,10 +251,16 @@ def create_draft():
 
 @social_outreach_bp.patch("/drafts/<int:event_id>")
 def update_draft(event_id: int):
-    """Save edits to a draft without approving it. Only valid while status='drafted'.
+    """Save edits to a draft. Valid while status is 'drafted', and for the
+    text of an 'approved' draft until a poster claims it.
 
-    Body: {draft_text?, target_url?, target_thread_id?, platform?, action?, follow_up?}
-    Approved/posted/rejected rows are immutable — edit before you ship.
+    Body: {draft_text?, target_url?, target_thread_id?, platform?, action?, follow_up?, material_id?}
+    An approved draft keeps its place in the posting queue; only ``draft_text``
+    and ``material_id`` can change there (send it back to waiting to change
+    where it posts). Claimed, posted and rejected rows are immutable.
+    ``material_id`` records the materials bin item a person chose for the
+    draft in place of the picker's ("" for none); the link itself is part of
+    ``draft_text``.
     An edit whose links fail post_guard.link_problems is refused (409) and
     nothing is saved. ``follow_up: true`` marks the draft as a second comment
     a person asked for in a thread the account already commented in.
@@ -231,16 +269,19 @@ def update_draft(event_id: int):
     row = SocialOutreachLog.query.get(event_id)
     if row is None:
         return jsonify({"error": "not found"}), 404
-    if row.status != "drafted":
+    from backend.services.social_outreach import transitions
+
+    if row.status not in transitions.EDIT_FROM:
         return jsonify({"error": f"cannot edit a draft in status '{row.status}'"}), 409
 
     body = request.get_json(silent=True) or {}
+    queued = row.status == "approved"
+    if queued and any(body.get(k) and body[k] != getattr(row, k) for k in ("target_url", "target_thread_id", "platform", "action")):
+        return jsonify({"error": "an approved draft's text can be changed; send it back to waiting to change where it posts"}), 409
     refusal = platforms.refusal_for(body.get("platform"))
     if refusal:
         return jsonify({"error": refusal}), 400
     if "draft_text" in body:
-        from backend.services.social_outreach import transitions
-
         link_problems = post_guard.link_problems(
             post_guard.draft_strings(body["draft_text"] or ""),
             thread_url=body.get("target_url") or row.target_url,
@@ -249,8 +290,14 @@ def update_draft(event_id: int):
             refused = post_guard.Refusal(post_guard.LINK_CHECK_FAILED, "; ".join(link_problems))
             return jsonify({"error": refused.message, "abort_reason": refused.reason}), 409
         edited = transitions.edited_fields(event_id, body["draft_text"] or "")
-        for field, value in edited.items():
-            setattr(row, field, value)
+        if queued:
+            if not transitions.edit_queued(event_id, edited):
+                status = transitions.current_status(event_id)
+                return jsonify({"error": f"cannot edit a draft in status '{status}'", "status": status}), 409
+            db.session.refresh(row)
+        else:
+            for field, value in edited.items():
+                setattr(row, field, value)
     if "target_url" in body:
         row.target_url = body["target_url"] or None
     if "target_thread_id" in body:
@@ -262,6 +309,10 @@ def update_draft(event_id: int):
     db.session.commit()
     if body.get("follow_up") is True:
         post_guard.allow_follow_up(event_id)
+    if "material_id" in body:
+        from backend.services.social_outreach import materials
+
+        materials.set_choice(event_id, str(body.get("material_id") or ""))
     return jsonify(row.to_dict())
 
 
@@ -472,8 +523,23 @@ def approve(event_id: int):
             return jsonify({"error": "not found"}), 404
         return jsonify({"error": transitions.approval_refusal(event_id), "status": status}), 409
     row = SocialOutreachLog.query.get(event_id)
-    # "next" tells the person what happens now; approving posts nothing.
+    # "next" tells the person what happens now.
     return jsonify({**row.to_dict(), "next": platforms.after_approval(row.platform)})
+
+
+@social_outreach_bp.post("/unapprove/<int:event_id>")
+def unapprove(event_id: int):
+    """Take an approved draft out of the posting queue, back to waiting for
+    approval. 409 once a poster has claimed it."""
+    from backend.models import SocialOutreachLog
+    from backend.services.social_outreach import transitions
+
+    if not transitions.unapprove(event_id):
+        status = transitions.current_status(event_id)
+        if status is None:
+            return jsonify({"error": "not found"}), 404
+        return jsonify({"error": f"cannot send back a draft in status '{status}'", "status": status}), 409
+    return jsonify(SocialOutreachLog.query.get(event_id).to_dict())
 
 
 @social_outreach_bp.post("/reject/<int:event_id>")
@@ -500,15 +566,64 @@ def reject(event_id: int):
     return jsonify({**row.to_dict(), "rejected_from": outcome.status})
 
 
+@social_outreach_bp.post("/reject-all")
+def reject_all():
+    """Reject every draft waiting on a person so none of them posts.
+
+    Body (optional): ``scope`` = "drafted" (the default: drafts waiting for
+    approval), "approved" (approved drafts not posted yet) or "all" (both).
+    A draft whose publishing step has started is left as it is.
+    """
+    from backend.models import SocialOutreachLog
+    from backend.services.social_outreach import transitions
+
+    scope = (request.get_json(silent=True) or {}).get("scope") or "drafted"
+    statuses = {"drafted": ("drafted",), "approved": ("approved",), "all": ("drafted", "approved")}.get(scope)
+    if statuses is None:
+        return jsonify({"error": "scope must be 'drafted', 'approved' or 'all'"}), 400
+    ids = [row.id for row in SocialOutreachLog.query.with_entities(SocialOutreachLog.id).filter(
+        SocialOutreachLog.status.in_(statuses)).order_by(SocialOutreachLog.id)]
+    rejected = [i for i in ids if transitions.reject(i).rejected]
+    return jsonify({"rejected": len(rejected), "ids": rejected, "left": len(ids) - len(rejected)})
+
+
+@social_outreach_bp.post("/clear-history")
+def clear_history():
+    """Take every finished row (posted, aborted, rejected, unsupported) off
+    the Outreach page's history list. No row is deleted: the full log still
+    answers /audit, and a posted comment still counts for the posting limits
+    and for not answering a thread twice."""
+    from sqlalchemy import func
+
+    from backend.models import SocialOutreachLog, SystemSetting, db
+
+    through = _history_cleared_through()
+    finished = SocialOutreachLog.query.filter(SocialOutreachLog.status.in_(HISTORY_STATUSES))
+    newest = finished.with_entities(func.max(SocialOutreachLog.id)).scalar() or 0
+    if newest <= through:
+        return jsonify({"cleared": 0})
+    cleared = finished.filter(SocialOutreachLog.id > through).count()
+    row = db.session.get(SystemSetting, HISTORY_CLEARED_SETTING)
+    if row is None:
+        db.session.add(SystemSetting(key=HISTORY_CLEARED_SETTING, value=str(newest)))
+    else:
+        row.value = str(newest)
+    db.session.commit()
+    live_changes.announce("outreach")
+    return jsonify({"cleared": cleared})
+
+
 # --- Watched posts: Reddit, YouTube, Facebook --------------------------------
 
 @social_outreach_bp.get("/post-now")
 def watched_post_status():
-    """What the Approvals page needs to offer "Post now, I'm watching".
+    """The posting queue as the Outreach page shows it.
 
     {watching, watching_reason, running, last, waiting}: whether the Agent
     Screen viewer is streaming, the post running now, how the last one ended,
-    and the approved drafts that wait for a person to start them.
+    and the approved drafts in the queue, oldest first. Each carries
+    ``post_wait``: why it is not posting yet (a posting limit, a switch), or
+    None when it is next.
     """
     from sqlalchemy import func
 
@@ -534,18 +649,19 @@ def watched_post_status():
         # it answers the account's own content, or its links fail.
         guarded = post_guard.queue_refusal(r)
         shown["post_refusal"] = guarded.message if guarded else None
+        shown["post_wait"] = watched_post.wait_reason(r)
         waiting.append(shown)
     return jsonify({**watched_post.status(), "waiting": waiting, "api_platforms": api_post.ready_platforms()})
 
 
 @social_outreach_bp.post("/post-now/<int:event_id>")
 def post_now(event_id: int):
-    """Start the one post for an approved draft ("Post now, I'm watching").
+    """Post one approved draft now, ahead of the queue ("Post now").
 
-    202 when it is queued; the agent then drives its browser on the Agent
-    Screen. A YouTube account connected for comments has already posted by
-    then, through the official API. 409 with the reason when it may not start
-    (the Agent Screen is not open, another post is running, a limit or switch
+    202 when it is started; the agent then drives its browser, which the Agent
+    Screen shows. A YouTube account connected for comments has already posted
+    by then, through the official API. 409 with the reason when it may not
+    start (another post is running, a limit or switch
     says no, or post_guard refuses the draft: it answers the account's own
     content, its links fail, or the account already commented in the thread).
     Body ``{"follow_up": true}`` is a person asking for that second comment.
@@ -560,6 +676,31 @@ def post_now(event_id: int):
     if not outcome.started:
         return jsonify({"error": outcome.message, "status": outcome.status}), 409
     return jsonify({"started": True, "event_id": event_id, "message": outcome.message}), 202
+
+
+@social_outreach_bp.get("/browser-accounts")
+def browser_accounts_list():
+    """The platforms that post through the agent browser and whether it is
+    signed in to each, read from its own cookie store."""
+    from backend.services.social_outreach import browser_accounts
+
+    return jsonify({"accounts": browser_accounts.accounts()})
+
+
+@social_outreach_bp.post("/browser-accounts/<platform>/sign-in")
+def browser_account_sign_in(platform: str):
+    """Open the platform's sign-in page in the agent browser; the person signs
+    in on the Agent Screen. 409 with the reason when the browser is busy or
+    Network Access does not reach the platform."""
+    from backend.services.social_outreach import browser_accounts
+
+    try:
+        opened = browser_accounts.open_sign_in(platform)
+    except KeyError:
+        return jsonify({"error": f"{platform} does not post through the agent browser"}), 404
+    except browser_accounts.SignInRefused as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"opened": True, **opened})
 
 
 def _bot_only_refusal(event_id: int) -> Optional[str]:
@@ -584,10 +725,7 @@ def _bot_only_refusal(event_id: int) -> Optional[str]:
     if policy.mode == platforms.REFUSED:
         return policy.refusal
     if policy.mode == platforms.WATCHED:
-        return (
-            f"{policy.label} drafts post only from the Approvals page, one at a time, when a "
-            "person presses Post now with the Agent Screen open"
-        )
+        return f"{policy.label} drafts post from the posting queue, one at a time"
     return None
 
 
@@ -743,10 +881,26 @@ def draft_comment():
         )
         return jsonify({"error": guarded.message, "abort_reason": guarded.reason, "audit_id": audit_id}), 409
 
+    # What to share comes from the materials bin, chosen for the discussion;
+    # a link the caller names is used as given.
+    from backend.services.social_outreach import materials
+
+    choice = None
+    link_args = {}
     if mode == "share":
+        share_link = (body.get("share_link") or "").strip()
+        share_context = (body.get("share_context") or "").strip()
+        if not share_link and share_context:
+            choice = materials.pick(share_context, action="share", platform=platform, target_url=target_url)
+            if not choice["item"]:
+                # Nothing in the bin fits what this community is discussing:
+                # no draft is written and no row is kept.
+                return jsonify({"audit_id": None, "draft": "", "grade": 0.0,
+                                "reason": choice["why"], "no_material": True})
+            share_link = choice["item"]["url"]
         context = {
             "target": body.get("share_target") or "(unspecified)",
-            "link_url": body.get("share_link") or profile.site_url(),
+            "link_url": share_link or profile.site_url(),
         }
     else:
         thread_context = body.get("thread_context", "")
@@ -756,13 +910,17 @@ def draft_comment():
             "thread_context": thread_context,
             "url": target_url,
         }
+        choice = materials.pick(thread_context, action="comment", platform=platform, target_url=target_url)
+        if choice["item"]:
+            link_args = {"include_link": True, "link_url": choice["item"]["url"]}
 
     result = persona.draft_outreach_text(
         platform=platform,
         context=context,
         tone=body.get("tone"),
         mode=mode,
-        requested_feature=body.get("feature_hint"),
+        requested_feature=body.get("feature_hint") or materials.feature_note(choice),
+        **link_args,
     )
     
     draft_text = result.get("draft", "")
@@ -826,11 +984,15 @@ def draft_comment():
         },
     )
 
+    if choice and choice["item"] and audit_id:
+        materials.record_use(audit_id, choice)
+
     return jsonify({
         "audit_id": audit_id,
         "draft": draft_text,
         "grade": grade,
         "reason": reason,
+        "material": {**choice["item"], "why": choice["why"]} if choice and choice["item"] else None,
         "would_post": would_post,
         # Set when the draft was kept as rejected instead of queued.
         "rejected_reason": link_refusal,
@@ -866,6 +1028,49 @@ def get_snippets():
         "feature_blurbs": current.feature_blurbs(),
         "tones": list(persona.TONE_GUIDES.keys()),
     })
+
+
+# --- Materials bin ----------------------------------------------------------
+
+@social_outreach_bp.get("/materials")
+def get_materials():
+    """The materials bin: every link and video outreach may share, each with
+    how often and where drafts have used it."""
+    from backend.services.social_outreach import materials
+
+    used = materials.usage()
+    return jsonify({"items": [
+        {**item, "usage": used.get(item["id"]) or {"total": 0, "last_24h": 0, "last_used": None, "communities": []}}
+        for item in materials.items()
+    ], "daily_cap": materials.DAILY_ITEM_CAP})
+
+
+@social_outreach_bp.put("/materials")
+def put_materials():
+    """Replace the bin. Body: {"items": [{id?, kind, url, title, description,
+    topics, use, enabled}]}. The profile's own links keep their link and
+    title; only their notes are stored. 400 with a plain message otherwise."""
+    from backend.services.social_outreach import materials
+
+    try:
+        saved = materials.save(request.get_json(silent=True))
+    except materials.MaterialsError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"items": saved})
+
+
+@social_outreach_bp.post("/materials/pick")
+def pick_material():
+    """Which bin item the picker would choose for a discussion, and why.
+    Body: {"text", "action": "comment"|"share", "platform", "target_url"}.
+    Writes nothing."""
+    from backend.services.social_outreach import materials
+
+    body = request.get_json(silent=True) or {}
+    action = body.get("action") if body.get("action") in materials.USES else "comment"
+    choice = materials.pick(str(body.get("text") or ""), action=action,
+                            platform=body.get("platform"), target_url=body.get("target_url"))
+    return jsonify(choice)
 
 
 # --- "What you promote" profile --------------------------------------------

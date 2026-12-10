@@ -4,10 +4,12 @@
 /* eslint-env browser */
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import PageLayout from "../components/layout/PageLayout";
-import CollapsibleAlertSnackbar from "../components/common/CollapsibleAlertSnackbar";
 import {
-  Box,
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
+   Box,
+  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -27,17 +29,15 @@ import {
   Typography,
 } from "@mui/material";
 import CollapsibleAlert from "../components/common/CollapsibleAlert";
-import {
-  Refresh,
-  PlayArrow,
-  SmartToyOutlined,
-  CheckCircle,
-  Error as ErrorIcon,
-} from "@mui/icons-material";
 import { alpha } from "@mui/material/styles";
+import ExpandMore from "@mui/icons-material/ExpandMore";
+import Refresh from "@mui/icons-material/Refresh";
+import PlayArrow from "@mui/icons-material/PlayArrow";
+import SmartToyOutlined from "@mui/icons-material/SmartToyOutlined";
 import ViewList from "@mui/icons-material/ViewList";
 import ViewModule from "@mui/icons-material/ViewModule";
-
+import PageLayout from "../components/layout/PageLayout";
+import AlertSnackbar from "../components/common/AlertSnackbar";
 import EmptyState from "../components/common/EmptyState";
 import EntityContextMenu from "../components/common/EntityContextMenu";
 import { ContextualLoader } from "../components/common/LoadingStates";
@@ -49,6 +49,7 @@ import useContextMenu from "../hooks/useContextMenu";
 import copyText from "../utils/copyText";
 import { executeAgent, getAgents, resetAgent, toggleAgent } from "../api/agentsService";
 import { createPlan } from "../api/orchestratorService";
+import { agentTestsFor, judgeAgentTest } from "../config/agentTests";
 import { useStatus } from "../contexts/StatusContext";
 import { translate, useUiTranslation } from "../i18n";
 
@@ -233,8 +234,13 @@ const AgentsPage = () => {
   const [testAgent, setTestAgent] = useState(null);
   const [testMessage, setTestMessage] = useState("");
   const [testContextJson, setTestContextJson] = useState("{}");
-  const [testRunning, setTestRunning] = useState(false);
-  const [testResult, setTestResult] = useState(null);
+  // Id of the test running now ("own" for the person's own message), or null.
+  const [testRunning, setTestRunning] = useState(null);
+  // Finished runs by test id: { response, verdict }.
+  const [testOutcomes, setTestOutcomes] = useState({});
+  // The test whose result is on show.
+  const [testShown, setTestShown] = useState(null);
+  const readyTests = useMemo(() => (testAgent ? agentTestsFor(testAgent.id) : []), [testAgent]);
 
   const menu = useContextMenu();
   const [view, setView] = useState(readView);
@@ -334,34 +340,71 @@ const AgentsPage = () => {
     setTestAgent(agent);
     setTestMessage("");
     setTestContextJson("{}");
-    setTestResult(null);
+    setTestOutcomes({});
+    setTestShown(null);
   }, []);
 
-  const runTest = async () => {
-    if (!testAgent) return;
+  // Sends one message to the agent under test and keeps how it went. A ready
+  // test is judged by the tools it called; the person's own message by whether
+  // the run succeeded.
+  const runTest = async (test, context = {}) => {
+    const agent = testAgent;
+    if (!agent) return;
+    const planOnly = isOrchestrator(agent);
+    setTestRunning(test.id);
+    setTestShown(test.id);
+    let response;
+    try {
+      // The orchestrator does not run through /agents/execute; a test shows the plan it would make.
+      response = planOnly
+        ? await createPlan(test.message, context)
+        : await executeAgent({ agent_id: agent.id, message: test.message, context });
+    } catch (err) {
+      response = { success: false, error: err?.message || t("agents.test.executionFailedError") };
+    }
+    const verdict = judgeAgentTest(test, response, { planOnly });
+    setTestOutcomes((prev) => ({ ...prev, [test.id]: { response, verdict } }));
+    setTestRunning(null);
+  };
+
+  const runAllTests = async () => {
+    for (const test of readyTests) {
+      await runTest(test);
+    }
+  };
+
+  const runOwnMessage = () => {
     let context = {};
     try {
       context = testContextJson?.trim() ? JSON.parse(testContextJson) : {};
     } catch (_e) {
-      setTestResult({ success: false, error: t("agents.test.invalidContext") });
+      setTestShown("own");
+      setTestOutcomes((prev) => ({
+        ...prev,
+        own: { response: { success: false, error: t("agents.test.invalidContext") }, verdict: { passed: false, called: [], expected: [] } },
+      }));
       return;
     }
-    setTestRunning(true);
-    setTestResult(null);
-    try {
-      // The orchestrator does not run through /agents/execute; a test shows the plan it would make.
-      const res = isOrchestrator(testAgent)
-        ? await createPlan(testMessage, context)
-        : await executeAgent({ agent_id: testAgent.id, message: testMessage, context });
-      setTestResult(res);
-    } catch (err) {
-      setTestResult({ success: false, error: err?.message || t("agents.test.executionFailedError") });
-    } finally {
-      setTestRunning(false);
-    }
+    runTest({ id: "own", message: testMessage }, context);
   };
 
-  const testOk = testResult?.success && (isOrchestrator(testAgent) || testResult?.result?.success);
+  const shownOutcome = testShown ? testOutcomes[testShown] : null;
+  const shownResponse = shownOutcome?.response;
+  const verdictText = (outcome) => {
+    const { passed, called, expected } = outcome.verdict;
+    const failure = outcome.response?.error || outcome.response?.result?.error;
+    if (passed) {
+      if (isOrchestrator(testAgent)) return t("agents.test.passedPlan");
+      return called.length
+        ? t("agents.test.passedDetail", { tools: called.join(", ") })
+        : t("agents.test.complete", { iterations: outcome.response?.result?.iterations || 0 });
+    }
+    if (failure) return failure;
+    if (!expected.length) return t("agents.test.failed");
+    return called.length
+      ? t("agents.test.failedExpected", { expected: expected.join(", "), called: called.join(", ") })
+      : t("agents.test.failedNoTools", { expected: expected.join(", ") });
+  };
 
   const menuActions = (agent) => {
     if (!agent) return [];
@@ -487,81 +530,172 @@ const AgentsPage = () => {
       <Dialog open={Boolean(testAgent)} onClose={() => setTestAgent(null)} maxWidth="md" fullWidth>
         <DialogTitle>{t("agents.test.title", { name: testAgent?.name })}</DialogTitle>
         <DialogContent>
-          {isOrchestrator(testAgent) ? (
-            <CollapsibleAlert severity="info" sx={{ mb: 2 }}>
-              {t("agents.test.planOnly")}
-            </CollapsibleAlert>
-          ) : (
-            <CollapsibleAlert severity="info" sx={{ mb: 2 }}>
-              {t("agents.test.realRun")}
-            </CollapsibleAlert>
-          )}
-          <TextField
-            fullWidth
-            label={t("agents.test.message")}
-            value={testMessage}
-            onChange={(e) => setTestMessage(e.target.value)}
-            sx={{ mt: 1, mb: 2 }}
-            multiline
-            minRows={3}
-          />
-          <TextField
-            fullWidth
-            label={t("agents.test.context")}
-            value={testContextJson}
-            onChange={(e) => setTestContextJson(e.target.value)}
-            sx={{ mb: 2 }}
-            multiline
-            minRows={3}
-          />
-          {testResult && (
-            <Box sx={{ mt: 1 }}>
-              <CollapsibleAlert
-                severity={testOk ? "success" : "error"}
-                icon={testOk ? <CheckCircle /> : <ErrorIcon />}
-                sx={{ mb: 2 }}
-              >
-                {testOk
-                  ? isOrchestrator(testAgent)
-                    ? t("agents.test.planMade")
-                    : t("agents.test.complete", { iterations: testResult?.result?.iterations || 0 })
-                  : testResult?.error || testResult?.result?.error || t("agents.test.failed")}
-              </CollapsibleAlert>
-              <Box
-                component="pre"
-                sx={(theme) => ({
-                  m: 0,
-                  p: 2,
-                  borderRadius: 1,
-                  bgcolor: theme.palette.action.hover,
-                  color: "text.primary",
-                  border: `1px solid ${alpha(theme.palette.text.primary, 0.08)}`,
-                  fontFamily: "monospace",
-                  fontSize: 12,
-                  whiteSpace: "pre-wrap",
-                  maxHeight: 300,
-                  overflow: "auto",
-                })}
-              >
-                {JSON.stringify(testResult, null, 2)}
+          <CollapsibleAlert severity="info" sx={{ mb: 2 }}>
+            {isOrchestrator(testAgent) ? t("agents.test.planOnly") : t("agents.test.realRun")}
+          </CollapsibleAlert>
+
+          {readyTests.length > 0 && (
+            <Box sx={{ mb: 2 }}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 0.5 }}>
+                <Typography variant="subtitle2">{t("agents.test.readyTests")}</Typography>
+                <Box sx={{ flex: 1 }} />
+                {readyTests.length > 1 && (
+                  <ActionButton onClick={runAllTests} disabled={Boolean(testRunning)}>
+                    {t("agents.test.runAll")}
+                  </ActionButton>
+                )}
               </Box>
+              <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 1 }}>
+                {t("agents.test.readyTestsHelp")}
+              </Typography>
+              {readyTests.map((test) => {
+                const outcome = testOutcomes[test.id];
+                const running = testRunning === test.id;
+                return (
+                  <Paper
+                    key={test.id}
+                    variant="outlined"
+                    data-testid={`agent-test-${test.id}`}
+                    onClick={() => outcome && setTestShown(test.id)}
+                    sx={{
+                      p: 1.25,
+                      mb: 1,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 1.5,
+                      cursor: outcome ? "pointer" : "default",
+                      borderColor: testShown === test.id ? "primary.main" : "divider",
+                    }}
+                  >
+                    <Box sx={{ flex: 1, minWidth: 0 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                        {test.title}
+                      </Typography>
+                      <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                        {test.message}
+                      </Typography>
+                    </Box>
+                    <Chip
+                      size="small"
+                      variant={outcome && !running ? "filled" : "outlined"}
+                      color={running || !outcome ? "default" : outcome.verdict.passed ? "success" : "error"}
+                      label={
+                        running
+                          ? t("agents.test.running")
+                          : !outcome
+                            ? t("agents.test.notRun")
+                            : outcome.verdict.passed
+                              ? t("agents.test.passed")
+                              : t("agents.test.failedChip")
+                      }
+                    />
+                    <ActionButton
+                      kind="primary"
+                      startIcon={running ? <CircularProgress size={14} color="inherit" /> : <PlayArrow />}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        runTest(test);
+                      }}
+                      disabled={Boolean(testRunning)}
+                    >
+                      {t("agents.test.runTest")}
+                    </ActionButton>
+                  </Paper>
+                );
+              })}
+            </Box>
+          )}
+
+          <Accordion disableGutters variant="outlined" defaultExpanded={readyTests.length === 0} sx={{ mb: 2 }}>
+            <AccordionSummary expandIcon={<ExpandMore />}>
+              <Box>
+                <Typography variant="subtitle2">{t("agents.test.ownMessage")}</Typography>
+                <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                  {t("agents.test.ownMessageHelp")}
+                </Typography>
+              </Box>
+            </AccordionSummary>
+            <AccordionDetails>
+              <TextField
+                fullWidth
+                label={t("agents.test.message")}
+                value={testMessage}
+                onChange={(e) => setTestMessage(e.target.value)}
+                sx={{ mb: 2 }}
+                multiline
+                minRows={3}
+              />
+              <TextField
+                fullWidth
+                label={t("agents.test.context")}
+                value={testContextJson}
+                onChange={(e) => setTestContextJson(e.target.value)}
+                sx={{ mb: 2 }}
+                multiline
+                minRows={2}
+              />
+              <ActionButton
+                kind="primary"
+                startIcon={testRunning === "own" ? <CircularProgress size={14} color="inherit" /> : <PlayArrow />}
+                onClick={runOwnMessage}
+                disabled={Boolean(testRunning) || !testMessage.trim()}
+              >
+                {t("agents.test.run")}
+              </ActionButton>
+            </AccordionDetails>
+          </Accordion>
+
+          {shownOutcome && testRunning !== testShown && (
+            <Box sx={{ mt: 1 }}>
+              <CollapsibleAlert severity={shownOutcome.verdict.passed ? "success" : "error"} sx={{ mb: 2 }}>
+                {verdictText(shownOutcome)}
+              </CollapsibleAlert>
+              {shownResponse?.result?.final_answer && (
+                <Box sx={{ mb: 2 }}>
+                  <Typography variant="caption" sx={{ color: "text.secondary" }}>
+                    {t("agents.test.answer")}
+                  </Typography>
+                  <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    {shownResponse.result.final_answer}
+                  </Typography>
+                </Box>
+              )}
+              <Accordion disableGutters variant="outlined">
+                <AccordionSummary expandIcon={<ExpandMore />}>
+                  <Typography variant="caption">{t("agents.test.details")}</Typography>
+                </AccordionSummary>
+                <AccordionDetails>
+                  <Box
+                    component="pre"
+                    sx={(theme) => ({
+                      m: 0,
+                      p: 2,
+                      borderRadius: 1,
+                      bgcolor: theme.palette.action.hover,
+                      color: "text.primary",
+                      border: `1px solid ${alpha(theme.palette.text.primary, 0.08)}`,
+                      fontFamily: "monospace",
+                      fontSize: 12,
+                      whiteSpace: "pre-wrap",
+                      maxHeight: 300,
+                      overflow: "auto",
+                    })}
+                  >
+                    {JSON.stringify(shownResponse, null, 2)}
+                  </Box>
+                </AccordionDetails>
+              </Accordion>
             </Box>
           )}
         </DialogContent>
         <DialogActions>
-          <ActionButton onClick={() => setTestAgent(null)}>{t("common.close")}</ActionButton>
-          <ActionButton
-            kind="primary"
-            startIcon={testRunning ? <CircularProgress size={14} color="inherit" /> : <PlayArrow />}
-            onClick={runTest}
-            disabled={testRunning || !testMessage.trim()}
-          >
-            {t("agents.test.run")}
+          <ActionButton onClick={() => setTestAgent(null)} disabled={Boolean(testRunning)}>
+            {t("common.close")}
           </ActionButton>
         </DialogActions>
       </Dialog>
 
-      <CollapsibleAlertSnackbar
+      <AlertSnackbar
         open={snackbar.open}
         message={snackbar.message}
         severity={snackbar.severity}

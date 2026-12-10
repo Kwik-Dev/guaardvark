@@ -36,6 +36,11 @@ def create_minimal_celery_flask_app():
 
     from backend.models import db
     db.init_app(minimal_app)
+    try:
+        from backend.services import page_sync
+        page_sync.install()
+    except Exception as e:  # noqa: BLE001 - the page store is optional
+        logging.getLogger(__name__).warning("Page store sync not installed in the worker: %s", e)
 
     return minimal_app
 
@@ -97,6 +102,8 @@ def create_celery_app():
             'backend.tasks.task_scheduler_celery.recover_stuck_tasks': {'queue': 'default'},
             'backend.tasks.task_scheduler_celery.scheduler_health_check': {'queue': 'health'},
             'indexing.resume_pending_tick': {'queue': 'indexing'},
+            'indexing.build_profile': {'queue': 'indexing'},
+            'indexing.resume_profile_builds': {'queue': 'indexing'},
             # The training worker supervises fine-tunes; the trainer itself is a
             # subprocess holding the cross-process GPU lease (training_runner).
             'training.finetune_model': {'queue': 'training'},
@@ -178,6 +185,13 @@ def create_celery_app():
                 'schedule': float(os.environ.get("GUAARDVARK_INDEX_RESUME_INTERVAL_S", 900)),
                 'options': {'queue': 'indexing'},
             },
+            # An index profile build lost to a worker restart continues from
+            # its last document instead of sitting at "building" for good.
+            'resume-index-profile-builds': {
+                'task': 'indexing.resume_profile_builds',
+                'schedule': 600.0,
+                'options': {'queue': 'indexing'},
+            },
             'google-indexing-drip': {
                 'task': 'google_indexing.drip_tick',
                 'schedule': 900.0,  # every 15 min; per-site daily quota caps real submissions
@@ -201,9 +215,9 @@ def create_celery_app():
                 'schedule': 14400.0,  # 4 hours
                 'options': {'queue': 'default'},
             },
-            # Posts nothing: closes approved drafts nothing here will post.
-            # A Reddit/YouTube/Facebook post starts only from a person's
-            # "Post now" (social_outreach.post_watched_draft).
+            # Works the queue of approved drafts: closes the ones nothing here
+            # will post, then posts the next Reddit/YouTube/Facebook draft the
+            # posting limits allow (one per tick at most).
             'social-outreach-process-approved': {
                 'task': 'social_outreach.tick_process_approved_drafts',
                 'schedule': 60.0,  # 1 minute
@@ -520,7 +534,7 @@ def create_celery_app():
             tick_reddit_outreach,
             tick_self_share,
             tick_process_approved_drafts,
-            post_watched_draft,  # started by a person's "Post now", never scheduled
+            post_watched_draft,  # started by a person's "Post now"; the queue runs in the tick
             tick_reap_stuck_processing,
             tick_recon_youtube_replies,  # on-demand only; not in beat until scrape lands
         )
@@ -545,6 +559,17 @@ def create_celery_app():
         logger.info("Scheduled publish task imported successfully")
     except ImportError as e:
         logger.warning(f"Could not import scheduled publish task: {e}")
+
+    try:
+        from backend.tasks.page_store_tasks import sweep_pages  # noqa: F401
+        celery_app.conf.beat_schedule['pages-sweep'] = {
+            'task': 'pages.sweep',
+            'schedule': 86400.0,  # daily
+            'options': {'queue': 'default'},
+        }
+        gate_beat_entries(celery_app, {'pages-sweep': 'context_page_store'})
+    except ImportError as e:
+        logger.warning(f"Could not import page store tasks: {e}")
 
     try:
         from backend.tasks.memory_maintenance_tasks import cleanup_old_session_memory  # noqa: F401
@@ -673,6 +698,12 @@ def create_celery_app():
         logger.info("Index auto-resume task imported successfully")
     except Exception as e:  # noqa: BLE001
         logger.warning("Index auto-resume task not available: %s", e)
+
+    try:
+        from backend.tasks.index_profile_tasks import build_profile, resume_profile_builds  # noqa: F401
+        logger.info("Index profile build task registered")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Index profile build task not available: %s", e)
 
     try:
         from backend.tasks.raptor_tasks import build_raptor_tree_task  # noqa: F401

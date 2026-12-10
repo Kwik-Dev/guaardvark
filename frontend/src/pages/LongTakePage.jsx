@@ -1,0 +1,1156 @@
+// A long take: one continuous shot rendered in a single pass, with a picture
+// (keyframe) pinned every few seconds. The page plans a take from a brief,
+// shows its keyframes as a row that can be reordered and edited, and starts
+// the two GPU stages (make keyframes, render the take). The backend keeps the
+// take; every edit answers with the whole take and the page shows that. A
+// single pass gives the video model one prompt, so the take has one Motion
+// text; the notes between keyframes are the planner's breakdown of it.
+//
+// ?take=<id> opens a take.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  Chip,
+  CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  FormControl,
+  InputLabel,
+  LinearProgress,
+  ListItemText,
+  MenuItem,
+  Select,
+  Stack,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
+  Tooltip,
+  Typography,
+} from "@mui/material";
+import CloseIcon from "@mui/icons-material/Close";
+import PageLayout from "../components/layout/PageLayout";
+import { CardWorkspace } from "../components/board";
+import EntityContextMenu from "../components/common/EntityContextMenu";
+import ConfirmPopover from "../components/common/ConfirmPopover";
+import MediaPickerDialog from "../components/common/MediaPickerDialog";
+import LongTakeFilmstrip from "../components/longtake/LongTakeFilmstrip";
+import useContextMenu from "../hooks/useContextMenu";
+import {
+  createLongTake,
+  deleteLongTake,
+  deleteLongTakeKeyframe,
+  getLongTake,
+  insertLongTakeKeyframe,
+  listLongTakes,
+  longTakeFileUrl,
+  makeLongTakeKeyframes,
+  patchLongTakePlan,
+  renderLongTake,
+  reorderLongTakeKeyframes,
+  replanLongTake,
+  stopLongTake,
+} from "../api/longTakeService";
+import { formatUiError } from "../utils/uiError";
+import { useUiTranslation } from "../i18n";
+
+const LIGHTNING = "lightx2v-4";
+const STANDARD = "standard";
+const POLL_MS = 2500;
+// Used until GET /long-shot answers with the backend's own limits.
+const FALLBACK_LIMITS = { min_s: 4, max_s: 60, segment_s: 5, lengths: [] };
+const FALLBACK_NEST = { default_zoom: 1.63, min_zoom: 1.1, max_zoom: 4, moves: ["pull_back", "push_in"] };
+const FALLBACK_SHIFT = { default_steps: {}, min_step: 0.1, max_step: 0.9, moves: [] };
+// Where a nested zoom travels toward, as fractions of the frame across and down.
+const ANCHORS = [
+  ["topLeft", 0.25, 0.25], ["top", 0.5, 0.25], ["topRight", 0.75, 0.25],
+  ["left", 0.25, 0.5], ["center", 0.5, 0.5], ["right", 0.75, 0.5],
+  ["bottomLeft", 0.25, 0.75], ["bottom", 0.5, 0.75], ["bottomRight", 0.75, 0.75],
+];
+
+const apiError = (e) => formatUiError(e?.response?.data || e);
+
+const clock = (totalSeconds) => {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+const trimSeconds = (value) => String(Math.round(Number(value) * 10) / 10);
+
+const pictureName = (doc) => doc?.filename || doc?.title || doc?.name || `#${doc?.id}`;
+
+// The marks under the player: keyframe joins and the hardest jumps measured in
+// the take. A click plays from just before that frame.
+const JumpTimeline = ({ seams, videoRef, duration }) => {
+  const { t } = useUiTranslation();
+  const frames = Number(seams?.frames) || 0;
+  if (!frames) return null;
+  const jumps = seams.hardest_jumps || [];
+  const flagRatio = Number(seams.flag_ratio);
+  const isFlagged = (row) => (typeof row.flagged === "boolean" ? row.flagged : Number(row.ratio) > flagRatio);
+  const marks = [
+    ...(seams.rows || []).filter((row) => row.ratio != null).map((row) => ({ ...row, kind: "join" })),
+    ...jumps.map((row) => ({ ...row, kind: "jump" })),
+  ];
+  // duration is the loaded file's length in seconds; null until its metadata is read.
+  const timeOf = (frame) => (duration ? (frame / frames) * duration : null);
+  const seek = (frame) => {
+    const video = videoRef.current;
+    const at = timeOf(frame);
+    if (!video || at == null) return;
+    video.currentTime = Math.max(0, at - 0.5);
+    video.play().catch(() => {});
+  };
+  const flagged = jumps.filter(isFlagged).length;
+  return (
+    <Box>
+      <Box sx={{ position: "relative", height: 18, borderRadius: 1, bgcolor: "action.hover" }}>
+        {marks.map((mark) => {
+          const at = timeOf(mark.frame);
+          const hot = isFlagged(mark);
+          return (
+            <Tooltip
+              key={`${mark.kind}-${mark.frame}`}
+              title={t(`longTake.player.${mark.kind}`, { time: at == null ? `#${mark.frame}` : clock(at), ratio: mark.ratio })}
+            >
+              <Box
+                component="button"
+                type="button"
+                onClick={() => seek(mark.frame)}
+                sx={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: `${(mark.frame / frames) * 100}%`,
+                  width: 10,
+                  ml: "-5px",
+                  p: 0,
+                  border: 0,
+                  background: "none",
+                  cursor: "pointer",
+                  "&::before": {
+                    content: '""',
+                    position: "absolute",
+                    left: 4,
+                    width: 2,
+                    top: mark.kind === "join" ? 6 : 0,
+                    bottom: 0,
+                    borderRadius: 1,
+                    bgcolor: hot ? "warning.main" : mark.kind === "join" ? "text.disabled" : "text.secondary",
+                  },
+                }}
+              />
+            </Tooltip>
+          );
+        })}
+      </Box>
+      <Typography variant="caption" sx={{ display: "block", mt: 0.25, opacity: 0.7 }}>
+        {flagged
+          ? t("longTake.player.jumpsSome", { count: flagged, ratio: flagRatio })
+          : t("longTake.player.jumpsNone", { ratio: flagRatio })}
+      </Typography>
+    </Box>
+  );
+};
+
+// One multi-line text box: keyframe descriptions, motion prompts, new keyframes.
+const TextDialog = ({ dialog, onClose, onSubmit }) => {
+  const { t } = useUiTranslation();
+  const [value, setValue] = useState("");
+  useEffect(() => {
+    if (dialog) setValue(dialog.value || "");
+  }, [dialog]);
+  const text = value.trim();
+  return (
+    <Dialog open={Boolean(dialog)} onClose={onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>{dialog?.title}</DialogTitle>
+      <DialogContent>
+        <TextField
+          autoFocus
+          fullWidth
+          multiline
+          minRows={3}
+          maxRows={8}
+          variant="filled"
+          label={dialog?.label}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          sx={{ mt: 0.5 }}
+        />
+        {dialog?.note && (
+          <Typography variant="caption" sx={{ display: "block", mt: 1, opacity: 0.7 }}>{dialog.note}</Typography>
+        )}
+      </DialogContent>
+      <DialogActions>
+        <Button color="inherit" onClick={onClose}>{t("common.cancel")}</Button>
+        <Button variant="contained" disabled={!text} onClick={() => onSubmit(text)}>
+          {dialog?.submitLabel}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+};
+
+const LongTakePage = () => {
+  const { t } = useUiTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const takeId = searchParams.get("take") || "";
+
+  const [takes, setTakes] = useState([]);
+  const [limits, setLimits] = useState(FALLBACK_LIMITS);
+  const [nest, setNest] = useState(FALLBACK_NEST);
+  const [shift, setShift] = useState(FALLBACK_SHIFT);
+  // Aspect ratios a take is offered at; the choice shows once there is more than one.
+  const [canvases, setCanvases] = useState({});
+  const [newRatio, setNewRatio] = useState("");
+  const [newSize, setNewSize] = useState("full");
+  // null until the backend says whether the Lightning LoRAs are on disk.
+  const [lightningInstalled, setLightningInstalled] = useState(null);
+  const [take, setTake] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const [brief, setBrief] = useState("");
+  const [duration, setDuration] = useState("30");
+  const [look, setLook] = useState("");
+  const [newSpeed, setNewSpeed] = useState(LIGHTNING);
+  // Image models and Cast Library members a take's keyframes can render with.
+  const [keyframeModels, setKeyframeModels] = useState([]);
+  const [cast, setCast] = useState([]);
+  const [newModel, setNewModel] = useState("");
+  const [newCast, setNewCast] = useState([]);
+  // Library pictures the new take opens and ends on.
+  const [startPicture, setStartPicture] = useState(null);
+  const [endPicture, setEndPicture] = useState(null);
+
+  const [briefDraft, setBriefDraft] = useState("");
+  const [motionDraft, setMotionDraft] = useState("");
+  const [cameraDraft, setCameraDraft] = useState("");
+  const [lookDraft, setLookDraft] = useState("");
+  const [zoomDraft, setZoomDraft] = useState("");
+  const [stepDraft, setStepDraft] = useState("");
+  const [replanAnchor, setReplanAnchor] = useState(null);
+  const [deleteTakeAnchor, setDeleteTakeAnchor] = useState(null);
+  const videoRef = useRef(null);
+  const [videoDuration, setVideoDuration] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  const [textDialog, setTextDialog] = useState(null);
+  const [pickerFor, setPickerFor] = useState(null);
+  const [deleteFor, setDeleteFor] = useState(null);
+  const menu = useContextMenu();
+  const cardEls = useRef({});
+
+  const running = take?.status === "running";
+  const plan = take?.plan || null;
+  const keyframes = useMemo(() => plan?.keyframes || [], [plan]);
+  const segments = plan?.segments || [];
+  const segmentS = Number(take?.layout?.segment_s || limits.segment_s);
+  const locked = running || saving;
+
+  const refreshList = useCallback(async () => {
+    try {
+      const data = await listLongTakes();
+      setTakes(data.long_shots || []);
+      if (data.limits) setLimits(data.limits);
+      if (data.nest) setNest(data.nest);
+      if (data.shift) setShift(data.shift);
+      if (data.canvases) setCanvases(data.canvases);
+      if (typeof data.lightning_installed === "boolean") setLightningInstalled(data.lightning_installed);
+      setKeyframeModels(data.keyframe_models || []);
+      setCast(data.cast || []);
+      if (data.default_keyframe_model) setNewModel((current) => current || data.default_keyframe_model);
+    } catch (e) {
+      setError(apiError(e) || t("longTake.errors.list"));
+    }
+  }, [t]);
+
+  useEffect(() => {
+    refreshList();
+  }, [refreshList]);
+
+  useEffect(() => {
+    if (!takeId) {
+      setTake(null);
+      return undefined;
+    }
+    let alive = true;
+    setLoading(true);
+    getLongTake(takeId)
+      .then((data) => { if (alive) setTake(data); })
+      .catch((e) => {
+        if (!alive) return;
+        setTake(null);
+        setError(apiError(e) || t("longTake.errors.load"));
+      })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [takeId, t]);
+
+  // While a stage runs the backend writes progress into the take.
+  useEffect(() => {
+    if (!running || !take?.id) return undefined;
+    const id = take.id;
+    const poll = setInterval(async () => {
+      try {
+        const data = await getLongTake(id);
+        setTake((current) => (current?.id === id ? data : current));
+        if (data.status !== "running") refreshList();
+      } catch {
+        // A missed poll is retried on the next tick.
+      }
+    }, POLL_MS);
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      clearInterval(poll);
+      clearInterval(tick);
+    };
+  }, [running, take?.id, refreshList]);
+
+  useEffect(() => {
+    setBriefDraft(take?.brief || "");
+    setMotionDraft(plan?.motion || "");
+    setCameraDraft(plan?.camera || "");
+    setLookDraft(plan?.look || "");
+    setZoomDraft(take?.settings?.nest_zoom != null ? String(take.settings.nest_zoom) : "");
+    setStepDraft(String(take?.settings?.shift_step ?? shift.default_steps?.[plan?.move] ?? ""));
+  }, [take?.id, take?.brief, plan?.motion, plan?.camera, plan?.look, plan?.move, take?.settings?.nest_zoom, take?.settings?.shift_step, shift.default_steps]);
+
+  const openTake = (id) => {
+    setError(null);
+    setSearchParams(id ? { take: id } : {}, { replace: true });
+  };
+
+  // Runs a call that answers with the take, and shows what came back.
+  const apply = async (call) => {
+    setSaving(true);
+    setError(null);
+    try {
+      const data = await call();
+      setTake(data);
+      return data;
+    } catch (e) {
+      setError(apiError(e));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const durationNumber = Number(duration);
+  const durationValid = Number.isFinite(durationNumber) && durationNumber >= limits.min_s && durationNumber <= limits.max_s;
+
+  // The video sizes of the take's shape (quick, draft, full); a take whose size was set by hand has no switch.
+  const sizes = canvases[take ? take.aspect_ratio : newRatio || Object.keys(canvases)[0]] || {};
+  // A new take falls back to the largest size its shape is offered at.
+  const formSize = sizes[newSize] ? newSize : ["full", "draft", "quick"].find((name) => sizes[name]) || "";
+  const size = take ? take.size : formSize;
+  const changeSize = (_e, value) => {
+    if (!value || value === size) return;
+    if (take) apply(() => patchLongTakePlan(take.id, { settings: { size: value } }));
+    else setNewSize(value);
+  };
+
+  const handleCreate = async () => {
+    const data = await apply(() => createLongTake({
+      brief: brief.trim(), durationS: durationNumber, style: look.trim(), speedProfile: newSpeed,
+      keyframeModel: newModel, subjectIds: newCast,
+      startImage: startPicture ? String(startPicture.id) : null, endImage: endPicture ? String(endPicture.id) : null,
+      aspectRatio: newRatio,
+      size: formSize,
+    }));
+    if (data?.id) {
+      openTake(data.id);
+      refreshList();
+    }
+  };
+
+  const saveField = (key, draft) => {
+    if (!plan || locked || draft.trim() === (plan[key] || "")) return;
+    apply(() => patchLongTakePlan(take.id, { [key]: draft }));
+  };
+
+  const saveBrief = () => {
+    const text = briefDraft.trim();
+    if (!take || locked) return;
+    if (!text || text === take.brief) {
+      setBriefDraft(take.brief || "");
+      return;
+    }
+    apply(() => patchLongTakePlan(take.id, { brief: text }));
+  };
+
+  // A whole number of minutes, as "68 min" or "5 h 46 min".
+  const span = (seconds) => {
+    const minutes = Math.max(1, Math.round(seconds / 60));
+    return minutes < 90
+      ? t("longTake.estimate.minutes", { count: minutes })
+      : t("longTake.estimate.hours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+  };
+  const estimateText = (estimate) => {
+    if (!estimate) return null;
+    const values = { time: span(estimate.seconds), vram: estimate.card_vram_gb };
+    if (estimate.measured) return t("longTake.estimate.measured", values);
+    if (estimate.speed_profile !== estimate.basis?.speed_profile) return t("longTake.estimate.standard", values);
+    return t("longTake.estimate.scaled", values);
+  };
+
+  // Nested zooms (push-in, pull-back) travel by a set amount per keyframe.
+  const nests = Boolean(plan && nest.moves.includes(plan.move));
+  const zoomNumber = Number(zoomDraft);
+  const zoomValid = Number.isFinite(zoomNumber) && zoomNumber >= nest.min_zoom && zoomNumber <= nest.max_zoom;
+  const zoomTotal = zoomValid ? zoomNumber ** segments.length : null;
+  const saveZoom = () => {
+    if (!take || locked) return;
+    if (!zoomValid || zoomNumber === Number(take.settings?.nest_zoom)) {
+      setZoomDraft(String(take.settings?.nest_zoom ?? nest.default_zoom));
+      return;
+    }
+    apply(() => patchLongTakePlan(take.id, { settings: { nest_zoom: zoomNumber } }));
+  };
+  // Pans and cranes travel a share of the frame between keyframes.
+  const shifts = Boolean(plan && shift.moves.includes(plan.move));
+  const stepNumber = Number(stepDraft);
+  const stepValid = Number.isFinite(stepNumber) && stepNumber >= shift.min_step && stepNumber <= shift.max_step;
+  const defaultStep = shift.default_steps?.[plan?.move] ?? 0.5;
+  const currentStep = Number(take?.settings?.shift_step ?? defaultStep);
+  const saveStep = () => {
+    if (!take || locked) return;
+    if (!stepValid || stepNumber === currentStep) {
+      setStepDraft(String(currentStep));
+      return;
+    }
+    apply(() => patchLongTakePlan(take.id, { settings: { shift_step: stepNumber } }));
+  };
+  // The notes between keyframes are prompts only when the render reads them one by one.
+  const notesArePrompts = (take?.settings?.engine || "single_pass") !== "single_pass" || take?.settings?.prompt_schedule === "stretches";
+  const anchor = take?.settings?.nest_anchor || [0.5, 0.5];
+  const anchorName = ANCHORS.find(([, x, y]) => x === Number(anchor[0]) && y === Number(anchor[1]))?.[0] || "custom";
+  const changeAnchor = (e) => {
+    const row = ANCHORS.find(([name]) => name === e.target.value);
+    if (row) apply(() => patchLongTakePlan(take.id, { settings: { nest_anchor: [row[1], row[2]] } }));
+  };
+
+  const speed = take ? (take.settings?.speed_profile === STANDARD ? STANDARD : LIGHTNING) : newSpeed;
+  const changeSpeed = (_e, value) => {
+    if (!value || value === speed) return;
+    if (take) apply(() => patchLongTakePlan(take.id, { settings: { speed_profile: value } }));
+    else setNewSpeed(value);
+  };
+
+  const keyframeModel = take ? take.settings?.keyframe_model || "" : newModel;
+  const castIds = useMemo(() => (take ? take.settings?.subject_ids || [] : newCast), [take, newCast]);
+  // The models every member in `ids` has a LoRA for; null when no member is chosen.
+  const sharedModels = useCallback((ids) => {
+    const members = cast.filter((member) => ids.includes(member.id));
+    if (!members.length) return null;
+    return keyframeModels.map((m) => m.id).filter((id) => members.every((member) => member.models.includes(id)));
+  }, [cast, keyframeModels]);
+  const castModels = useMemo(() => sharedModels(castIds), [sharedModels, castIds]);
+  const modelLabel = (id) => keyframeModels.find((m) => m.id === id)?.label || id;
+
+  const chooseKeyframes = (model, ids) => {
+    if (take) apply(() => patchLongTakePlan(take.id, { settings: { keyframe_model: model, subject_ids: ids } }));
+    else {
+      setNewModel(model);
+      setNewCast(ids);
+    }
+  };
+  const changeCast = (e) => {
+    const ids = e.target.value;
+    const shared = sharedModels(ids);
+    // A member renders only on a model it has a LoRA for, so the model follows the cast.
+    chooseKeyframes(shared && !shared.includes(keyframeModel) ? shared[0] : keyframeModel, ids);
+  };
+
+  const needPicture = keyframes.filter((k) => k.status !== "done" || !k.path).length;
+  const havePicture = keyframes.length - needPicture;
+
+  const regenerate = (k) =>
+    apply(async () => {
+      // A supplied picture is skipped by the keyframes stage until its source says to make one.
+      if (k.source === "file") {
+        await patchLongTakePlan(take.id, { keyframes: [{ index: k.index, source: k.can_nest ? "nest" : "render" }] });
+      }
+      return makeLongTakeKeyframes(take.id, [k.index]);
+    });
+
+  const maxKeyframes = Math.round(limits.max_s / segmentS) + 1;
+
+  const openInsert = (k, at) =>
+    setTextDialog({
+      kind: "insert",
+      at,
+      value: k.frame || "",
+      title: t("longTake.dialogs.insertTitle", { seconds: trimSeconds(at * segmentS) }),
+      label: t("longTake.dialogs.descriptionLabel"),
+      note: t("longTake.dialogs.insertNote", { seconds: trimSeconds(keyframes.length * segmentS) }),
+      submitLabel: t("longTake.dialogs.insert"),
+    });
+
+  const menuActions = (index) => {
+    const k = keyframes.find((row) => row.index === index);
+    if (!k) return [];
+    return [
+      { label: t("longTake.menu.changePicture"), disabled: locked, onClick: () => setPickerFor(k.index) },
+      {
+        label: t("longTake.menu.editDescription"),
+        disabled: locked,
+        onClick: () =>
+          setTextDialog({
+            kind: "frame",
+            index: k.index,
+            value: k.frame || "",
+            title: t("longTake.dialogs.descriptionTitle", { number: k.index + 1 }),
+            label: t("longTake.dialogs.descriptionLabel"),
+            submitLabel: t("longTake.dialogs.save"),
+          }),
+      },
+      {
+        label: k.source === "file" ? t("longTake.menu.generate") : t("longTake.menu.regenerate"),
+        disabled: locked || !(k.frame || "").trim(),
+        onClick: () => regenerate(k),
+      },
+      {
+        label: t("longTake.menu.insertBefore"),
+        dividerBefore: true,
+        disabled: locked || keyframes.length >= maxKeyframes,
+        onClick: () => openInsert(k, k.index),
+      },
+      {
+        label: t("longTake.menu.insertAfter"),
+        disabled: locked || keyframes.length >= maxKeyframes,
+        onClick: () => openInsert(k, k.index + 1),
+      },
+      {
+        label: t("longTake.menu.delete"),
+        icon: <CloseIcon fontSize="small" />,
+        dividerBefore: true,
+        disabled: locked || keyframes.length <= 2,
+        color: "error.main",
+        onClick: () => setDeleteFor({ index: k.index, hasFile: Boolean(k.path), anchorEl: cardEls.current[k.index] || null }),
+      },
+    ];
+  };
+
+  const submitText = async (text) => {
+    const d = textDialog;
+    setTextDialog(null);
+    if (d.kind === "frame") await apply(() => patchLongTakePlan(take.id, { keyframes: [{ index: d.index, frame: text }] }));
+    else if (d.kind === "motion") await apply(() => patchLongTakePlan(take.id, { segments: [{ index: d.index, motion: text }] }));
+    else await apply(() => insertLongTakeKeyframe(take.id, { at: d.at, frame: text }));
+  };
+
+  const editMotion = (index) => {
+    const seg = segments.find((row) => row.index === index);
+    if (!seg) return;
+    setTextDialog({
+      kind: "motion",
+      index,
+      value: seg.motion || "",
+      title: t("longTake.dialogs.motionTitle", { from: trimSeconds(index * segmentS), to: trimSeconds((index + 1) * segmentS) }),
+      label: t("longTake.dialogs.motionLabel"),
+      submitLabel: t("longTake.dialogs.save"),
+    });
+  };
+
+  const elapsedS = running && take.stage_started_at ? Math.max(0, now / 1000 - Number(take.stage_started_at)) : 0;
+  const elapsed = clock(elapsedS);
+  const rendering = running && take.stage === "segments";
+  const renderEstimateS = rendering && take.estimate ? take.estimate.seconds : null;
+  // No heartbeat yet: the stage is queued and no worker has picked it up.
+  const queued = running && !take.heartbeat;
+  let progressText = null;
+  if (queued) progressText = t("longTake.progress.queued", { elapsed });
+  else if (renderEstimateS) progressText = t("longTake.progress.segmentsOf", { elapsed, estimate: span(renderEstimateS) });
+  else if (running) {
+    progressText = t(`longTake.progress.${take.stage}`, { elapsed, done: havePicture, total: keyframes.length, defaultValue: t("longTake.status.running") });
+  }
+  const phaseText = rendering && take.heartbeat?.phase
+    ? t(`longTake.progress.phase.${take.heartbeat.phase}`, { defaultValue: "" })
+    : "";
+  let progressValue = null;
+  if (!queued && take?.stage === "keyframes" && keyframes.length) progressValue = (havePicture / keyframes.length) * 100;
+  else if (!queued && renderEstimateS) progressValue = Math.min(99, (elapsedS / renderEstimateS) * 100);
+
+  // The estimate for the length and speed typed into the new-take form.
+  const formLength = limits.lengths?.find((row) => row.segments === Math.max(1, Math.ceil(Math.round((durationNumber / limits.segment_s) * 1000) / 1000)));
+  const formEstimate = durationValid ? formLength?.estimates?.[newRatio || Object.keys(canvases)[0]]?.[formSize]?.[newSpeed] : null;
+  // The longest length a take has been rendered at.
+  const renderedLength = (limits.lengths || [])
+    .filter((row) => Object.values(row.estimates || {}).some((bySize) => Object.values(bySize.full || {}).some((e) => e?.measured)))
+    .pop();
+
+  const finalUrl = longTakeFileUrl(take?.final_url);
+  // The list holds the newest takes; one opened by link may be older.
+  const pickerRows = take && !takes.some((row) => row.id === take.id) ? [take, ...takes] : takes;
+
+  const speedSwitch = (
+    <Box>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+        <Typography variant="caption" sx={{ fontWeight: "bold" }}>{t("longTake.speed.label")}</Typography>
+        <ToggleButtonGroup size="small" exclusive value={speed} onChange={changeSpeed} disabled={locked}>
+          <ToggleButton value={LIGHTNING} sx={{ py: 0.25, textTransform: "none" }}>{t("longTake.speed.lightning")}</ToggleButton>
+          <ToggleButton value={STANDARD} sx={{ py: 0.25, textTransform: "none" }}>{t("longTake.speed.standard")}</ToggleButton>
+        </ToggleButtonGroup>
+        {size && Object.keys(sizes).length > 0 && (
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+            <Typography variant="caption" sx={{ fontWeight: "bold" }}>{t("longTake.size.label")}</Typography>
+            <ToggleButtonGroup size="small" exclusive value={size} onChange={changeSize} disabled={locked}>
+              {["quick", "draft", "full"].filter((name) => sizes[name]).map((name) => (
+                <ToggleButton key={name} value={name} title={t(`longTake.size.${name}Help`, { width: sizes[name][0], height: sizes[name][1] })} sx={{ py: 0.25, textTransform: "none" }}>
+                  {t(`longTake.size.${name}`)}
+                </ToggleButton>
+              ))}
+            </ToggleButtonGroup>
+          </Box>
+        )}
+      </Box>
+      {speed === LIGHTNING && (take ? take.lightning_installed : lightningInstalled) === false && (
+        <Typography variant="caption" color="warning.main" sx={{ display: "block", mt: 0.5 }}>
+          {t("longTake.speed.lightningMissing")}
+        </Typography>
+      )}
+    </Box>
+  );
+
+  // A take keeps its model even when that model is no longer installed.
+  const modelRows = keyframeModel && !keyframeModels.some((m) => m.id === keyframeModel)
+    ? [{ id: keyframeModel, label: keyframeModel }, ...keyframeModels]
+    : keyframeModels;
+  const keyframeChoice = (
+    <Box>
+      <Box sx={{ display: "flex", gap: 1.25 }}>
+        <FormControl variant="filled" size="small" disabled={locked} sx={{ flex: 1, minWidth: 0 }}>
+          <InputLabel>{t("longTake.keyframeModel.label")}</InputLabel>
+          <Select value={keyframeModel} onChange={(e) => chooseKeyframes(e.target.value, castIds)}>
+            {modelRows.map((m) => {
+              const noLora = Boolean(castModels) && !castModels.includes(m.id);
+              return (
+                <MenuItem key={m.id} value={m.id} disabled={noLora}>
+                  <ListItemText primary={m.label} secondary={noLora ? t("longTake.keyframeModel.noLora") : null} />
+                </MenuItem>
+              );
+            })}
+          </Select>
+        </FormControl>
+        <FormControl variant="filled" size="small" disabled={locked || !cast.length} sx={{ flex: 1, minWidth: 0 }}>
+          <InputLabel shrink>{t("longTake.cast.label")}</InputLabel>
+          <Select
+            multiple
+            displayEmpty
+            value={castIds}
+            onChange={changeCast}
+            renderValue={(ids) =>
+              ids.length
+                ? ids.map((id) => cast.find((member) => member.id === id)?.name || `#${id}`).join(", ")
+                : t(cast.length ? "longTake.cast.none" : "longTake.cast.empty")
+            }
+          >
+            {cast.map((member) => {
+              const chosen = castIds.includes(member.id);
+              // Refused when no installed model has a LoRA from every chosen member and this one.
+              const fits = chosen || (sharedModels([...castIds, member.id]) || []).length > 0;
+              return (
+                <MenuItem key={member.id} value={member.id} disabled={!fits}>
+                  <Checkbox size="small" checked={chosen} sx={{ py: 0 }} />
+                  <ListItemText
+                    primary={member.name}
+                    secondary={fits ? member.models.map(modelLabel).join(", ") : t("longTake.cast.noSharedModel")}
+                  />
+                </MenuItem>
+              );
+            })}
+          </Select>
+        </FormControl>
+      </Box>
+      {take?.nest_model && (
+        <Typography variant="caption" sx={{ display: "block", mt: 0.5, opacity: 0.7 }}>
+          {t("longTake.keyframeModel.nestNote", { model: modelLabel(keyframeModel), painter: modelLabel(take.nest_model) })}
+        </Typography>
+      )}
+      {castIds.length > 0 && (
+        <Typography variant="caption" sx={{ display: "block", mt: 0.5, opacity: 0.7 }}>{t("longTake.cast.note")}</Typography>
+      )}
+    </Box>
+  );
+
+  const pictureField = (label, help, picture, clear, target) => (
+    <Box sx={{ flex: 1, minWidth: 0 }}>
+      <Typography variant="caption" sx={{ fontWeight: "bold", display: "block" }}>{label}</Typography>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+        <Button size="small" variant="outlined" disabled={saving} onClick={() => setPickerFor(target)} sx={{ textTransform: "none", minWidth: 0, maxWidth: "100%" }}>
+          <Typography variant="body2" noWrap>{picture ? pictureName(picture) : t("longTake.form.choosePicture")}</Typography>
+        </Button>
+        {picture && (
+          <Tooltip title={t("longTake.form.clearPicture")}>
+            <Button size="small" color="inherit" aria-label={t("longTake.form.clearPicture")} onClick={clear} sx={{ minWidth: 0, p: 0.5 }}>
+              <CloseIcon fontSize="small" />
+            </Button>
+          </Tooltip>
+        )}
+      </Box>
+      <Typography variant="caption" sx={{ display: "block", mt: 0.25, opacity: 0.7 }}>{help}</Typography>
+    </Box>
+  );
+
+  // Two columns when the card is wide enough, so the whole take fits without scrolling.
+  const columns = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 1.5, alignItems: "start" };
+
+  const takeCard = (
+    <Box sx={{ p: 1.5 }}>
+      <Stack spacing={1.25}>
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+          <FormControl variant="filled" size="small" fullWidth>
+            <InputLabel shrink>{t("longTake.picker.label")}</InputLabel>
+            <Select value={takeId && !pickerRows.some((row) => row.id === takeId) ? "" : takeId} displayEmpty onChange={(e) => openTake(e.target.value)}>
+              <MenuItem value="">{t("longTake.picker.new")}</MenuItem>
+              {pickerRows.map((row) => (
+                <MenuItem key={row.id} value={row.id}>
+                  {(row.title || row.brief || t("longTake.picker.untitled")).slice(0, 80)}
+                  {" · "}
+                  {t("longTake.picker.seconds", { seconds: trimSeconds(row.duration_s) })}
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+          {take && (
+            <Button
+              color="inherit"
+              disabled={locked}
+              startIcon={<CloseIcon fontSize="small" />}
+              onClick={(e) => setDeleteTakeAnchor(e.currentTarget)}
+              sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
+            >
+              {t("longTake.actions.deleteTake")}
+            </Button>
+          )}
+        </Box>
+
+        {error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}
+
+        {!takeId && (
+          <Box sx={columns}>
+            <Stack spacing={1.25}>
+              <TextField
+                variant="filled"
+                size="small"
+                fullWidth
+                multiline
+                minRows={2}
+                maxRows={4}
+                label={t("longTake.form.brief")}
+                helperText={t("longTake.form.briefHelp")}
+                value={brief}
+                onChange={(e) => setBrief(e.target.value)}
+              />
+              <TextField
+                variant="filled"
+                size="small"
+                fullWidth
+                label={t("longTake.form.look")}
+                helperText={t("longTake.form.lookHelp")}
+                value={look}
+                onChange={(e) => setLook(e.target.value)}
+              />
+              <Box sx={{ display: "flex", gap: 1.25, alignItems: "flex-start" }}>
+                {pictureField(t("longTake.form.opensOn"), t("longTake.form.opensOnHelp"), startPicture, () => setStartPicture(null), "start")}
+                {pictureField(t("longTake.form.endsOn"), t("longTake.form.endsOnHelp"), endPicture, () => setEndPicture(null), "end")}
+              </Box>
+            </Stack>
+            <Stack spacing={1.25}>
+              <TextField
+                variant="filled"
+                size="small"
+                fullWidth
+                type="number"
+                label={t("longTake.form.duration")}
+                helperText={[
+                  t("longTake.form.durationHelp", { min: limits.min_s, max: limits.max_s, step: limits.segment_s }),
+                  renderedLength ? t("longTake.estimate.rendered", { seconds: trimSeconds(renderedLength.duration_s) }) : "",
+                ].filter(Boolean).join(". ")}
+                error={!durationValid}
+                value={duration}
+                onChange={(e) => setDuration(e.target.value)}
+                slotProps={{ htmlInput: { min: limits.min_s, max: limits.max_s, step: limits.segment_s } }}
+              />
+              {Object.keys(canvases).length > 1 && (
+                <FormControl variant="filled" size="small" fullWidth>
+                  <InputLabel>{t("longTake.form.shape")}</InputLabel>
+                  <Select value={newRatio || Object.keys(canvases)[0]} onChange={(e) => setNewRatio(e.target.value)}>
+                    {Object.keys(canvases).map((ratio) => (
+                      <MenuItem key={ratio} value={ratio}>{ratio}</MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+              )}
+              {keyframeChoice}
+              {speedSwitch}
+              {formEstimate && (
+                <Typography variant="caption" sx={{ opacity: 0.8 }}>{estimateText(formEstimate)}</Typography>
+              )}
+              <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+                <Button
+                  variant="contained"
+                  disabled={saving || !brief.trim() || !durationValid}
+                  startIcon={saving ? <CircularProgress size={16} color="inherit" /> : null}
+                  onClick={handleCreate}
+                >
+                  {saving ? t("longTake.form.planning") : t("longTake.form.plan")}
+                </Button>
+              </Box>
+            </Stack>
+          </Box>
+        )}
+
+        {takeId && loading && !take && <CircularProgress size={22} />}
+
+        {take && (
+          <>
+            {take.status === "failed" && take.error && <Alert severity="error">{take.error}</Alert>}
+
+            {(plan?.notes || []).map((note) => (
+              <Alert key={note} severity="warning" sx={{ py: 0 }}>{note}</Alert>
+            ))}
+
+            <Box sx={columns}>
+              <Stack spacing={1.25}>
+                <TextField
+                  variant="filled"
+                  size="small"
+                  fullWidth
+                  multiline
+                  maxRows={2}
+                  label={t("longTake.form.brief")}
+                  value={briefDraft}
+                  disabled={locked}
+                  onChange={(e) => setBriefDraft(e.target.value)}
+                  onBlur={saveBrief}
+                />
+                {plan && (
+                  <TextField
+                    variant="filled"
+                    size="small"
+                    fullWidth
+                    multiline
+                    maxRows={3}
+                    label={t("longTake.form.motion")}
+                    title={t("longTake.form.motionHelp")}
+                    value={motionDraft}
+                    disabled={locked}
+                    onChange={(e) => setMotionDraft(e.target.value)}
+                    onBlur={() => saveField("motion", motionDraft)}
+                  />
+                )}
+                {plan && (
+                  <Box sx={{ display: "flex", gap: 1.25 }}>
+                    <TextField
+                      variant="filled"
+                      size="small"
+                      multiline
+                      maxRows={2}
+                      label={t("longTake.form.camera")}
+                      value={cameraDraft}
+                      disabled={locked}
+                      onChange={(e) => setCameraDraft(e.target.value)}
+                      onBlur={() => saveField("camera", cameraDraft)}
+                      sx={{ flex: 1 }}
+                    />
+                    <TextField
+                      variant="filled"
+                      size="small"
+                      multiline
+                      maxRows={2}
+                      label={t("longTake.form.look")}
+                      value={lookDraft}
+                      disabled={locked}
+                      onChange={(e) => setLookDraft(e.target.value)}
+                      onBlur={() => saveField("look", lookDraft)}
+                      sx={{ flex: 1 }}
+                    />
+                  </Box>
+                )}
+              </Stack>
+
+              <Stack spacing={1.25}>
+                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                  <Chip
+                    size="small"
+                    color={take.status === "failed" ? "error" : take.status === "done" ? "success" : "default"}
+                    label={t(`longTake.status.${take.status}`, { defaultValue: take.status })}
+                  />
+                  <Typography variant="caption" sx={{ opacity: 0.7 }}>
+                    {t("longTake.facts", {
+                      seconds: trimSeconds(take.layout?.total_s ?? take.duration_s),
+                      keyframes: take.layout?.keyframes ?? keyframes.length,
+                      width: take.settings?.width,
+                      height: take.settings?.height,
+                    })}
+                  </Typography>
+                </Box>
+
+                {nests && (
+                  <Box sx={{ display: "flex", gap: 1.25, alignItems: "flex-start" }}>
+                    <TextField
+                      variant="filled"
+                      size="small"
+                      type="number"
+                      label={t("longTake.zoom.label")}
+                      helperText={t("longTake.zoom.help", {
+                        total: zoomTotal == null ? "–" : zoomTotal >= 10 ? Math.round(zoomTotal) : Math.round(zoomTotal * 10) / 10,
+                        default: nest.default_zoom,
+                      })}
+                      error={!zoomValid}
+                      value={zoomDraft}
+                      disabled={locked}
+                      onChange={(e) => setZoomDraft(e.target.value)}
+                      onBlur={saveZoom}
+                      slotProps={{ htmlInput: { min: nest.min_zoom, max: nest.max_zoom, step: 0.01 } }}
+                      sx={{ flex: 2, minWidth: 0 }}
+                    />
+                    <FormControl variant="filled" size="small" disabled={locked} sx={{ flex: 1, minWidth: 0 }}>
+                      <InputLabel>{t("longTake.zoom.anchor")}</InputLabel>
+                      <Select value={anchorName} onChange={changeAnchor}>
+                        {ANCHORS.map(([name]) => (
+                          <MenuItem key={name} value={name}>{t(`longTake.zoom.anchors.${name}`)}</MenuItem>
+                        ))}
+                        {anchorName === "custom" && (
+                          <MenuItem value="custom" disabled>{t("longTake.zoom.anchors.custom", { x: anchor[0], y: anchor[1] })}</MenuItem>
+                        )}
+                      </Select>
+                    </FormControl>
+                  </Box>
+                )}
+
+                {shifts && (
+                  <TextField
+                    variant="filled"
+                    size="small"
+                    type="number"
+                    fullWidth
+                    label={t("longTake.shift.label")}
+                    helperText={t("longTake.shift.help", {
+                      total: stepValid ? Math.round(stepNumber * segments.length * 10) / 10 : "–",
+                      default: defaultStep,
+                    })}
+                    error={!stepValid}
+                    value={stepDraft}
+                    disabled={locked}
+                    onChange={(e) => setStepDraft(e.target.value)}
+                    onBlur={saveStep}
+                    slotProps={{ htmlInput: { min: shift.min_step, max: shift.max_step, step: 0.05 } }}
+                  />
+                )}
+
+                {plan && keyframeChoice}
+                {plan && speedSwitch}
+
+                {running && (
+                  <Box>
+                    <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                      <Typography variant="caption">
+                        {progressText}
+                        {phaseText ? ` · ${phaseText}` : ""}
+                      </Typography>
+                      <Button size="small" variant="outlined" color="inherit" disabled={saving} onClick={() => apply(() => stopLongTake(take.id))}>
+                        {t("longTake.actions.stop")}
+                      </Button>
+                    </Box>
+                    <LinearProgress
+                      variant={progressValue == null ? "indeterminate" : "determinate"}
+                      value={progressValue ?? 0}
+                      sx={{ mt: 0.5, borderRadius: 1 }}
+                    />
+                  </Box>
+                )}
+
+                {plan ? (
+                  <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 1, "& .MuiButton-root": { whiteSpace: "nowrap", px: 1.25 } }}>
+                    <Button color="inherit" disabled={locked} onClick={(e) => setReplanAnchor(e.currentTarget)}>
+                      {t("longTake.actions.replan")}
+                    </Button>
+                    <Button variant="outlined" disabled={locked || needPicture === 0} onClick={() => apply(() => makeLongTakeKeyframes(take.id))}>
+                      {t("longTake.actions.makeKeyframes")}
+                    </Button>
+                    <Button variant="contained" disabled={locked || needPicture > 0} onClick={() => apply(() => renderLongTake(take.id))}>
+                      {t("longTake.actions.renderTake")}
+                    </Button>
+                  </Box>
+                ) : (
+                  !running && (
+                    <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 1 }}>
+                      <Button variant="contained" disabled={saving} onClick={() => apply(() => replanLongTake(take.id))}>
+                        {t("longTake.form.replan")}
+                      </Button>
+                    </Box>
+                  )
+                )}
+              </Stack>
+            </Box>
+            {plan && !running && (
+              <Typography variant="caption" sx={{ opacity: 0.7, textAlign: "right" }}>
+                {needPicture > 0
+                  ? t("longTake.actions.keyframesNeeded", { count: needPicture })
+                  : [t("longTake.actions.keyframesReady"), t("longTake.estimate.renderReplaces"), estimateText(take.estimate)].filter(Boolean).join(" ")}
+              </Typography>
+            )}
+          </>
+        )}
+      </Stack>
+    </Box>
+  );
+
+  const playerCard = (
+    <Box sx={{ p: 1.5, height: "100%", display: "flex", flexDirection: "column", gap: 1, boxSizing: "border-box" }}>
+      {finalUrl ? (
+        <>
+          <Box sx={{ flex: 1, minHeight: 0, borderRadius: 2, overflow: "hidden", bgcolor: "#000" }}>
+            <video
+              ref={videoRef}
+              key={finalUrl}
+              src={finalUrl}
+              controls
+              loop
+              muted
+              onLoadedMetadata={(e) => setVideoDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : null)}
+              style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />
+          </Box>
+          <JumpTimeline seams={take?.seams} videoRef={videoRef} duration={videoDuration} />
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+            <Button variant="outlined" size="small" component="a" href={finalUrl} download>
+              {t("longTake.actions.download")}
+            </Button>
+            {take?.final_stale && (
+              <>
+                <Chip size="small" color="warning" label={t("longTake.player.staleChip")} />
+                <Typography variant="caption" sx={{ opacity: 0.8 }}>{t("longTake.player.stale")}</Typography>
+              </>
+            )}
+          </Box>
+        </>
+      ) : (
+        <Typography variant="body2" sx={{ opacity: 0.6 }}>
+          {take?.render ? t("longTake.player.cleared") : t("longTake.player.empty")}
+        </Typography>
+      )}
+    </Box>
+  );
+
+  const stripCard = keyframes.length ? (
+    <Box sx={{ height: "100%", display: "flex", flexDirection: "column" }}>
+      <Typography variant="caption" sx={{ px: 1.5, pt: 1, opacity: 0.6 }}>{t("longTake.strip.hint")}</Typography>
+      <Box sx={{ flex: 1, minHeight: 0 }}>
+        <LongTakeFilmstrip
+          keyframes={keyframes}
+          segments={segments}
+          segmentSeconds={segmentS}
+          disabled={locked}
+          onReorder={(order) => apply(() => reorderLongTakeKeyframes(take.id, order))}
+          onMenu={(e, index) => menu.open(e, index)}
+          onEditMotion={notesArePrompts ? editMotion : undefined}
+          cardRef={(index, el) => { cardEls.current[index] = el; }}
+        />
+      </Box>
+    </Box>
+  ) : (
+    <Typography variant="body2" sx={{ p: 1.5, opacity: 0.6 }}>
+      {take ? t("longTake.strip.noPlan") : t("longTake.strip.empty")}
+    </Typography>
+  );
+
+  let pickerTitle;
+  if (pickerFor === "start") pickerTitle = t("longTake.form.pickOpening");
+  else if (pickerFor === "end") pickerTitle = t("longTake.form.pickClosing");
+  else if (pickerFor != null) pickerTitle = t("longTake.dialogs.pickPicture", { number: pickerFor + 1 });
+
+  return (
+    <PageLayout title={t("longTake.title")} subtitle={t("longTake.subtitle")}>
+      <CardWorkspace
+        boardKey="long-take"
+        version={2}
+        cards={[
+          { id: "take", title: t("longTake.cards.take"), layout: { x: 0, y: 0, w: 95, h: 50 }, body: takeCard },
+          { id: "player", title: t("longTake.cards.player"), layout: { x: 95, y: 0, w: 80, h: 50 }, body: playerCard },
+          { id: "filmstrip", title: t("longTake.cards.filmstrip"), layout: { x: 0, y: 50, w: 175, h: 36 }, body: stripCard },
+        ]}
+      />
+
+      <EntityContextMenu
+        anchorPosition={menu.anchorPosition}
+        onClose={menu.close}
+        actions={menu.payload != null ? menuActions(menu.payload) : []}
+      />
+      <TextDialog dialog={textDialog} onClose={() => setTextDialog(null)} onSubmit={submitText} />
+      <MediaPickerDialog
+        open={pickerFor != null}
+        kind="image"
+        title={pickerTitle}
+        onPick={(docs) => {
+          const doc = docs?.[0];
+          const target = pickerFor;
+          if (!doc || target == null) return;
+          if (target === "start") setStartPicture(doc);
+          else if (target === "end") setEndPicture(doc);
+          else apply(() => patchLongTakePlan(take.id, { keyframes: [{ index: target, image: String(doc.id) }] }));
+        }}
+        onClose={() => setPickerFor(null)}
+      />
+      <ConfirmPopover
+        anchorEl={deleteTakeAnchor}
+        message={t("longTake.actions.deleteTakeConfirm")}
+        confirmLabel={t("longTake.actions.deleteTake")}
+        onConfirm={async () => {
+          try {
+            await deleteLongTake(take.id);
+          } catch (e) {
+            throw new Error(apiError(e));
+          }
+          openTake("");
+          refreshList();
+        }}
+        onClose={() => setDeleteTakeAnchor(null)}
+      />
+      <ConfirmPopover
+        anchorEl={replanAnchor}
+        message={t("longTake.actions.replanConfirm")}
+        confirmLabel={t("longTake.actions.replanConfirmLabel")}
+        onConfirm={async () => {
+          try {
+            setTake(await replanLongTake(take.id));
+          } catch (e) {
+            throw new Error(apiError(e));
+          }
+        }}
+        onClose={() => setReplanAnchor(null)}
+      />
+      <ConfirmPopover
+        anchorEl={deleteFor?.anchorEl || null}
+        message={
+          deleteFor
+            ? t(deleteFor.hasFile ? "longTake.dialogs.deleteWithFile" : "longTake.dialogs.deleteNoFile", {
+              number: deleteFor.index + 1,
+              seconds: trimSeconds((keyframes.length - 2) * segmentS),
+            })
+            : ""
+        }
+        confirmLabel={t("longTake.dialogs.deleteConfirm")}
+        onConfirm={async () => {
+          try {
+            setTake(await deleteLongTakeKeyframe(take.id, deleteFor.index));
+          } catch (e) {
+            throw new Error(apiError(e));
+          }
+        }}
+        onClose={() => setDeleteFor(null)}
+      />
+    </PageLayout>
+  );
+};
+
+export default LongTakePage;

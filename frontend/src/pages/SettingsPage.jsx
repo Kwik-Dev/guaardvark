@@ -47,6 +47,7 @@ import JobOrderSetting from "../components/settings/JobOrderSetting";
 import CommercialSafeSetting from "../components/settings/CommercialSafeSetting";
 import UpdatesPanel from "../components/settings/UpdatesPanel";
 import NetworkAccessSection from "../components/settings/NetworkAccessSection";
+import RemoteAccessSection from "../components/settings/RemoteAccessSection";
 import { offerNetworkAccess } from "../api/networkAccess";
 import ReportProblemSection from "../components/settings/ReportProblemSection";
 import { handleResponse } from "../api/apiClient";
@@ -57,6 +58,7 @@ import StarIcon from "@mui/icons-material/Star";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import { useLocation, useNavigate } from "react-router-dom";
 import ApiKeySection, { API_KEY_SECTION_ID } from "../components/settings/ApiKeySection";
+import SocialAccountsDialog from "../components/social/SocialAccountsDialog";
 import { onSessionChanged } from "../api/apiAuth";
 import {
   getBranding,
@@ -89,6 +91,7 @@ import {
   DashboardStrip,
   DashboardTile,
 } from "../components/settings/ui";
+import ModelManagementSection from "../components/settings/ModelManagementSection";
 import IndexProfileChips from "../components/settings/IndexProfileChips";
 import RerankerControl from "../components/settings/RerankerControl";
 import AgentBrowserControl from "../components/settings/AgentBrowserControl";
@@ -97,7 +100,6 @@ import LibraryFoldersControl from "../components/settings/LibraryFoldersControl"
 import IdentityCheckControl from "../components/settings/IdentityCheckControl";
 import RebuildIndexDialog from "../components/settings/RebuildIndexDialog";
 import IndexProfileEditDialog from "../components/settings/IndexProfileEditDialog";
-import ModelManagementSection from "../components/settings/ModelManagementSection";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import { useTheme, useMediaQuery } from "@mui/material";
 import { UPDATE_DONE_MESSAGE, useSnackbar } from "../components/common/SnackbarProvider";
@@ -289,6 +291,7 @@ const SettingsPage = () => {
 
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [voiceSettingsModalOpen, setVoiceSettingsModalOpen] = useState(false);
+  const [voiceSettingsTab, setVoiceSettingsTab] = useState(null);
   const [interconnectorModalOpen, setInterconnectorModalOpen] = useState(false);
   const [interconnectorEnabled, setInterconnectorEnabled] = useState(false);
   const [interconnectorPendingCount, setInterconnectorPendingCount] =
@@ -416,12 +419,11 @@ const SettingsPage = () => {
   const [clearMemoriesOpen, setClearMemoriesOpen] = useState(false);
   const [clearMemoriesBusy, setClearMemoriesBusy] = useState(false);
   const [memoryCount, setMemoryCount] = useState(null);
+  const [socialAccountsOpen, setSocialAccountsOpen] = useState(false);
   const [mcpStatus, setMcpStatus] = useState(null);
   const [confineToolPaths, setConfineToolPaths] = useState(false);
-  // "Save settings inside generated files": on unless the server says otherwise.
-  const [embedRecipe, setEmbedRecipe] = useState(true);
   const [musicDirectorySaved, setMusicDirectorySaved] = useState("");
-  // "rules" clears rules marked LEARNED; "log" empties the behaviour log file.
+  // "rules" clears rules marked LEARNED; "log" empties the behavior log file.
   const [learningClear, setLearningClear] = useState(null);
   const [learningBusy, setLearningBusy] = useState(false);
   const [editProfile, setEditProfile] = useState(null);
@@ -472,7 +474,7 @@ const SettingsPage = () => {
     }
   });
 
-  // The mic popover and the Voice page write the same settings; take their
+  // The mic popover writes the same settings; take its
   // changes so this page's next save does not put the old values back.
   useEffect(() => {
     const takeExternalChange = () => {
@@ -2427,10 +2429,6 @@ const SettingsPage = () => {
       const on = result?.data?.confine_tool_paths ?? result?.confine_tool_paths;
       if (typeof on === "boolean") setConfineToolPaths(on);
     });
-    apiService.getEmbedRecipe().then((result) => {
-      const on = result?.data?.embed_recipe_in_files ?? result?.embed_recipe_in_files;
-      if (typeof on === "boolean") setEmbedRecipe(on);
-    });
     // Signing in (or creating a key) in the API key panel may unlock it.
     return onSessionChanged(fetchMcpStatus);
   }, [fetchMcpStatus]);
@@ -2442,8 +2440,12 @@ const SettingsPage = () => {
     const id = decodeURIComponent((location.hash || "").replace(/^#/, ""));
     if (!id) return undefined;
     // Voice settings live in a dialog off the Chat panel; the mic popover links here.
-    const isVoice = id === "settings-voice";
-    if (isVoice) setVoiceSettingsModalOpen(true);
+    // #settings-voice-<tab> opens it on that tab.
+    const isVoice = id === "settings-voice" || id.startsWith("settings-voice-");
+    if (isVoice) {
+      setVoiceSettingsTab(id.slice("settings-voice-".length) || null);
+      setVoiceSettingsModalOpen(true);
+    }
     const timer = window.setTimeout(() => {
       document
         .getElementById(isVoice ? "settings-chat" : id)
@@ -2451,26 +2453,6 @@ const SettingsPage = () => {
     }, 150);
     return () => window.clearTimeout(timer);
   }, [location.hash]);
-
-  const handleEmbedRecipeToggle = async (next) => {
-    const previous = embedRecipe;
-    setEmbedRecipe(next);
-    const result = await apiService.setEmbedRecipe(next);
-    const stored = result?.data?.embed_recipe_in_files ?? result?.embed_recipe_in_files;
-    if (result?.error || typeof stored !== "boolean") {
-      setEmbedRecipe(previous);
-      showMessage(
-        t("settings.toggles.saveFailed", { error: result?.error?.message || result?.error || t("settings.generationPanel.embedRecipeNotConfirmed") }),
-        "error",
-      );
-      return;
-    }
-    setEmbedRecipe(stored);
-    showMessage(
-      stored ? t("settings.generationPanel.embedRecipeOn") : t("settings.generationPanel.embedRecipeOff"),
-      "success",
-    );
-  };
 
   const handleConfineToolPathsToggle = async (next) => {
     const previous = confineToolPaths;
@@ -2549,7 +2531,9 @@ const SettingsPage = () => {
         acc.rows += proj.rows || 0;
         acc.bytes += proj.size_bytes || 0;
       }
-      if (p.active) acc.active += 1;
+      // In use: the base, and any other profile that is on and fully built
+      // (a profile still building is not read yet).
+      if (p.active && (p.base || p.build?.status === "built")) acc.active += 1;
       return acc;
     },
     { rows: 0, bytes: 0, active: 0 },
@@ -2704,6 +2688,26 @@ const SettingsPage = () => {
         />
       )}
     </DashboardStrip>
+  );
+
+  // Fork-only: the cloud provider section (ModelManagementSection) has no upstream
+  // equivalent — upstream's modelsPanel manages local Ollama models and opens its
+  // own manager. Kept as its own panel so the cloud switch stays where it was.
+  const modelManagementPanel = (
+    <SettingsPanel
+      id="settings-model-management"
+      title="Model Management"
+      description="Cloud and local chat model providers."
+    >
+      <ModelManagementSection
+        availableModels={availableModels}
+        selectedModel={selectedModel}
+        setSelectedModel={setSelectedModel}
+        activeModel={activeModel}
+        isLoading={isLoading}
+        refreshActiveModel={refreshActiveModel}
+      />
+    </SettingsPanel>
   );
 
   const generalPanel = (
@@ -3151,23 +3155,6 @@ const SettingsPage = () => {
     </SettingsPanel>
   );
 
-  const modelManagementPanel = (
-    <SettingsPanel
-      id="settings-model-management"
-      title="Model Management"
-      description="Cloud and local chat model providers."
-    >
-      <ModelManagementSection
-        availableModels={availableModels}
-        selectedModel={selectedModel}
-        setSelectedModel={setSelectedModel}
-        activeModel={activeModel}
-        isLoading={isLoading}
-        refreshActiveModel={refreshActiveModel}
-      />
-    </SettingsPanel>
-  );
-
   const chatPanel = (
     <SettingsPanel
       id="settings-chat"
@@ -3202,7 +3189,10 @@ const SettingsPage = () => {
             label={t("settings.chatPanel.voiceChat")}
             on={voiceChatEnabled}
             onToggle={setVoiceChatEnabled}
-            onSettings={() => setVoiceSettingsModalOpen(true)}
+            onSettings={() => {
+              setVoiceSettingsTab(null);
+              setVoiceSettingsModalOpen(true);
+            }}
             tooltip={t("settings.chatPanel.voiceChatTooltip")}
           />
         </Line>
@@ -3263,20 +3253,6 @@ const SettingsPage = () => {
                 ? t("settings.generationPanel.verbatimForcedTooltip")
                 : t("settings.generationPanel.verbatimTooltip")
             }
-          />
-        </Line>
-      </Cluster>
-      <Cluster
-        label={t("settings.generationPanel.files")}
-        help={t("settings.generationPanel.filesHelp")}
-      >
-        <Line>
-          <SettingChip
-            label={t("settings.generationPanel.embedRecipe")}
-            on={embedRecipe}
-            onToggle={handleEmbedRecipeToggle}
-            tooltip={t("settings.generationPanel.embedRecipeTooltip")}
-            testId="setting-embed-recipe"
           />
         </Line>
       </Cluster>
@@ -3556,8 +3532,10 @@ const SettingsPage = () => {
       >
         <Line>
           <SettingChip
-            label={t("settings.knowledgePanel.paused")}
+            label={indexingPaused ? t("settings.knowledgePanel.paused") : t("settings.knowledgePanel.running")}
             on={indexingPaused}
+            actionOn={t("settings.ui.resume")}
+            actionOff={t("settings.ui.pause")}
             onToggle={handleIndexingPausedToggle}
             tooltip={t("settings.knowledgePanel.pausedTooltip")}
           />
@@ -3749,6 +3727,16 @@ const SettingsPage = () => {
               {t("settings.agentsPanel.manageMcp")}
             </ActionButton>
           )}
+        </Line>
+      </Cluster>
+      <Cluster
+        label={t("settings.agentsPanel.socialAccounts")}
+        help={t("settings.agentsPanel.socialAccountsHelp")}
+      >
+        <Line>
+          <ActionButton onClick={() => setSocialAccountsOpen(true)}>
+            {t("settings.agentsPanel.manageSocialAccounts")}
+          </ActionButton>
         </Line>
       </Cluster>
       <Cluster
@@ -4106,13 +4094,14 @@ const SettingsPage = () => {
 
   const apiKeyPanel = <ApiKeySection />;
   const networkAccessPanel = <NetworkAccessSection showMessage={showMessage} />;
+  const remoteAccessPanel = <RemoteAccessSection showMessage={showMessage} />;
   const updatesPanel = <UpdatesPanel showMessage={showMessage} />;
 
   const columnSets =
     columns === 3
       ? [
           [generalPanel, chatPanel, dataPanel, updatesPanel, aboutPanel],
-          [modelsPanel, modelManagementPanel, knowledgePanel, networkAccessPanel, apiKeyPanel, dangerPanel],
+          [modelsPanel, modelManagementPanel, knowledgePanel, networkAccessPanel, remoteAccessPanel, apiKeyPanel, dangerPanel],
           [generationPanel, agentsPanel, syncPanel, developerPanel],
         ]
       : columns === 2
@@ -4130,6 +4119,7 @@ const SettingsPage = () => {
               knowledgePanel,
               syncPanel,
               networkAccessPanel,
+              remoteAccessPanel,
               apiKeyPanel,
               dataPanel,
               dangerPanel,
@@ -4141,13 +4131,13 @@ const SettingsPage = () => {
             [
               generalPanel,
               modelsPanel,
-              modelManagementPanel,
               chatPanel,
               generationPanel,
               knowledgePanel,
               agentsPanel,
               syncPanel,
               networkAccessPanel,
+              remoteAccessPanel,
               apiKeyPanel,
               dataPanel,
               dangerPanel,
@@ -4219,6 +4209,22 @@ const SettingsPage = () => {
             size: formatByteSize(deleteHistoryCounts.comfyui?.bytes),
           }),
         },
+        ...(deleteHistoryCounts.comfyui?.kept?.length
+          ? [
+              {
+                label: t("settings.deleteHistory.comfyKept"),
+                value: t("settings.deleteHistory.comfyKeptValue", {
+                  names:
+                    deleteHistoryCounts.comfyui.kept.length > 6
+                      ? t("settings.deleteHistory.comfyKeptMore", {
+                          names: deleteHistoryCounts.comfyui.kept.slice(0, 6).join(", "),
+                          count: deleteHistoryCounts.comfyui.kept.length - 6,
+                        })
+                      : deleteHistoryCounts.comfyui.kept.join(", "),
+                }),
+              },
+            ]
+          : []),
         {
           label: t("settings.deleteHistory.database"),
           value: t("settings.deleteHistory.databaseValue", {
@@ -4374,6 +4380,7 @@ const SettingsPage = () => {
       <VoiceSettingsModal
         open={voiceSettingsModalOpen}
         onClose={() => setVoiceSettingsModalOpen(false)}
+        initialTab={voiceSettingsTab}
         voiceSettings={voiceSettings}
         availableVoices={availableVoices}
         voiceStatus={voiceStatus}
@@ -4443,6 +4450,7 @@ const SettingsPage = () => {
         confirmLabel={t("settings.dialogs.rebootConfirm")}
         busy={rebootInProgress}
       />
+      <SocialAccountsDialog open={socialAccountsOpen} onClose={() => setSocialAccountsOpen(false)} />
       <ConfirmActionDialog
         open={deleteHistoryDialogOpen}
         onClose={handleCancelDeleteHistory}

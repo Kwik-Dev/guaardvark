@@ -25,7 +25,6 @@ import SmartToyIcon from "@mui/icons-material/SmartToy";
 import StickyNote2Icon from "@mui/icons-material/StickyNote2";
 import ExtensionIcon from "@mui/icons-material/Extension";
 import HubIcon from "@mui/icons-material/Hub";
-import RuleIcon from "@mui/icons-material/Rule";
 import HiveIcon from "@mui/icons-material/Hive";
 import CampaignIcon from "@mui/icons-material/Campaign";
 import TextFieldsIcon from "@mui/icons-material/TextFields";
@@ -36,6 +35,7 @@ import MovieCreationIcon from "@mui/icons-material/MovieCreation";
 import MovieFilterIcon from "@mui/icons-material/MovieFilter";
 import LocalMoviesIcon from "@mui/icons-material/LocalMovies";
 import MusicVideoIcon from "@mui/icons-material/MusicVideo";
+import LinearScaleIcon from "@mui/icons-material/LinearScale";
 import BubbleChartIcon from "@mui/icons-material/BubbleChart";
 import HealingIcon from "@mui/icons-material/Healing";
 import ScienceIcon from "@mui/icons-material/Science";
@@ -44,15 +44,10 @@ import VideoCameraBackIcon from "@mui/icons-material/VideoCameraBack";
 import InsertChartOutlinedIcon from "@mui/icons-material/InsertChartOutlined";
 import AutoFixHighIcon from "@mui/icons-material/AutoFixHigh";
 import FaceRetouchingNaturalIcon from "@mui/icons-material/FaceRetouchingNatural";
-import RecordVoiceOverIcon from "@mui/icons-material/RecordVoiceOver";
 import MicNoneIcon from "@mui/icons-material/MicNone";
 import SchoolIcon from "@mui/icons-material/School";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 import DriveFolderUploadIcon from "@mui/icons-material/DriveFolderUpload";
-import WebAssetIcon from "@mui/icons-material/WebAsset";
-import AlternateEmailIcon from "@mui/icons-material/AlternateEmail";
-import DynamicFeedIcon from "@mui/icons-material/DynamicFeed";
-import DescriptionIcon from "@mui/icons-material/Description";
 import BugReportIcon from "@mui/icons-material/BugReport";
 import BarChartIcon from "@mui/icons-material/BarChart";
 import DesktopWindowsIcon from "@mui/icons-material/DesktopWindows";
@@ -271,6 +266,16 @@ export const CORE_NAV_CATALOG = Object.freeze([
     stripOrder: 100,
   }),
   page({
+    id: "long-take",
+    path: "/long-take",
+    label: "Long Take",
+    icon: <LinearScaleIcon />,
+    sidebarGroup: "Studio",
+    menu: "Studio",
+    workspace: "studio",
+    stripOrder: 78,
+  }),
+  page({
     id: "film-crew",
     path: "/film-crew",
     label: "Film Crew",
@@ -321,28 +326,6 @@ export const CORE_NAV_CATALOG = Object.freeze([
     workspace: "work",
     stripOrder: 30,
   }),
-  // Next to WordPress Sites and Pages (40, 50) in the Work bar; listed in the
-  // sidebar too, which has no WordPress entries.
-  page({
-    id: "social-accounts",
-    path: "/social/accounts",
-    label: "Social Accounts",
-    icon: <AlternateEmailIcon />,
-    sidebarGroup: "Work",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 52,
-  }),
-  page({
-    id: "social-posts",
-    path: "/social/posts",
-    label: "Social Posts",
-    icon: <DynamicFeedIcon />,
-    sidebarGroup: "Work",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 54,
-  }),
   page({
     id: "outreach",
     path: "/outreach",
@@ -351,7 +334,8 @@ export const CORE_NAV_CATALOG = Object.freeze([
     sidebarGroup: "Work",
     menu: "Work",
     workspace: "work",
-    stripOrder: 80,
+    stripOrder: 40,
+    badge: "pendingOutreach",
   }),
   page({
     id: "filegen",
@@ -486,17 +470,6 @@ export const CORE_NAV_CATALOG = Object.freeze([
     workspace: "agents",
     stripOrder: 50,
   }),
-  page({
-    id: "approvals",
-    path: "/approvals",
-    label: "Approvals",
-    icon: <RuleIcon />,
-    sidebarGroup: "Agents",
-    menu: "Agents",
-    workspace: "agents",
-    stripOrder: 70,
-    badge: "pendingApprovals",
-  }),
 
   page({
     id: "plugins",
@@ -531,16 +504,6 @@ export const CORE_NAV_CATALOG = Object.freeze([
   }),
 
   softwarePage({
-    id: "voice-chat",
-    path: "/voice-chat",
-    label: "Voice",
-    icon: <RecordVoiceOverIcon />,
-    sidebarGroup: "Main",
-    menu: "Chat",
-    workspace: "chat",
-    stripOrder: 20,
-  }),
-  softwarePage({
     id: "training",
     path: "/training",
     label: "Training",
@@ -568,26 +531,6 @@ export const CORE_NAV_CATALOG = Object.freeze([
     sidebarGroup: "Main",
     menu: "File",
     workspace: "library",
-    stripOrder: 50,
-  }),
-  softwarePage({
-    id: "wordpress-sites",
-    path: "/wordpress/sites",
-    label: "WordPress Sites",
-    icon: <WebAssetIcon />,
-    sidebarGroup: "Work",
-    menu: "Work",
-    workspace: "work",
-    stripOrder: 40,
-  }),
-  softwarePage({
-    id: "wordpress-pages",
-    path: "/wordpress/pages",
-    label: "WordPress Pages",
-    icon: <DescriptionIcon />,
-    sidebarGroup: "Work",
-    menu: "Work",
-    workspace: "work",
     stripOrder: 50,
   }),
   softwarePage({

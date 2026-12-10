@@ -39,6 +39,8 @@ data/video_editor_session.json.migrated
 data/ab_tests/
 data/autoresearch/
 data/active_model.json
+data/decisions/
+data/pages/
 data/rag_experiment_config.json
 data/rag_experiment_config.json.tmp
 
@@ -76,6 +78,8 @@ data/interconnector/
 data/updater/
 # Half of an atomic synced-file write, left only if the process died mid-write
 *.sync-tmp
+# File list written at release time for installs without .git (scripts/build_sync_manifest.py)
+/.sync-manifest
 data/outreach/
 data/docstore.json
 data/index_store.json
@@ -287,6 +291,7 @@ data/.swarm_internal_secret
 data/.upscaling_internal_secret
 data/.vision_pipeline_internal_secret
 data/cast_refs/
+data/cast_ref_processing/
 
 # Per-clone check_portable.sh lists — the names and patterns they hold must stay
 # out of the public file that enforces them. See CONTRIBUTING.md.
@@ -340,6 +345,10 @@ data/documents_windows_v2_state.json
 data/sticky_notes_state.json
 # Pre-migration copies of the file-backed index, kept on disk after the pgvector move
 data/_pre_pgvector_backup/
+# Remote Access runtime state: paired phones, the home-network certificate and key,
+# the Tailscale programs and this machine's Tailscale identity
+plugins/remote_access/data/
+
 # Per-install plugin manifest overrides (merged over plugin.json at load)
 plugins/*/plugin.local.json
 

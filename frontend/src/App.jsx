@@ -67,18 +67,16 @@ const WordPressPagesPage = lazyWithReload(() => import("./pages/WordPressPagesPa
 const StickyNotesPage = lazyWithReload(() => import("./pages/StickyNotesPage"));
 const DevToolsPage = lazyWithReload(() => import("./pages/DevToolsPage"));
 const PluginsPage = lazyWithReload(() => import("./pages/PluginsPage"));
+const RemoteAccessPage = lazyWithReload(() => import("./pages/RemoteAccessPage"));
 const ConnectionsPage = lazyWithReload(() => import("./pages/ConnectionsPage"));
-const SocialAccountsPage = lazyWithReload(() => import("./pages/SocialAccountsPage"));
-const SocialPostsPage = lazyWithReload(() => import("./pages/SocialPostsPage"));
-const ApprovalsPage = lazyWithReload(() => import("./pages/ApprovalsPage"));
 const SwarmPage = lazyWithReload(() => import("./pages/SwarmPage"));
 const AutoresearchPage = lazyWithReload(() => import("./pages/AutoresearchPage"));
 const OutreachPage = lazyWithReload(() => import("./pages/OutreachPage"));
-const VoiceChatPage = lazyWithReload(() => import("./pages/VoiceChatPage"));
 const SystemMapPage = lazyWithReload(() => import("./pages/SystemMapPage"));
 const SelfImprovementPage = lazyWithReload(() => import("./pages/SelfImprovementPage"));
 const FilmCrewPage = lazyWithReload(() => import("./pages/FilmCrewPage"));
 const MusicVideoPage = lazyWithReload(() => import("./pages/MusicVideoPage"));
+const LongTakePage = lazyWithReload(() => import("./pages/LongTakePage"));
 const CastStudioPage = lazyWithReload(() => import("./pages/CastStudioPage"));
 const CastMemberPage = lazyWithReload(() => import("./pages/CastMemberPage"));
 import Sidebar from "./components/layout/Sidebar";
@@ -104,6 +102,17 @@ import FloatingChatProvider from "./components/chat/FloatingChatProvider";
 import KeyboardShortcutsOverlay from "./components/common/KeyboardShortcutsOverlay";
 import DidYouKnowTip from "./components/common/DidYouKnowTip";
 import useUncleNotifications from "./hooks/useUncleNotifications";
+
+// Old links to the Approvals page (?tab=code, ?tab=chat_tools, ?tab=outreach) land where that card went.
+function ApprovalsRedirect() {
+  const tab = new URLSearchParams(useLocation().search).get("tab");
+  const to = { code: "/self-improvement", chat_tools: "/tools" }[tab] || "/outreach";
+  return <Navigate to={to} replace />;
+}
+
+function RedirectKeepingQuery({ to }) {
+  return <Navigate to={`${to}${useLocation().search}`} replace />;
+}
 
 function UncleNotificationListener() {
   useUncleNotifications();
@@ -604,11 +613,7 @@ const AppContainer = () => {
                       />
                       <Route
                         path="/voice-chat"
-                        element={
-                          <AppLayout>
-                            <VoiceChatPage />
-                          </AppLayout>
-                        }
+                        element={<Navigate to="/settings#settings-voice-status" replace />}
                       />
                       <Route
                         path="/progress-test"
@@ -641,6 +646,16 @@ const AppContainer = () => {
                         }
                       />
                       <Route
+                        path="/remote-access"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <RemoteAccessPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
                         path="/connections"
                         element={
                           <AppLayout>
@@ -650,36 +665,14 @@ const AppContainer = () => {
                           </AppLayout>
                         }
                       />
-                      <Route
-                        path="/social/accounts"
-                        element={
-                          <AppLayout>
-                            <ErrorBoundary>
-                              <SocialAccountsPage />
-                            </ErrorBoundary>
-                          </AppLayout>
-                        }
-                      />
-                      <Route
-                        path="/social/posts"
-                        element={
-                          <AppLayout>
-                            <ErrorBoundary>
-                              <SocialPostsPage />
-                            </ErrorBoundary>
-                          </AppLayout>
-                        }
-                      />
-                      <Route
-                        path="/approvals"
-                        element={
-                          <AppLayout>
-                            <ErrorBoundary>
-                              <ApprovalsPage />
-                            </ErrorBoundary>
-                          </AppLayout>
-                        }
-                      />
+                      {/* WordPress sites and pages are tabs of the Websites page; old links keep their query. */}
+                      <Route path="/wordpress/sites" element={<RedirectKeepingQuery to="/websites/wordpress" />} />
+                      <Route path="/wordpress/pages" element={<RedirectKeepingQuery to="/websites/wordpress/pages" />} />
+                      {/* Accounts and posts moved into the Outreach page; old links still land. */}
+                      <Route path="/social/accounts" element={<Navigate to="/outreach?accounts=1" replace />} />
+                      <Route path="/social/posts" element={<Navigate to="/outreach?view=history" replace />} />
+                      {/* The Approvals page was split up: outreach and posts on Outreach, held code on Self-Improvement, chat tools on Agent Tools. */}
+                      <Route path="/approvals" element={<ApprovalsRedirect />} />
                       <Route
                         path="/swarm"
                         element={
@@ -706,6 +699,16 @@ const AppContainer = () => {
                           <AppLayout>
                             <ErrorBoundary>
                               <FilmCrewPage />
+                            </ErrorBoundary>
+                          </AppLayout>
+                        }
+                      />
+                      <Route
+                        path="/long-take"
+                        element={
+                          <AppLayout>
+                            <ErrorBoundary>
+                              <LongTakePage />
                             </ErrorBoundary>
                           </AppLayout>
                         }
@@ -777,7 +780,7 @@ const AppContainer = () => {
                         }
                       />
                       <Route
-                        path="/wordpress/sites"
+                        path="/websites/wordpress"
                         element={
                           <AppLayout>
                             <WordPressSitesPage />
@@ -785,7 +788,7 @@ const AppContainer = () => {
                         }
                       />
                       <Route
-                        path="/wordpress/pages"
+                        path="/websites/wordpress/pages"
                         element={
                           <AppLayout>
                             <WordPressPagesPage />

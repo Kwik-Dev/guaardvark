@@ -145,7 +145,7 @@ def _invoke_list(client, *extra):
 def test_music_video_list_resolves_the_output_document():
     result = _invoke_list(_OutputFakeClient())
     assert result.exit_code == 0, result.output
-    row = json.loads(result.output)[0]
+    row = json.loads(result.stdout)[0]
     assert row["output_document_id"] == 7
     assert row["output_filename"] == "arrangement_abc.mp4"
     assert row["output_path"] == "Videos/arrangement_abc.mp4"
@@ -161,7 +161,7 @@ def test_music_video_list_tolerates_a_missing_output_document():
 
     result = _invoke_list(_MissingDoc())
     assert result.exit_code == 0, result.output
-    row = json.loads(result.output)[0]
+    row = json.loads(result.stdout)[0]
     assert row["output_document_id"] == 7
     assert row["output_filename"] == ""
     assert row["output_url"] == "/api/files/document/7/download"
@@ -170,6 +170,6 @@ def test_music_video_list_tolerates_a_missing_output_document():
 def test_music_video_list_full_keeps_the_raw_records():
     result = _invoke_list(_OutputFakeClient(), "--full")
     assert result.exit_code == 0, result.output
-    row = json.loads(result.output)[0]
+    row = json.loads(result.stdout)[0]
     assert "clips" in row and "cut_plan" in row
     assert "output_filename" not in row

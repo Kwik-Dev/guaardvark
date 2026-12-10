@@ -651,28 +651,8 @@ def set_job_priority_route():
     return success_response({"job_priority_enabled": get_job_priority_enabled()})
 
 
-@settings_bp.route("/embed_recipe", methods=["GET"])
-def get_embed_recipe_route():
-    """Whether generated pictures and clips carry their settings inside the
-    file (backend/utils/embedded_recipe.py). On by default."""
-    from backend.utils.settings_utils import get_embed_recipe_enabled
-
-    return success_response({"embed_recipe_in_files": get_embed_recipe_enabled()})
-
-
-@settings_bp.route("/embed_recipe", methods=["POST"])
-def set_embed_recipe_route():
-    payload = request.get_json(silent=True) or {}
-    enabled = payload.get("embed_recipe_in_files")
-    if not isinstance(enabled, bool):
-        return error_response('Send {"embed_recipe_in_files": true} or false.', 400)
-    from backend.utils.settings_utils import set_embed_recipe_enabled
-
-    return success_response({"embed_recipe_in_files": set_embed_recipe_enabled(enabled)})
-
-
 def _commercial_safe_payload() -> dict:
-    """The switch and the licences acknowledged so far, newest first."""
+    """The switch and the licenses acknowledged so far, newest first."""
     from backend.services import model_license
 
     acks = [{"key": key, **value} for key, value in model_license.acknowledged().items()]
@@ -683,7 +663,7 @@ def _commercial_safe_payload() -> dict:
 @settings_bp.route("/commercial_safe_models", methods=["GET"])
 def get_commercial_safe_models_route():
     """Commercial-safe models: whether only commercially licensed models install and run,
-    and which licences with conditions the person has acknowledged (services/model_license.py)."""
+    and which licenses with conditions the person has acknowledged (services/model_license.py)."""
     return success_response(_commercial_safe_payload())
 
 
@@ -701,10 +681,10 @@ def set_commercial_safe_models_route():
 
 @settings_bp.route("/commercial_safe_models/acknowledge", methods=["POST"])
 def acknowledge_commercial_license_route():
-    """Record "I meet these conditions" (or "I've checked this licence") for one
-    licence. Body: {key}, as a refusal or a model row names it. The key must be
-    one a model on this install carries with a licence that can be acknowledged;
-    what is stored about it is the server's own licence record."""
+    """Record "I meet these conditions" (or "I've checked this license") for one
+    license. Body: {key}, as a refusal or a model row names it. The key must be
+    one a model on this install carries with a license that can be acknowledged;
+    what is stored about it is the server's own license record."""
     payload = request.get_json(silent=True) or {}
     from backend.services import model_license
 
@@ -721,7 +701,7 @@ def revoke_commercial_license_route():
     payload = request.get_json(silent=True) or {}
     key = payload.get("key")
     if not isinstance(key, str) or not key.strip():
-        return error_response("A licence key is required.", 400)
+        return error_response("A license key is required.", 400)
     from backend.services import model_license
 
     model_license.revoke(key)
@@ -791,6 +771,59 @@ def set_rules_enabled():
     from backend.services.brain_state import refresh_chat_prompts
     refresh_chat_prompts()
     return success_response({"rules_enabled": enabled})
+
+
+def _save_settings(values: dict) -> None:
+    for key, value in values.items():
+        row = db.session.get(Setting, key)
+        if row:
+            row.value = value
+        else:
+            db.session.add(Setting(key=key, value=value))
+    db.session.commit()
+
+
+def _context_cards_state() -> dict:
+    from backend.services import context_cards, page_store
+
+    context_cards.forget_settings()
+    page_store._setting_cache.clear()
+    return {"enabled": context_cards.enabled(), "page_store": page_store.enabled(),
+            "about_you": context_cards.about_text(), "about_max": context_cards.ABOUT_CHARS}
+
+
+@settings_bp.route("/context_cards", methods=["GET"])
+def get_context_cards():
+    """The chat's cards (About you, Project Now, Index) and its lookup over earlier chats and outputs, and
+    the About-you text. Default: off."""
+    return success_response(_context_cards_state())
+
+
+@settings_bp.route("/context_cards", methods=["POST"])
+def set_context_cards():
+    if not request.is_json:
+        return error_response("Request must be JSON")
+    data = request.get_json() or {}
+    from backend.services import context_cards
+
+    values = {}
+    if "enabled" in data:
+        on = bool(data.get("enabled"))
+        values[context_cards.SETTING] = "true" if on else "false"
+        if on:
+            # The Index card and the lookup read the page store.
+            values["context_page_store"] = "true"
+    if "about_you" in data:
+        values[context_cards.ABOUT_SETTING] = str(data.get("about_you") or "").strip()[:context_cards.ABOUT_CHARS]
+    if not values:
+        return error_response("Nothing to change: send enabled or about_you")
+    try:
+        _save_settings(values)
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Failed to save context cards settings: {e}", exc_info=True)
+        return error_response("Failed to update setting", status_code=500)
+    return success_response(_context_cards_state())
 
 
 @settings_bp.route("/plan_mode_default", methods=["GET"])
@@ -1455,15 +1488,18 @@ def set_music_directory():
 def get_index_profiles():
     """List index profiles, their activation state, and each projection's real size."""
     try:
-        from backend.services.index_profiles import load_profiles
+        from backend.services.index_profiles import load_profiles, retire_unbuilt
+        retire_unbuilt()
         profiles = load_profiles()
     except Exception as e:
         current_app.logger.error(f"Failed to load index profiles: {e}")
         return error_response("Failed to load index profiles", status_code=500)
 
+    from backend.services.index_profiles import BASE_PROFILE, CONSUMERS, build_state, profile_for
     out = []
     for p in profiles:
         entry = p.to_dict()
+        entry["base"] = p.name == BASE_PROFILE
         # Report what the projection actually holds rather than whether it is
         # configured: a profile can be active and still have nothing indexed.
         try:
@@ -1471,6 +1507,13 @@ def get_index_profiles():
             entry["projection"] = vector_store_stats(profile=p.name)
         except Exception as e:
             entry["projection"] = {"error": str(e)[:160]}
+        build = build_state(p.name)
+        entry["build"] = {k: v for k, v in build.items() if k not in ("generation", "chain")}
+        # Who reads this projection right now (chat, mcp); the base serves
+        # every consumer whose own profile is off or not built yet.
+        entry["read_by"] = [c for c, name in CONSUMERS.items()
+                            if (profile_for(c) or BASE_PROFILE) == p.name]
+        entry["reader_of"] = [c for c, name in CONSUMERS.items() if name == p.name]
         out.append(entry)
     return success_response({"profiles": out})
 
@@ -1507,11 +1550,29 @@ def set_index_profiles():
                 profiles.append(incoming)
             save_profiles(profiles)
 
+        refused = {}
         if isinstance(data.get("active"), list):
-            set_active([str(n) for n in data["active"]])
+            from backend.services.index_profile_builds import BuildRefused, start_build, stop_build
+            known = {p.name for p in load_profiles()}
+            before = {p.name for p in load_profiles() if p.active}
+            wanted = {str(n) for n in data["active"]} & known
+            # Switching a profile on builds it (its build record exists before
+            # the profile reads as on); switching it off stops keeping it.
+            for name in sorted(wanted - before):
+                try:
+                    start_build(name)
+                except BuildRefused as e:
+                    refused[name] = str(e)
+            set_active(sorted(wanted - set(refused)))
+            after = {p.name for p in load_profiles() if p.active}
+            for name in sorted(before - after):
+                stop_build(name)
 
         from backend.services.index_profiles import load_profiles as reload_profiles
-        return success_response({"profiles": [p.to_dict() for p in reload_profiles()]})
+        body = {"profiles": [p.to_dict() for p in reload_profiles()]}
+        if refused:
+            return error_response(" ".join(refused.values()), status_code=409, data={**body, "refused": refused})
+        return success_response(body)
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Failed to update index profiles: {e}", exc_info=True)
@@ -1526,18 +1587,32 @@ def rebuild_index_profile(name):
     source of truth and dropping a derived table must not remove a document.
     """
     try:
-        from backend.services.index_profiles import get_profile
-        if get_profile(name) is None:
+        from backend.services.index_profiles import BASE_PROFILE, get_profile
+        profile = get_profile(name)
+        if profile is None:
             return error_response(f"Unknown profile '{name}'", status_code=404)
+        if name != BASE_PROFILE and profile.active:
+            # A profile that is on is rebuilt from the registry at once.
+            from backend.services.index_profile_builds import BuildRefused, start_build
+            try:
+                start_build(name)
+            except BuildRefused as e:
+                return error_response(str(e), status_code=409)
+            return success_response({"profile": name, "dropped": True, "building": True,
+                                     "note": "Projection cleared and being rebuilt from the registry."})
         from backend.services.indexing_service import drop_vector_store
         result = drop_vector_store(profile=name)
+        if name != BASE_PROFILE:
+            from backend.services.index_profiles import update_build
+            update_build(name, status="off", generation=None)
         if result.get("error"):
             return error_response(f"Could not drop projection: {result['error']}", status_code=500)
         return success_response({
             "profile": name,
             "dropped": result.get("dropped", False),
             "table": result.get("table"),
-            "note": "Projection cleared. Re-index documents to rebuild it.",
+            "note": ("Projection cleared. Re-index documents to rebuild it." if name == BASE_PROFILE
+                     else "Projection cleared. Switch the profile on to build it again."),
         })
     except Exception as e:
         current_app.logger.error(f"Failed to rebuild profile {name}: {e}", exc_info=True)
@@ -1576,12 +1651,6 @@ SETTINGS_REGISTRY: "OrderedDict[str, dict]" = OrderedDict([
         "set": None,
         "type": "bool",
         "description": "Rank waiting work by job class (job_arbiter).",
-    }),
-    ("embed_recipe", {
-        "get": lambda: _scalar(_view_data(get_embed_recipe_route)),
-        "set": None,
-        "type": "bool",
-        "description": "Write generation settings inside the produced file.",
     }),
     ("commercial_safe_models", {
         "get": lambda: (_view_data(get_commercial_safe_models_route) or {}).get("commercial_safe_models"),
@@ -1624,6 +1693,12 @@ SETTINGS_REGISTRY: "OrderedDict[str, dict]" = OrderedDict([
         "set": None,
         "type": "bool",
         "description": "This machine runs ComfyUI itself (external lifecycle).",
+    }),
+    ("context_cards", {
+        "get": lambda: (_view_data(get_context_cards) or {}).get("enabled"),
+        "set": None,
+        "type": "bool",
+        "description": "The chat's cards (About you, Project Now, Index) and its lookup over earlier chats.",
     }),
     ("chat_keep_ready", {
         "get": lambda: (_view_data(get_chat_keep_ready) or {}).get("enabled"),

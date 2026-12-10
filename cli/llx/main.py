@@ -34,6 +34,8 @@ from llx.commands.music_video import music_video_app
 from llx.commands.style import style_app
 from llx.commands.film_crew import film_crew_app
 from llx.commands.varkvid import varkvid_app
+from llx.commands.long_take import long_take_app
+from llx.commands.bridge import bridge_app
 from llx.commands.gif import gif
 from llx.commands.launch import launch
 from llx.commands.quality import quality_app
@@ -235,6 +237,8 @@ app.add_typer(music_video_app, name="music-video", rich_help_panel=_CREATE)
 app.add_typer(style_app, name="style", rich_help_panel=_CREATE)
 app.add_typer(film_crew_app, name="film-crew", rich_help_panel=_CREATE)
 app.add_typer(varkvid_app, name="varkvid", rich_help_panel=_CREATE)
+app.add_typer(long_take_app, name="long-take", rich_help_panel=_CREATE)
+app.add_typer(bridge_app, name="bridge", rich_help_panel=_CREATE)
 app.command("gif", rich_help_panel=_CREATE)(gif)
 app.add_typer(quality_app, name="quality", rich_help_panel=_SYSTEM)
 app.add_typer(outreach_app, name="outreach", rich_help_panel=_AGENTS)
@@ -293,6 +297,18 @@ def main(
     ),
 ):
     set_global_opts(server=server, json_out=json_out, timeout=timeout, verbose=verbose, quiet=quiet)
+    # --server given to the subcommand instead of the root also skips the note.
+    server_flag = any(a == "--server" or a.startswith("--server=") for a in sys.argv[1:])
+    if not server and not server_flag and not quiet and not ctx.resilient_parsing:
+        # On stderr, so --json output on stdout stays parseable.
+        try:
+            from llx.config import server_choice_note
+
+            note = server_choice_note()
+        except Exception:
+            note = None
+        if note:
+            typer.echo(note, err=True)
     if theme:
         from llx.theme import set_active_theme, THEMES, _VIRTUAL_THEMES
         if not set_active_theme(theme):

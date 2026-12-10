@@ -29,6 +29,7 @@ from backend.services.video_generation_router import (
 )
 from backend.services.gpu_resource_coordinator import get_gpu_coordinator
 from backend.utils.path_guard import PathEscapesRoot, contained
+from backend.utils.clock import iso_local
 from backend.services.job_types import RenderErrorKind
 from backend.services.comfyui_prompt_owner import job_owner
 from backend.utils.prompt_enhancer import video_enhance_level
@@ -676,6 +677,7 @@ class BatchVideoGenerator:
         status.metadata = dict(status.metadata or {})
         status.metadata.pop("pause_requested", None)
         status.metadata.pop("gpu_wait_reason", None)
+        status.metadata.pop("idle_services", None)
         status.current_item = None
         self._save_metadata(status)
         logger.info(f"Batch {status.batch_id} paused "
@@ -779,6 +781,22 @@ class BatchVideoGenerator:
             if r.video_path and (r.review or {}).get("state") == NEEDS_REVIEW
         }
 
+    @staticmethod
+    def _clip_prompts(status: BatchVideoStatus) -> Dict[str, str]:
+        """The prompt each finished clip was rendered from, by file name, from the batch's retry data
+        (prompts paired with item ids), so its Documents row can be found by what it shows."""
+        data = status.retry_data or {}
+        ids = data.get("item_ids") or []
+        prompts = data.get("prompts") or []
+        by_item = {i: p for i, p in zip(ids, prompts) if p}
+        if data.get("prompt"):
+            by_item.update({i: data["prompt"] for i in ids if i not in by_item})
+        out: Dict[str, str] = {}
+        for r in status.results or []:
+            if r.success and r.video_path and by_item.get(r.item_id):
+                out[Path(r.video_path).name] = by_item[r.item_id]
+        return out
+
     def _register_videos(self, status: BatchVideoStatus, videos: List[Path], model: Optional[str]) -> None:
         """Register clips into the Documents/Files system. Never raises."""
         if not videos:
@@ -813,12 +831,19 @@ class BatchVideoGenerator:
                         Path(r.video_path).name for r in status.results
                         if r.success and r.video_path and (r.metadata or {}).get("has_audio") == "1"
                     }
+                    prompts = self._clip_prompts(status)
+                    meta = status.metadata or {}
+                    scope = {k: meta[k] for k in ("chat_session_id", "project_id") if meta.get(k) not in (None, "")}
                     for vid_file in videos:
+                        clip_meta = {**file_meta, "has_audio": vid_file.name in audio_clips}
+                        if prompts.get(vid_file.name):
+                            clip_meta["prompt"] = prompts[vid_file.name]
                         register_file(
                             physical_path=str(vid_file),
                             folder_name="Videos",
                             subfolder_name=batch_id,
-                            file_metadata={**file_meta, "has_audio": vid_file.name in audio_clips},
+                            file_metadata=clip_meta,
+                            scope=scope or None,
                         )
                     logger.info(f"Registered batch {batch_id} videos into Documents system")
                 finally:
@@ -1261,6 +1286,7 @@ class BatchVideoGenerator:
             GpuCapacityError,
             get_gate,
             gpu_wait_message,
+            ram_wait_idle_services,
         )
         from backend.services.job_types import JobKind
         from backend.services.video_model_registry import admission_vram_mb
@@ -1306,6 +1332,8 @@ class BatchVideoGenerator:
                 status.status = "queued"
             status.metadata = dict(status.metadata or {})
             status.metadata["gpu_wait_reason"] = wait_msg
+            # The footer offers a Stop for each (idle_services.py).
+            status.metadata["idle_services"] = ram_wait_idle_services(last_refusal)
             status.metadata["vram_free_mb"] = snap.get("free_mb")
             status.metadata["vram_need_mb"] = need_mb
             self._set_stage(status, "gpu_wait", current_item=None)
@@ -1327,6 +1355,7 @@ class BatchVideoGenerator:
                 ):
                     # Clear wait metadata once admitted.
                     status.metadata.pop("gpu_wait_reason", None)
+                    status.metadata.pop("idle_services", None)
                     if status.status == "paused":
                         self._mark_paused(status)
                         return
@@ -2550,8 +2579,8 @@ class BatchVideoGenerator:
                 "completed_videos": status.completed_videos,
                 "failed_videos": status.failed_videos,
                 "is_running": batch_id == running_id,
-                "start_time": status.start_time.isoformat() if status.start_time else None,
-                "end_time": status.end_time.isoformat() if status.end_time else None,
+                "start_time": iso_local(status.start_time),
+                "end_time": iso_local(status.end_time),
                 "display_name": (status.metadata or {}).get("display_name"),
                 "error": status.error,
                 # A running batch asked to pause, still on the clip it is finishing.

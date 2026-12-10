@@ -4,10 +4,10 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useUnifiedProgress } from '../contexts/UnifiedProgressContext';
 import {
   Box, Typography, Button, TextField, Card, CardMedia, CardContent,
-  CardActions, Chip, CircularProgress, Dialog, DialogTitle, DialogContent,
+  CardActions, Chip, CircularProgress,  Dialog, DialogTitle, DialogContent,
   DialogActions, Grid, IconButton, Tooltip, Divider, Link, LinearProgress, MenuItem,
-
 } from '@mui/material';
+import CollapsibleAlert from "../components/common/CollapsibleAlert";
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome';
 import RefreshIcon from '@mui/icons-material/Refresh';
@@ -25,7 +25,7 @@ import {
 } from '../api/productionService';
 import { SubjectThumb } from '../components/filmcrew/CastLibraryView';
 import DragDropImageUpload from '../components/filmcrew/DragDropImageUpload';
-import CollapsibleAlert from "../components/common/CollapsibleAlert";
+import RefProcessingStatus, { refProcessingActive, useRefProcessing } from '../components/filmcrew/RefProcessingStatus';
 import CastVoicePicker from '../components/filmcrew/CastVoicePicker';
 import TrainAdapterInstall from '../components/filmcrew/TrainAdapterInstall';
 import { TrainingOutcomeNotice, SmokeIdentityNotice } from '../components/filmcrew/CastTrainingNotes';
@@ -38,13 +38,15 @@ import useUnsavedChangesGuard from '../hooks/useUnsavedChangesGuard';
 import { CardWorkspace } from '../components/board';
 import { translate, useUiTranslation, Trans } from '../i18n';
 
-
 const POLL_MS = 5000;
 const POLL_CAP = 180; // 15 min safety cap on a generate/train poll loop
 // Follow-up poll for work that outlives POLL_CAP (training runs for hours) or
 // whose terminal event beat the worker's DB commit. Runs only while the member
 // still reads as training or has queued samples.
 const SETTLE_POLL_MS = 30000;
+// Re-read the member this often while its uploaded photos are being read, for
+// when live progress events do not arrive.
+const REF_PROCESSING_POLL_MS = 8000;
 
 const TERMINAL_JOB_STATUSES = ['complete', 'end', 'error', 'cancelled', 'failed'];
 
@@ -180,8 +182,8 @@ const CastMemberPage = () => {
   // True from Generate dispatch until samples settle / cancel — so Cancel is
   // available even while the worker is still in the LLM planning phase.
   const [generateActive, setGenerateActive] = useState(false);
-  // Number of reference shots to generate. 16 is the minimum where every angle
-  // (incl. profile right) appears; 32 is the fuller default.
+  // How many reference shots one Generate run appends. 16 is the minimum where
+  // every angle (incl. profile right) appears; 32 is the fuller default.
   const [genCount, setGenCount] = useState(32);
   const pollCount = useRef(0);
   const [regenTarget, setRegenTarget] = useState(null); // sample being regenerated
@@ -417,9 +419,11 @@ const CastMemberPage = () => {
       return true;
     };
 
-    // Find any job for this subject (samples or training)
+    // Find any job for this subject (samples or training). Reading uploaded
+    // photos has its own status line (useRefProcessing) and must not end a sample poll.
     const subjectMatch = procs.find((p) => {
       const ad = p.additional_data || p.metadata || p;
+      if (ad.operation === 'process_refs') return false;
       return String(ad.subject_id || ad.sample_subject_id || '') === String(subjectId);
     });
 
@@ -481,6 +485,15 @@ const CastMemberPage = () => {
     const id = setInterval(() => { refreshAll().catch(() => {}); }, SETTLE_POLL_MS);
     return () => clearInterval(id);
   }, [subjectId, polling, settling, refreshAll]);
+
+  // Photos uploaded here or in the New Subject dialog are read in the background.
+  const refProcessing = useRefProcessing(subject, () => { refreshAll().catch(() => {}); });
+  const readingPhotos = refProcessingActive(subject?.ref_processing);
+  useEffect(() => {
+    if (!subjectId || !readingPhotos) return undefined;
+    const id = setInterval(() => { refreshSubject().catch(() => {}); }, REF_PROCESSING_POLL_MS);
+    return () => clearInterval(id);
+  }, [subjectId, readingPhotos, refreshSubject]);
 
   // Returning to the tab picks up changes made elsewhere in the meantime
   // (another tab, a Film Crew run); the merge keeps any edit in progress.
@@ -739,10 +752,12 @@ const CastMemberPage = () => {
       if (data?.error === 'train_base_not_ready') {
         setError(data.message || data.train_status_note || t('cast.errors.trainBaseNotReady'));
       } else {
+        // The message is the sentence for a person; error is often a code.
         setError(
-          (typeof data?.error === 'string' ? data.error : null)
-          || data?.message
-          || (e.response?.status === 409 ? t('cast.errors.alreadyTraining') : t('cast.errors.trainFailed')),
+          data?.message
+          || (e.response?.status === 409 ? t('cast.errors.alreadyTraining') : null)
+          || (typeof data?.error === 'string' ? data.error : null)
+          || t('cast.errors.trainFailed'),
         );
       }
     } finally {
@@ -873,6 +888,8 @@ const CastMemberPage = () => {
         </Tooltip>
         {polling && <CircularProgress size={18} sx={{ ml: 1 }} />}
       </Box>
+
+      <RefProcessingStatus record={refProcessing} sx={{ maxWidth: 480, mb: 1 }} />
 
       {error && <CollapsibleAlert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>{error}</CollapsibleAlert>}
 
@@ -1188,7 +1205,7 @@ const CastMemberPage = () => {
               size="small"
               sx={{ minWidth: 90 }}
               disabled={busy || generateActive}
-              SelectProps={{ displayEmpty: true }}
+              slotProps={{ select: { displayEmpty: true } }}
             >
               <MenuItem value={16}>16</MenuItem>
               <MenuItem value={32}>32</MenuItem>

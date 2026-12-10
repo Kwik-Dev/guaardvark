@@ -1,0 +1,197 @@
+{
+  "title": "Long Take",
+  "subtitle": "One continuous shot, rendered in a single pass between pinned keyframes",
+  "cards": {
+    "take": "Take",
+    "player": "Finished take",
+    "filmstrip": "Keyframes"
+  },
+  "picker": {
+    "label": "Take",
+    "new": "New take",
+    "untitled": "Untitled take",
+    "seconds": "{{seconds}} s"
+  },
+  "form": {
+    "brief": "Brief",
+    "briefHelp": "What the shot shows from its first frame to its last",
+    "duration": "Length (s)",
+    "durationHelp": "{{min}} to {{max}} s; one keyframe every {{step}} s",
+    "look": "Look",
+    "lookHelp": "Optional: light, palette, art style",
+    "camera": "Camera",
+    "plan": "Plan take",
+    "planning": "Planning…",
+    "replan": "Plan again",
+    "motion": "Motion, one text for the whole take",
+    "motionHelp": "What moves during the take, camera first. The video model gets this one text for the whole take.",
+    "opensOn": "Opens on",
+    "endsOn": "Ends on",
+    "choosePicture": "Choose a picture…",
+    "clearPicture": "Remove this picture",
+    "endsOnHelp": "A push-in is built backward from the picture it ends on, so a take that pushes in joins it cleanly.",
+    "opensOnHelp": "A pull-back is built forward from the picture it opens on.",
+    "pickOpening": "Choose the picture the take opens on",
+    "pickClosing": "Choose the picture the take ends on",
+    "shape": "Shape"
+  },
+  "facts": "{{seconds}} s · {{keyframes}} keyframes · {{width}}×{{height}}",
+  "speed": {
+    "label": "Render speed",
+    "lightning": "Lightning",
+    "standard": "Standard",
+    "lightningMissing": "The Lightning LoRAs are not installed, so a Lightning take renders at standard steps."
+  },
+  "keyframeModel": {
+    "label": "Keyframe model",
+    "noLora": "The chosen cast has no LoRA for this model",
+    "nestNote": "This camera move builds its keyframes outward from one picture: {{model}} renders that picture, and {{painter}} paints the surroundings in the others."
+  },
+  "cast": {
+    "label": "Cast",
+    "none": "None",
+    "empty": "No Cast Library member has a trained LoRA",
+    "noSharedModel": "Has no LoRA for a model the chosen cast shares",
+    "note": "Cast LoRAs shape the keyframes. The video model has no LoRA for a face, so it can drift between keyframes."
+  },
+  "actions": {
+    "makeKeyframes": "Make keyframes",
+    "renderTake": "Render take",
+    "keyframesNeeded_one": "{{count}} keyframe still needs its picture.",
+    "keyframesNeeded_other": "{{count}} keyframes still need their pictures.",
+    "keyframesReady": "Every keyframe has its picture.",
+    "download": "Download",
+    "stop": "Stop",
+    "replan": "Plan again",
+    "replanConfirm": "Plan again from the brief? The plan and its generated keyframes are replaced. Pictures you put at the start or end are kept.",
+    "replanConfirmLabel": "Plan again",
+    "deleteTake": "Delete take",
+    "deleteTakeConfirm": "Delete this take? Its plan, keyframes and rendered video are deleted from disk."
+  },
+  "status": {
+    "new": "Not planned yet",
+    "planned": "Planned",
+    "keyframes_ready": "Keyframes ready",
+    "ready": "Ready",
+    "done": "Take rendered",
+    "failed": "Failed",
+    "running": "Running",
+    "stopped": "Stopped"
+  },
+  "progress": {
+    "plan": "Planning the shot · {{elapsed}}",
+    "keyframes": "Making keyframes: {{done}} of {{total}} have a picture · {{elapsed}}",
+    "segments": "Rendering the take · {{elapsed}}",
+    "join": "Joining the clips · {{elapsed}}",
+    "segmentsOf": "Rendering the take · {{elapsed}} of about {{estimate}}",
+    "queued": "Waiting for a worker · {{elapsed}}",
+    "phase": {
+      "gpu_wait": "Waiting for the GPU",
+      "sampling": "The video model is sampling",
+      "tone": "Evening out brightness",
+      "retime": "Evening out the zoom",
+      "measure": "Measuring jumps"
+    }
+  },
+  "player": {
+    "empty": "The take plays here once it is rendered.",
+    "cleared": "The plan changed since the last render. Render the take again to see it.",
+    "stale": "The plan changed after this render. This is the last rendered take.",
+    "staleChip": "Out of date",
+    "jump": "Jump at {{time}}: {{ratio}}× the motion around it",
+    "join": "Keyframe join at {{time}}: {{ratio}}× the motion around it",
+    "jumpsNone": "Marks show keyframe joins and the hardest jumps measured in this take. None is above {{ratio}}×.",
+    "jumpsSome_one": "Marks show keyframe joins and the hardest jumps measured in this take. {{count}} is above {{ratio}}×.",
+    "jumpsSome_other": "Marks show keyframe joins and the hardest jumps measured in this take. {{count}} are above {{ratio}}×."
+  },
+  "strip": {
+    "empty": "Plan a take, or pick one, to see its keyframes.",
+    "noPlan": "This take has no plan yet.",
+    "noPicture": "No picture yet",
+    "at": "{{seconds}} s",
+    "stretch": "{{seconds}} s",
+    "noMotion": "No motion written",
+    "editMotion": "Click to edit what moves in this stretch",
+    "menu": "Keyframe actions",
+    "hint": "Drag a keyframe to move it. Right-click one for more.",
+    "note": "The planner's note for this stretch. The take is rendered from the Motion text."
+  },
+  "keyframeStatus": {
+    "done": "Ready",
+    "pending": "Needs picture",
+    "stale": "Out of date",
+    "running": "Making",
+    "failed": "Failed"
+  },
+  "source": {
+    "file": "Your picture",
+    "render": "Generated",
+    "nest": "Generated around its neighbor"
+  },
+  "menu": {
+    "changePicture": "Change picture…",
+    "editDescription": "Edit description…",
+    "regenerate": "Regenerate",
+    "generate": "Generate from description",
+    "insertBefore": "Insert keyframe before…",
+    "insertAfter": "Insert keyframe after…",
+    "delete": "Delete…"
+  },
+  "dialogs": {
+    "pickPicture": "Choose a picture for keyframe {{number}}",
+    "descriptionTitle": "Keyframe {{number}} description",
+    "descriptionLabel": "What the picture shows at this moment",
+    "motionTitle": "Motion from {{from}} s to {{to}} s",
+    "motionLabel": "What moves during this stretch, camera first",
+    "insertTitle": "New keyframe at {{seconds}} s",
+    "insertNote": "The take becomes {{seconds}} s long.",
+    "save": "Save",
+    "insert": "Insert",
+    "deleteWithFile": "Delete keyframe {{number}}? Its picture file is deleted from disk and the take becomes {{seconds}} s long.",
+    "deleteNoFile": "Delete keyframe {{number}}? The take becomes {{seconds}} s long.",
+    "deleteConfirm": "Delete keyframe"
+  },
+  "errors": {
+    "list": "Could not load the takes",
+    "load": "Could not load this take"
+  },
+  "estimate": {
+    "minutes": "{{count}} min",
+    "hours": "{{hours}} h {{minutes}} min",
+    "measured": "About {{time}} on a {{vram}} GB card: this length was rendered at this speed.",
+    "scaled": "About {{time}} on a {{vram}} GB card, scaled from rendered takes. This length has not been rendered at this size.",
+    "standard": "About {{time}} on a {{vram}} GB card. No take has been rendered at Standard; the figure is scaled from single clips.",
+    "rendered": "{{seconds}} s is the longest take that has been rendered",
+    "renderReplaces": "Rendering replaces the whole take."
+  },
+  "zoom": {
+    "label": "Closer per keyframe (×)",
+    "help": "{{total}}× over this take. Only {{default}} has been rendered.",
+    "anchor": "Travels toward",
+    "anchors": {
+      "center": "Center",
+      "top": "Top",
+      "bottom": "Bottom",
+      "left": "Left",
+      "right": "Right",
+      "topLeft": "Top left",
+      "topRight": "Top right",
+      "bottomLeft": "Bottom left",
+      "bottomRight": "Bottom right",
+      "custom": "Custom ({{x}}, {{y}})"
+    }
+  },
+  "shift": {
+    "label": "Travel per keyframe (share of the frame)",
+    "help": "{{total}}× the frame over this take. Only {{default}} has been rendered."
+  },
+  "size": {
+    "label": "Size",
+    "quick": "Quick",
+    "draft": "Draft",
+    "full": "Full",
+    "quickHelp": "{{width}}×{{height}}: the fastest look at the move. A take can be switched to a larger size and rendered again from the same keyframes.",
+    "draftHelp": "{{width}}×{{height}}: a fast look at the move. A take can be switched to a larger size and rendered again from the same keyframes.",
+    "fullHelp": "{{width}}×{{height}}: the finished size."
+  }
+}

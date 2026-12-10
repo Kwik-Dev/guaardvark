@@ -283,3 +283,46 @@ def test_ingest_folder_keeps_its_layout(tmp_path):
     assert {"name": "research", "parent_path": ""} in folders
     assert {"name": "q3", "parent_path": "research"} in folders
     assert all("id" in d for d in done)
+
+
+# --- the --dry-run shims carry every option of the command they re-register ---
+#
+# `_fork/dry_run_gen.py` re-registers several upstream commands to add --dry-run.
+# A parameter the shim does not accept stays a typer OptionInfo and goes out in
+# the request body (audio tts and audio sfx both did), so pin the option sets.
+
+
+def test_the_dry_run_shims_declare_every_upstream_option():
+    import inspect
+
+    import typer
+    from llx.commands import audio as audio_commands
+    from llx.commands import videos as video_commands
+    from llx.commands._fork import dry_run_gen as shim
+
+    def option_names(fn):
+        return {
+            name for name, param in inspect.signature(fn).parameters.items()
+            if isinstance(param.default, typer.models.OptionInfo)
+        }
+
+    pairs = [
+        ("audio_tts", audio_commands.audio_tts),
+        ("audio_sfx", audio_commands.audio_sfx),
+        ("audio_music", audio_commands.audio_music),
+        ("videos_generate", video_commands.videos_generate),
+        ("videos_from_image", video_commands.videos_from_image),
+        ("videos_combine", video_commands.videos_combine),
+    ]
+    missing = {}
+    for shim_name, upstream in pairs:
+        shim_fn = getattr(shim, shim_name, None)
+        if shim_fn is None:
+            continue
+        gap = option_names(upstream) - option_names(shim_fn)
+        if gap:
+            missing[shim_name] = sorted(gap)
+    assert not missing, (
+        "these --dry-run shims would send a typer OptionInfo instead of a value: "
+        f"{missing}"
+    )

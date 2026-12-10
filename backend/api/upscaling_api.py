@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _license_details(refusal):
-    """error.details for a Commercial-safe models refusal: the licence the
+    """error.details for a Commercial-safe models refusal: the license the
     person can acknowledge to go ahead, when there is one."""
     from backend.services.model_license import refusal_details
     ack = refusal_details(refusal)
@@ -698,8 +698,9 @@ def _free_sibling_name(document, physical_path: Path, ext: str) -> tuple[Path, s
 
 def _file_beside(source_id: int, out_path: Path, doc_path: str) -> dict:
     """Add the upscaled file to the source document's folder."""
+    from datetime import datetime as _datetime
+
     from backend.models import Document as DBDocument, db
-    from backend.utils.clock import utcnow
 
     source = db.session.get(DBDocument, source_id)
     row = DBDocument(
@@ -709,7 +710,7 @@ def _file_beside(source_id: int, out_path: Path, doc_path: str) -> dict:
         type=out_path.suffix.lower(),
         size=out_path.stat().st_size,
         index_status="NOT_INDEXED",
-        uploaded_at=utcnow(),
+        uploaded_at=_datetime.now(),
     )
     db.session.add(row)
     db.session.commit()

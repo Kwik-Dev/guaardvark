@@ -21,20 +21,24 @@ from pydantic import BaseModel, Field, ConfigDict
 # Names only — this module keeps torch inside its methods, so importing it
 # here does not pull the ML stack into service startup.
 from backends.voice_gen_chatterbox import EMOTION_PRESETS
+from backends.voice_markup import ALL_EMOTION_NAMES, PauseSegment, parse_script, strip_markup
 from backends import voice_gen_chatterbox_mtl as chatterbox_mtl
+from backends import voice_gen_chatterbox_turbo as chatterbox_turbo
 from backends.kokoro_voices import UnknownVoice, check_voice_id
 from backends import saved_voices
+from backends import sing_in_voice
+from backends import voice_consent
 from backends.voice_consent import ConsentRequired, require_consent
 from service.bootstrap import bootstrap
 from service.config_loader import load_config, resolve_backend_url
 from service.dispatcher import BackendUnavailable, Dispatcher, Intent, NotWired
 from service.jobs import JobManager
 from service.orchestrator_client import OrchestratorClient
-from service.registration import register_output, spoken_display_name
+from service.registration import cover_display_name, register_output, spoken_display_name, sung_display_name
 
 logger = logging.getLogger(__name__)
 
-_EMOTION_PATTERN = "^(" + "|".join(sorted(EMOTION_PRESETS)) + ")$"
+_EMOTION_PATTERN = "^(?i)(" + "|".join(sorted(ALL_EMOTION_NAMES)) + ")$"
 
 # ---------- request models ---------------------------------------------------
 # Kept lenient at skeleton phase. Each backend tightens its own fields when wired.
@@ -75,8 +79,9 @@ class VoiceRequest(BaseModel):
     # backends/chatterbox_mtl_files.json. Anything but English needs the
     # optional Chatterbox Multilingual install.
     language: Optional[str] = Field(None, max_length=8)
-    # Chatterbox only: 'multilingual' speaks English with the multilingual model too.
-    chatterbox_model: Optional[str] = Field(None, pattern="^(english|multilingual)$")
+    # Chatterbox only: 'multilingual' speaks English with the multilingual model;
+    # 'turbo' uses the optional fast model with native reaction tags.
+    chatterbox_model: Optional[str] = Field(None, pattern="^(english|multilingual|turbo)$")
     output_format: str = Field("wav", pattern="^(wav|mp3)$")
     async_mode: bool = Field(False, alias="async")
     # With async: queue a job however short the text, so the caller always
@@ -117,6 +122,27 @@ class MusicRequest(BaseModel):
     # audio_sketch lets the planner lay out audio codes under that same text.
     direct: bool = False
     audio_sketch: bool = False
+    # ACE-Step 1.5: a new take of this recording, at its length, in style_prompt.
+    # Full path of an audio file in the uploads folder or this service's output folder.
+    cover_path: Optional[str] = Field(None, min_length=1)
+    # How closely the cover follows the recording, 0 (loosely) to 1 (closely).
+    cover_strength: Optional[float] = Field(None, ge=0.0, le=1.0)
+    # The recording's name in the library, for naming the cover; its file name otherwise.
+    cover_title: Optional[str] = Field(None, max_length=200)
+
+
+class SingRequest(BaseModel):
+    """A song's vocal re-sung in a saved voice (backends/sing_in_voice.py). Always a job."""
+    # Full path of an audio file in the uploads folder or this service's output folder.
+    song_path: str = Field(..., min_length=1)
+    # A saved voice, ``clone:<clip>``; built-in voices cannot sing.
+    voice_id: str = Field(..., min_length=1)
+    # Put the song's own notes back after the voice is changed (the WORLD vocoder step).
+    keep_melody: bool = True
+    # The song's name in the library, for naming the result; its file name otherwise.
+    title: Optional[str] = Field(None, max_length=200)
+    # False leaves the result out of the media library.
+    register: bool = True
 
 
 # ---------- app setup --------------------------------------------------------
@@ -232,21 +258,27 @@ _FX_RT_FACTOR = float(_async_cfg.get("fx_realtime_factor", 1.2))
 _ASYNC_ENABLED = bool(_async_cfg.get("enabled", True))
 
 
-def _finalize(result, intent: Intent | None = None, params: dict | None = None, register: bool = True) -> dict:
+def _finalize(result, intent: Intent | None = None, params: dict | None = None, register: bool = True,
+              display_name: str | None = None) -> dict:
     """Register the output and build the response dict. Shared by the inline
     path and the async worker so the shape is identical.
 
     Spoken clips are filed in their own subfolder under a name taken from their
-    text, so chat replies and narration don't bury the music and effects."""
+    text, so chat replies and narration don't bury the music and effects.
+    ``display_name`` is the name Files shows when the caller has one."""
     reg_cfg = _config.get("runtime", {}).get("registration", {})
     doc = None
     registration_error = None
     if reg_cfg.get("enabled", True) and register:
         backend_url = resolve_backend_url(reg_cfg.get("backend_url"))
-        subfolder = filename = None
+        subfolder, filename = None, display_name
         if intent == Intent.VOICE:
             subfolder = _config.get("runtime", {}).get("output", {}).get("voice_subdir", "Voice")
             filename = spoken_display_name((params or {}).get("text"), Path(result.path).suffix)
+        elif (params or {}).get("cover_path") and not filename:
+            # The recording's name in the library, or its file name.
+            title = params.get("cover_title") or Path(params["cover_path"]).stem
+            filename = cover_display_name(title, Path(result.path).suffix)
         doc = register_output(
             result,
             backend_url=backend_url,
@@ -274,10 +306,41 @@ def _finalize(result, intent: Intent | None = None, params: dict | None = None, 
 
 
 def _job_runner(intent_value: str, params: dict, progress_cb, cancel_event) -> dict:
+    if intent_value == sing_in_voice.JOB:
+        return _run_sing(params, progress_cb, cancel_event)
     result = _dispatcher.generate(
         Intent(intent_value), progress_cb=progress_cb, cancel_event=cancel_event, **params,
     )
     return _finalize(result, Intent(intent_value), params)
+
+
+def _song_roots() -> list[Path]:
+    """The folders a song to re-sing may be read from: the uploads folder (the
+    library) and this service's output folder."""
+    return [voice_consent.uploads_dir(), _out_dir]
+
+
+def _run_sing(params: dict, progress_cb, cancel_event) -> dict:
+    """The job behind POST /generate/sing. The song and the voice are checked
+    again here, and the voice once more when the card is free: consent may be
+    withdrawn while the job is queued or waits for the GPU."""
+    song = sing_in_voice.locate_song(params["song_path"], _song_roots())
+    voice_label = saved_voices.display_name(saved_voices.resolve(params["voice_id"]))
+
+    def work():
+        return sing_in_voice.run(
+            song, saved_voices.resolve(params["voice_id"]), _out_dir,
+            voice_id=params["voice_id"], voice_label=voice_label,
+            keep_melody=bool(params.get("keep_melody", True)),
+            progress_cb=progress_cb, cancel_event=cancel_event,
+        )
+
+    result = _dispatcher.run_transient(
+        sing_in_voice.JOB, sing_in_voice.reserve_mb(), work,
+        progress_cb=progress_cb, cancel_event=cancel_event,
+    )
+    name = sung_display_name(params.get("title") or song.stem, voice_label, Path(result.path).suffix)
+    return _finalize(result, register=bool(params.get("register", True)), display_name=name)
 
 
 _jobs = JobManager(
@@ -289,7 +352,11 @@ _jobs = JobManager(
 
 def _estimate_seconds(intent: Intent, params: dict) -> float:
     if intent == Intent.VOICE:
-        return len(params.get("text", "")) / max(_CHARS_PER_SEC_EST, 1.0)
+        raw_text = params.get("text", "")
+        spoken = strip_markup(raw_text)
+        parsed = parse_script(raw_text, keep_reactions=True)
+        pause_s = sum(it.duration_s for it in parsed.items if isinstance(it, PauseSegment))
+        return (len(spoken) / max(_CHARS_PER_SEC_EST, 1.0)) + pause_s
     if intent == Intent.MUSIC:
         return float(params.get("duration_s", 60.0)) * _MUSIC_RT_FACTOR
     if intent == Intent.FX:
@@ -396,6 +463,7 @@ def list_voices() -> dict[str, Any]:
         lambda voice_id: cached_hub_file(repo, kokoro_voices.voice_file(voice_id)) is not None
     )
     missing = chatterbox_mtl.missing_weights()
+    turbo_missing = chatterbox_turbo.missing_weights()
     return {
         "saved": saved_voices.list_voices(),
         "kokoro": {"default": catalog["default"], "groups": groups},
@@ -413,6 +481,11 @@ def list_voices() -> dict[str, Any]:
                 "missing": missing,
                 "install": {"id": chatterbox_mtl.INSTALL_ID, "name": chatterbox_mtl.INSTALL_NAME},
                 "languages": chatterbox_mtl.language_rows(),
+            },
+            "turbo": {
+                "installed": not turbo_missing,
+                "missing": turbo_missing,
+                "install": {"id": chatterbox_turbo.INSTALL_ID, "name": chatterbox_turbo.INSTALL_NAME},
             },
         },
     }
@@ -447,7 +520,11 @@ def _checked_voice_request(req: VoiceRequest) -> VoiceRequest:
     * a language Chatterbox does not speak, or one sent with a Kokoro voice
       (400), and one that needs Chatterbox Multilingual, or its language pack,
       before it is installed (409).
+
+    A request that names a language and no voice is spoken in the saved voice
+    that is that language's default (_with_language_default), when it has one.
     """
+    req = _with_language_default(req)
     if not req.reference_clip_path and saved_voices.is_saved_voice_id(req.voice_id):
         req = _with_saved_voice(req)
     _check_chatterbox_language(req)
@@ -471,6 +548,22 @@ def _checked_voice_request(req: VoiceRequest) -> VoiceRequest:
     return req
 
 
+def _with_language_default(req: VoiceRequest) -> VoiceRequest:
+    """The request with its language's default voice (backends/saved_voices.py)
+    named, when it names a language and no voice or clip. A named voice or
+    clip always wins, and Kokoro is left alone: it has no saved voices.
+    Without a default the request is unchanged, so it is spoken by the stock
+    voice as before."""
+    if req.reference_clip_path or req.voice_id or req.backend == "kokoro" or not req.language:
+        return req
+    try:
+        language = chatterbox_mtl.normalize_language(req.language)
+    except chatterbox_mtl.UnsupportedLanguage:
+        return req  # _check_chatterbox_language refuses it with the reason
+    voice_id = saved_voices.default_voice_for(language)
+    return req.model_copy(update={"voice_id": voice_id}) if voice_id else req
+
+
 def _with_saved_voice(req: VoiceRequest) -> VoiceRequest:
     """The request with its saved voice (backends/saved_voices.py) turned into
     the clip it names. Chatterbox speaks it whatever backend was asked for:
@@ -486,18 +579,19 @@ def _with_saved_voice(req: VoiceRequest) -> VoiceRequest:
 
 
 def _check_chatterbox_language(req: VoiceRequest) -> None:
-    """The Chatterbox language checks of _checked_voice_request."""
+    """The Chatterbox language and model checks of _checked_voice_request."""
     if not req.language and not req.chatterbox_model:
         return
     try:
         multilingual = chatterbox_mtl.wants_multilingual(req.model_dump())
     except chatterbox_mtl.UnsupportedLanguage as e:
         raise HTTPException(status_code=400, detail=str(e))
+    turbo = chatterbox_turbo.wants_turbo(req.model_dump())
     kokoro = req.backend == "kokoro" or (req.voice_id and not req.reference_clip_path)
     if kokoro:
-        if multilingual:
+        if multilingual or turbo:
             raise HTTPException(status_code=400, detail=(
-                "language and chatterbox_model choose Chatterbox's language; a Kokoro voice "
+                "language and chatterbox_model choose Chatterbox; a Kokoro voice "
                 "speaks the language it was made for. Pick a Kokoro voice in that language, "
                 "or use Chatterbox without a voice_id."))
         return
@@ -506,6 +600,12 @@ def _check_chatterbox_language(req: VoiceRequest) -> None:
         try:
             chatterbox_mtl.require_installed()
             chatterbox_mtl.require_language(chatterbox_mtl.normalize_language(req.language))
+        except WeightsNotInstalled as e:
+            raise HTTPException(status_code=409, detail=str(e))
+    elif turbo:
+        from backends.hub_weights import WeightsNotInstalled
+        try:
+            chatterbox_turbo.require_installed()
         except WeightsNotInstalled as e:
             raise HTTPException(status_code=409, detail=str(e))
 
@@ -608,9 +708,74 @@ def plan_music(req: MusicRequest) -> Any:
 
 @app.post("/generate/music")
 def generate_music(req: MusicRequest) -> Any:
+    if req.cover_path is not None:
+        req = _checked_cover_request(req)
     return _dispatch(Intent.MUSIC, req)
 
 
+# The longest song MusicRequest takes (duration_s). The longest cover measured:
+# 207.5 s, peak 19.84 GiB on a 24 GB card (2026-12-09).
+_COVER_LONGEST_S = 240.0
+
+
+def _checked_cover_request(req: MusicRequest) -> MusicRequest:
+    """A cover names ACE-Step 1.5 and a readable recording in the library no longer
+    than a song may be. Its length becomes the request's, so the job estimate and
+    the result match the recording. Refused with 400 before a job is queued."""
+    if req.model != "ace-step-1.5":
+        raise HTTPException(status_code=400, detail="Only ACE-Step 1.5 can cover a recording.")
+    try:
+        recording = sing_in_voice.locate_song(req.cover_path, _song_roots())
+    except sing_in_voice.SongNotAllowed as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        import soundfile
+        info = soundfile.info(str(recording))
+        length = info.frames / info.samplerate
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"'{recording.name}' could not be read as audio.")
+    if length > _COVER_LONGEST_S:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{recording.name}' is {length:.0f} s long; a cover can be at most {_COVER_LONGEST_S:.0f} s.")
+    return req.model_copy(update={"cover_path": str(recording), "duration_s": length})
+
+
+@app.post("/generate/sing")
+def generate_sing(req: SingRequest) -> Any:
+    """Re-sing a song's vocal in a saved voice, as a job to poll at /jobs/<id>.
+
+    Refused before a job is queued: a song outside the library folders (400),
+    a voice that is not a saved one (400), a saved voice whose clip has no
+    consent record (403), and a part that is not installed (409): the
+    separator weights, Chatterbox's S3Gen, or the package the melody step
+    imports. Nothing is downloaded to make a job runnable.
+    """
+    from backends.hub_weights import WeightsNotInstalled
+
+    try:
+        song = sing_in_voice.locate_song(req.song_path, _song_roots())
+    except sing_in_voice.SongNotAllowed as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        saved_voices.resolve(req.voice_id)
+    except saved_voices.UnknownSavedVoice as e:
+        raise HTTPException(status_code=400, detail=f"{e} Only a saved voice can sing.")
+    except ConsentRequired as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    try:
+        sing_in_voice.require_ready(req.keep_melody)
+    except (WeightsNotInstalled, sing_in_voice.MelodyStepUnavailable) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    params = req.model_dump(exclude_none=True)
+    params["song_path"] = str(song)
+    job_id = _jobs.submit(sing_in_voice.JOB, params)
+    return JSONResponse(status_code=202, content={
+        "mode": "async",
+        "job_id": job_id,
+        "status": "queued",
+        "poll_url": f"/jobs/{job_id}",
+    })
 @app.get("/view")
 def view_file(path: str) -> Any:
     """Stream a generated audio file over HTTP (remote-capable, mirrors ComfyUI's /view).

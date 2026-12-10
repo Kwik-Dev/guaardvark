@@ -52,8 +52,9 @@ DEFAULT_ALLOW_TOOLS: List[str] = ["update_memory", "delete_memory"]
 # Registered tools MCP clients are not offered. inpaint_image runs the same
 # edit as edit_image under a second name, kept for chat's slash commands and
 # turn router; a client choosing between two names for one operation gains
-# nothing.
-DEFAULT_DENY_TOOLS: List[str] = ["inpaint_image"]
+# nothing. search_context and read_context read the chat's page store, which
+# is off by default; they are chat's until offering them to clients is decided.
+DEFAULT_DENY_TOOLS: List[str] = ["inpaint_image", "search_context", "read_context"]
 
 class Toolset(NamedTuple):
     """A named slice of the exposed tools, for a client that wants one focused server."""
@@ -71,7 +72,7 @@ TOOLSETS: Dict[str, Toolset] = {
         ("generate_image", "edit_image", "outpaint_image", "remove_background",
          "generate_3d_model", "generate_animation", "generate_video", "generate_music_video", "analyze_video_style",
          "start_film_crew", "generate_music", "generate_speech", "get_generation_status",
-         "schedule_job", "scheduled_jobs"),
+         "cancel_generation", "schedule_job", "scheduled_jobs"),
     ),
     "knowledge": Toolset(
         "the user's indexed documents, Guaardvark's records and memory",
@@ -97,9 +98,9 @@ TOOLSETS: Dict[str, Toolset] = {
          "outreach_draft_post", "outreach_reject_draft", "request_publish"),
     ),
     "ops": Toolset(
-        "GPU state, logs, render status, scheduled jobs, swarms and self-improvement status",
-        ("inspect_gpu", "read_logs", "get_generation_status", "schedule_job", "scheduled_jobs",
-         "swarm_status", "self_improvement_status"),
+        "GPU state, logs, render status and cancel, scheduled jobs, swarms and self-improvement status",
+        ("inspect_gpu", "read_logs", "get_generation_status", "cancel_generation", "schedule_job",
+         "scheduled_jobs", "swarm_status", "self_improvement_status"),
     ),
     "desktop": Toolset(
         "the media player and, where mcp.json allows them, desktop and app control",

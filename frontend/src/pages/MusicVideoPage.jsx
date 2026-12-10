@@ -2213,7 +2213,7 @@ const MusicVideoPage = () => {
               </Collapse>
 
               {error && <CollapsibleAlert severity="error" onClose={() => setError(null)}>{formatUiError(error)}</CollapsibleAlert>}
-              <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode />
+              <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode needsGpu="musicVideo" />
               <Button variant="contained" onClick={handleCreate} disabled={busy || gpuSubmitBlocked}>
                 {busy ? <CircularProgress size={20} /> : (hasActiveGeneration ? t("musicVideo.create.addToQueue") : t("musicVideo.create.submit"))}
               </Button>

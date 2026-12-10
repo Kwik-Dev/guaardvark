@@ -18,10 +18,17 @@ def _make_router() -> SlashRouter:
     )
 
 
+# Catalogued upstream for a command whose REPL app has not landed yet: the
+# catalog lists `bridge` (clip bridge: make/list/status/stop/delete) and the
+# router has no app to register. Kept as an explicit, shrink-only list so a new
+# catalog entry still fails here rather than sliding in unnoticed.
+_CATALOG_WITHOUT_A_REPL_APP = {"bridge"}
+
+
 def test_catalog_commands_are_registered_in_router():
     router = _make_router()
     names = set(router.get_command_names())
-    catalog = set(COMMAND_TREE.keys())
+    catalog = set(COMMAND_TREE.keys()) - _CATALOG_WITHOUT_A_REPL_APP
     assert names == catalog, (
         f"only in catalog: {sorted(catalog - names)}; "
         f"only in router: {sorted(names - catalog)}"

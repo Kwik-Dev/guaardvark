@@ -437,9 +437,9 @@ def register_research_tools() -> List[str]:
     category = "research"
 
     try:
-        from backend.tools.research_tools import NoteTool, ReadResultTool, ScanTool
+        from backend.tools.research_tools import NoteTool, ReadResultTool, RecallConversationTool, ScanTool
 
-        for tool in (ReadResultTool(), NoteTool(), ScanTool()):
+        for tool in (ReadResultTool(), NoteTool(), ScanTool(), RecallConversationTool()):
             register_tool(tool)
             registered.append(tool.name)
             _tool_categories[tool.name] = category
@@ -450,6 +450,23 @@ def register_research_tools() -> List[str]:
     except Exception as e:
         logger.error(f"Failed to register research tools: {e}")
 
+    return registered
+
+
+def register_context_tools() -> List[str]:
+    """Register search_context and read_context, the lookup over the page store. Chat offers them only
+    while the context_cards setting is on."""
+    global _tool_categories
+    registered = []
+    try:
+        from backend.tools.context_tools import ReadContextTool, SearchContextTool
+
+        for tool in (SearchContextTool(), ReadContextTool()):
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = "records"
+    except Exception as e:
+        logger.error(f"Failed to register context tools: {e}")
     return registered
 
 
@@ -630,6 +647,17 @@ def register_image_tools() -> List[str]:
     except Exception as e:
         logger.warning(f"Failed to register generation status tool: {e}")
 
+    # MCP clients only: chat and the Studio cancel from the job's own card.
+    from backend.utils.backend_http import in_mcp_process
+    if in_mcp_process():
+        try:
+            from backend.tools.image_tools import CancelGenerationTool
+            register_tool(CancelGenerationTool())
+            registered.append("cancel_generation")
+            _tool_categories["cancel_generation"] = "image"
+        except Exception as e:
+            logger.warning(f"Failed to register cancel_generation: {e}")
+
     try:
         from backend.tools.image_tools import AnimationGeneratorTool
         register_tool(AnimationGeneratorTool())
@@ -684,6 +712,25 @@ def register_image_tools() -> List[str]:
         logger.debug("Registered: VarkVid tools")
     except Exception as e:
         logger.warning(f"Failed to register VarkVid tools: {e}")
+
+    try:
+        from backend.tools.long_take_tools import LongTakeStepTool, LongTakeTool
+        for tool in (LongTakeTool(), LongTakeStepTool()):
+            register_tool(tool)
+            registered.append(tool.name)
+            _tool_categories[tool.name] = "image"
+        logger.debug("Registered: long take tools")
+    except Exception as e:
+        logger.warning(f"Failed to register long take tools: {e}")
+
+    try:
+        from backend.tools.clip_bridge_tools import BridgeClipsTool
+        register_tool(BridgeClipsTool())
+        registered.append("bridge_clips")
+        _tool_categories["bridge_clips"] = "image"
+        logger.debug("Registered: bridge clips tool")
+    except Exception as e:
+        logger.warning(f"Failed to register bridge clips tool: {e}")
 
     try:
         from backend.tools.gif_tools import MakeGifTool
@@ -966,6 +1013,7 @@ def initialize_all_tools() -> ToolRegistry:
     _registered_tools.extend(register_system_tools())
     _registered_tools.extend(register_memory_tools())
     _registered_tools.extend(register_records_tools())
+    _registered_tools.extend(register_context_tools())
     _registered_tools.extend(register_research_tools())
     _registered_tools.extend(register_rag_tools())
     _registered_tools.extend(register_media_tools())

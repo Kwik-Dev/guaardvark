@@ -1,0 +1,197 @@
+{
+  "title": "Long Take",
+  "subtitle": "Eén doorlopende opname, gerenderd in één keer tussen vastgepinde keyframes",
+  "cards": {
+    "take": "Take",
+    "player": "Afgeronde take",
+    "filmstrip": "Keyframes"
+  },
+  "picker": {
+    "label": "Take",
+    "new": "Nieuwe take",
+    "untitled": "Naamloze take",
+    "seconds": "{{seconds}} s"
+  },
+  "form": {
+    "brief": "Brief",
+    "briefHelp": "Wat de opname laat zien van het eerste tot het laatste frame",
+    "duration": "Lengte (s)",
+    "durationHelp": "{{min}} tot {{max}} s; één keyframe elke {{step}} s",
+    "look": "Look",
+    "lookHelp": "Optioneel: licht, palet, kunststijl",
+    "camera": "Camera",
+    "plan": "Plan take",
+    "planning": "Plannen…",
+    "replan": "Opnieuw plannen",
+    "motion": "Beweging, één tekst voor de hele take",
+    "motionHelp": "Wat beweegt tijdens de take, eerst de camera. Het videomodel krijgt deze ene tekst voor de hele take.",
+    "opensOn": "Begint bij",
+    "endsOn": "Eindigt bij",
+    "choosePicture": "Kies een afbeelding…",
+    "clearPicture": "Verwijder deze afbeelding",
+    "endsOnHelp": "Een push-in wordt achterwaarts opgebouwd vanaf de afbeelding waarop het eindigt, zodat een take die naar binnen zoomt er naadloos aansluit.",
+    "opensOnHelp": "Een pull-back wordt voorwaarts opgebouwd vanaf de afbeelding waarop het begint.",
+    "pickOpening": "Kies de afbeelding waarop de take begint",
+    "pickClosing": "Kies de afbeelding waarop de take eindigt",
+    "shape": "Vorm"
+  },
+  "facts": "{{seconds}} s · {{keyframes}} keyframes · {{width}}×{{height}}",
+  "speed": {
+    "label": "Render-snelheid",
+    "lightning": "Lightning",
+    "standard": "Standaard",
+    "lightningMissing": "De Lightning LoRAs zijn niet geïnstalleerd, dus wordt een Lightning take gerenderd met standaard stappen."
+  },
+  "keyframeModel": {
+    "label": "Keyframe-model",
+    "noLora": "De gekozen cast heeft geen LoRA voor dit model",
+    "nestNote": "Deze camerabeweging bouwt zijn keyframes naar buiten vanaf één afbeelding: {{model}} rendert die afbeelding, en {{painter}} schildert de omgeving in de andere."
+  },
+  "cast": {
+    "label": "Cast",
+    "none": "Geen",
+    "empty": "Geen lid van de Cast Bibliotheek heeft een getrainde LoRA",
+    "noSharedModel": "Heeft geen LoRA voor een model dat de gekozen cast deelt",
+    "note": "Cast LoRAs vormen de keyframes. Het videomodel heeft geen LoRA voor een gezicht, dus het kan tussen keyframes door afwijken."
+  },
+  "actions": {
+    "makeKeyframes": "Keyframes maken",
+    "renderTake": "Take renderen",
+    "keyframesNeeded_one": "Keyframe {{count}} heeft nog geen afbeelding.",
+    "keyframesNeeded_other": "Keyframes {{count}} hebben nog geen afbeeldingen.",
+    "keyframesReady": "Elk keyframe heeft een afbeelding.",
+    "download": "Downloaden",
+    "stop": "Stop",
+    "replan": "Opnieuw plannen",
+    "replanConfirm": "Opnieuw plannen vanaf de brief? Het plan en de gegenereerde keyframes worden vervangen. Afbeeldingen die je aan het begin of einde hebt geplaatst, blijven behouden.",
+    "replanConfirmLabel": "Opnieuw plannen",
+    "deleteTake": "Take verwijderen",
+    "deleteTakeConfirm": "Deze take verwijderen? Het plan, de keyframes en de gerenderde video worden van de schijf verwijderd."
+  },
+  "status": {
+    "new": "Nog niet gepland",
+    "planned": "Gepland",
+    "keyframes_ready": "Keyframes klaar",
+    "ready": "Klaar",
+    "done": "Take gerenderd",
+    "failed": "Mislukt",
+    "running": "Bezig",
+    "stopped": "Gestopt"
+  },
+  "progress": {
+    "plan": "Shot plannen · {{elapsed}}",
+    "keyframes": "Keyframes maken: {{done}} van {{total}} hebben een beeld · {{elapsed}}",
+    "segments": "Take renderen · {{elapsed}}",
+    "join": "Clips samenvoegen · {{elapsed}}",
+    "segmentsOf": "Renderen van de take · {{elapsed}} van ongeveer {{estimate}}",
+    "queued": "Wachten op een worker · {{elapsed}}",
+    "phase": {
+      "gpu_wait": "Wachten op de GPU",
+      "sampling": "Het videomodel is aan het samplen",
+      "tone": "Helderheid egaliseren",
+      "retime": "Zoom egaliseren",
+      "measure": "Sprongen meten"
+    }
+  },
+  "player": {
+    "empty": "De take wordt hier afgespeeld zodra deze is gerenderd.",
+    "cleared": "Het plan is sinds de laatste render gewijzigd. Render de take opnieuw om deze te zien.",
+    "stale": "Het plan is na deze render veranderd. Dit is de laatste gerenderde take.",
+    "staleChip": "Verouderd",
+    "jump": "Sprong bij {{time}}: {{ratio}}× de beweging eromheen",
+    "join": "Keyframe-verbinding bij {{time}}: {{ratio}}× de beweging eromheen",
+    "jumpsNone": "Markeringen tonen keyframe-verbindingen en de zwaarste sprongen gemeten in deze take. Geen is boven {{ratio}}×.",
+    "jumpsSome_one": "Markeringen tonen keyframe-verbindingen en de zwaarste sprongen gemeten in deze take. {{count}} is boven {{ratio}}×.",
+    "jumpsSome_other": "Markeringen tonen keyframe-verbindingen en de zwaarste sprongen gemeten in deze take. {{count}} zijn boven {{ratio}}×."
+  },
+  "strip": {
+    "empty": "Plan een take, of kies een bestaande, om de keyframes te zien.",
+    "noPlan": "Deze take heeft nog geen plan.",
+    "noPicture": "Nog geen beeld",
+    "at": "{{seconds}} s",
+    "stretch": "{{seconds}} s",
+    "noMotion": "Geen beweging geschreven",
+    "editMotion": "Klik om te bewerken wat in dit segment beweegt",
+    "menu": "Keyframe acties",
+    "hint": "Sleep een keyframe om het te verplaatsen. Klik met de rechtermuisknop voor meer.",
+    "note": "De notitie van de planner voor dit segment. De take is gerenderd vanuit de Motion-tekst."
+  },
+  "keyframeStatus": {
+    "done": "Klaar",
+    "pending": "Beeld nodig",
+    "stale": "Verouderd",
+    "running": "Bezig",
+    "failed": "Mislukt"
+  },
+  "source": {
+    "file": "Jouw beeld",
+    "render": "Genereerd",
+    "nest": "Genereerd rond zijn buurman"
+  },
+  "menu": {
+    "changePicture": "Beeld wijzigen…",
+    "editDescription": "Beschrijving bewerken…",
+    "regenerate": "Opnieuw genereren",
+    "generate": "Genereren vanuit beschrijving",
+    "insertBefore": "Keyframe invoegen voor…",
+    "insertAfter": "Keyframe invoegen na…",
+    "delete": "Verwijderen…"
+  },
+  "dialogs": {
+    "pickPicture": "Kies een afbeelding voor keyframe {{number}}",
+    "descriptionTitle": "Beschrijving keyframe {{number}}",
+    "descriptionLabel": "Wat de afbeelding op dit moment laat zien",
+    "motionTitle": "Beweging van {{from}} s tot {{to}} s",
+    "motionLabel": "Wat beweegt tijdens dit segment, eerst de camera",
+    "insertTitle": "Nieuw keyframe bij {{seconds}} s",
+    "insertNote": "De take wordt {{seconds}} s lang.",
+    "save": "Opslaan",
+    "insert": "Invoegen",
+    "deleteWithFile": "Keyframe {{number}} Verwijderen? Het bijbehorende afbeeldingsbestand wordt van de schijf verwijderd en de take wordt {{seconds}} s lang.",
+    "deleteNoFile": "Keyframe {{number}} Verwijderen? De take wordt {{seconds}} s lang.",
+    "deleteConfirm": "Keyframe Verwijderen"
+  },
+  "errors": {
+    "list": "Kon de takes niet laden",
+    "load": "Kon deze take niet laden"
+  },
+  "estimate": {
+    "minutes": "{{count}} min",
+    "hours": "{{hours}} u {{minutes}} min",
+    "measured": "Ongeveer {{time}} op een {{vram}} GB kaart: deze lengte is met deze snelheid gerenderd.",
+    "scaled": "Ongeveer {{time}} op een {{vram}} GB kaart, geschaald vanuit gerenderde takes. Deze lengte is niet gerenderd in deze grootte.",
+    "standard": "Ongeveer {{time}} op een {{vram}} GB kaart. Geen take is gerenderd in Standard; het getal is geschaald vanuit losse clips.",
+    "rendered": "{{seconds}} s is de langste take die is gerenderd",
+    "renderReplaces": "Rendering vervangt de hele take."
+  },
+  "zoom": {
+    "label": "Dichter per keyframe (×)",
+    "help": "{{total}}× over deze take. Alleen {{default}} is gerenderd.",
+    "anchor": "Verplaatst naar",
+    "anchors": {
+      "center": "Midden",
+      "top": "Boven",
+      "bottom": "Onder",
+      "left": "Links",
+      "right": "Rechts",
+      "topLeft": "Linksboven",
+      "topRight": "Rechtsboven",
+      "bottomLeft": "Linksonder",
+      "bottomRight": "Rechtsonder",
+      "custom": "Aangepast ({{x}}, {{y}})"
+    }
+  },
+  "shift": {
+    "label": "Verplaatsing per keyframe (deel van het frame)",
+    "help": "{{total}}× het frame over deze take. Alleen {{default}} is gerenderd."
+  },
+  "size": {
+    "label": "Grootte",
+    "quick": "Snel",
+    "draft": "Concept",
+    "full": "Volledig",
+    "quickHelp": "{{width}}×{{height}}: de snelste blik op de beweging. Een take kan worden omgezet naar een grotere grootte en opnieuw worden gerenderd vanaf dezelfde keyframes.",
+    "draftHelp": "{{width}}×{{height}}: een snelle blik op de beweging. Een take kan worden omgezet naar een grotere grootte en opnieuw worden gerenderd vanaf dezelfde keyframes.",
+    "fullHelp": "{{width}}×{{height}}: de definitieve grootte."
+  }
+}

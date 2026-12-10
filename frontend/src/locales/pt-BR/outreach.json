@@ -51,7 +51,8 @@
     "toggle": "toggle falhou: {{error}}",
     "stop": "stop falhou: {{error}}",
     "resume": "resume falhou: {{error}}",
-    "citation": "busca de citação falhou: {{error}}"
+    "citation": "busca de citação falhou: {{error}}",
+    "unapprove": "não foi possível enviar de volta: {{error}}"
   },
   "info": {
     "profileSaved": "Perfil salvo. Rascunhos, links e trechos agora vêm dele.",
@@ -59,15 +60,16 @@
     "approved": "Rascunho #{{id}} aprovado.",
     "rejected": "Rascunho #{{id}} rejeitado.",
     "redrafted": "Redigitado (nota {{grade}}): {{reason}}",
-    "saved": "Rascunho #{{id}} salvo. Ainda na fila, não publicado.",
+    "saved": "Rascunho #{{id}} salvo. Não publicado.",
     "updatedDraft": "Rascunho #{{id}} atualizado. Está na fila aguardando aprovação.",
     "createdDraft": "Rascunho #{{id}} criado. Está na fila aguardando aprovação.",
     "passQueued": "pass de {{platform}} adicionado à Fila de Trabalho como tarefa #{{id}}.",
     "scouted": "Scout em {{host}} ({{source}}). Tópico pré-preenchido — edite antes de redigir.",
     "scoutedUrl": "URL",
-    "postingStopped": "Todas as postagens públicas interrompidas. {{count}} publicações de Conexões na fila retidas na página de Aprovações.",
+    "postingStopped": "Todas as postagens públicas foram interrompidas. {{count}} publicação(ões) de Conexões retidas na página de Alcance.",
     "inFlight": "{{count}} já em envio não puderam ser cancelados.",
-    "postingResumed": "Postagem pública retomada. Publicações de Conexões retidas ainda aguardam na página de Aprovações."
+    "postingResumed": "Postagens públicas retomadas. Publicações de Conexões retidas ainda aguardam na página de Alcance.",
+    "backToWaiting": "O rascunho #{{id}} está aguardando aprovação novamente."
   },
   "header": {
     "title": "Alcance",
@@ -86,8 +88,9 @@
     "stopPosting": "Parar todas as postagens públicas",
     "lastPass": "Última passagem: <jobLink>Tarefa nº {{id}}</jobLink>",
     "refresh": "Atualizar",
-    "postingStoppedAlert": "Todas as postagens públicas estão paradas: alcance e Conexões não publicam nada até você retomar. Rascunhos de alcance aprovados permanecem aprovados; publicações de Conexões na fila aguardam na página de Aprovações.",
-    "howItWorks": "O Scout/rascunho executa a fila de comentários aqui e nada é postado até você aprovar. Rascunhos aprovados no Reddit, YouTube e Facebook são postados um por um a partir da página de Aprovações, com Post agora, enquanto você monitora a Tela do Agente; o bot do Discord envia rascunhos do Discord."
+    "postingStoppedAlert": "Todas as postagens públicas estão interrompidas: Alcance e Conexões não publicam nada até que você retome. Rascunhos de Alcance aprovados permanecem aprovados; publicações de Conexões retidas aguardam na página de Alcance.",
+    "howItWorks": "As execuções de Scout/draft enfileiram comentários aqui e nada é postado até que você aprove. Rascunhos de Reddit, YouTube e Facebook aprovados são postados automaticamente, um por vez, conforme os limites de postagem permitem; o bot do Discord envia os rascunhos do Discord.",
+    "accounts": "Contas"
   },
   "profile": {
     "title": "O que você promove",
@@ -117,12 +120,17 @@
     "passTopicsHelp": "Separados por vírgula. Usado pelo rastreador de palavras-chave do YouTube e filtro de tópicos do Reddit.",
     "passTopicsLabel": "Tópicos de passagem",
     "youtubePassNote": "A passagem do YouTube rastreia as palavras-chave de recursos do seu perfil e então cria rascunhos de comentários com o link do seu repositório para sua aprovação.",
-    "approvedWaiting": "Aprovado — aguardando ({{count}})",
-    "approvedNote": "Inicie as postagens no Reddit, YouTube e Facebook a partir da página de <approvalsLink>Aprovações</approvalsLink> com Postar agora; o bot do Discord envia os rascunhos do Discord.",
+    "approvedWaiting": "Fila de postagem ({{count}})",
     "askInChat": "Perguntar no chat",
     "empty": "Nenhum rascunho pendente. Adicione uma passagem de Alcance à Fila de Tarefas, ou aguarde os ciclos agendados, e depois atualize para ver novas entradas.",
     "grade": "nota {{grade}}",
-    "emptyDraft": "(rascunho vazio)"
+    "emptyDraft": "(rascunho vazio)",
+    "rejectAll": "Rejeitar tudo ({{count}})",
+    "rejectAllTooltip": "Rejeite todos os rascunhos aqui, em espera ou aprovados, para que nenhum deles seja postado",
+    "approvedEditNote": "Aprovado e na fila de postagem. Ainda pode ser reescrito aqui até que a postagem comece; Salvar edições mantém seu lugar na fila.",
+    "postTo": "postar em {{account}}",
+    "newDraft": "Rascunho de resposta ou compartilhamento",
+    "newPost": "Postar em uma conta"
   },
   "source": {
     "title": "Fonte",
@@ -176,7 +184,8 @@
     "fixWarnings": "Corrigir avisos de pré-voo (comprimento / nota / rascunho vazio) antes de aprovar.",
     "saveEdits": "Salvar edições",
     "reject": "Rejeitar",
-    "note": "Aprovar não publica nada. Um rascunho aprovado no Reddit, YouTube ou Facebook é publicado a partir da página Aprovações com o botão Post now enquanto você observa a Tela do Agente; o bot do Discord envia rascunhos do Discord. Rejeitar remove da fila."
+    "note": "Um rascunho de Reddit, YouTube ou Facebook aprovado entra na fila de postagem e é postado automaticamente; o bot do Discord envia os rascunhos do Discord. Rejeitar o remove da fila.",
+    "backToWaiting": "Voltar para espera"
   },
   "selected": {
     "title": "Rascunho selecionado",
@@ -187,7 +196,11 @@
     "title": "Histórico",
     "refresh": "Atualizar agora",
     "empty": "Nada nesta visualização ainda. Rascunhos que forem aprovados e postados com sucesso aparecerão em 'postados'; falhas do servo cairão em 'abortados'; os que você rejeitar na fila cairão em 'rejeitados'; rascunhos aprovados que nada aqui pode postar em sua plataforma (uma resposta fora do YouTube, por exemplo) cairão em 'não suportados'.",
-    "noTarget": "(sem URL de destino)"
+    "noTarget": "(sem URL de destino)",
+    "clear": "Limpar",
+    "clearTooltip": "Oculta tudo no Histórico para que o cartão fique vazio. Nada é deletado.",
+    "cleared": "Limpou {{count}} item(ns) do Histórico.",
+    "clearFailed": "Falha ao limpar: {{error}}"
   },
   "newDraft": {
     "title": "Novo rascunho de Alcance",
@@ -248,8 +261,8 @@
   "postingDialog": {
     "resumeTitle": "Retomar postagem pública?",
     "stopTitle": "Interromper todas as postagens públicas?",
-    "resumeBody": "As postagens podem ser enviadas novamente. Publicações de Conexões retidas permanecem na página de Aprovações até que alguém as aprove; rascunhos de Alcance aprovados podem ser postados novamente enquanto o Alcance estiver ativado (Reddit, YouTube e Facebook com Post agora na página de Aprovações).",
-    "stopBody": "Nada será postado publicamente desta instalação até que você retome: nenhuma resposta ou compartilhamento de Alcance, e nenhuma publicação de Conexões, incluindo agendadas, chat e solicitações MCP. Publicações de Conexões na fila são retidas na página de Aprovações e precisam ser aprovadas novamente; rascunhos de Alcance aprovados permanecem aprovados. Uma postagem que já está sendo enviada ainda pode sair. Isso é separado do interruptor de Alcance Ativado.",
+    "resumeBody": "As postagens podem sair novamente. Publicações de Conexões retidas permanecem na página de Alcance até que alguém as aprove; rascunhos de Alcance aprovados são postados novamente a partir da fila enquanto o Alcance estiver ativado.",
+    "stopBody": "Nada é postado publicamente desta instalação até que você retome: nenhuma resposta ou compartilhamento de Alcance, e nenhuma publicação de Conexões, incluindo agendadas, chat e solicitações MCP. Publicações de Conexões na fila são retidas na página de Alcance e precisam de aprovação novamente; rascunhos de Alcance aprovados permanecem aprovados. Uma postagem que já esteja sendo enviada ainda pode sair. Isso é separado da chave de Ativação do Alcance.",
     "cancel": "Cancelar",
     "resume": "Retomar postagem",
     "stop": "Interromper postagem"
@@ -258,14 +271,14 @@
     "disableTitle": "Desativar Alcance?",
     "enableTitle": "Ativar Alcance?",
     "disableBody": "Isso desativa o interruptor de desligamento: as marcações agendadas e novas passagens param. Rascunhos aprovados não serão publicados até que você ative novamente.",
-    "enableBody": "Isso ativa o Alcance. Cada rascunho ainda aguarda sua aprovação, e as postagens no Reddit, YouTube e Facebook começarão apenas a partir de \"Post now\" na página de Aprovações.",
+    "enableBody": "Isso ativa o Alcance. Cada rascunho ainda aguarda sua aprovação. Rascunhos do Reddit, YouTube e Facebook aprovados, incluindo quaisquer aprovados anteriormente, serão então postados por conta própria, um por um, conforme os limites de postagem permitirem.",
     "cancel": "Cancelar",
     "disable": "Desativar",
     "enable": "Ativar"
   },
   "typing": {
     "title": "Ritmo de digitação",
-    "explain": "As postagens que passam pelo navegador monitorado são digitadas uma tecla por vez. Digite algumas frases aqui do seu jeito normal e elas serão digitadas no seu ritmo. Apenas o tempo entre as teclas é mantido, não o que você digita.",
+    "explain": "Postagens que passam pelo navegador do agente são digitadas tecla por tecla. Digite algumas frases aqui do seu jeito normal e elas serão digitadas no seu ritmo. Apenas o tempo entre as teclas é mantido, não o que você digita.",
     "recorded": "Usando seu ritmo: aprendido de {{keys}} teclas, cerca de {{ms}} ms entre letras.",
     "notRecorded": "Usando o ritmo padrão (cerca de {{ms}} ms entre letras). É uma estimativa, não a digitação real de ninguém.",
     "boxLabel": "Digite aqui",
@@ -319,5 +332,83 @@
     "reference": "Referência",
     "records": "Histórico e infográficos",
     "setup": "Configuração"
+  },
+  "rejectAllDialog": {
+    "title": "Rejeitar todos os {{count}} rascunhos",
+    "description": "Cada rascunho aguardando aprovação e cada rascunho aprovado ainda na fila de postagem é rejeitado. Nenhum deles será postado.",
+    "waiting": "Aguardando aprovação",
+    "approved": "Aprovado, na fila de postagem",
+    "keeps": "o que já foi postado, uma postagem que está sendo enviada agora, e seu perfil e trechos",
+    "confirm": "Rejeitar todos",
+    "done": "Rascunho(s) rejeitado(s) {{count}}. Nenhum deles será postado.",
+    "doneLeft": "Rascunho(s) rejeitado(s) {{count}}; {{left}} não pôde ser rejeitado porque já estava sendo enviado.",
+    "failed": "Falha ao rejeitar todos: {{error}}"
+  },
+  "clearHistoryDialog": {
+    "title": "Limpar Histórico",
+    "description": "Cada item postado, abortado, rejeitado e não suportado é ocultado deste cartão. Novos itens aparecerão aqui conforme forem finalizados.",
+    "keeps": "as próprias postagens e o registro delas: nada é excluído, os limites de postagem ainda os contam, e o Alcance ainda sabe quais tópicos ele respondeu",
+    "confirm": "Limpar"
+  },
+  "cards": {
+    "drafts": "Rascunhos",
+    "draft": "Rascunho",
+    "tools": "Encontrar posts e configurar"
+  },
+  "tabs": {
+    "find": "Encontrar posts"
+  },
+  "views": {
+    "waiting": "Aguardando ({{count}})",
+    "queue": "Fila de postagem ({{count}})",
+    "history": "Histórico",
+    "waitingHelp": "Aguardando sua aprovação.",
+    "queueHelp": "Aprovado. Estes serão postados automaticamente, do mais antigo para o mais novo.",
+    "queueEmpty": "Nada na fila de postagem.",
+    "historyEmpty": "Nada aqui ainda."
+  },
+  "draft": {
+    "empty": "Escolha um rascunho à esquerda para ler, editar e aprovar ou rejeitar. Nada é postado até que você aprove; rascunhos de Reddit, YouTube e Facebook aprovados são postados automaticamente, um por vez, e o bot do Discord envia os rascunhos do Discord.",
+    "draftedAgo": "Rascunhado há {{age}}",
+    "insert": "Inserir…",
+    "rewrite": "Reescrever…"
+  },
+  "find": {
+    "help": "Procure por posts que valham a pena responder. Os rascunhos vão para Aguardando quando uma passagem é concluída."
+  },
+  "materials": {
+    "tab": "Materiais",
+    "help": "Os links e vídeos que um rascunho pode compartilhar. Para cada discussão, o que se encaixa é escolhido, ou nenhum. Diga o que cada item mostra: é a partir disso que a escolha é feita.",
+    "add": "Adicionar",
+    "url": "Link",
+    "fill": "Preencher",
+    "fillTooltip": "Ler o título e a descrição da página a partir do link",
+    "title": "Título",
+    "description": "O que ele mostra",
+    "topics": "Tópicos em que se encaixa",
+    "topicsHelp": "Separados por vírgula, por exemplo: geração de vídeo, ComfyUI",
+    "empty": "Nada para compartilhar ainda. Adicione um link, ou preencha seu site, repositório e vídeos em \"O que você promove\".",
+    "noDescription": "sem descrição",
+    "needsDescription": "Sem uma descrição do que ele mostra, este item raramente é escolhido",
+    "enabled": "Usar {{title}}",
+    "used_one": "Em {{count}} rascunho, último {{when}}",
+    "used_other": "Em {{count}} rascunhos, último {{when}}",
+    "neverUsed": "Ainda não usado em nenhum rascunho",
+    "restingToday": "descansando até amanhã",
+    "useIn": "Usar em",
+    "uses": {
+      "comment": "comentários",
+      "share": "postagens de link"
+    },
+    "fromProfile": "Do que você promove",
+    "remove": "Remover da lixeira",
+    "picked": "Compartilhamentos: {{title}}",
+    "linksHeading": "Links e vídeos",
+    "imagesHeading": "Imagens",
+    "imagesHelp": "Infográficos mantidos para as próprias postagens de Alcance. O seletor ainda não escolhe estes para comentários.",
+    "sharesNothing": "Não compartilha nada da lixeira",
+    "change": "Alterar",
+    "noLink": "Sem link",
+    "changedUnsaved": "Alterado. Salve as edições ou aprove para mantê-lo."
   }
 }

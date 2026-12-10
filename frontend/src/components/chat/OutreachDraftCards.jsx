@@ -1,12 +1,12 @@
 // Outreach drafts shown in the chat that asked for them ("/outreach reply to
 // some posts on Reddit"). While the scout runs this shows what it is doing;
 // when it ends, what it found and one card per draft. A card is the same
-// approval the Approvals page gives: read or edit the text, Approve, Reject,
-// and Post now for an approved draft. Nothing posts without those clicks.
+// approval the Outreach page gives: read or edit the text, Approve, Reject,
+// and Post now for an approved draft. An approved draft left alone posts from
+// the posting queue on its own.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-
-  Box,
+   Box,
   Button,
   Chip,
   CircularProgress,
@@ -20,7 +20,6 @@ import CollapsibleAlert from "../common/CollapsibleAlert";
 import {
   Cancel as CancelIcon,
   CheckCircle as CheckCircleIcon,
-  Visibility as VisibilityIcon,
 } from "@mui/icons-material";
 import { Link as RouterLink } from "react-router-dom";
 import {
@@ -86,7 +85,6 @@ const DraftCard = ({ draft, watched, onChanged, review }) => {
   // What the draft answers: the post or comment, when the row kept it.
   const source = draft.source?.text || draft.source?.title ? draft.source : null;
   const byApi = (watched?.api_platforms || []).includes((draft.platform || "").toLowerCase());
-  const watching = Boolean(watched?.watching) || byApi;
   const running = watched?.running;
   const runningThis = running?.event_id === draft.id;
   const last = watched?.last?.event_id === draft.id ? watched.last : null;
@@ -172,22 +170,19 @@ const DraftCard = ({ draft, watched, onChanged, review }) => {
       )}
       <OutreachDraftImage draft={draft} sx={{ mt: 1 }} />
 
-      {status === "approved" && !watching && (
+      {runningThis && (
         <CollapsibleAlert
-          severity="warning"
+          severity="info"
           sx={{ mt: 1 }}
           action={
-            <Button color="inherit" size="small" onClick={() => setAgentScreenOpen(true)}>
-              {t("approvals.outreach.openAgentScreen")}
-            </Button>
+            byApi ? undefined : (
+              <Button color="inherit" size="small" onClick={() => setAgentScreenOpen(true)}>
+                {t("approvals.outreach.openAgentScreen")}
+              </Button>
+            )
           }
         >
-          {watched?.watching_reason || t("approvals.outreach.screenClosed")}
-        </CollapsibleAlert>
-      )}
-      {runningThis && (
-        <CollapsibleAlert severity="info" sx={{ mt: 1 }}>
-          {t("approvals.outreach.postingNow")}
+          {t("approvals.outreach.postingInQueue")}
         </CollapsibleAlert>
       )}
       {last && !runningThis && (
@@ -233,13 +228,10 @@ const DraftCard = ({ draft, watched, onChanged, review }) => {
             <Button
               variant="contained"
               size="small"
-              startIcon={byApi ? undefined : <VisibilityIcon />}
-              disabled={busy || !watching || Boolean(running)}
+              disabled={busy || Boolean(running)}
               onClick={() => run(() => postNow(draft.id))}
             >
-              {busy
-                ? t("approvals.outreach.starting")
-                : t(byApi ? "approvals.outreach.postNowApi" : "approvals.outreach.postNow")}
+              {busy ? t("approvals.outreach.starting") : t("approvals.outreach.postNowApi")}
             </Button>
           )}
           {(status === "drafted" || status === "approved") && (

@@ -45,14 +45,13 @@ describe("catalogToNavGroups", () => {
       ["Studio", "Audio Studio", "/audio", null],
       ["Studio", "VarkVid", "/varkvid", null],
       ["Studio", "Music Video", "/music-video", null],
+      ["Studio", "Long Take", "/long-take", null],
       ["Studio", "Film Crew", "/film-crew", null],
       ["Studio", "Cast & LoRA", "/cast", null],
       ["Work", "Clients", "/clients", null],
       ["Work", "Projects", "/projects", null],
       ["Work", "Websites", "/websites", null],
-      ["Work", "Social Accounts", "/social/accounts", null],
-      ["Work", "Social Posts", "/social/posts", null],
-      ["Work", "Outreach", "/outreach", null],
+      ["Work", "Outreach", "/outreach", "pendingOutreach"],
       ["Work", "File Gen", "/file-generation", null],
       ["Work", "Content Output", "/content-library", null],
       ["Work", "Jobs", "/tasks", null],
@@ -66,7 +65,6 @@ describe("catalogToNavGroups", () => {
       ["Agents", "Agent Tools", "/tools", null],
       ["Agents", "Rules & Prompts", "/rules", null],
       ["Agents", "Autoresearch", "/autoresearch", null],
-      ["Agents", "Approvals", "/approvals", "pendingApprovals"],
       ["System", "Plugins", "/plugins", null],
       ["System", "Connections", "/connections", null],
       ["System", "Settings", "/settings", null],
@@ -79,7 +77,6 @@ describe("catalogToNavGroups", () => {
     expect(paths.has("/voice-chat")).toBe(false);
     expect(paths.has("/upload")).toBe(false);
     expect(paths.has("/dev-tools")).toBe(false);
-    expect(paths.has("/wordpress/sites")).toBe(false);
     expect(paths.has("/progress-test")).toBe(false);
   });
 
@@ -239,6 +236,7 @@ describe("workspaces", () => {
       "video-editor",
       "video-text",
       "video-gif",
+      "long-take",
       "film-crew",
       "cast",
       "music-video",
@@ -247,11 +245,9 @@ describe("workspaces", () => {
 
   it("places previously unlisted pages in a workspace", () => {
     const byId = Object.fromEntries(CORE_NAV_CATALOG.map((item) => [item.id, item]));
-    expect(byId["voice-chat"].workspace).toBe("chat");
     expect(byId.training.workspace).toBe("agents");
     expect(byId.upload.workspace).toBe("library");
     expect(byId["dev-tools"].workspace).toBe("system");
-    expect(byId["wordpress-sites"].workspace).toBe("work");
   });
 
   it("drops empty workspaces after a profile hides their only tools", () => {
@@ -271,24 +267,20 @@ describe("workspaces", () => {
     ]);
   });
 
-  it("puts the social pages next to WordPress in Work", () => {
+  it("lists the Work bar in order", () => {
     expect(toolsForWorkspace(CORE_NAV_CATALOG, "work").map((item) => item.id)).toEqual([
       "clients",
       "projects",
       "websites",
-      "wordpress-sites",
-      "wordpress-pages",
-      "social-accounts",
-      "social-posts",
+      "outreach",
       "jobs",
       "activity",
-      "outreach",
     ]);
   });
 
   it("rolls tool badges up to the workspace", () => {
-    expect(workspaceBadge(CORE_NAV_CATALOG, "agents", { pendingApprovals: 3 })).toBe(3);
-    expect(workspaceBadge(CORE_NAV_CATALOG, "home", { pendingApprovals: 3 })).toBe(0);
-    expect(workspaceBadge(CORE_NAV_CATALOG, "code", { pendingFixes: 2, pendingApprovals: 3 })).toBe(2);
+    expect(workspaceBadge(CORE_NAV_CATALOG, "work", { pendingOutreach: 3 })).toBe(3);
+    expect(workspaceBadge(CORE_NAV_CATALOG, "home", { pendingOutreach: 3 })).toBe(0);
+    expect(workspaceBadge(CORE_NAV_CATALOG, "code", { pendingFixes: 2, pendingOutreach: 3 })).toBe(2);
   });
 });

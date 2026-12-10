@@ -53,6 +53,16 @@ _TOOL_CONTEXTS: contextvars.ContextVar[Dict[int, Dict[str, Any]]] = contextvars.
 _CONTEXT_KEYS = itertools.count(1)
 
 
+def current_tool_context() -> Dict[str, Any]:
+    """The context of the tool call running in this thread or task (the latest one set), or {}.
+
+    For code a tool calls into that has no handle on the tool (output registration, the page store):
+    it carries the chat session, project and transport of the call.
+    """
+    contexts = _TOOL_CONTEXTS.get()
+    return dict(list(contexts.values())[-1]) if contexts else {}
+
+
 def _context_key(tool: Any) -> int:
     # setdefault keeps the first key when two threads ask at once.
     return tool.__dict__.setdefault("_tool_context_key", next(_CONTEXT_KEYS))
@@ -89,6 +99,13 @@ class ToolResult:
             'error': self.error,
             'metadata': self.metadata
         }
+
+
+def _offered(tool) -> bool:
+    try:
+        return bool(tool.offered())
+    except Exception:  # noqa: BLE001 - a tool that cannot say is offered, as before the hook existed
+        return True
 
 
 class BaseTool:
@@ -164,6 +181,11 @@ class BaseTool:
         contexts = dict(_TOOL_CONTEXTS.get())
         contexts[_context_key(self)] = dict(context or {})
         _TOOL_CONTEXTS.set(contexts)
+
+    def offered(self) -> bool:
+        """Whether models are offered this tool now. A tool behind a setting that is off says False:
+        tool lists and schemas leave it out, and a direct call by name still runs it."""
+        return True
 
     @property
     def _context(self) -> Dict[str, Any]:
@@ -379,8 +401,8 @@ class ToolRegistry:
         return self.tools.get(name)
     
     def list_tools(self) -> List[str]:
-        """Get list of all registered tool names"""
-        return list(self.tools.keys())
+        """Names of the registered tools models are offered now (see BaseTool.offered)."""
+        return [name for name, tool in self.tools.items() if _offered(tool)]
 
     def subset(self, names: List[str]) -> "tuple[ToolRegistry, List[str]]":
         """A new registry holding only the named tools, in the order given.
@@ -411,7 +433,7 @@ class ToolRegistry:
                 'vision' — only agent control + screen tools (for vision/screen tasks)
                 None — all tools (default)
         """
-        tools = self.tools.values()
+        tools = [t for t in self.tools.values() if _offered(t)]
 
         if tool_filter == 'vision':
             tools = _vision_tools(tools)
@@ -453,7 +475,7 @@ class ToolRegistry:
         from pydantic import BaseModel, Field as PydanticField, create_model
         from llama_index.core.tools import FunctionTool
 
-        tools = list(self.tools.values())
+        tools = [t for t in self.tools.values() if _offered(t)]
         if tool_filter == 'vision':
             tools = _vision_tools(tools)
 
@@ -514,7 +536,7 @@ class ToolRegistry:
         if tool_names is not None:
             tools = [self.tools[n] for n in tool_names if n in self.tools]
         else:
-            tools = list(self.tools.values())
+            tools = [t for t in self.tools.values() if _offered(t)]
 
         if tool_filter == 'vision':
             tools = _vision_tools(tools)
@@ -887,6 +909,13 @@ class ToolRegistry:
                 tool, params, result, effects=watch.get("effects"), started=watch.get("started")))
         except Exception:
             logger.warning("Outcome check for %s could not run", tool_name, exc_info=True)
+        if result.success:
+            try:
+                from backend.services import page_sync
+                page_sync.record_tool_output(tool_name, {k: v for k, v in kwargs.items() if k != "_agent_context"},
+                                             result.metadata or {}, getattr(tool, "_context", None) or {})
+            except Exception:
+                logger.debug("Output page for %s not written", tool_name, exc_info=True)
         return result
     
     def __len__(self) -> int:

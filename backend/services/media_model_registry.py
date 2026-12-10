@@ -30,6 +30,8 @@ ZIMAGE_TURBO = "zimage-turbo"
 FLUX_DEV = "flux-dev"
 SDXL_LEGACY = "sdxl-legacy"
 KREA2_TURBO = "krea2-turbo"
+IDEOGRAM4 = "ideogram4"
+MOSS_IMAGE = "moss-image"
 AUTO = "auto"
 
 DEFAULT_STILLS_MODEL = ZIMAGE_TURBO
@@ -49,7 +51,7 @@ ENV_MAX_QUALITY = "GUAARDVARK_MAX_QUALITY_MODEL"
 MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     ZIMAGE_TURBO: {
         "id": ZIMAGE_TURBO,
-        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        # The base model's license (backend/services/model_license.py), read 2026-12-02.
         "license": model_license.APACHE_2,
         "name": "Z-Image Turbo",
         "description": (
@@ -118,7 +120,7 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     },
     FLUX_DEV: {
         "id": FLUX_DEV,
-        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        # The base model's license (backend/services/model_license.py), read 2026-12-02.
         "license": model_license.FLUX_DEV_NON_COMMERCIAL,
         "name": "FLUX.1 Dev",
         "description": (
@@ -146,7 +148,7 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     },
     KREA2_TURBO: {
         "id": KREA2_TURBO,
-        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        # The base model's license (backend/services/model_license.py), read 2026-12-02.
         "license": model_license.KREA2_COMMUNITY,
         "name": "Krea 2 Turbo",
         "description": "Optional stills model. High quality but much slower than Z-Image on this box.",
@@ -166,9 +168,149 @@ MEDIA_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "vram_infer_mb": 14000,
         "order": 2,
     },
+    IDEOGRAM4: {
+        "id": IDEOGRAM4,
+        "license": model_license.IDEOGRAM_NON_COMMERCIAL,
+        "name": "Ideogram 4",
+        "description": (
+            "Character LoRA base with the best measured likeness on a 16 GB card. "
+            "Trains with ai-toolkit (about 3 hours for 27 pictures); renders through ComfyUI."
+        ),
+        "family": "ideogram4",
+        "roles": ["stills_t2i", "lora_train"],
+        "recommended": False,
+        "tier": "optional",
+        # Training reads Ideogram's official fp8 diffusers weights (gated: accept
+        # the license on Hugging Face) from this folder under the image models
+        # directory; renders use the Comfy-Org split files (video registry
+        # "ideogram4").
+        "offline_model_key": None,
+        "train_base_dir": "ideogram-ai--ideogram-4-fp8",
+        "hf_id": "ideogram-ai/ideogram-4-fp8",
+        # ai-toolkit encodes the captions with the stock bf16 Qwen3-VL-8B-Instruct
+        # (Apache 2.0): the fp8 copy in Ideogram's repo is scaled in a format its
+        # text-encoder loader does not read.
+        "train_text_encoder_dir": "Qwen--Qwen3-VL-8B-Instruct",
+        "train_text_encoder_hf_id": "Qwen/Qwen3-VL-8B-Instruct",
+        # What Install on the Cast page fetches (cast_train_adapter), into the
+        # image models directory. The second transformer is for rendering only.
+        "train_downloads": [
+            {"hf_repo": "ideogram-ai/ideogram-4-fp8", "dir": "ideogram-ai--ideogram-4-fp8",
+             "ignore": ["unconditional_transformer/*", "assets/*"], "size_gb": 20.0, "gated": True},
+            {"hf_repo": "Qwen/Qwen3-VL-8B-Instruct", "dir": "Qwen--Qwen3-VL-8B-Instruct", "size_gb": 17.5},
+        ],
+        "lora_format": "ideogram4",
+        "inference_engine": "comfy",
+        "comfy_model_tag": "ideogram4",
+        "train_backend": "ai_toolkit",
+        # The run's ai-toolkit settings (RealLoraTrainer._train_ai_toolkit): its
+        # model class, the model block, and how each caption is written.
+        "ai_toolkit": {
+            "arch": "ideogram4",
+            "model": {"quantize": True, "quantize_te": True, "low_vram": True},
+            "caption_format": "ideogram4",
+        },
+        "train_ready": True,
+        "train_status_note": (
+            "ai-toolkit LoRA on Ideogram 4 (fp8 base, quantized, low-VRAM mode). "
+            "Install on the Cast page fetches the training weights and ai-toolkit."
+        ),
+        # Steps from the comparison this base was chosen on (mesmer.tools, a
+        # 16 GB NVIDIA card, fp8): best likeness at about 2,700 of 3,000 steps.
+        # Pace measured 2026-12-07 on a 16 GB NVIDIA card, 27 pictures, buckets
+        # 512/768/1024, rank 32, text embeddings cached: 2,700 steps in 2 h 50 min,
+        # 3.8 s a step (3.3-3.5 s over the first 30).
+        # A save is 212 MB at rank 32 and the optimizer state 215 MB; the same run
+        # left 782 MB of saves and caches with one save kept, and two are kept now.
+        "train_recipe": {
+            "resolution": 1024,
+            "rank": 32,
+            "alpha": 32,
+            "steps_per_image": 100,
+            "steps_min": 1500,
+            "steps_max": 3000,
+            "seconds_per_step": 3.8,
+            "save_every_steps": 250,
+            "scratch_mb": 2000,
+        },
+        # Measured 2026-12-07, same run: the card peaked at 15920 MB with 2919 MB
+        # held by other processes before it started, so ~13000 MB for the trainer,
+        # reached when the 1024 bucket came up.
+        "vram_train_mb": 13000,
+        "vram_train_measured": "~13000 MB trainer peak (15920 MB card, 2919 MB others), 1024 px, rank 32, 2026-12-07",
+        "vram_infer_mb": 13500,
+        "order": 3,
+    },
+    MOSS_IMAGE: {
+        "id": MOSS_IMAGE,
+        "license": model_license.APACHE_2,
+        "name": "MOSS-Image",
+        "description": (
+            "Character LoRA base for the model that letters posters and layouts exactly. "
+            "Trains with ai-toolkit on the files MOSS-Image renders with; renders through ComfyUI."
+        ),
+        "family": "moss-image",
+        "roles": ["lora_train"],
+        "recommended": False,
+        "tier": "optional",
+        "offline_model_key": None,
+        "hf_id": "OpenMOSS-Team/MOSS-Image-SFT",
+        # Training reads ComfyUI's own files (video registry ids): the int8
+        # transformer and the VAE the render graph loads, the int8 Qwen3.5
+        # encoder and the tokenizer. Install on the Cast page fetches the ones
+        # that are missing.
+        "train_comfy_models": ["moss-image", "moss-image-vae", "moss-image-clip-int8",
+                               "moss-image-tokenizer", "moss-image-encoder-config"],
+        "lora_format": "moss_image",
+        "inference_engine": "comfy",
+        "comfy_model_tag": "moss-image",
+        "train_backend": "ai_toolkit",
+        # ai-toolkit's own defaults for this model (its UI and load test at the
+        # pinned commit): 8-bit convrot for the transformer and the encoder,
+        # shifted timesteps, and the LoRA kept off block 22, which the render's
+        # negative pass skips.
+        "ai_toolkit": {
+            "arch": "moss_image",
+            "model": {"quantize": True, "qtype": "convrot8", "quantize_te": True,
+                      "qtype_te": "convrot8", "low_vram": True,
+                      "model_kwargs": {"uncond_skip_layers": [22]}},
+            "network_kwargs": {"ignore_if_contains": ["layers.22."]},
+            "train": {"timestep_type": "shift"},
+            "caption_format": "plain",
+        },
+        "train_ready": True,
+        "train_status_note": (
+            "ai-toolkit LoRA on MOSS-Image (int8 files, low-VRAM mode). "
+            "Install on the Cast page fetches the training files and ai-toolkit."
+        ),
+        # Steps as for Ideogram 4, the other ai-toolkit base, until a comparison
+        # on this base says otherwise. Pace measured 2026-12-08 on a 16 GB NVIDIA
+        # card, 27 pictures, buckets 512/768/1024, rank 32, text embeddings
+        # cached: steps 250 to 2,700 in 73 minutes with the load, 1.8 s a step
+        # (1.65 s once running). That LoRA scored 0.74 on the identity check.
+        "train_recipe": {
+            "resolution": 1024,
+            "rank": 32,
+            "alpha": 32,
+            "steps_per_image": 100,
+            "steps_min": 1500,
+            "steps_max": 3000,
+            "seconds_per_step": 1.8,
+            "save_every_steps": 250,
+            "scratch_mb": 2000,
+        },
+        # A 30-step run on 2026-12-07: the card peaked at 11654 MB with 1957 MB
+        # held by other processes before it started, so about 9700 MB for the
+        # trainer, reached while it loads. The full run held about 9800 MB on the
+        # card in its steps. 800 MB is kept above the measured peak.
+        "vram_train_mb": 10500,
+        "vram_train_measured": "9697 MB trainer peak (11654 MB card, 1957 MB others), 1024 px, rank 32, 30 steps, 2026-12-07",
+        "vram_infer_mb": 8200,
+        "order": 4,
+    },
     SDXL_LEGACY: {
         "id": SDXL_LEGACY,
-        # The base model's licence (backend/services/model_license.py), read 2026-12-02.
+        # The base model's license (backend/services/model_license.py), read 2026-12-02.
         "license": model_license.OPENRAIL_PP_M,
         "name": "SDXL (Legacy)",
         "description": (
@@ -353,6 +495,16 @@ IMAGE_FAMILY_SPECS: dict[str, dict[str, Any]] = {
         "prompt_style": "natural", "engine": "comfy",
         "vram_mb": _registry_vram_mb("flux3-klein", 9500), "ram_gb": 16.0,
     },
+    # Ideogram 4 through ComfyUI. Steps and cfg are the official template's
+    # Default preset (image_ideogram4_t2i_int8: 20 steps, DualModelGuider cfg 7,
+    # 1024x1024); its scheduler accepts sides of 256 to 8192 in steps of 16 and
+    # the model card gives 256-2048 px. vram_mb is the registry entry's figure.
+    "ideogram4": {
+        "max_side": 2048, "max_pixel_area": 2048 * 1024, "min_side": 256, "dimension_alignment": 16,
+        "width": 1024, "height": 1024, "default_steps": 20, "cfg_when_unset": 7.0,
+        "prompt_style": "natural", "engine": "comfy",
+        "vram_mb": _registry_vram_mb("ideogram4", 9500), "ram_gb": 24.0,
+    },
     # MiniMax H3 stills through ComfyUI (video_model_registry "minimax-h3-t2i",
     # where the measurements are). No CFG; sides in multiples of 32. The area is
     # capped at the largest canvas rendered (1024x1024; 1344x768 also measured)
@@ -435,6 +587,9 @@ IMAGE_MODEL_LIMITS: dict[str, dict[str, Any]] = {
     "flux3-klein": {"family": "flux3-klein", "steps_range": (4, 16), "cfg_range": (1.0, 1.0),
                     "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1,
                     "distilled": True},
+    # The template's presets: Turbo 12, Default 20, Quality 48 steps; cfg 7.
+    "ideogram4": {"family": "ideogram4", "steps_range": (12, 48), "cfg_range": (3.0, 9.0),
+                  "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1},
     "moss-image": {"family": "moss-image", "steps_range": (12, 50), "cfg_range": (2.5, 6.0),
                    "min_dimensions": (512, 512), "hard_clamp": False, "force_max_workers": 1},
     # MiniMax H3 stills: 30 steps is the template's default and the only count
@@ -674,8 +829,70 @@ def assert_train_ready(base_model_id: str) -> dict[str, Any]:
     return p
 
 
+def _models_dir() -> Path:
+    from backend.services.offline_image_generator import get_image_generator
+    return Path(get_image_generator().models_dir)
+
+
+def train_text_encoder_path(profile: dict[str, Any]) -> Optional[str]:
+    """The folder of a base's separate training text encoder, or None when it is not installed."""
+    te_dir = profile.get("train_text_encoder_dir")
+    if not te_dir:
+        return None
+    folder = _models_dir() / te_dir
+    return str(folder) if (folder / "config.json").is_file() and any(folder.glob("*.safetensors")) else None
+
+
+def _comfy_train_files(profile: dict[str, Any]) -> dict[str, Optional[str]]:
+    """Registry id -> the first file of each ComfyUI model a base trains from, or
+    None for one that is not installed whole."""
+    from backend.services.video_model_registry import (
+        VIDEO_MODEL_REGISTRY, _entry_file_paths, is_model_installed,
+    )
+    out: dict[str, Optional[str]] = {}
+    for mid in profile.get("train_comfy_models") or []:
+        entry = VIDEO_MODEL_REGISTRY.get(mid)
+        if not entry or not is_model_installed(mid):
+            out[mid] = None
+            continue
+        out[mid] = str(_entry_file_paths(entry)[0][1])
+    return out
+
+
+def ai_toolkit_model(profile: dict[str, Any]) -> dict[str, Any]:
+    """The ``model`` block of an ai-toolkit run on this base: its declared
+    settings plus where the installed weights are. Call only once
+    train_base_missing_message() is None."""
+    spec = profile.get("ai_toolkit") or {}
+    model = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (spec.get("model") or {}).items()}
+    model["arch"] = spec.get("arch")
+    kwargs = dict(model.get("model_kwargs") or {})
+    comfy = profile.get("train_comfy_models")
+    if comfy:
+        files = _comfy_train_files(profile)
+        transformer, vae, encoder = (files.get(mid) for mid in comfy[:3])
+        model["name_or_path"] = transformer
+        model["vae_path"] = vae
+        kwargs["text_encoder_path"] = encoder
+    else:
+        model["name_or_path"] = train_base_path(profile)
+        text_encoder = train_text_encoder_path(profile)
+        if text_encoder:
+            kwargs["text_encoder_path"] = text_encoder
+    if kwargs:
+        model["model_kwargs"] = kwargs
+    return model
+
+
 def train_base_path(profile: dict[str, Any]) -> Optional[str]:
     """The folder holding an installed train base, or None when it is not installed."""
+    if profile.get("train_comfy_models"):
+        files = _comfy_train_files(profile)
+        return None if None in files.values() else next(iter(files.values()), None)
+    base_dir = profile.get("train_base_dir")
+    if base_dir:
+        folder = _models_dir() / base_dir
+        return str(folder) if (folder / "model_index.json").is_file() else None
     key = profile.get("offline_model_key")
     if not key:
         return None
@@ -693,6 +910,31 @@ def train_base_missing_message(profile: dict[str, Any]) -> Optional[str]:
     Training loads the installed copy only and never downloads a base model, so
     a base that is not installed is refused before any work starts.
     """
+    if profile.get("train_comfy_models"):
+        from backend.services.video_model_registry import VIDEO_MODEL_REGISTRY
+        missing = [(VIDEO_MODEL_REGISTRY.get(mid) or {}).get("name") or mid
+                   for mid, path in _comfy_train_files(profile).items() if path is None]
+        if not missing:
+            return None
+        return (
+            f"{profile.get('name')} training needs files that are not installed: "
+            f"{', '.join(missing)}. Install them on the Cast page, then train again. "
+            "Training never downloads a model on its own."
+        )
+    if profile.get("train_base_dir"):
+        if not train_base_path(profile):
+            return (
+                f"{profile.get('name')} training weights are not installed. Accept the license at "
+                f"huggingface.co/{profile.get('hf_id')}, then install them, and train again. "
+                "Training never downloads a base model on its own."
+            )
+        if profile.get("train_text_encoder_dir") and not train_text_encoder_path(profile):
+            return (
+                f"{profile.get('name')} training also needs the text encoder "
+                f"{profile.get('train_text_encoder_hf_id')}, which is not installed. Install it and "
+                "train again. Training never downloads a model on its own."
+            )
+        return None
     key = profile.get("offline_model_key")
     if not key or train_base_path(profile):
         return None

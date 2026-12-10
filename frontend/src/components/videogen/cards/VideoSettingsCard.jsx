@@ -777,7 +777,7 @@ function VideoSettingsCard({
         keyframeModel={keyframeModel}
         faceRestore={advancedParams.face_restore}
       />
-      <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode />
+      <GpuGateBanner gpuBusy={gpuBusy} blockReason={blockReason} blockDetail={blockDetail} queueMode needsGpu="video" />
       {showStart && (
         <ActionButton
           kind={canQueue ? "primary" : "neutral"}

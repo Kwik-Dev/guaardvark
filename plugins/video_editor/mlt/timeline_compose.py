@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from .frame_sampler import _probe_duration
+
 from . import filters as filter_catalog
 from . import transitions as transition_catalog
 from .frame_math import FrameRate, frames_to_smpte, seconds_to_absolute_frame
@@ -126,15 +128,18 @@ def compose_timeline(
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resolve the video out-point. If the caller didn't trim and we don't know
-    # the source duration, fall back to a permissive 10-minute ceiling — Shotcut
-    # will clamp at the actual end-of-file at playback time.
+    # Resolve the video out-point. Without a trim end or a duration hint the
+    # source is measured: melt does not clamp the out-point at end of file, so a
+    # guessed ceiling renders as that many seconds of frozen last frame.
     if timeline.video_trim_end is not None:
         clip_duration_s = max(0.0, timeline.video_trim_end - timeline.video_trim_start)
-    elif video_source_duration_seconds is not None:
-        clip_duration_s = max(0.0, video_source_duration_seconds - timeline.video_trim_start)
     else:
-        clip_duration_s = 600.0  # 10 minutes
+        source_s = video_source_duration_seconds
+        if source_s is None:
+            source_s = _probe_duration(Path(timeline.video_path)) or None
+        if source_s is None:
+            raise ValueError(f"cannot read the duration of {timeline.video_path}; pass video_trim_end")
+        clip_duration_s = max(0.0, source_s - timeline.video_trim_start)
     clip_duration_frames = seconds_to_absolute_frame(clip_duration_s, fps)
 
     video_in_frame = seconds_to_absolute_frame(timeline.video_trim_start, fps)

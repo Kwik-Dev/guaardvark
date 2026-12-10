@@ -141,7 +141,7 @@ def test_wording_sha_tracks_only_the_wording(decision_id):
 
 
 def test_every_decision_model_has_a_licence_status():
-    """Licence status is declared beside each decision model, so whatever
+    """License status is declared beside each decision model, so whatever
     recommends one can read it; a model with a threshold but no status would
     be read as blocked."""
     assert set(DECISION_MODEL_LICENCE.values()) <= set(LICENCE_STATUSES)
@@ -149,7 +149,7 @@ def test_every_decision_model_has_a_licence_status():
 
 
 def test_tev1_is_measure_only():
-    """Its weights licence is not final: measured and used only when the
+    """Its weights license is not final: measured and used only when the
     person installed it, never suggested, offered or made a default."""
     assert DECISION_MODEL_LICENCE["tev1"] == "measure_only"
 
@@ -160,7 +160,7 @@ def test_every_layer_has_a_backend_policy():
         assert set(policy) == {"runs", "backends", "author_must_differ", "when_unanswered", "why"}, layer
         assert policy["runs"] and set(policy["runs"]) <= set(RUN_KINDS), layer
         assert set(policy["author_must_differ"]) <= set(policy["runs"]), layer
-        assert policy["backends"] and set(policy["backends"]) <= {"chat", "batch"}, layer
+        assert policy["backends"] and set(policy["backends"]) <= {"chat", "systemone", "batch"}, layer
         assert policy["when_unanswered"] in ("fallback", "safe_side"), layer
         assert policy["why"].strip(), layer
 

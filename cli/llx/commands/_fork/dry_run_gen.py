@@ -351,15 +351,23 @@ def audio_music(
 @audio_app.command("sfx")
 def audio_sfx(
     prompt: str = typer.Argument(..., help="SFX / ambience description"),
+    # Carried through, not re-invented: this shim re-registers the command to add
+    # --dry-run, so an option it does not accept reaches upstream's body as a
+    # typer OptionInfo object.
+    seconds: float = typer.Option(10.0, "--seconds", "-d", help="Length in seconds (up to 47)"),
+    wait: bool = typer.Option(False, "--wait", "-w", help="Wait for the sound, then play it"),
+    no_play: bool = typer.Option(False, "--no-play", help="Make the file without playing it"),
     dry_run: bool = _DRY,
     server: str = typer.Option(None, "--server", "-s"),
     json_out: bool = typer.Option(False, "--json", "-j"),
 ):
     """Generate a sound effect."""
     if not dry_run:
-        return _audio.audio_sfx(prompt=prompt, server=server, json_out=json_out)
+        return _audio.audio_sfx(prompt=prompt, seconds=seconds, wait=wait, no_play=no_play,
+                                server=server, json_out=json_out)
     preview("audio sfx",
-            lambda: _audio.audio_sfx(prompt=prompt, server=server, json_out=True),
+            lambda: _audio.audio_sfx(prompt=prompt, seconds=seconds, wait=wait, no_play=True,
+                                     server=server, json_out=True),
             inputs=("prompt",),
             explicit={"prompt"},
             json_out=json_out,
@@ -367,24 +375,36 @@ def audio_sfx(
                    "lists them and `audio reproduce <id>` replays one",))
 
 
+# Every option upstream's `audio tts` declares is redeclared here and handed on:
+# this shim re-registers the command to add --dry-run, and a parameter it does not
+# accept reaches upstream's body as a typer OptionInfo object, which then goes out
+# in the request body. test_promised_commands pins the request.
+
+
 @audio_app.command("tts")
 def audio_tts(
     text: str = typer.Argument(..., help="Text to speak"),
-    # Upstream's tts grew --voice (a built-in id or a saved voice) and, with no
-    # voice named, speaks in the system voice; the shim has to carry it through
-    # or the re-registered command loses the option.
-    voice: str = typer.Option(None, "--voice", help="A voice id from 'guaardvark audio voices'; "
-                              "default: the system voice, when one is set"),
+    voice: str = typer.Option(None, "--voice", help="A voice id from 'guaardvark audio voices'"),
+    engine: str = typer.Option(None, "--engine", help="auto, chatterbox or kokoro"),
+    emotion: str = typer.Option(None, "--emotion", help="Chatterbox emotion preset"),
+    exaggeration: float = typer.Option(None, "--exaggeration", help="Chatterbox intensity (0.0-2.0)"),
+    cfg_weight: float = typer.Option(None, "--cfg-weight", help="Chatterbox pacing (0.0-1.0)"),
+    temperature: float = typer.Option(None, "--temperature", help="Chatterbox sampling variation"),
+    seed: int = typer.Option(None, "--seed", help="Random seed for repeatable delivery"),
+    chatterbox_model: str = typer.Option(None, "--model", help="english, multilingual or turbo"),
     no_play: bool = typer.Option(False, "--no-play"),
     dry_run: bool = _DRY,
     server: str = typer.Option(None, "--server", "-s"),
     json_out: bool = typer.Option(False, "--json", "-j"),
 ):
     """Generate speech from text (Audio Foundry, falls back to /api/voice)."""
+    carried = dict(voice=voice, engine=engine, emotion=emotion, exaggeration=exaggeration,
+                   cfg_weight=cfg_weight, temperature=temperature, seed=seed,
+                   chatterbox_model=chatterbox_model)
     if not dry_run:
-        return _audio.audio_tts(text=text, voice=voice, no_play=no_play, server=server, json_out=json_out)
+        return _audio.audio_tts(text=text, no_play=no_play, server=server, json_out=json_out, **carried)
     preview("audio tts",
-            lambda: _audio.audio_tts(text=text, voice=voice, no_play=True, server=server, json_out=True),
+            lambda: _audio.audio_tts(text=text, no_play=True, server=server, json_out=True, **carried),
             inputs=("text",),
             explicit={"text"},
             json_out=json_out)

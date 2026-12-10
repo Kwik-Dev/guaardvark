@@ -1,0 +1,197 @@
+{
+  "title": "Long Take",
+  "subtitle": "Uma tomada contínua, renderizada em uma única passagem entre keyframes fixados",
+  "cards": {
+    "take": "Tomada",
+    "player": "Tomada finalizada",
+    "filmstrip": "Keyframes"
+  },
+  "picker": {
+    "label": "Tomada",
+    "new": "Nova tomada",
+    "untitled": "Tomada sem título",
+    "seconds": "{{seconds}} s"
+  },
+  "form": {
+    "brief": "Breve",
+    "briefHelp": "O que a tomada mostra do primeiro ao último quadro",
+    "duration": "Duração (s)",
+    "durationHelp": "{{min}} a {{max}} s; um keyframe a cada {{step}} s",
+    "look": "Visual",
+    "lookHelp": "Opcional: luz, paleta, estilo artístico",
+    "camera": "Câmera",
+    "plan": "Planejar tomada",
+    "planning": "Planejando…",
+    "replan": "Planejar novamente",
+    "motion": "Movimento, um texto para a tomada inteira",
+    "motionHelp": "O que se move durante a tomada, câmera primeiro. O modelo de vídeo recebe este texto para a tomada inteira.",
+    "opensOn": "Abre em",
+    "endsOn": "Termina em",
+    "choosePicture": "Escolha uma imagem…",
+    "clearPicture": "Remover esta imagem",
+    "endsOnHelp": "Um push-in é construído de trás para frente a partir da imagem em que termina, então uma tomada que faz push-in se une a ele perfeitamente.",
+    "opensOnHelp": "Um pull-back é construído para frente a partir da imagem em que abre.",
+    "pickOpening": "Escolha a imagem em que a tomada abre",
+    "pickClosing": "Escolha a imagem em que a tomada termina",
+    "shape": "Formato"
+  },
+  "facts": "{{seconds}} s · {{keyframes}} keyframes · {{width}}×{{height}}",
+  "speed": {
+    "label": "Velocidade de renderização",
+    "lightning": "Lightning",
+    "standard": "Padrão",
+    "lightningMissing": "Os LoRAs Lightning não estão instalados, então uma tomada Lightning será renderizada em passos padrão."
+  },
+  "keyframeModel": {
+    "label": "Modelo de keyframe",
+    "noLora": "O elenco escolhido não possui LoRA para este modelo",
+    "nestNote": "Este movimento de câmera constrói seus keyframes a partir de uma imagem: {{model}} renderiza essa imagem, e {{painter}} pinta os arredores nas outras."
+  },
+  "cast": {
+    "label": "Elenco",
+    "none": "Nenhum",
+    "empty": "Nenhum membro da Biblioteca de Elenco possui um LoRA treinado",
+    "noSharedModel": "Não possui LoRA para um modelo que o elenco escolhido compartilha",
+    "note": "LoRAs de elenco moldam os keyframes. O modelo de vídeo não tem LoRA para um rosto, então ele pode variar entre os keyframes."
+  },
+  "actions": {
+    "makeKeyframes": "Criar keyframes",
+    "renderTake": "Renderizar tomada",
+    "keyframesNeeded_one": "{{count}} keyframe ainda precisa de sua imagem.",
+    "keyframesNeeded_other": "{{count}} keyframes ainda precisam de suas imagens.",
+    "keyframesReady": "Cada keyframe tem sua imagem.",
+    "download": "Baixar",
+    "stop": "Parar",
+    "replan": "Planejar novamente",
+    "replanConfirm": "Planejar novamente a partir do briefing? O plano e seus keyframes gerados serão substituídos. As imagens que você colocou no início ou no fim serão mantidas.",
+    "replanConfirmLabel": "Planejar novamente",
+    "deleteTake": "Excluir take",
+    "deleteTakeConfirm": "Excluir este take? Seu plano, keyframes e vídeo renderizado serão excluídos do disco."
+  },
+  "status": {
+    "new": "Ainda não planejado",
+    "planned": "Planejado",
+    "keyframes_ready": "Keyframes prontos",
+    "ready": "Pronto",
+    "done": "Tomada renderizada",
+    "failed": "Falhou",
+    "running": "Executando",
+    "stopped": "Parado"
+  },
+  "progress": {
+    "plan": "Planejando a cena · {{elapsed}}",
+    "keyframes": "Criando keyframes: {{done}} de {{total}} têm imagem · {{elapsed}}",
+    "segments": "Renderizando a tomada · {{elapsed}}",
+    "join": "Unindo os clipes · {{elapsed}}",
+    "segmentsOf": "Renderizando a tomada · {{elapsed}} de cerca de {{estimate}}",
+    "queued": "Aguardando um worker · {{elapsed}}",
+    "phase": {
+      "gpu_wait": "Aguardando a GPU",
+      "sampling": "O modelo de vídeo está amostrando",
+      "tone": "Suavizando o brilho",
+      "retime": "Suavizando o zoom",
+      "measure": "Medindo saltos"
+    }
+  },
+  "player": {
+    "empty": "A tomada será reproduzida aqui após ser renderizada.",
+    "cleared": "O plano mudou desde a última renderização. Renderize a tomada novamente para vê-la.",
+    "stale": "O plano mudou após esta renderização. Esta é a última tomada renderizada.",
+    "staleChip": "Desatualizado",
+    "jump": "Salto em {{time}}: {{ratio}}× o movimento ao redor",
+    "join": "União de keyframe em {{time}}: {{ratio}}× o movimento ao redor",
+    "jumpsNone": "As marcas mostram uniões de keyframe e os saltos mais difíceis medidos nesta tomada. Nenhum está acima de {{ratio}}×.",
+    "jumpsSome_one": "As marcas mostram uniões de keyframe e os saltos mais difíceis medidos nesta tomada. {{count}} está acima de {{ratio}}×.",
+    "jumpsSome_other": "As marcas mostram uniões de keyframe e os saltos mais difíceis medidos nesta tomada. {{count}} estão acima de {{ratio}}×."
+  },
+  "strip": {
+    "empty": "Planeje uma tomada ou escolha uma para ver seus keyframes.",
+    "noPlan": "Esta tomada ainda não tem um plano.",
+    "noPicture": "Sem imagem ainda",
+    "at": "{{seconds}} s",
+    "stretch": "{{seconds}} s",
+    "noMotion": "Sem movimento registrado",
+    "editMotion": "Clique para editar o que se move neste trecho",
+    "menu": "Ações de keyframe",
+    "hint": "Arraste um keyframe para movê-lo. Clique com o botão direito em um para mais opções.",
+    "note": "A nota do planejador para este trecho. A tomada é renderizada a partir do texto de Movimento."
+  },
+  "keyframeStatus": {
+    "done": "Pronto",
+    "pending": "Precisa de imagem",
+    "stale": "Desatualizado",
+    "running": "Criando",
+    "failed": "Falhou"
+  },
+  "source": {
+    "file": "Sua imagem",
+    "render": "Gerado",
+    "nest": "Gerado em torno do vizinho"
+  },
+  "menu": {
+    "changePicture": "Alterar imagem…",
+    "editDescription": "Editar descrição…",
+    "regenerate": "Regerar",
+    "generate": "Gerar a partir da descrição",
+    "insertBefore": "Inserir keyframe antes de…",
+    "insertAfter": "Inserir keyframe depois de…",
+    "delete": "Excluir…"
+  },
+  "dialogs": {
+    "pickPicture": "Escolha uma imagem para o keyframe {{number}}",
+    "descriptionTitle": "Descrição do keyframe {{number}}",
+    "descriptionLabel": "O que a imagem mostra neste momento",
+    "motionTitle": "Movimento de {{from}} s a {{to}} s",
+    "motionLabel": "O que se move neste intervalo, câmera primeiro",
+    "insertTitle": "Novo keyframe em {{seconds}} s",
+    "insertNote": "A tomada passará a ter {{seconds}} s de duração.",
+    "save": "Salvar",
+    "insert": "Inserir",
+    "deleteWithFile": "Excluir o keyframe {{number}}? Seu arquivo de imagem será excluído do disco e a tomada passará a ter {{seconds}} s de duração.",
+    "deleteNoFile": "Excluir o keyframe {{number}}? A tomada passará a ter {{seconds}} s de duração.",
+    "deleteConfirm": "Excluir keyframe"
+  },
+  "errors": {
+    "list": "Não foi possível carregar as tomadas",
+    "load": "Não foi possível carregar esta tomada"
+  },
+  "estimate": {
+    "minutes": "{{count}} min",
+    "hours": "{{hours}} h {{minutes}} min",
+    "measured": "Cerca de {{time}} em uma placa de {{vram}} GB: este comprimento foi renderizado nesta velocidade.",
+    "scaled": "Cerca de {{time}} em uma placa de {{vram}} GB, escalonado a partir de tomadas renderizadas. Este comprimento não foi renderizado neste tamanho.",
+    "standard": "Cerca de {{time}} em uma placa de {{vram}} GB. Nenhuma tomada foi renderizada em Standard; o valor é escalonado a partir de clipes individuais.",
+    "rendered": "{{seconds}} s é a maior tomada que foi renderizada",
+    "renderReplaces": "A renderização substitui a tomada inteira."
+  },
+  "zoom": {
+    "label": "Mais próximo por keyframe (×)",
+    "help": "{{total}}× nesta tomada. Apenas {{default}} foi renderizado.",
+    "anchor": "Move para",
+    "anchors": {
+      "center": "Centro",
+      "top": "Topo",
+      "bottom": "Base",
+      "left": "Esquerda",
+      "right": "Direita",
+      "topLeft": "Superior esquerdo",
+      "topRight": "Superior direito",
+      "bottomLeft": "Inferior esquerdo",
+      "bottomRight": "Inferior direito",
+      "custom": "Personalizado ({{x}}, {{y}})"
+    }
+  },
+  "shift": {
+    "label": "Deslocamento por keyframe (fração do frame)",
+    "help": "{{total}}× o frame sobre este take. Apenas {{default}} foi renderizado."
+  },
+  "size": {
+    "label": "Tamanho",
+    "quick": "Rápido",
+    "draft": "Rascunho",
+    "full": "Completo",
+    "quickHelp": "{{width}}×{{height}}: a visualização mais rápida do movimento. Uma tomada pode ser alterada para um tamanho maior e renderizada novamente a partir dos mesmos keyframes.",
+    "draftHelp": "{{width}}×{{height}}: uma visualização rápida do movimento. Uma tomada pode ser alterada para um tamanho maior e renderizada novamente a partir dos mesmos keyframes.",
+    "fullHelp": "{{width}}×{{height}}: o tamanho final."
+  }
+}

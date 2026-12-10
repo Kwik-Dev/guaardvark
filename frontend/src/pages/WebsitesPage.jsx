@@ -39,6 +39,7 @@ import * as wordpressService from "../api/wordpressService";
 import { scrapeWebsite } from "../api/websiteService";
 import WebsiteActionModal from "../components/modals/WebsiteActionModal";
 import PageLayout from "../components/layout/PageLayout";
+import WebsitesTabs, { wordpressPagesPath } from "../components/websites/WebsitesTabs";
 import EntityContextMenu from "../components/common/EntityContextMenu";
 import useContextMenu from "../hooks/useContextMenu";
 import { entityLinkActions } from "../utils/entityLinks";
@@ -322,7 +323,7 @@ const WebsitesPage = () => {
   const handleManageWpPages = (websiteId) => {
     const wpSite = getWpSiteForWebsite(websiteId);
     if (wpSite) {
-      navigate(`/wordpress/pages?site_id=${wpSite.id}`);
+      navigate(wordpressPagesPath(wpSite.id));
     }
   };
 
@@ -380,6 +381,7 @@ const WebsitesPage = () => {
       <PageLayout
         title={t("websites.list.title")}
         variant="standard"
+        headerContent={<WebsitesTabs />}
         viewToggle={{ mode: viewMode, onToggle: (val) => setViewMode(val) }}
         actions={
           <Button

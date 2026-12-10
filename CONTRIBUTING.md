@@ -29,7 +29,9 @@ Thanks for your interest in contributing to Guaardvark! Whether it's a bug repor
 
 If your change touches high-risk paths, describe the approach in an issue first. Smaller, reviewable PRs merge faster.
 
-### Agent behaviour is maintainer-written
+<a id="agent-behaviour-is-maintainer-written"></a>
+
+### Agent behavior is maintainer-written
 
 Some files tell the agents what to do rather than describing code: the recipes and
 knowledge in `data/agent/`, rule and lesson bundles, seed rules, skills, and agent
@@ -38,7 +40,7 @@ any model reads a request: when a request matches its trigger, its keys and text
 straight to the agent's browser, which may be signed in to the user's accounts.
 
 Maintainers write these files. A pull request from a fork that changes one fails the
-inbound check and is closed. To get a new behaviour, open an issue with the phrase, what
+inbound check and is closed. To get a new behavior, open an issue with the phrase, what
 should happen, and on which site, and a maintainer will write it.
 
 Every recipe, wherever it comes from (including the ones the agent learns), must also stay
@@ -321,7 +323,7 @@ The portability guard watches what leaves a clone. `scripts/check_inbound.py` re
 arrives: every pull request is checked by the base branch's copy of it, which annotates
 the lines a maintainer should read before merging. It reads only the lines you add, so
 existing code never trips it. The check reports, and fails a pull request only when the
-policy blocks it (see [Agent behaviour is maintainer-written](#agent-behaviour-is-maintainer-written)).
+policy blocks it (see [Agent behavior is maintainer-written](#agent-behaviour-is-maintainer-written)).
 
 What it points out, so nothing in a review is a surprise:
 
@@ -370,7 +372,7 @@ it has seen.
 - **Sign the CLA.** On your first PR a bot will ask you to read the
   [Contributor License Agreement](CLA.md) and post one line as a comment. It takes a minute
   and you only do it once. You keep the copyright to your work — the CLA grants the project a
-  licence to use it and to relicense the project later, which is impossible to do retroactively
+  license to use it and to relicense the project later, which is impossible to do retroactively
   once contributions accumulate. Say `recheck` in a comment if the bot needs another look.
 
 ---
@@ -386,8 +388,7 @@ posting a version while PyPI still serves the previous one means every `pip inst
 gets stale software while the README badge advertises the new number. The two drift
 apart silently, because nothing about a tag updates PyPI on its own.
 
-1. Bump `VERSION` (the package version follows automatically) and write the `## X.Y.Z` section at the top
-   of `CHANGELOG.md`. Commit both on `main`.
+1. Bump `VERSION` (the package version follows automatically) and the same number in `server.json` (both `version` fields), `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `.agents/plugins/guaardvark/plugin.json`; a test keeps them in step. Write the `## X.Y.Z` section at the top of `CHANGELOG.md`. Commit them on `main`. Once the plugin repository is synced and pushed, `scripts/sync_claude_plugin.py --pin-grok` moves Grok's marketplace entry to that commit.
 2. Run `scripts/release.py`. With no arguments it is a dry run: it makes every check that only reads and
    prints each command the real run would use. `scripts/release.py --go` does the release, and
    `scripts/release.py --resume` carries on a run that stopped, for instance while PyPI was slow.

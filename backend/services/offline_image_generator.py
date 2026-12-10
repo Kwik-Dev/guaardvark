@@ -15,9 +15,11 @@ import threading
 from backend.services import model_license
 from backend.utils import network_access as na
 
-# Prevent PyTorch VRAM heap fragmentation
-if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+# Prevent PyTorch VRAM heap fragmentation; off on ROCm, where it corrupts results
+# (backend/utils/alloc_conf.py).
+from backend.utils.alloc_conf import apply as _apply_alloc_conf  # noqa: E402
+
+_apply_alloc_conf("expandable_segments:True")
 
 logger = logging.getLogger(__name__)
 
@@ -411,6 +413,8 @@ class OfflineImageGenerator:
             "moss-image": "comfy:moss-image",
             # FLUX 3 Image Klein — text-to-image via ComfyUI 0.41+; gated download.
             "flux3-klein": "comfy:flux3-klein",
+            # Ideogram 4 — text-to-image via ComfyUI 0.46+; Comfy-Org's ungated split files.
+            "ideogram4": "comfy:ideogram4",
             # MiniMax H3 stills — one frame from the H3 video model via ComfyUI 0.46+.
             "minimax-h3-t2i": "comfy:minimax-h3-t2i",
             # ComfyUI generic backend — chat/batch route to the reachable ComfyUI
@@ -431,7 +435,7 @@ class OfflineImageGenerator:
         self.hidden_models: set[str] = set()
         # Offline Diffusers cannot load these — batch/API must route to ComfyUI.
         self.comfy_only_models = {"flux-dev", "qwen-image-21", "moss-image", "flux3-klein",
-                                  "minimax-h3-t2i", "comfyui"}
+                                  "ideogram4", "minimax-h3-t2i", "comfyui"}
         # User-added entries (backend/services/user_image_models.py): family by id
         # or repo, file-kind entries keyed by their "user:<id>" sentinel, and the
         # catalog rows themselves. Filled by load_user_catalog() below.
@@ -440,11 +444,11 @@ class OfflineImageGenerator:
         self.user_entries: Dict[str, Dict[str, Any]] = {}
         # UI metadata for the visible models (label/description/recommended/order).
         # Drives the centralized dropdown via get_available_models().
-        # ``license`` is the model's licence record (backend/services/model_license.py),
+        # ``license`` is the model's license record (backend/services/model_license.py),
         # read from its repo 2026-12-02; Commercial-safe models offers only the "yes"
         # ones. The ComfyUI rows carry none here: their weights are video-registry
         # entries of the same id and that record decides. Realistic Vision and Epic
-        # Realism declare theirs in card metadata only, with no licence file.
+        # Realism declare theirs in card metadata only, with no license file.
         self.model_meta = {
             "zimage-turbo": {"license": model_license.APACHE_2, "label": "Z-Image Turbo (Best daily)", "description": "Strong prompt adherence + text, fast (~9 steps / CFG 0). Default daily driver.", "recommended": True, "order": 0,
                              # Largest size rendered cleanly on a card this size; Image Gen warns about memory only above it.
@@ -453,7 +457,8 @@ class OfflineImageGenerator:
             "flux-dev": {"label": "FLUX.1 Dev (Max quality)", "description": "Highest ceiling stills via ComfyUI (~28 steps, FluxGuidance). Slower; needs Comfy + flux1-dev weights.", "recommended": False, "order": 1, "engine": "comfy"},
             "qwen-image-21": {"label": "Qwen-Image 2.1 (ComfyUI)", "description": "Prose prompts, native 2K, transparent renders; 25 steps, cfg 1 (official template). Needs ComfyUI 0.37+. Qwen Research License: non-commercial research and evaluation only.", "recommended": False, "order": 1, "engine": "comfy"},
             "moss-image": {"label": "MOSS-Image (ComfyUI)", "description": "Exact lettering in English and Chinese, posters and layouts from long prose prompts; 25 steps, cfg 2.5 (official template). Needs ComfyUI 0.42+. Apache 2.0.", "recommended": False, "order": 1, "engine": "comfy"},
-            "flux3-klein": {"label": "FLUX 3 Image Klein (ComfyUI)", "description": "BFL's FLUX 3 open-weights model with its prompt upsampler; 15 steps, cfg 1 (official template). Needs ComfyUI 0.41+ and a Hugging Face login. FLUX Kommunity Licence: commercial use only under US$5M annual revenue.", "recommended": False, "order": 1, "engine": "comfy"},
+            "flux3-klein": {"label": "FLUX 3 Image Klein (ComfyUI)", "description": "BFL's FLUX 3 open-weights model with its prompt upsampler; 15 steps, cfg 1 (official template). Needs ComfyUI 0.41+ and a Hugging Face login. FLUX Kommunity License: commercial use only under US$5M annual revenue.", "recommended": False, "order": 1, "engine": "comfy"},
+            "ideogram4": {"label": "Ideogram 4 (ComfyUI)", "description": "Ideogram's open-weights 9.3B model: lettering, layouts and likeness, and it takes LoRAs; 20 steps, cfg 7 with its unconditional model (official template). Needs ComfyUI 0.46+. Ideogram Non-Commercial Model Agreement.", "recommended": False, "order": 1, "engine": "comfy"},
             "minimax-h3-t2i": {"label": "MiniMax H3 Stills (ComfyUI)", "description": "Still pictures from the MiniMax H3 video model, with the files the H3 video model installs; 30 steps, no CFG (official template). Needs ComfyUI 0.46+. MiniMax H3 Community License: the USA, EU, UK and South Korea are Excluded Territories; commercial products must display 'MiniMax H3'.", "recommended": False, "order": 1, "engine": "comfy"},
             "comfyui": {"label": "ComfyUI (auto backend)", "description": "Routes image generation to the running ComfyUI plugin and picks the installed engine (Z-Image or FLUX).", "recommended": False, "order": 1, "engine": "comfy"},
             "krea2-turbo": {"license": model_license.KREA2_COMMUNITY, "label": "Krea 2 Turbo", "description": "12B aesthetic-first model, native 2K, 8 steps CFG-free. Fast inference.", "recommended": False, "order": 2},
@@ -569,13 +574,7 @@ class OfflineImageGenerator:
 
         self._device = "cpu"
         if torch.cuda.is_available():
-            try:
-                dummy = torch.zeros(1, device='cuda')
-                _ = dummy + dummy
-                torch.cuda.synchronize()
-                self._device = "cuda"
-            except Exception as e:
-                logger.warning(f"CUDA is available but not usable (e.g., PyTorch compatibility issue), falling back to CPU: {e}")
+            self._probe_cuda()
         elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             # Apple Silicon: Metal shares system memory with the CPU, so there is no
             # separate VRAM pool. Probe with a tiny op so a broken MPS build degrades
@@ -609,6 +608,20 @@ class OfflineImageGenerator:
             logger.error("user image catalog failed to load: %s", e)
 
         logger.info(f"OfflineImageGenerator initialized - Device: {self._device}, Models dir: {self.models_dir}")
+
+    def _probe_cuda(self) -> bool:
+        """Run a tiny CUDA op and use the GPU if it works. A full card makes the probe fail at startup
+        (no room for a CUDA context while a chat model is resident), so a generation that finds the
+        generator on CPU probes again once the GPU admission has made room."""
+        try:
+            dummy = torch.zeros(1, device="cuda")
+            _ = dummy + dummy
+            torch.cuda.synchronize()
+            self._device = "cuda"
+            return True
+        except Exception as e:
+            logger.warning(f"CUDA is available but not usable, using CPU for now: {e}")
+            return False
 
     def _get_model_path(self, model_id: str) -> Path:
         uf = self.user_files.get(model_id)
@@ -915,7 +928,7 @@ class OfflineImageGenerator:
             self._gpu_fault = {
                 "error": first_line,
                 "where": where,
-                "at": datetime.now().isoformat(timespec="seconds"),
+                "at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
             logger.critical(
                 "GPU FAULT during %s: %s — the CUDA context in this process is dead. "
@@ -1018,9 +1031,9 @@ class OfflineImageGenerator:
         )
 
     def license_entry(self, model_key: str) -> Dict[str, Any]:
-        """``model_key`` as a model-table entry for model_license: its name and licence record.
+        """``model_key`` as a model-table entry for model_license: its name and license record.
 
-        A user-added model carries the licence tag of its Hugging Face card,
+        A user-added model carries the license tag of its Hugging Face card,
         or none; both read as the helper reads them (an unknown tag or no tag
         is "unknown").
         """
@@ -1029,13 +1042,13 @@ class OfflineImageGenerator:
         licence = user.get("license") if user is not None else meta.get("license")
         entry = {"name": meta.get("label") or model_key, "license": licence}
         if user is not None and user.get("hf_repo"):
-            # What an "I've checked this licence" acknowledgement is filed under,
+            # What an "I've checked this license" acknowledgement is filed under,
             # the same before the repo is added and after.
             entry["hf_repo"] = user["hf_repo"]
         return entry
 
     def license_entries(self):
-        """``(entry, name)`` for every catalog model this engine holds the licence
+        """``(entry, name)`` for every catalog model this engine holds the license
         of (user-added models, LoRAs and encoders included), as the gates hand
         them to model_license. ComfyUI models are video-registry entries and
         are listed there."""
@@ -1069,7 +1082,7 @@ class OfflineImageGenerator:
                 if model_key in vmr.VIDEO_MODEL_REGISTRY:
                     return vmr.commercial_block_reason(model_key)
             except Exception as e:
-                logger.debug("video registry licence lookup failed for %s: %s", model_key, e)
+                logger.debug("video registry license lookup failed for %s: %s", model_key, e)
         entry = self.license_entry(model_key)
         return model_license.commercial_block_reason(entry, entry["name"])
 
@@ -1095,11 +1108,11 @@ class OfflineImageGenerator:
                 if model_key in vmr.VIDEO_MODEL_REGISTRY:
                     return vmr.license_fields(model_key)
             except Exception as e:
-                logger.debug("video registry licence lookup failed for %s: %s", model_key, e)
+                logger.debug("video registry license lookup failed for %s: %s", model_key, e)
         return model_license.license_fields(entry, entry["name"])
 
     def missing_model_message(self, model_key: str) -> Optional[str]:
-        """Why ``model_key`` cannot render on this machine, else None: its licence
+        """Why ``model_key`` cannot render on this machine, else None: its license
         while Commercial-safe models is on, or the install hint when an offline
         model's weights are not here.
 
@@ -1207,6 +1220,8 @@ class OfflineImageGenerator:
             return "qwen-image-21"
         if "moss-image" in mid or key.startswith("moss-image"):
             return "moss-image"
+        if "ideogram4" in mid or key.startswith("ideogram4"):
+            return "ideogram4"
         if "minimax-h3-t2i" in mid or key.startswith("minimax-h3-t2i"):
             return "minimax-h3-t2i"
         if "flux3" in mid or key.startswith("flux3"):
@@ -1776,7 +1791,7 @@ class OfflineImageGenerator:
 
         # Installed models Commercial-safe models refuses: never picked while a
         # usable one is installed. With none usable the first of these is
-        # returned, so the refusal names the licence instead of "no model".
+        # returned, so the refusal names the license instead of "no model".
         blocked_installed = []
 
         def _usable(key):
@@ -1893,7 +1908,7 @@ class OfflineImageGenerator:
             if request.num_inference_steps < 15:
                 request.num_inference_steps = 20
 
-    # Model repos ship a sample-image gallery, a licence PDF and a README alongside
+    # Model repos ship a sample-image gallery, a license PDF and a README alongside
     # the weights — 39 of Krea 2 Turbo's 55 files. Diffusers never reads any of it, and
     # on a flaky link those JPEGs were what actually broke the download (2026-08-07).
     _SNAPSHOT_IGNORE_PATTERNS = [
@@ -3252,6 +3267,9 @@ Negative Prompt: {negative_prompt}""",
                         torch.cuda.reset_peak_memory_stats()
                 except Exception:
                     pass
+
+                if self._device == "cpu" and torch.cuda.is_available() and self._probe_cuda():
+                    self._unload_pipeline(wait=True)  # a pipeline loaded while on CPU stays on CPU
 
                 # 2026-08-04: refuse to run multi-billion-param DiT families on CPU.
                 # __init__ silently falls back to CPU when the CUDA kernel probe fails
@@ -4704,7 +4722,7 @@ Negative Prompt: {negative_prompt}""",
           ``unreachable``    not on disk and the repo could not be reached
           ``comfyui_down``   the ComfyUI router row: ComfyUI is not answering
           ``no_engine``      the ComfyUI router row: ComfyUI runs, with no image engine
-          ``license``        Commercial-safe models is on and the licence is not commercial
+          ``license``        Commercial-safe models is on and the license is not commercial
 
         A row's ``gated`` is true when a probe found the repo gated while a token is
         configured: still downloadable, with the terms checked at download time.
@@ -4776,7 +4794,7 @@ Negative Prompt: {negative_prompt}""",
                 gated = access == "gated"
             licence = self.license_fields(model_key) if model_key != "comfyui" else {}
             if licence.get("commercial_blocked"):
-                # Listed, never selectable: the row says which licence and why.
+                # Listed, never selectable: the row says which license and why.
                 availability = "license"
             models[model_key] = {
                 **licence,
@@ -4802,6 +4820,7 @@ Negative Prompt: {negative_prompt}""",
                     else "17GB+Comfy" if "qwen-image-21" in model_key
                     else "13GB+Comfy" if "moss-image" in model_key
                     else "18GB+Comfy" if "flux3" in model_key
+                    else "30GB+Comfy" if "ideogram4" in model_key
                     else "42GB+Comfy" if "minimax-h3-t2i" in model_key
                     else "31GB" if "z-image" in model_id.lower() or "zimage" in model_key
                     else "Comfy backend" if model_key == "comfyui"

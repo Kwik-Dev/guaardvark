@@ -15,7 +15,9 @@ Stages, each started on its own so a person can look before the GPU is spent:
               earlier keyframe is the next one shrunk into the frame with the
               new border painted around it, so every keyframe holds the next
               and nothing is ever enlarged. A pull-back nests forwards from its
-              first keyframe. Other moves render each keyframe on its own.
+              first keyframe. A pan or crane is built forwards too: each
+              keyframe is the one before slid along, with the strip that came
+              into view painted. Other moves render each keyframe on its own.
               Any keyframe may be a supplied picture.
 3. render     the take (render_take): by default one pass of the video model
               over the whole take with every keyframe pinned at its frame,
@@ -37,8 +39,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -47,40 +51,76 @@ logger = logging.getLogger(__name__)
 
 SEGMENT_MODEL = "wan22-14b-i2v"
 KEYFRAME_MODEL = "moss-image"
+# The model that paints the surroundings of a nested keyframe (masked
+# sampling around a kept middle), whichever model rendered the middle.
+NEST_MODEL = "moss-image"
 # Camera moves the choreographer may pick, and how their keyframes are built.
 # Measured 2026-12-04 on a 30 s push-in (dead forest to faces on a tree):
 # MOSS-Image Edit asked to "move the viewpoint forward" painted a new scene
 # from the first keyframe on, and crop-and-refine kept the world but blurred
-# and never changed the subject; nesting from the destination held both. So
-# only the zoom moves nest; the rest render keyframes independently until a
-# builder for them is measured.
+# and never changed the subject; nesting from the destination held both. A
+# pan or crane is built forward from its opening: each keyframe keeps the part
+# of the one before that is still in view and paints the strip that came into
+# view (10 s pan and crane, 832x480, 2026-12-09: one world from end to end).
+# Static and other moves render keyframes independently until a builder for
+# them is measured.
 MOVES = ("push_in", "pull_back", "pan_left", "pan_right", "crane_up", "crane_down", "static", "other")
-KEYFRAME_BUILDERS = {"push_in": "nest_from_last", "pull_back": "nest_from_first"}
+KEYFRAME_BUILDERS = {
+    "push_in": "nest_from_last", "pull_back": "nest_from_first",
+    "pan_left": "shift_from_first", "pan_right": "shift_from_first",
+    "crane_up": "shift_from_first", "crane_down": "shift_from_first",
+}
 # Scale between neighbouring nested keyframes: 1.63 per 5 s took the measured
-# push from a forest to a close-up of the tree's faces in six steps.
+# push from a forest to a close-up of the tree's faces in six steps
+# (2026-12-04). It is the only rate that has been rendered.
 DEFAULT_NEST_ZOOM = 1.63
+# What the nesting arithmetic allows, not a measured quality range: below 1.1
+# the painted border is thinner than its feather, and above 4 the kept middle
+# is under a sixteenth of the frame.
+NEST_ZOOM_RANGE = (1.1, 4.0)
 NEST_FEATHER = 48
 # HD canvas a 16 GB card rendered cleanly for flf2v on this model
 # (1280x736, 81 frames, Lightning, 2026-10-17).
 DEFAULT_CANVAS = (1280, 736)
-# Keyframe canvas: the MOSS-Image settings the Tree of Faces stills were made at.
-DEFAULT_KEYFRAME_CANVAS = (1344, 768)
-MAX_DURATION_S = 120.0
+# How far the frame travels over the world between the keyframes of a pan or
+# crane, as a fraction of the frame. Measured 2026-12-09 on 10 s takes: a pan
+# at half a frame kept one world from end to end. A crane at half a frame did
+# not: the painter stacked a second scene above the first, with its own
+# horizon; at three tenths it continued the scene upward.
+DEFAULT_SHIFT_STEPS = {"pan_left": 0.5, "pan_right": 0.5, "crane_up": 0.3, "crane_down": 0.3}
+# What the arithmetic allows: under a tenth leaves a painted strip thinner than
+# its feather, and past nine tenths neighbours share almost nothing for the
+# video model to move through.
+SHIFT_STEP_RANGE = (0.1, 0.9)
+# Which way the frame travels for each such move, across and down.
+SHIFT_DIRECTIONS = {"pan_right": (1, 0), "pan_left": (-1, 0), "crane_up": (0, -1), "crane_down": (0, 1)}
+PROMPT_SCHEDULES = ("take", "stretches")
 MIN_DURATION_S = 4.0
 
-# A seam whose frame-to-frame change is this many times the median change
-# around it is flagged. Provisional: chosen before any long shot was rendered,
-# to be set from the first measured joins.
-SEAM_FLAG_RATIO = 3.0
+# A frame-to-frame change this many times the median change around it is
+# flagged. Measured on the single-pass takes of 2026-12-04 to 12-09 after tone
+# correction: every keyframe join sat at 0.75-1.31x, and the hardest jump
+# anywhere in a take at 1.78-2.02x (1.78 and 1.89 in the two 30 s takes, both
+# at the same frame). 1.5 leaves the joins unmarked and marks those jumps.
+SEAM_FLAG_RATIO = 1.5
 SEAM_WINDOW = 8
 
 STAGES = ("plan", "keyframes", "segments", "join")
-# How long a stage marked running is trusted before it is treated as dead.
+# How long a stage that was claimed but never picked up by a worker keeps its
+# claim (it may be waiting behind other work in the queue).
 STAGE_TTL_S = {"plan": 900, "keyframes": 3 * 3600, "segments": 12 * 3600, "join": 1800}
+# A running stage writes a heartbeat this often; one that has been silent for
+# HEARTBEAT_DEAD_S lost its worker and gives the take back.
+HEARTBEAT_S = 10
+HEARTBEAT_DEAD_S = 120
 
 
 class LongShotError(RuntimeError):
     pass
+
+
+class LongShotStopped(LongShotError):
+    """The stage was stopped, or lost its claim on the take, while it ran."""
 
 
 # ── storage ──────────────────────────────────────────────────────────────
@@ -133,6 +173,89 @@ def list_projects(limit: int = 50) -> List[Dict[str, Any]]:
 
 # ── segment arithmetic ───────────────────────────────────────────────────
 
+def max_duration_s(model: str = SEGMENT_MODEL) -> float:
+    """The longest take ``model`` samples: whole segments inside the
+    long_take max_frames it declares."""
+    from backend.services.video_model_registry import model_capabilities
+    caps = model_capabilities(model)
+    clip = int(caps.get("max_frames") or 81)
+    fps = int(caps.get("native_fps") or 16)
+    ceiling = int((caps.get("long_take") or {}).get("max_frames") or clip)
+    return max(1, (ceiling - 1) // (clip - 1)) * (clip - 1) / fps
+
+
+def render_estimate(settings: Dict[str, Any], total_frames: int) -> Optional[Dict[str, Any]]:
+    """Wall-clock estimate for one single-pass render, from the takes the model
+    records as measured: interpolated between them by frames times pixels, and
+    in proportion to the nearest one outside them. None when the model records
+    none. ``measured`` is true only for a recorded length, canvas and speed.
+    The Standard speed has no long-take timing; it is the Lightning figure
+    times the model's ``standard_slowdown``."""
+    from backend.services.video_model_registry import model_capabilities
+    model = settings.get("segment_model") or SEGMENT_MODEL
+    caps = model_capabilities(model)
+    spec = caps.get("long_take") or {}
+    points = [m for m in [spec.get("measured") or {}, *(spec.get("measured_more") or [])]
+              if m.get("seconds") and m.get("frames") and m.get("width") and m.get("height")]
+    if not points:
+        return None
+    speed = _speed_profile(model, settings.get("speed_profile")) or "standard"
+    timed = sorted((m for m in points if m.get("speed_profile") == speed),
+                   key=lambda m: m["frames"] * m["width"] * m["height"])
+    slowdown = 1.0
+    if not timed:
+        slowdown = float(spec.get("standard_slowdown") or 0)
+        timed = sorted((m for m in points if m.get("speed_profile") != "standard"),
+                       key=lambda m: m["frames"] * m["width"] * m["height"])
+        if speed != "standard" or not slowdown or not timed:
+            return None
+
+    def work(m):
+        return m["frames"] * m["width"] * m["height"]
+
+    w, h = int(settings.get("width") or timed[-1]["width"]), int(settings.get("height") or timed[-1]["height"])
+    asked = total_frames * w * h
+    lo = max((m for m in timed if work(m) <= asked), key=work, default=None)
+    hi = min((m for m in timed if work(m) >= asked), key=work, default=None)
+    if lo and hi and work(lo) != work(hi):
+        seconds = lo["seconds"] + (hi["seconds"] - lo["seconds"]) * (asked - work(lo)) / (work(hi) - work(lo))
+    else:
+        near = lo or hi
+        seconds = near["seconds"] * asked / work(near)
+    basis = min(timed, key=lambda m: abs(work(m) - asked))
+    fps = int(caps.get("native_fps") or 16)
+    return {
+        "seconds": int(round(seconds * slowdown)),
+        "speed_profile": speed,
+        "measured": bool(slowdown == 1.0 and any(
+            (m["frames"], m["width"], m["height"]) == (total_frames, w, h) for m in timed)),
+        "card_vram_gb": basis.get("card_vram_gb"),
+        "basis": {"seconds": basis["seconds"], "frames": basis["frames"], "take_s": round(basis["frames"] / fps),
+                  "width": basis["width"], "height": basis["height"], "speed_profile": basis.get("speed_profile")},
+    }
+
+
+def duration_choices(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Every length a take can have on the model, with the render estimate at
+    each offered shape and size and each speed the model declares:
+    ``estimates[ratio][size][speed]``. Lightning without its LoRAs renders at
+    standard steps, and is estimated as such."""
+    s = {**default_settings(), **(settings or {})}
+    model = s.get("segment_model") or SEGMENT_MODEL
+    step_s = segment_layout(MIN_DURATION_S, model)["segment_s"]
+    rows = []
+    for n in range(1, int(round(max_duration_s(model) / step_s)) + 1):
+        layout = segment_layout(n * step_s, model)
+        est = {ratio: {size: {speed: render_estimate({**s, "width": wh[0], "height": wh[1], "speed_profile": speed},
+                                                     layout["total_frames"])
+                              for speed in ("lightx2v-4", "standard")}
+                       for size, wh in sizes.items()}
+               for ratio, sizes in canvases(model).items()}
+        rows.append({"segments": n, "duration_s": round(n * step_s, 3), "total_frames": layout["total_frames"],
+                     "estimates": est})
+    return rows
+
+
 def segment_layout(duration_s: float, model: str = SEGMENT_MODEL) -> Dict[str, Any]:
     """How many segments a shot of ``duration_s`` takes on ``model``.
 
@@ -143,7 +266,12 @@ def segment_layout(duration_s: float, model: str = SEGMENT_MODEL) -> Dict[str, A
     frames = int(caps.get("max_frames") or 81)
     fps = int(caps.get("native_fps") or 16)
     step_s = (frames - 1) / fps
-    duration_s = max(MIN_DURATION_S, min(MAX_DURATION_S, float(duration_s)))
+    duration_s = float(duration_s)
+    longest = max_duration_s(model)
+    if not MIN_DURATION_S <= duration_s <= longest:
+        raise LongShotError(
+            f"A long take on this model runs from {MIN_DURATION_S:g} to {longest:g} seconds; "
+            f"{duration_s:g} was asked for.")
     n = max(1, math.ceil(round(duration_s / step_s, 3)))
     return {
         "segments": n,
@@ -286,6 +414,8 @@ def keyframe_sources(move: str, count: int) -> List[str]:
         return ["nest"] * (count - 1) + ["render"]
     if builder == "nest_from_first":
         return ["render"] + ["nest"] * (count - 1)
+    if builder == "shift_from_first":
+        return ["render"] + ["nest"] * (count - 1)
     return ["render"] * count
 
 
@@ -359,18 +489,36 @@ def default_settings() -> Dict[str, Any]:
         "height": DEFAULT_CANVAS[1],
         "interpolation_multiplier": 2,
         "keyframe_model": KEYFRAME_MODEL,
-        "keyframe_width": DEFAULT_KEYFRAME_CANVAS[0],
-        "keyframe_height": DEFAULT_KEYFRAME_CANVAS[1],
+        # Cast Library members whose LoRAs render the keyframes; each needs a
+        # LoRA for keyframe_model (check_keyframe_choice).
+        "subject_ids": [],
+        # Stills are made at the video canvas: the video model scales a pinned
+        # picture to the clip and crops what does not fit, which cut the edges
+        # off a nested keyframe made at another size.
+        "keyframe_width": DEFAULT_CANVAS[0],
+        "keyframe_height": DEFAULT_CANVAS[1],
         "nest_zoom": DEFAULT_NEST_ZOOM,
         # Where the travelled-to point sits, as fractions of the frame.
         "nest_anchor": [0.5, 0.5],
+        # How far a pan or crane travels between keyframes, as a fraction of
+        # the frame; None is the measured default of the move (shift_step).
+        "shift_step": None,
+        # "take": one prompt for the whole single pass. "stretches": each
+        # context window is given the note of the stretch its middle falls in.
+        # Compared 2026-12-09 on a 20 s push with an event written for each
+        # stretch (832x480, Lightning, same keyframes and seed): the two
+        # renders matched nearly frame for frame, and the events appeared where
+        # the keyframes showed them, not where the notes timed them. "take"
+        # stays the default; "stretches" has shown no gain.
+        "prompt_schedule": "take",
         # Temporal tone correction after the render, in frames (Gaussian
         # sigma); 0 turns it off. 16 removed the brightness snap at pinned
         # keyframes (56 -> 63 -> 68 became 60 -> 61 -> 61) without adding
         # flicker, measured 2026-12-04 on a single-pass take.
         "tone_sigma": 16,
-        # Nested push-in/pull-back keyframes: add halfway pins up to the model's
-        # long_take.max_pin_gap and retime to one zoom rate (single_pass only).
+        # Keyframes built from their neighbours (zoom, pan, crane): add halfway
+        # pins up to the model's long_take.max_pin_gap, and retime a zoom to
+        # one rate (single_pass only).
         "even_push": True,
         # How the take is made (ENGINES): single_pass samples the whole take at
         # once in overlapping context windows with every keyframe pinned;
@@ -388,6 +536,147 @@ def default_settings() -> Dict[str, Any]:
     }
 
 
+def keyframe_choices() -> Dict[str, Any]:
+    """What a take's keyframes can be rendered with: the installed image models
+    and the Cast Library members that hold a LoRA, each with the models it has
+    a LoRA for. Needs an app context (reads the Cast Library)."""
+    from backend.models import Subject
+    from backend.services.cast_lora_selection import AUTO_MODELS, load_subject_lora_rows, member_options
+    from backend.services.media_model_registry import lora_compatible_with_inference
+    from backend.services.offline_image_generator import get_image_generator
+
+    meta = get_image_generator().get_available_models() or {}
+    models = [
+        {"id": mid, "label": info.get("label") or mid}
+        for mid, info in sorted(meta.items(), key=lambda kv: kv[1].get("order", 99))
+        if info.get("availability") == "ready" and mid not in AUTO_MODELS
+    ]
+    subjects = Subject.query.order_by(Subject.name).all()
+    rows = load_subject_lora_rows([s.id for s in subjects])
+    cast = []
+    for subject in subjects:
+        bases = list(member_options(subject, rows.get(subject.id) or []))
+        if not bases:
+            continue
+        cast.append({
+            "id": subject.id, "name": subject.name, "kind": subject.kind,
+            "models": [m["id"] for m in models if any(lora_compatible_with_inference(b, m["id"]) for b in bases)],
+        })
+    return {"models": models, "cast": cast}
+
+
+def check_keyframe_choice(model: str, subject_ids: List[int]) -> None:
+    """Refuse a keyframe model that is not installed, a cast member without a
+    LoRA, and a member whose LoRAs do not fit the model, before any render."""
+    choices = keyframe_choices()
+    labels = {m["id"]: m["label"] for m in choices["models"]}
+    if model not in labels:
+        raise LongShotError(f"{model} is not an installed image model")
+    cast = {c["id"]: c for c in choices["cast"]}
+    for sid in subject_ids:
+        member = cast.get(sid)
+        if member is None:
+            raise LongShotError(f"cast member {sid} has no trained LoRA")
+        if model not in member["models"]:
+            have = ", ".join(labels[m] for m in member["models"]) or "no installed model"
+            raise LongShotError(f"{member['name']} has no LoRA for {labels[model]}; its LoRAs fit {have}")
+
+
+def _subject_ids(value: Any) -> List[int]:
+    if value in (None, ""):
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise LongShotError("subject_ids must be a list of Cast Library ids")
+    try:
+        ids = [int(v) for v in value]
+    except (TypeError, ValueError):
+        raise LongShotError("subject_ids must be a list of Cast Library ids") from None
+    return list(dict.fromkeys(ids))
+
+
+def _nest_zoom(value: Any) -> float:
+    lo, hi = NEST_ZOOM_RANGE
+    try:
+        zoom = float(value)
+    except (TypeError, ValueError):
+        raise LongShotError("the zoom per keyframe must be a number") from None
+    if not lo <= zoom <= hi:
+        raise LongShotError(f"the zoom per keyframe runs from {lo:g} to {hi:g}; {zoom:g} was asked for")
+    return round(zoom, 4)
+
+
+def _shift_step(value: Any) -> float:
+    lo, hi = SHIFT_STEP_RANGE
+    try:
+        step = float(value)
+    except (TypeError, ValueError):
+        raise LongShotError("the travel per keyframe must be a number") from None
+    if not lo <= step <= hi:
+        raise LongShotError(f"the travel per keyframe runs from {lo:g} to {hi:g} of the frame; {step:g} was asked for")
+    return round(step, 3)
+
+
+def shift_step(settings: Dict[str, Any], move: str) -> float:
+    """The travel per keyframe of a pan or crane: as typed, else the move's measured default."""
+    typed = settings.get("shift_step")
+    return float(typed) if typed else DEFAULT_SHIFT_STEPS.get(move, 0.5)
+
+
+SIZES = ("full", "draft", "quick")
+
+
+def canvases(model: str = SEGMENT_MODEL) -> Dict[str, Dict[str, List[int]]]:
+    """The video sizes a long take is offered at: {ratio: {"full": [w, h],
+    "draft": [w, h], "quick": [w, h]}}, as the model records them."""
+    from backend.services.video_model_registry import model_capabilities
+    spec = model_capabilities(model).get("long_take") or {}
+    return {ratio: {size: list(wh) for size, wh in sizes.items()}
+            for ratio, sizes in (spec.get("canvases") or {}).items()} or {"16:9": {"full": list(DEFAULT_CANVAS)}}
+
+
+def canvas_for(ratio: str, size: Optional[str] = None, model: str = SEGMENT_MODEL) -> List[int]:
+    """The video size of ``ratio`` at ``size``; with no size, the largest one
+    the shape is offered at."""
+    offered = canvases(model)
+    if ratio not in offered:
+        raise LongShotError(f"a long take on this model is offered at {', '.join(offered)}; {ratio} was asked for")
+    if size is None:
+        size = next(name for name in SIZES if name in offered[ratio])
+    if size not in offered[ratio]:
+        raise LongShotError(f"a {ratio} take is offered at {', '.join(offered[ratio])} size; {size} was asked for")
+    return offered[ratio][size]
+
+
+def stills_canvas(ratio: str, model: str = SEGMENT_MODEL) -> List[int]:
+    """The size a shape's keyframe stills are made at: the model's recorded
+    size for it, else the largest video size of the shape."""
+    from backend.services.video_model_registry import model_capabilities
+    spec = model_capabilities(model).get("long_take") or {}
+    recorded = (spec.get("stills") or {}).get(ratio)
+    return list(recorded) if recorded else canvas_for(ratio, None, model)
+
+
+def _canvas_names(settings: Dict[str, Any]) -> tuple:
+    """(ratio, size) of the take's video canvas among the offered ones, or
+    (None, None) for a size that was set by hand."""
+    wh = [int(settings.get("width") or 0), int(settings.get("height") or 0)]
+    for ratio, sizes in canvases(settings.get("segment_model") or SEGMENT_MODEL).items():
+        for size, canvas in sizes.items():
+            if canvas == wh:
+                return ratio, size
+    return None, None
+
+
+def _nest_anchor(value: Any) -> List[float]:
+    try:
+        x, y = (float(v) for v in value)
+    except (TypeError, ValueError):
+        raise LongShotError("the travel point is two fractions of the frame, across and down") from None
+    if not (0 <= x <= 1 and 0 <= y <= 1):
+        raise LongShotError("the travel point must lie inside the frame (0 to 1 across and down)")
+    return [round(x, 3), round(y, 3)]
+
+
 def create(brief: str, duration_s: float, *, style: Optional[str] = None,
            start_image: Optional[str] = None, end_image: Optional[str] = None,
            settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -395,9 +684,29 @@ def create(brief: str, duration_s: float, *, style: Optional[str] = None,
     if not brief:
         raise LongShotError("a brief is required")
     s = default_settings()
-    for k, v in (settings or {}).items():
+    given = settings or {}
+    for k, v in given.items():
         if k in s and v is not None:
             s[k] = v
+    if given.get("aspect_ratio") or given.get("size"):
+        ratio = given.get("aspect_ratio") or next(iter(canvases(s["segment_model"])))
+        s["width"], s["height"] = canvas_for(ratio, given.get("size") or None, s["segment_model"])
+    # The stills are made at the size recorded for the take's shape, so a
+    # draft can be rendered again larger from the same pictures; a video size
+    # set by hand is the stills' size too, unless one was asked for them.
+    if given.get("keyframe_width") is None and given.get("keyframe_height") is None:
+        ratio, _ = _canvas_names(s)
+        s["keyframe_width"], s["keyframe_height"] = stills_canvas(ratio, s["segment_model"]) if ratio \
+            else (s["width"], s["height"])
+    s["subject_ids"] = _subject_ids(s["subject_ids"])
+    s["nest_zoom"] = _nest_zoom(s["nest_zoom"])
+    s["nest_anchor"] = _nest_anchor(s["nest_anchor"])
+    if s["shift_step"] is not None:
+        s["shift_step"] = _shift_step(s["shift_step"])
+    if s["prompt_schedule"] not in PROMPT_SCHEDULES:
+        raise LongShotError(f"prompt_schedule is one of {', '.join(PROMPT_SCHEDULES)}")
+    if s["keyframe_model"] != KEYFRAME_MODEL or s["subject_ids"]:
+        check_keyframe_choice(s["keyframe_model"], s["subject_ids"])
     if s["seed"] is None:
         s["seed"] = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
     layout = segment_layout(duration_s, s["segment_model"])
@@ -427,30 +736,185 @@ def create(brief: str, duration_s: float, *, style: Optional[str] = None,
     return save(project)
 
 
-def _begin(project: Dict[str, Any], stage: str) -> None:
-    running = project.get("status") == "running"
-    started = project.get("stage_started_at") or 0
-    if running and (time.time() - float(started)) < STAGE_TTL_S.get(project.get("stage") or "", 3600):
-        raise LongShotError(f"the {project['stage']} stage is still running")
-    project.update(status="running", stage=stage, stage_started_at=time.time(), error=None)
+# ── claiming a take, heartbeat, stop ─────────────────────────────────────
+#
+# A stage claims the take by writing status "running" with the time it began
+# (stage_started_at); that time names the run. While the stage works it writes
+# run.json beside the project every HEARTBEAT_S. A run whose heartbeat stops,
+# or that is stopped by a person, loses the claim: stage_started_at is cleared,
+# and the worker, finding the run it holds is no longer the one on disk, writes
+# nothing more.
+
+_phases: Dict[str, str] = {}
+
+
+def _beat_path(project_id: str) -> Path:
+    return project_dir(project_id) / "run.json"
+
+
+def heartbeat(project: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The last heartbeat of the run that holds the take, or None when that
+    run has not written one (no worker has picked it up yet)."""
+    if project.get("status") != "running":
+        return None
+    try:
+        beat = json.loads(_beat_path(project["id"]).read_text())
+    except (OSError, ValueError):
+        return None
+    return beat if beat.get("run") == project.get("stage_started_at") else None
+
+
+def _lost(project: Dict[str, Any]) -> bool:
+    """Whether the running stage has lost its worker."""
+    if project.get("status") != "running":
+        return False
+    beat = heartbeat(project)
+    if beat:
+        return time.time() - float(beat.get("at") or 0) > HEARTBEAT_DEAD_S
+    started = float(project.get("stage_started_at") or 0)
+    return time.time() - started > STAGE_TTL_S.get(project.get("stage") or "", 3600)
+
+
+def _set_phase(project_id: str, phase: str) -> None:
+    _phases[project_id] = phase
+
+
+@contextmanager
+def _beating(project: Dict[str, Any]):
+    """Write the run's heartbeat until the block ends."""
+    pid, run = project["id"], project.get("stage_started_at")
+    path, done = _beat_path(pid), threading.Event()
+    _phases[pid] = "starting"
+
+    def write():
+        while True:
+            try:
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"run": run, "at": time.time(), "phase": _phases.get(pid)}))
+                os.replace(tmp, path)
+            except OSError as e:
+                logger.debug("long shot %s: heartbeat not written: %s", pid, e)
+            if done.wait(HEARTBEAT_S):
+                return
+
+    thread = threading.Thread(target=write, name=f"long-shot-beat-{pid}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=2)
+        _phases.pop(pid, None)
+
+
+def _owns(project: Dict[str, Any]) -> bool:
+    """Whether the run this process holds is still the one on disk."""
+    try:
+        disk = load(project["id"])
+    except LongShotError:
+        return False
+    return disk.get("status") == "running" and disk.get("stage_started_at") == project.get("stage_started_at")
+
+
+def _checkpoint(project: Dict[str, Any]) -> None:
+    """Save progress from inside a running stage, unless the run was stopped."""
+    if not _owns(project):
+        raise LongShotStopped("stopped")
     save(project)
 
 
-def _end(project: Dict[str, Any], *, error: Optional[str] = None, status: Optional[str] = None) -> None:
+def _reset_running_rows(project: Dict[str, Any]) -> None:
+    """Rows a stage left marked running go back to waiting for their work."""
+    plan = project.get("plan") or {}
+    for k in plan.get("keyframes") or []:
+        if k.get("status") == "running":
+            k["status"] = "stale" if k.get("path") else "pending"
+    for seg in plan.get("segments") or []:
+        if seg.get("status") == "running":
+            seg["status"] = "stale" if seg.get("path") else "pending"
+
+
+def _stop_renders(project_id: str) -> None:
+    """Stop the ComfyUI prompts this take queued; nobody else's."""
+    try:
+        from backend.services.comfyui_prompt_owner import job_owner
+        from backend.services.comfyui_video_generator import get_video_generator
+        get_video_generator().interrupt(owner=job_owner("long_shot", project_id))
+    except Exception as e:  # noqa: BLE001 — the take is released either way
+        logger.warning("long shot %s: could not stop its render: %s", project_id, e)
+
+
+def current(project_id: str) -> Dict[str, Any]:
+    """The project, with a stage whose worker is gone marked failed so the
+    take can be worked on again."""
+    p = load(project_id)
+    if _lost(p):
+        logger.warning("long shot %s: the %s stage lost its worker; releasing the take", project_id, p.get("stage"))
+        _stop_renders(project_id)
+        _reset_running_rows(p)
+        p.update(status="failed", stage_started_at=None,
+                 error=f"The {p.get('stage')} stage stopped without finishing: the worker running it went away. "
+                       "Start it again.")
+        save(p)
+    return p
+
+
+def _begin(project: Dict[str, Any], stage: str, task_id: Optional[str] = None) -> None:
+    if project.get("status") == "running":
+        raise LongShotError(f"the {project['stage']} stage is still running")
+    project.update(status="running", stage=stage, stage_started_at=time.time(), error=None, task_id=task_id)
+    save(project)
+
+
+def _end(project: Dict[str, Any], *, error: Optional[str] = None, status: Optional[str] = None) -> bool:
+    """Finish the stage. Writes nothing, and answers False, when the run was
+    stopped or released while it worked."""
+    if not _owns(project):
+        logger.info("long shot %s: the %s stage ended after it was stopped; result not kept",
+                    project["id"], project.get("stage"))
+        return False
+    if error:
+        _reset_running_rows(project)
     project["status"] = "failed" if error else (status or "ready")
     project["error"] = error
     project["stage_started_at"] = None
     save(project)
+    return True
 
 
-def mark_running(project_id: str, stage: str) -> Dict[str, Any]:
+def mark_running(project_id: str, stage: str, task_id: Optional[str] = None) -> Dict[str, Any]:
     """Claim a stage before its task is dispatched, so a second click is refused."""
     if stage not in STAGES:
         raise LongShotError(f"unknown stage {stage}")
-    p = load(project_id)
+    p = current(project_id)
     if stage != "plan" and not p.get("plan"):
         raise LongShotError("plan the shot first")
-    _begin(p, stage)
+    _begin(p, stage, task_id)
+    return p
+
+
+def start_stage(project_id: str, stage: str, task: str, *args) -> str:
+    """Claim ``stage`` and queue its Celery task; returns the task id. The id
+    is chosen here so the claim records it before a worker can start."""
+    from backend.celery_app import celery
+    task_id = uuid.uuid4().hex
+    mark_running(project_id, stage, task_id)
+    try:
+        celery.send_task(task, args=list(args), task_id=task_id)
+    except Exception as e:  # noqa: BLE001 — the claim must not outlive a failed dispatch
+        release(project_id, f"could not start the {stage} stage: {e}")
+        raise
+    return task_id
+
+
+def run_all(project_id: str) -> Dict[str, Any]:
+    """Plan, make the keyframes and render, one after the other; stops where
+    a stage fails or is stopped."""
+    p = run_plan(project_id)
+    if p.get("status") == "planned":
+        p = run_keyframes(project_id)
+    if p.get("status") == "keyframes_ready":
+        p = run_segments(project_id)
     return p
 
 
@@ -458,6 +922,43 @@ def release(project_id: str, error: str) -> None:
     """Undo mark_running when the task could not be dispatched."""
     p = load(project_id)
     _end(p, error=error)
+
+
+def stop(project_id: str) -> Dict[str, Any]:
+    """Stop the running stage and give the take back: its queued task is
+    revoked, its ComfyUI prompt is stopped, and the claim is cleared so the
+    worker keeps nothing it finishes afterwards. A keyframe picture that is
+    being made when Stop is pressed finishes on the GPU and is discarded."""
+    p = load(project_id)
+    if p.get("status") != "running":
+        return p
+    stage = p.get("stage")
+    if p.get("task_id"):
+        try:
+            from backend.celery_app import celery
+            celery.control.revoke(p["task_id"])
+        except Exception as e:  # noqa: BLE001 — the claim is cleared either way
+            logger.warning("long shot %s: could not revoke task %s: %s", project_id, p["task_id"], e)
+    _reset_running_rows(p)
+    p.update(status="stopped", stage_started_at=None, error=None)
+    save(p)
+    if stage in ("segments", "keyframes"):
+        _stop_renders(project_id)
+    return p
+
+
+def delete(project_id: str) -> None:
+    """Delete the take and its folder: plan, keyframes and rendered video."""
+    p = current(project_id)
+    if p.get("status") == "running":
+        raise LongShotError(f"the {p.get('stage')} stage is running; stop it first")
+    shutil.rmtree(project_dir(project_id))
+
+
+def _out_of_date(project: Dict[str, Any]) -> None:
+    """The plan no longer matches the rendered video; the file stays."""
+    if project.get("final_path"):
+        project["final_stale"] = True
 
 
 def _caption(path: str) -> Optional[str]:
@@ -473,7 +974,21 @@ def run_plan(project_id: str) -> Dict[str, Any]:
     p = load(project_id)
     if p.get("status") != "running" or p.get("stage") != "plan":
         _begin(p, "plan")
+    with _beating(p):
+        return _run_plan(p)
+
+
+def _run_plan(p: Dict[str, Any]) -> Dict[str, Any]:
+    project_id = p["id"]
     try:
+        old = p.get("plan") or {}
+        if old.get("keyframes"):
+            # A plan made again starts from the take as it stands: the look as
+            # edited, and the pictures a person put at either end.
+            p["style"] = (old.get("look") or "").strip() or p.get("style")
+            first, last = old["keyframes"][0], old["keyframes"][-1]
+            p["start_image"] = first["path"] if first.get("source") == "file" and first.get("path") else None
+            p["end_image"] = last["path"] if last.get("source") == "file" and last.get("path") else None
         caption = _caption(p["start_image"]) if p.get("start_image") else None
         end_caption = _caption(p["end_image"]) if p.get("end_image") else None
         plan = choreograph(p["brief"], p["layout"], style=p.get("style"), start_caption=caption,
@@ -491,13 +1006,18 @@ def run_plan(project_id: str) -> Dict[str, Any]:
             plan["end_caption"] = end_caption
             if plan["move"] == "pull_back":
                 notes.append("The supplied closing picture is not nested; a pull-back nests from its opening.")
+            elif KEYFRAME_BUILDERS.get(plan["move"]) == "shift_from_first":
+                notes.append(f"The supplied closing picture is not built from the keyframe before it: a "
+                             f"{plan['move'].replace('_', ' ')} is built forward from its opening, so the last "
+                             "stretch may not join it cleanly.")
         if not KEYFRAME_BUILDERS.get(plan["move"]):
             notes.append(f"A {plan['move'].replace('_', ' ')} has no keyframe builder yet: each keyframe is "
                          "rendered on its own, so the world may differ between them.")
         plan["notes"] = notes
+        plan["motion"] = _take_motion(plan)
         p["plan"] = plan
         p["title"] = plan.get("title") or p["brief"][:60]
-        p["final_path"], p["seams"] = None, None
+        _out_of_date(p)
         _end(p, status="planned")
     except Exception as e:  # noqa: BLE001
         logger.exception("long shot %s: plan failed", project_id)
@@ -506,20 +1026,92 @@ def run_plan(project_id: str) -> Dict[str, Any]:
 
 
 def update_plan(project_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Change plan text or keyframe sources. A changed keyframe goes back to
-    pending with the segments on both sides of it; a changed motion sends only
-    its own segment back."""
-    p = load(project_id)
+    """Change the brief, plan text, keyframe sources, the keyframe model and
+    cast, the zoom of a nested move, the speed profile or the video size
+    (quick, draft or full). A changed keyframe
+    goes back to pending with the segments on both sides of it; a changed
+    stretch note sends only its own segment back; a changed motion, camera,
+    look, speed or size sends every segment back; a changed keyframe model or cast
+    sends back every keyframe that is not a supplied picture; a changed zoom
+    or travel point sends back every nested keyframe. The brief is what the
+    next plan is made from and changes nothing else."""
+    p = current(project_id)
     if p.get("status") == "running":
         raise LongShotError(f"the {p.get('stage')} stage is running")
+    if isinstance(patch.get("brief"), str) and patch["brief"].strip():
+        p["brief"] = patch["brief"].strip()
     plan = p.get("plan") or {}
     if not plan:
+        if "brief" in patch:
+            return save(p)
         raise LongShotError("plan the shot first")
     stale_kf, stale_seg = set(), set()
-    for key in ("camera", "look", "title"):
-        if key in patch and isinstance(patch[key], str):
+    if isinstance(patch.get("title"), str):
+        plan["title"] = patch["title"].strip()
+    for key in ("motion", "camera", "look"):
+        if isinstance(patch.get(key), str) and patch[key].strip() != (_take_motion(plan) if key == "motion" else plan.get(key) or ""):
             plan[key] = patch[key].strip()
-    if "camera" in patch or "look" in patch:
+            stale_seg.update(range(len(plan["segments"])))
+    speed = (patch.get("settings") or {}).get("speed_profile")
+    if speed is not None and speed != p["settings"].get("speed_profile"):
+        if speed != "standard":
+            from backend.services.video_model_registry import speed_profile_for
+            if speed_profile_for(p["settings"].get("segment_model") or SEGMENT_MODEL, speed) is None:
+                raise LongShotError(f"unknown speed profile {speed}")
+        p["settings"]["speed_profile"] = speed
+        stale_seg.update(range(len(plan["segments"])))
+    asked = patch.get("settings") or {}
+    if "keyframe_model" in asked or "subject_ids" in asked:
+        model = str(asked.get("keyframe_model") or p["settings"].get("keyframe_model") or KEYFRAME_MODEL)
+        ids = _subject_ids(asked["subject_ids"]) if "subject_ids" in asked else list(p["settings"].get("subject_ids") or [])
+        if model != p["settings"].get("keyframe_model") or ids != list(p["settings"].get("subject_ids") or []):
+            check_keyframe_choice(model, ids)
+            p["settings"].update(keyframe_model=model, subject_ids=ids)
+            for i, k in enumerate(plan["keyframes"]):
+                if k["source"] != "file":
+                    if k["status"] == "done":
+                        k["status"] = "stale"
+                    stale_kf.add(i)
+    if "nest_zoom" in asked or "nest_anchor" in asked:
+        zoom = _nest_zoom(asked["nest_zoom"]) if "nest_zoom" in asked else p["settings"].get("nest_zoom")
+        anchor = _nest_anchor(asked["nest_anchor"]) if "nest_anchor" in asked else p["settings"].get("nest_anchor")
+        if zoom != p["settings"].get("nest_zoom") or list(anchor or []) != list(p["settings"].get("nest_anchor") or []):
+            p["settings"].update(nest_zoom=zoom, nest_anchor=anchor)
+            for i, k in enumerate(plan["keyframes"]):
+                if k["source"] == "nest":
+                    if k["status"] == "done":
+                        k["status"] = "stale"
+                    stale_kf.add(i)
+    if asked.get("size"):
+        ratio, size = _canvas_names(p["settings"])
+        if ratio is None:
+            raise LongShotError("this take's video size was set by hand and has no draft or full size")
+        if asked["size"] != size:
+            p["settings"]["width"], p["settings"]["height"] = canvas_for(
+                ratio, asked["size"], p["settings"].get("segment_model") or SEGMENT_MODEL)
+            stale_seg.update(range(len(plan["segments"])))
+            # Stills made smaller than the new video would be enlarged into it;
+            # they are made again at its size.
+            if int(p["settings"].get("keyframe_width") or 0) < p["settings"]["width"]:
+                p["settings"].update(keyframe_width=p["settings"]["width"], keyframe_height=p["settings"]["height"])
+                for i, k in enumerate(plan["keyframes"]):
+                    if k["source"] != "file":
+                        if k["status"] == "done":
+                            k["status"] = "stale"
+                        stale_kf.add(i)
+    if "shift_step" in asked:
+        step = _shift_step(asked["shift_step"])
+        if step != shift_step(p["settings"], plan.get("move") or ""):
+            p["settings"]["shift_step"] = step
+            for i, k in enumerate(plan["keyframes"]):
+                if k["source"] == "nest":
+                    if k["status"] == "done":
+                        k["status"] = "stale"
+                    stale_kf.add(i)
+    if "prompt_schedule" in asked and asked["prompt_schedule"] != p["settings"].get("prompt_schedule", "take"):
+        if asked["prompt_schedule"] not in PROMPT_SCHEDULES:
+            raise LongShotError(f"prompt_schedule is one of {', '.join(PROMPT_SCHEDULES)}")
+        p["settings"]["prompt_schedule"] = asked["prompt_schedule"]
         stale_seg.update(range(len(plan["segments"])))
     for row in patch.get("keyframes") or []:
         i = int(row.get("index", -1))
@@ -536,7 +1128,9 @@ def update_plan(project_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
             src = Path(row["path"])
             if not src.is_file():
                 raise LongShotError(f"keyframe {i}: file not found")
-            dst = project_dir(p["id"]) / "keyframes" / f"k{i:02d}_file{src.suffix.lower() or '.png'}"
+            # Named by time, not only by slot: keyframes move between slots.
+            dst = (project_dir(p["id"]) / "keyframes"
+                   / f"k{i:02d}_file_{time.time_ns() // 1_000_000}{src.suffix.lower() or '.png'}")
             shutil.copyfile(src, dst)
             k.update(source="file", path=str(dst))
         if k["source"] == "file" and k.get("path"):
@@ -552,7 +1146,10 @@ def update_plan(project_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
             plan["segments"][i]["motion"] = row["motion"].strip()
         if "seed" in row:
             plan["segments"][i]["seed"] = int(row["seed"]) if row["seed"] not in (None, "") else None
-        stale_seg.add(i)
+        # A single pass reads the take's motion text; a stretch note reaches the
+        # render only where that text is still made from the notes.
+        if not _one_prompt(p["settings"]) or not plan.get("motion") or "seed" in row:
+            stale_seg.add(i)
     # A nested keyframe is built from its neighbour, so it changes when that one does.
     changed = True
     while changed:
@@ -568,7 +1165,175 @@ def update_plan(project_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
     for i in stale_seg:
         if 0 <= i < len(plan["segments"]) and plan["segments"][i]["status"] == "done":
             plan["segments"][i]["status"] = "stale"
-    p["final_path"], p["seams"] = None, None
+    if stale_kf or stale_seg:
+        _out_of_date(p)
+    return save(p)
+
+
+# ── changing the keyframe row ─────────────────────────────────────────────
+
+def layout_for_segments(segments: int, model: str = SEGMENT_MODEL) -> Dict[str, Any]:
+    """The layout of a take with exactly ``segments`` segments on ``model``."""
+    step_s = segment_layout(MIN_DURATION_S, model)["segment_s"]
+    layout = segment_layout(segments * step_s, model)
+    if segments < 1 or layout["segments"] != segments:
+        raise LongShotError(
+            f"a take on this model runs from {MIN_DURATION_S:g} to {max_duration_s(model):g} seconds")
+    return layout
+
+
+def _drop_picture(p: Dict[str, Any], path: Optional[str]) -> bool:
+    """Delete a keyframe picture inside the project folder that nothing in the
+    project points at any more. True when a file was deleted."""
+    if not path:
+        return False
+    target, base = Path(path).resolve(), project_dir(p["id"]).resolve()
+    if base not in target.parents or not target.is_file():
+        return False
+    used = {k.get("path") for k in p["plan"]["keyframes"]} | {p.get("start_image"), p.get("end_image")}
+    if any(u and Path(u).resolve() == target for u in used):
+        return False
+    target.unlink()
+    return True
+
+
+def edit_keyframes(project_id: str, *, order: Optional[List[int]] = None, insert: Optional[Dict[str, Any]] = None,
+                   delete: Optional[int] = None) -> Dict[str, Any]:
+    """Reorder, insert or delete keyframes; exactly one of the three per call.
+
+    ``order`` lists the current indices in their new order. ``insert`` is
+    ``{"at": i, "frame": text, "path": picture?}``; the new keyframe takes slot
+    ``i``. ``delete`` is an index, and its picture file is deleted with it.
+
+    The take is as long as its keyframes: one segment between each pair, so the
+    layout and duration follow the count. A segment whose two keyframes are
+    still neighbours keeps its motion and clip; every other stretch takes the
+    motion of the segment that touched one of its keyframes and goes back to
+    pending. A nested keyframe whose neighbour changed goes stale, as does
+    every keyframe nested from it."""
+    if sum(x is not None for x in (order, insert, delete)) != 1:
+        raise LongShotError("give exactly one of order, insert or delete")
+    p = current(project_id)
+    if p.get("status") == "running":
+        raise LongShotError(f"the {p.get('stage')} stage is running")
+    plan = p.get("plan") or {}
+    if not plan:
+        raise LongShotError("plan the shot first")
+    old_kf, old_seg = plan["keyframes"], plan["segments"]
+    n = len(old_kf)
+    model = p["settings"].get("segment_model") or SEGMENT_MODEL
+
+    # ``row`` holds old indices in their new order; None is the new keyframe.
+    removed = None
+    frame, picture = "", None
+    try:
+        if order is not None:
+            row = [int(i) for i in order]
+            if sorted(row) != list(range(n)):
+                raise LongShotError(f"order must list each of the {n} keyframes once")
+        elif delete is not None:
+            i = int(delete)
+            if not 0 <= i < n:
+                raise LongShotError(f"no keyframe {i}")
+            if n <= 2:
+                raise LongShotError("a take needs at least two keyframes")
+            removed = old_kf[i]
+            row = [j for j in range(n) if j != i]
+        else:
+            at = int(insert.get("at", n))
+            if not 0 <= at <= n:
+                raise LongShotError(f"cannot insert at {at}")
+            frame = str(insert.get("frame") or "").strip()
+            picture = insert.get("path")
+            if not frame and not picture:
+                raise LongShotError("a new keyframe needs a description or a picture")
+            if picture and not Path(picture).is_file():
+                raise LongShotError("new keyframe: file not found")
+            row = list(range(n))
+            row.insert(at, None)
+    except (TypeError, ValueError):
+        raise LongShotError("keyframe positions must be whole numbers") from None
+    if row == list(range(n)):
+        return p
+    layout = layout_for_segments(len(row) - 1, model)
+
+    old_neighbour = {j: _nest_neighbour(plan, j) for j in range(n)}
+    keyframes = []
+    for j in row:
+        if j is not None:
+            keyframes.append(old_kf[j])
+            continue
+        k = {"index": 0, "t": 0.0, "frame": frame, "source": "render", "path": None,
+             "status": "pending", "error": None}
+        if picture:
+            src = Path(picture)
+            dst = (project_dir(project_id) / "keyframes"
+                   / f"k_file_{time.time_ns() // 1_000_000}{src.suffix.lower() or '.png'}")
+            shutil.copyfile(src, dst)
+            k.update(source="file", path=str(dst), status="done")
+        keyframes.append(k)
+
+    def motion_for(a: Optional[int], b: Optional[int]) -> str:
+        # The segment that left the first keyframe, else one that touched either.
+        for idx in (a, None if b is None else b - 1, b, None if a is None else a - 1):
+            if idx is not None and 0 <= idx < len(old_seg):
+                return old_seg[idx]["motion"]
+        return ""
+
+    segments = []
+    for pos in range(len(row) - 1):
+        a, b = row[pos], row[pos + 1]
+        if a is not None and b == a + 1:
+            seg = old_seg[a]
+        else:
+            seg = {"motion": motion_for(a, b), "path": None, "status": "pending",
+                   "error": None, "seed": None, "render_s": None}
+        seg["index"] = pos
+        segments.append(seg)
+
+    plan["keyframes"], plan["segments"] = keyframes, segments
+    stale = set()
+    for pos, k in enumerate(keyframes):
+        k["index"], k["t"] = pos, round(pos * layout["segment_s"], 2)
+        j = row[pos]
+        neighbour = _nest_neighbour(plan, pos)
+        if j is None:
+            # A generated keyframe nests where the move does.
+            if k["source"] != "file" and neighbour is not None:
+                k["source"] = "nest"
+            stale.add(pos)
+        elif k["source"] == "nest":
+            if neighbour is None:
+                # It now sits in the anchor slot, which has nothing to nest
+                # from: its picture stands on its own.
+                k["source"] = "render"
+                if k["status"] == "stale" and k.get("path"):
+                    k["status"] = "done"
+            elif row[neighbour] is None or row[neighbour] != old_neighbour[j]:
+                stale.add(pos)
+    changed = True
+    while changed:
+        changed = False
+        for pos, k in enumerate(keyframes):
+            if pos not in stale and k["source"] == "nest" and _nest_neighbour(plan, pos) in stale:
+                stale.add(pos)
+                changed = True
+    for pos in stale:
+        k = keyframes[pos]
+        if k["source"] == "nest" and k["status"] == "done":
+            k["status"] = "stale"
+        for i in (pos - 1, pos):
+            if 0 <= i < len(segments) and segments[i]["status"] == "done":
+                segments[i]["status"] = "stale"
+
+    if removed is not None:
+        for key in ("start_image", "end_image"):
+            if p.get(key) and p[key] == removed.get("path"):
+                p[key] = None
+        _drop_picture(p, removed.get("path"))
+    p["layout"] = layout
+    p["duration_s"] = round(layout["segments"] * layout["segment_s"], 3)
+    _out_of_date(p)
     return save(p)
 
 
@@ -585,7 +1350,7 @@ def _nest_neighbour(plan: Dict[str, Any], i: int) -> Optional[int]:
     n = len(plan["keyframes"])
     if builder == "nest_from_last" and i < n - 1:
         return i + 1
-    if builder == "nest_from_first" and i > 0:
+    if builder in ("nest_from_first", "shift_from_first") and i > 0:
         return i - 1
     return None
 
@@ -610,16 +1375,33 @@ def _still_session(p: Dict[str, Any], label: str):
 
 
 def _render_still(p: Dict[str, Any], prompt: str, out: str, seed: int) -> str:
-    from backend.services.comfyui_image_generator import ComfyUIImageGenerator
-    from backend.services.stills_defaults import resolve_stills_defaults
+    """One keyframe on the take's keyframe model, as the Images page renders
+    that model; with a cast, through the Cast still pipeline, which loads each
+    member's LoRA for the model and puts its identity words in the prompt."""
     s = p["settings"]
     w, h = _keyframe_canvas(s)
-    sampling = resolve_stills_defaults(s["keyframe_model"], width=w, height=h)
+    ids = list(s.get("subject_ids") or [])
     with _still_session(p, "still"):
-        return ComfyUIImageGenerator().generate_image(
-            prompt=prompt, output_path=out, width=w, height=h, seed=seed,
-            steps=sampling["steps"], cfg=sampling["guidance"], model=s["keyframe_model"],
-        )
+        if ids:
+            from backend.services.character_still_pipeline import render_character_still
+            still = render_character_still(
+                prompt, subject_ids=ids, image_model=s["keyframe_model"], source="video",
+                width=w, height=h, seed=seed, output_path=out, keep_pipeline=False,
+            )
+        else:
+            from backend.services.stills_pipeline import run_stills_pipeline
+            still = run_stills_pipeline(
+                [prompt], model=s["keyframe_model"], width=w, height=h, seed=seed, source="video",
+                enhance="none", verbatim=True, output="path", output_dir=Path(out).parent, hold_gpu=False,
+            )[0]
+    if not still.success or not still.image_path:
+        raise LongShotError(still.error or "the keyframe did not render")
+    made = Path(still.image_path)
+    if made.resolve() != Path(out).resolve():
+        # A file the pipeline wrote beside the keyframes is ours to rename; one
+        # in its own output folder stays there.
+        (shutil.move if made.parent.resolve() == Path(out).parent.resolve() else shutil.copy2)(str(made), out)
+    return out
 
 
 def nest_canvas(inner_path: str, size: tuple, zoom: float, anchor, feather: int = NEST_FEATHER):
@@ -639,28 +1421,60 @@ def nest_canvas(inner_path: str, size: tuple, zoom: float, anchor, feather: int 
     return canvas, mask.filter(ImageFilter.GaussianBlur(feather / 2))
 
 
+def shift_canvas(prev_path: str, size: tuple, direction, step: float, feather: int = NEST_FEATHER):
+    """The picture ``prev_path`` slid out of the frame by ``step`` of it, the
+    frame travelling in ``direction`` (across, down), over a blur of itself,
+    and the mask of the strip that came into view (white), feathered into the
+    kept part."""
+    from PIL import Image, ImageDraw, ImageFilter
+    w, h = size
+    prev = Image.open(prev_path).convert("RGB").resize((w, h), Image.LANCZOS)
+    ox, oy = int(round(-direction[0] * step * w)), int(round(-direction[1] * step * h))
+    canvas = prev.filter(ImageFilter.GaussianBlur(24))
+    canvas.paste(prev, (ox, oy))
+    x0, x1, y0, y1 = max(ox, 0), min(ox + w, w), max(oy, 0), min(oy + h, h)
+    # Only the edge that faces the new strip is feathered.
+    if ox < 0:
+        x1 -= feather
+    elif ox > 0:
+        x0 += feather
+    if oy < 0:
+        y1 -= feather
+    elif oy > 0:
+        y0 += feather
+    mask = Image.new("L", (w, h), 255)
+    ImageDraw.Draw(mask).rectangle((x0, y0, x1, y1), fill=0)
+    return canvas, mask.filter(ImageFilter.GaussianBlur(feather / 2))
+
+
 def _nest_still(p: Dict[str, Any], inner_path: str, prompt: str, out: str, seed: int) -> str:
-    """A keyframe that holds ``inner_path`` in its middle: the border is
-    painted by the stills model (masked sampling) and the middle is kept
-    pixel for pixel."""
+    """A keyframe built from its neighbour ``inner_path``: for a zoom it holds
+    the neighbour in its middle, for a pan or crane it keeps the part of the
+    neighbour still in view. The rest is painted by the stills model (masked
+    sampling) and the kept part stays pixel for pixel."""
     from backend.services.comfyui_image_generator import ComfyUIImageGenerator
     from backend.services.stills_defaults import resolve_stills_defaults
+    from backend.services.image_render_limits import resolve_canvas
     s = p["settings"]
-    if s["keyframe_model"] != "moss-image":
-        raise LongShotError("nested keyframes are built on MOSS-Image only so far")
-    w, h = _keyframe_canvas(s)
-    canvas, mask = nest_canvas(inner_path, (w, h), float(s.get("nest_zoom") or DEFAULT_NEST_ZOOM),
-                               s.get("nest_anchor") or (0.5, 0.5))
+    w, h, _ = resolve_canvas(int(s["keyframe_width"]), int(s["keyframe_height"]), NEST_MODEL)
+    move = (p.get("plan") or {}).get("move") or ""
+    if KEYFRAME_BUILDERS.get(move) == "shift_from_first":
+        canvas, mask = shift_canvas(inner_path, (w, h), SHIFT_DIRECTIONS[move], shift_step(s, move))
+    else:
+        canvas, mask = nest_canvas(inner_path, (w, h), float(s.get("nest_zoom") or DEFAULT_NEST_ZOOM),
+                                   s.get("nest_anchor") or (0.5, 0.5))
     work = Path(out).with_suffix("")
     canvas_path, mask_path = f"{work}_canvas.png", f"{work}_mask.png"
     canvas.save(canvas_path)
     mask.convert("RGB").save(mask_path)
     gen = ComfyUIImageGenerator()
+    if not gen._registry_installed(NEST_MODEL):
+        raise LongShotError("nested keyframes are painted by MOSS-Image, which is not installed")
     img_name = gen._upload_image_to_comfyui(canvas_path)
     mask_name = gen._upload_image_to_comfyui(mask_path)
     if not img_name or not mask_name:
         raise LongShotError("could not upload the keyframe canvas to ComfyUI")
-    sampling = resolve_stills_defaults(s["keyframe_model"], width=w, height=h)
+    sampling = resolve_stills_defaults(NEST_MODEL, width=w, height=h)
     wf = gen._build_moss_workflow(prompt=prompt, negative="", width=w, height=h, seed=seed,
                                   steps=sampling["steps"], cfg=sampling["guidance"])
     wf["load"] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
@@ -672,7 +1486,7 @@ def _nest_still(p: Dict[str, Any], inner_path: str, prompt: str, out: str, seed:
         "mask": ["load_mask", 0]}}
     wf["save"]["inputs"]["images"] = ["composite", 0]
     from backend.services.comfyui_image_generator import _registry_vram
-    return gen._run_edit_graph(wf, out, job="long_shot_nest", vram_mb=_registry_vram("moss-image"),
+    return gen._run_edit_graph(wf, out, job="long_shot_nest", vram_mb=_registry_vram(NEST_MODEL),
                                timeout=900, gpu_wait={"wait_s": 900})
 
 
@@ -690,6 +1504,12 @@ def run_keyframes(project_id: str, only: Optional[List[int]] = None) -> Dict[str
     p = load(project_id)
     if p.get("status") != "running" or p.get("stage") != "keyframes":
         _begin(p, "keyframes")
+    with _beating(p):
+        return _run_keyframes(p, only)
+
+
+def _run_keyframes(p: Dict[str, Any], only: Optional[List[int]]) -> Dict[str, Any]:
+    project_id = p["id"]
     plan = p["plan"]
     kdir = project_dir(project_id) / "keyframes"
     want = set(only) if only else None
@@ -706,7 +1526,8 @@ def run_keyframes(project_id: str, only: Optional[List[int]] = None) -> Dict[str
             if want is None and k["status"] == "done" and k.get("path") and Path(k["path"]).exists():
                 continue
             k.update(status="running", error=None)
-            save(p)
+            _checkpoint(p)
+            _set_phase(project_id, f"keyframe {i}")
             out = str(kdir / f"k{i:02d}_{int(time.time())}.png")
             seed = int(p["settings"]["seed"]) + 1000 + i
             started = time.time()
@@ -722,14 +1543,21 @@ def run_keyframes(project_id: str, only: Optional[List[int]] = None) -> Dict[str
                 k.update(path=path, status="done", render_s=round(time.time() - started, 1))
             except Exception as e:  # noqa: BLE001
                 k.update(status="failed", error=str(e)[:500])
-                save(p)
+                _checkpoint(p)
                 raise
             # Segments touching this keyframe were made from the old picture.
             for j in (i - 1, i):
                 if 0 <= j < len(plan["segments"]) and plan["segments"][j]["status"] == "done":
                     plan["segments"][j]["status"] = "stale"
-            save(p)
+            # So was a keyframe nested from it; it is remade later in this run
+            # unless ``only`` leaves it out.
+            for j, other in enumerate(plan["keyframes"]):
+                if other["source"] == "nest" and other["status"] == "done" and _nest_neighbour(plan, j) == i:
+                    other["status"] = "stale"
+            _checkpoint(p)
         _end(p, status="keyframes_ready")
+    except LongShotStopped:
+        logger.info("long shot %s: keyframes stopped", project_id)
     except Exception as e:  # noqa: BLE001
         logger.exception("long shot %s: keyframes failed", project_id)
         _end(p, error=str(e))
@@ -754,8 +1582,11 @@ def _speed_profile(model: str, wanted: Optional[str]) -> Optional[str]:
 
 def _render_clip(*, model: str, prompt: str, frames: int, pinned: List[Dict[str, Any]], settings: Dict[str, Any],
                  seed: int, out_dir: Path, owner: str, label: str, context_window=None,
-                 interpolation: int = 1) -> str:
-    """One generate_video call under the GPU arbiter; returns the clip's path."""
+                 interpolation: int = 1, on_phase=None, should_stop=None) -> str:
+    """One generate_video call under the GPU arbiter; returns the clip's path.
+
+    ``on_phase`` is told "gpu_wait" and "sampling"; ``should_stop`` is asked
+    once the GPU is free, before the render is queued."""
     from backend.services.comfyui_prompt_owner import job_owner
     from backend.services.comfyui_video_generator import (
         VideoGenerationRequest, get_video_generator, resolve_generated_video_path,
@@ -776,13 +1607,21 @@ def _render_clip(*, model: str, prompt: str, frames: int, pinned: List[Dict[str,
         metadata={"image_path": pinned[0]["path"], "item_id": f"{owner}_{label}",
                   "comfy_owner": job_owner("long_shot", owner)},
     )
+    if on_phase:
+        on_phase("gpu_wait")
     with gpu_session_when_free(
             JobKind.VIDEO_RENDER, f"long_shot_{owner}_{label}", wait_s=1800,
             evict_ollama=True, free_comfyui=True,
             vram_estimate_mb=admission_vram_mb(model, default=14000),
             require_fit=True, cross_process=True,
             slot_id=f"video_render:long_shot_{owner}_{label}", lease_seconds=3600):
+        if should_stop and should_stop():
+            raise LongShotStopped("stopped")
+        if on_phase:
+            on_phase("sampling")
         result = get_video_generator().generate_video(req)
+    if should_stop and should_stop():
+        raise LongShotStopped("stopped")
     if not result.success or not result.video_path:
         raise LongShotError(result.error or "the render produced no video")
     produced = resolve_generated_video_path(result, out_dir)
@@ -815,13 +1654,18 @@ def _last_frames(video: str, count: int, out_dir: Path, label: str) -> List[str]
 
 def render_take(*, keyframes: List[str], prompts: List[str], settings: Dict[str, Any], out_dir: Path,
                 owner: str, frames_per_segment: int, on_segment=None, only: Optional[List[int]] = None,
-                existing: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
+                existing: Optional[List[Optional[str]]] = None, on_phase=None, should_stop=None) -> Dict[str, Any]:
     """Render one continuous take through ``keyframes``, one ``prompts`` entry
     per gap between them. Shared by long-shot projects and the production
     pipelines (Film Crew scenes, music-video sections).
 
+    A single pass has one conditioning for the whole take, so its prompt is
+    the distinct ``prompts`` joined in order; a caller that wants one text
+    gives the same text for every gap.
+
     Returns {"engine", "path", "seams" (output frame of each keyframe join),
-    "segments" (clip per gap, None for single_pass), "interpolated"}.
+    "segments" (clip per gap, None for single_pass), "interpolated", "prompt"
+    (the single-pass text, else None)}.
     """
     engine = settings.get("engine") or "single_pass"
     if engine not in ENGINES:
@@ -840,11 +1684,16 @@ def render_take(*, keyframes: List[str], prompts: List[str], settings: Dict[str,
         prompt = " ".join(dict.fromkeys(p.strip() for p in prompts if p.strip()))
         interp = int(settings.get("interpolation_multiplier") or 1)
         window = settings.get("window") if isinstance(settings.get("window"), dict) else True
+        if settings.get("prompt_schedule") == "stretches" and len(set(prompts)) > 1:
+            # One prompt per gap, in order: each context window takes the one
+            # its middle falls in.
+            window = {**(window if isinstance(window, dict) else {}), "prompts": [p.strip() for p in prompts]}
+            prompt = " | ".join(dict.fromkeys(p.strip() for p in prompts))
         path = _render_clip(model=model, prompt=prompt, frames=total, pinned=pinned, settings=settings,
                             seed=seed, out_dir=out_dir, owner=owner, label="take", context_window=window,
-                            interpolation=interp)
+                            interpolation=interp, on_phase=on_phase, should_stop=should_stop)
         return {"engine": engine, "path": path, "segments": None, "interpolated": interp > 1,
-                "seams": [s * interp for s in seams]}
+                "seams": [s * interp for s in seams], "prompt": prompt}
 
     # Segment engines render at the model's own rate; frame interpolation of
     # the joined take is not built yet, so these clips are not interpolated.
@@ -870,7 +1719,8 @@ def render_take(*, keyframes: List[str], prompts: List[str], settings: Dict[str,
         try:
             clips[i] = _render_clip(model=model, prompt=prompts[i], frames=frames_per_segment, pinned=pinned,
                                     settings=settings, seed=seed + (i if settings.get("seed_per_segment") else 0),
-                                    out_dir=out_dir, owner=owner, label=f"seg{i:02d}")
+                                    out_dir=out_dir, owner=owner, label=f"seg{i:02d}",
+                                    on_phase=on_phase, should_stop=should_stop)
         except Exception as e:  # noqa: BLE001
             if on_segment:
                 on_segment(i, "failed", str(e))
@@ -885,7 +1735,8 @@ def render_take(*, keyframes: List[str], prompts: List[str], settings: Dict[str,
     out = str(out_dir / f"take_{int(time.time())}.mp4")
     joined = join_clips([c for c in clips if c], out, blend_frames=int(settings.get("blend_frames") or 0),
                         drop_leading=max(1, hand))
-    return {"engine": engine, "path": out, "segments": clips, "interpolated": False, "seams": joined["seams"]}
+    return {"engine": engine, "path": out, "segments": clips, "interpolated": False, "seams": joined["seams"],
+            "prompt": None}
 
 
 # ── tone ─────────────────────────────────────────────────────────────────
@@ -1034,14 +1885,42 @@ def halfway_keyframe(a_path: str, b_path: str, M, dst: str, feather: int = 24) -
     return dst
 
 
+def built_nest_transforms(keyframes: List[str], builder: str, zoom: float, anchor) -> Optional[List[Any]]:
+    """The similarity from each keyframe to the next for a zoom whose every
+    keyframe was nested by nest_canvas: read from how the nest was built, so
+    it does not depend on the pictures having features to match (a dark,
+    foggy pair matched 66 points against the 100 nested_transforms asks for,
+    2026-12-09, which left a 30 s push without halfway pins). None when the
+    pictures differ in size."""
+    import numpy as np
+    from PIL import Image
+    sizes = {Image.open(k).size for k in keyframes}
+    if len(sizes) != 1:
+        return None
+    w, h = sizes.pop()
+    iw, ih = int(round(w / zoom)), int(round(h / zoom))
+    x = min(max(int(round(anchor[0] * w - iw / 2)), 0), w - iw)
+    y = min(max(int(round(anchor[1] * h - ih / 2)), 0), h - ih)
+    zx = w / iw
+    if builder == "nest_from_last":
+        # Each keyframe holds the next one shrunk at (x, y).
+        M = np.float64([[zx, 0, -x * zx], [0, zx, -y * zx]])
+    else:
+        # Each keyframe is held, shrunk at (x, y), by the next one.
+        M = np.float64([[1 / zx, 0, x], [0, 1 / zx, y]])
+    return [M.copy() for _ in keyframes[1:]]
+
+
 def densify_nested(keyframes: List[str], prompts: List[str], frames_per_segment: int, max_gap: int,
-                   out_dir: Path) -> Optional[Dict[str, Any]]:
+                   out_dir: Path, transforms: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
     """Halve the gaps between nested keyframes until no gap exceeds ``max_gap``
-    frames. None when the keyframes are not a nested zoom or already close."""
+    frames. ``transforms`` are the keyframe-to-keyframe similarities when the
+    caller knows them; otherwise they are measured from the pictures. None
+    when the keyframes are not a nested zoom or already close."""
     step = frames_per_segment - 1
     if not max_gap or step <= max_gap:
         return None
-    Ms = nested_transforms(keyframes)
+    Ms = transforms or nested_transforms(keyframes)
     if Ms is None:
         return None
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1061,6 +1940,66 @@ def densify_nested(keyframes: List[str], prompts: List[str], frames_per_segment:
         return None
     return {"keyframes": kfs, "prompts": prs, "frames_per_segment": step + 1, "transforms": mats,
             "added": len(kfs) - len(keyframes)}
+
+
+def densify_shifted(keyframes: List[str], prompts: List[str], frames_per_segment: int, max_gap: int,
+                    direction, step: float, out_dir: Path) -> Optional[Dict[str, Any]]:
+    """Halve the gaps between the keyframes of a pan or crane until no gap
+    exceeds ``max_gap`` frames. Each keyframe is its neighbour slid by ``step``
+    of the frame in ``direction``, so the view halfway between two of them is
+    both pictures laid side by side at half that slide; nothing is painted.
+    None when the gaps are already close or the pictures differ in size.
+
+    With a pin only every 80 frames a 10 s pan lurched between pins (one
+    frame-to-frame change 4.0x the motion around it, 2026-12-09, 832x480,
+    Lightning); the same gap that made a nested zoom surge."""
+    from PIL import Image
+    gap = frames_per_segment - 1
+    if not max_gap or gap <= max_gap or len(keyframes) < 2:
+        return None
+    sizes = {Image.open(k).size for k in keyframes}
+    if len(sizes) != 1:
+        return None
+    w, h = sizes.pop()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kfs, prs = list(keyframes), list(prompts)
+    level = 0
+    while gap > max_gap and gap % 2 == 0:
+        level += 1
+        # The slide between neighbours at this level, in pixels, and half of it.
+        sx, sy = direction[0] * step * w / 2 ** (level - 1), direction[1] * step * h / 2 ** (level - 1)
+        hx, hy = int(round(sx / 2)), int(round(sy / 2))
+        nk, npr = [kfs[0]], []
+        for i in range(len(kfs) - 1):
+            a, b = Image.open(kfs[i]).convert("RGB"), Image.open(kfs[i + 1]).convert("RGB")
+            mid = Image.new("RGB", (w, h))
+            mid.paste(b, (int(round(sx)) - hx, int(round(sy)) - hy))
+            mid.paste(a, (-hx, -hy))
+            path = str(out_dir / f"half{level}_{i:02d}.png")
+            mid.save(path)
+            nk += [path, kfs[i + 1]]
+            npr += [prs[i], prs[i]]
+        kfs, prs, gap = nk, npr, gap // 2
+    if level == 0:
+        return None
+    return {"keyframes": kfs, "prompts": prs, "frames_per_segment": gap + 1, "transforms": None,
+            "added": len(kfs) - len(keyframes)}
+
+
+def _to_video_scale(transforms: List[Any], keyframe: str, video_width: int) -> List[Any]:
+    """Keyframe-to-keyframe transforms, measured in keyframe pixels, with their
+    translation in the pixels of a video ``video_width`` wide."""
+    import cv2
+    img = cv2.imread(keyframe)
+    if img is None or img.shape[1] == video_width:
+        return transforms
+    k = video_width / img.shape[1]
+    out = []
+    for M in transforms:
+        M = M.copy()
+        M[:, 2] *= k
+        out.append(M)
+    return out
 
 
 def retime_even_zoom(src: str, dst: str, pins: List[int], transforms: List[Any]) -> Dict[str, Any]:
@@ -1148,9 +2087,34 @@ def retime_even_zoom(src: str, dst: str, pins: List[int], transforms: List[Any])
 
 # ── project stage: render ────────────────────────────────────────────────
 
-def _segment_prompt(plan: Dict[str, Any], seg: Dict[str, Any]) -> str:
-    parts = [seg["motion"], f"Camera: {plan['camera']}", "One continuous shot, no cuts.", plan.get("look") or ""]
+def _take_motion(plan: Dict[str, Any]) -> str:
+    """The take's one motion text: as edited, else the planner's stretch notes
+    in order, each said once."""
+    if isinstance(plan.get("motion"), str) and plan["motion"].strip():
+        return plan["motion"].strip()
+    notes = [(seg.get("motion") or "").strip() for seg in plan.get("segments") or []]
+    return " ".join(dict.fromkeys(n for n in notes if n))
+
+
+def _prompt(plan: Dict[str, Any], motion: str) -> str:
+    parts = [motion, f"Camera: {plan['camera']}", "One continuous shot, no cuts.", plan.get("look") or ""]
     return " ".join(x.strip() for x in parts if x and x.strip())
+
+
+def _one_prompt(settings: Dict[str, Any]) -> bool:
+    """Whether the render reads the take's one motion text (a single pass on
+    the "take" prompt schedule) and not the note of each stretch."""
+    return (settings.get("engine", "single_pass") == "single_pass"
+            and settings.get("prompt_schedule", "take") != "stretches")
+
+
+def take_prompt(plan: Dict[str, Any]) -> str:
+    """What the video model is given for a single-pass take."""
+    return _prompt(plan, _take_motion(plan))
+
+
+def _segment_prompt(plan: Dict[str, Any], seg: Dict[str, Any]) -> str:
+    return _prompt(plan, seg["motion"])
 
 
 def run_segments(project_id: str, only: Optional[List[int]] = None, join_after: bool = True) -> Dict[str, Any]:
@@ -1158,6 +2122,12 @@ def run_segments(project_id: str, only: Optional[List[int]] = None, join_after: 
     p = load(project_id)
     if p.get("status") != "running" or p.get("stage") != "segments":
         _begin(p, "segments")
+    with _beating(p):
+        return _run_segments(p, only)
+
+
+def _run_segments(p: Dict[str, Any], only: Optional[List[int]]) -> Dict[str, Any]:
+    project_id = p["id"]
     plan, s, layout = p["plan"], p["settings"], p["layout"]
     try:
         missing = [k["index"] for k in plan["keyframes"] if k["status"] != "done" or not k.get("path")]
@@ -1172,32 +2142,49 @@ def run_segments(project_id: str, only: Optional[List[int]] = None, join_after: 
                 seg.update(status="failed", error=str(value)[:500])
             else:
                 seg.update(status=status, error=None)
-            save(p)
+            _checkpoint(p)
 
         started = time.time()
         single = s.get("engine", "single_pass") == "single_pass"
         if single:
             for seg in plan["segments"]:
                 seg.update(status="running", error=None)
-            save(p)
+            _checkpoint(p)
         keyframes = [k["path"] for k in plan["keyframes"]]
-        prompts = [_segment_prompt(plan, seg) for seg in plan["segments"]]
+        # One conditioning covers a single-pass take, so every stretch carries
+        # the take's prompt; the segment engines prompt each clip by its note.
+        prompts = [take_prompt(plan) if _one_prompt(s) else _segment_prompt(plan, seg) for seg in plan["segments"]]
         fps_seg = layout["frames_per_segment"]
         dense = None
         if single and s.get("even_push", True):
             from backend.services.video_model_registry import model_capabilities
             lt = model_capabilities(s.get("segment_model") or SEGMENT_MODEL).get("long_take") or {}
-            dense = densify_nested(keyframes, prompts, fps_seg, int(lt.get("max_pin_gap") or 0),
-                                   project_dir(project_id) / "keyframes" / "halfway")
+            halfway = project_dir(project_id) / "keyframes" / "halfway"
+            max_gap = int(lt.get("max_pin_gap") or 0)
+            shifted = (KEYFRAME_BUILDERS.get(plan.get("move") or "") == "shift_from_first"
+                       and all(k["source"] == "nest" for k in plan["keyframes"][1:]))
+            if shifted:
+                dense = densify_shifted(keyframes, prompts, fps_seg, max_gap, SHIFT_DIRECTIONS[plan["move"]],
+                                        shift_step(s, plan["move"]), halfway)
+            else:
+                builder = KEYFRAME_BUILDERS.get(plan.get("move") or "") or ""
+                anchor_slot = len(plan["keyframes"]) - 1 if builder == "nest_from_last" else 0
+                known = None
+                if builder.startswith("nest") and all(
+                        k["source"] == "nest" for i, k in enumerate(plan["keyframes"]) if i != anchor_slot):
+                    known = built_nest_transforms(keyframes, builder, float(s.get("nest_zoom") or DEFAULT_NEST_ZOOM),
+                                                  s.get("nest_anchor") or (0.5, 0.5))
+                dense = densify_nested(keyframes, prompts, fps_seg, max_gap, halfway, known)
             if dense:
                 keyframes, prompts, fps_seg = dense["keyframes"], dense["prompts"], dense["frames_per_segment"]
-                logger.info("long shot %s: nested keyframes, %d halfway pins added (gap %d frames)",
+                logger.info("long shot %s: keyframes built from their neighbours, %d halfway pins added (gap %d frames)",
                             project_id, dense["added"], fps_seg - 1)
         take = render_take(
             keyframes=keyframes, prompts=prompts,
             settings={**s, "fps": layout["fps"]}, out_dir=project_dir(project_id) / "segments",
             owner=project_id, frames_per_segment=fps_seg, on_segment=None if dense else on_segment,
             only=None if dense else only, existing=None if dense else [seg.get("path") for seg in plan["segments"]],
+            on_phase=lambda phase: _set_phase(project_id, phase), should_stop=lambda: not _owns(p),
         )
         if take["segments"] is None:
             for seg in plan["segments"]:
@@ -1205,22 +2192,32 @@ def run_segments(project_id: str, only: Optional[List[int]] = None, join_after: 
         raw = take["path"]
         sigma = float(s.get("tone_sigma") or 0)
         if sigma > 0:
+            _set_phase(project_id, "tone")
             take["path"] = stabilise_tone(raw, str(Path(raw).with_name(Path(raw).stem + "_tone.mp4")), sigma)
         retime = None
-        if dense and take["seams"]:
+        if dense and dense["transforms"] and take["seams"]:
+            _set_phase(project_id, "retime")
             gap = take["seams"][0]  # frames between pins, after any interpolation
             pins = [i * gap for i in range(len(keyframes))]
             if len(pins) == len(dense["transforms"]) + 1:
                 retime = retime_even_zoom(take["path"], str(Path(take["path"]).with_name(Path(raw).stem + "_even.mp4")),
-                                          pins, dense["transforms"])
+                                          pins, _to_video_scale(dense["transforms"], keyframes[0], int(s["width"])))
                 take["path"] = retime["path"]
+        _set_phase(project_id, "measure")
+        report = continuity_report(take["path"], take["seams"])
+        if not _owns(p):
+            raise LongShotStopped("stopped")
         p["raw_path"] = raw
         p["final_path"] = take["path"]
+        p["final_stale"] = False
         p["render"] = {"engine": take["engine"], "seconds": round(time.time() - started, 1),
                        "interpolated": take["interpolated"], "seam_frames": take["seams"],
-                       "halfway_pins": dense["added"] if dense else 0, "retime": retime}
-        p["seams"] = {"blend_frames": int(s.get("blend_frames") or 0), **continuity_report(take["path"], take["seams"])}
+                       "halfway_pins": dense["added"] if dense else 0, "retime": retime,
+                       "prompt": take["prompt"], "speed_profile": s.get("speed_profile")}
+        p["seams"] = {"blend_frames": int(s.get("blend_frames") or 0), **report}
         _end(p, status="done")
+    except LongShotStopped:
+        logger.info("long shot %s: render stopped", project_id)
     except Exception as e:  # noqa: BLE001
         logger.exception("long shot %s: render failed", project_id)
         _end(p, error=str(e))
@@ -1364,10 +2361,10 @@ def continuity_report(video: str, seams: List[int], *, window: int = SEAM_WINDOW
     spikes.sort(reverse=True)
     return {
         "flag_ratio": SEAM_FLAG_RATIO,
-        "flag_ratio_note": "provisional, not yet set from measured takes",
         "frames": len(t["brightness"]),
         "rows": rows,
-        "hardest_jumps": [{"frame": f, "ratio": round(r, 2)} for r, f in spikes[:top]],
+        "hardest_jumps": [{"frame": f, "ratio": round(r, 2), "flagged": bool(r > SEAM_FLAG_RATIO)}
+                          for r, f in spikes[:top]],
     }
 
 
@@ -1377,6 +2374,12 @@ def run_join(project_id: str, blend_frames: Optional[int] = None) -> Dict[str, A
     p = load(project_id)
     if p.get("status") != "running" or p.get("stage") != "join":
         _begin(p, "join")
+    with _beating(p):
+        return _run_join(p, blend_frames)
+
+
+def _run_join(p: Dict[str, Any], blend_frames: Optional[int]) -> Dict[str, Any]:
+    project_id = p["id"]
     try:
         s = p["settings"]
         if s.get("engine", "single_pass") == "single_pass":
@@ -1394,6 +2397,7 @@ def run_join(project_id: str, blend_frames: Optional[int] = None) -> Dict[str, A
         if sigma > 0:
             out = stabilise_tone(out, str(Path(out).with_name(Path(out).stem + "_tone.mp4")), sigma)
         p["final_path"] = out
+        p["final_stale"] = False
         p["seams"] = {"blend_frames": k, **continuity_report(out, joined["seams"])}
         _end(p, status="done")
     except Exception as e:  # noqa: BLE001

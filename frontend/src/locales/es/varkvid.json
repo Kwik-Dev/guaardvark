@@ -13,6 +13,7 @@
     "factsToggle": "Añadir datos o cifras",
     "facts": "Datos que el video puede usar",
     "factsHelp": "Pega Notas o números. Un número solo aparece en una estadística o gráfico si está aquí o en tu resumen.",
+    "count": "{{used}} de {{limit}} caracteres",
     "length": "Duración",
     "shape": "Formato",
     "look": "Estilo",
@@ -27,12 +28,26 @@
     "tall": "Alto 9:16"
   },
   "looks": {
-    "midnight": "Medianoche",
-    "ember": "Brasa",
-    "forest": "Bosque",
-    "paper": "Papel",
-    "signal": "Señal",
-    "tide": "Marea"
+    "high-tech": "High-Tech",
+    "cool": "Cool",
+    "calm": "Calma",
+    "badass": "Rudo",
+    "suave": "Elegante",
+    "inspiration": "Inspiración",
+    "motivation": "Motivación",
+    "fun": "Divertido",
+    "serious": "Serio"
+  },
+  "lookBlurbs": {
+    "high-tech": "Cuadrícula, marcas de HUD, texto que se teclea y parpadea",
+    "cool": "Degradados neón, arcos que giran, deslizamientos suaves",
+    "calm": "Colinas suaves, fundidos lentos, nada brusco",
+    "badass": "Negro, rojo y aspereza; las palabras entran de golpe y tiemblan",
+    "suave": "Carbón y oro, líneas que se revelan tras una máscara",
+    "inspiration": "Un amanecer, rayos de luz que giran, palabras que florecen",
+    "motivation": "Líneas de velocidad y cheurones; cada palabra llega al decirla",
+    "fun": "Formas vivas y letras redondas que caen y rebotan",
+    "serious": "Pizarra, una línea ámbar, sobrio y firme"
   },
   "plan": {
     "title": "Título",
@@ -143,7 +158,8 @@
     "voice": "Leyendo el guion en voz alta",
     "draw": "Dibujando las tomas",
     "render": "Renderizando el video",
-    "done": "Finalizado"
+    "done": "Finalizado",
+    "planning": "Escribiendo el plan"
   },
   "stageOf": "{{shape}} ({{position}} de {{count}}): {{stage}}",
   "cards": {
@@ -188,5 +204,17 @@
     "replanText": "Cambiaste este plan manualmente. El planificador escribirá un plan nuevo en su lugar.",
     "replan": "Escribir el plan",
     "keeps": "tus videos terminados"
-  }
+  },
+  "chatCard": {
+    "render": "Renderizar",
+    "edit": "Editar en VarkVid",
+    "open": "Abrir en VarkVid",
+    "gone": "Este VarkVid ya no está en esta máquina.",
+    "sheetAlt": "Las {{count}} tomas del plan, numeradas en orden"
+  },
+  "schedule": {
+    "name": "VarkVid: {{title}}",
+    "noPlan": "Escribe un plan primero."
+  },
+  "runMissing": "Esa ejecución de VarkVid no está en esta máquina."
 }

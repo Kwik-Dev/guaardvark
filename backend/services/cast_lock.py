@@ -31,6 +31,12 @@ from typing import Iterable, Optional
 DEFAULT_ZIMAGE_STRENGTH = 0.9
 DEFAULT_FLUX_DEV_STRENGTH = 0.9
 DEFAULT_SDXL_STRENGTH = 0.25
+# Ideogram 4 LoRAs from ai-toolkit are trained and sampled at 1.0 (ai-toolkit's
+# own samples; ostris/ideogram_4_* LoRAs). Not yet measured on a cast LoRA here.
+DEFAULT_IDEOGRAM4_STRENGTH = 1.0
+# MOSS-Image LoRAs trained by ai-toolkit, applied model-only like Ideogram 4's.
+# 1.0 is the strength a LoRA is trained at; not yet compared with lower values.
+DEFAULT_MOSS_IMAGE_STRENGTH = 1.0
 
 # Per-LoRA strength when several cast LoRAs stack on one Z-Image render, as a
 # share of the single-LoRA strength. Each at 0.9 dissolves the frame into
@@ -46,6 +52,8 @@ _MIN_STRENGTH, _MAX_STRENGTH = 0.0, 1.5
 SETTING_STRENGTH_ZIMAGE = "character_lora_strength_zimage"
 SETTING_STRENGTH_SDXL = "character_lora_strength_sdxl"
 SETTING_STRENGTH_FLUX = "character_lora_strength_flux"
+SETTING_STRENGTH_IDEOGRAM4 = "character_lora_strength_ideogram4"
+SETTING_STRENGTH_MOSS_IMAGE = "character_lora_strength_moss_image"
 
 
 def _setting_float(key: str) -> Optional[float]:
@@ -67,7 +75,15 @@ def resolve_lora_strength(model: Optional[str], override=None) -> float:
     else optional Settings per family; else family defaults.
     """
     kfm = (model or "").lower()
-    if "zimage" in kfm or kfm in ("z-image", "z_image"):
+    if "ideogram4" in kfm:
+        family = "ideogram4"
+        default = DEFAULT_IDEOGRAM4_STRENGTH
+        setting_key = SETTING_STRENGTH_IDEOGRAM4
+    elif "moss-image" in kfm or "moss_image" in kfm:
+        family = "moss-image"
+        default = DEFAULT_MOSS_IMAGE_STRENGTH
+        setting_key = SETTING_STRENGTH_MOSS_IMAGE
+    elif "zimage" in kfm or kfm in ("z-image", "z_image"):
         family = "zimage"
         default = DEFAULT_ZIMAGE_STRENGTH
         setting_key = SETTING_STRENGTH_ZIMAGE

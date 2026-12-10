@@ -120,7 +120,10 @@
     "installMultilingualFirst": "Installeer eerst Chatterbox Multilingual",
     "moreLanguages": "Nog 22 talen toevoegen...",
     "withoutPreprocessor": "zonder {{what}}",
-    "pickUnconsented": "Geïmporteerde clips zonder toestemming: kies er een om deze te bevestigen"
+    "pickUnconsented": "Geïmporteerde clips zonder toestemming: kies er een om deze te bevestigen",
+    "installPackFirst": "Installeer {{name}}: het voegt {{adds}} toe",
+    "languagePacks": "Voeg taalpakketten toe...",
+    "speaksInLanguageDefault": "Geen stem gekozen: je standaardstem voor deze taal spreekt, {{name}}."
   },
   "music": {
     "title": "Muziekcomponist",
@@ -168,6 +171,8 @@
     "lyricsPlaceholder": "[Verse]\nwe drove all night under a paper moon\n[Chorus]\n...",
     "lyricsHelp": "Sectietags zoals [Verse], [Chorus], [Bridge] bepalen de structuur; MiniMax Music 3 zingt ze, ACE-Step volgt ze waar mogelijk.",
     "duration": "Duur: {{seconds}} seconden",
+    "durationUpTo": "Tot {{seconds}} seconden",
+    "durationUpToHelp": "MiniMax Music 3 beëindigt het nummer waar de tekst en de outro eindigen; dit is alleen de limiet.",
     "polishedFallback": "Gepolijste prompt (fallback — Ollama niet beschikbaar)",
     "polished": "Gepolijste prompt",
     "discard": "Verwijderen",
@@ -195,6 +200,7 @@
     "recipeHint": "Een recept vult de stijl, tempo, toonsoort, maatsoort, lengte en een sectie-outline in. Verander dit later naar wens.",
     "recipeInstrumental": "instrumentaal",
     "recipeNeedsAce15": "Tempo, toonsoort en maatsoort worden alleen gebruikt door ACE-Step 1.5. Installeer dit in Beheer modellen om ze te verzenden.",
+    "recipeNeedsAce15Pick": "Tempo, toonsoort en maatsoort worden alleen gebruikt door ACE-Step 1.5. Kies het als model om ze te verzenden.",
     "addSection": "Voeg een sectie toe:",
     "songTitle": "Titel",
     "songTitlePlaceholder": "Optioneel",
@@ -304,7 +310,14 @@
     "renameTitle": "Hernoem deze stem",
     "renameKeeps": "Alles wat al op deze stem staat, blijft deze gebruiken.",
     "renameFailed": "De naam kon niet worden opgeslagen.",
-    "saved": "{{name}} opgeslagen. Het is gekozen voor deze voice-over: typ een script en genereer om het te horen."
+    "saved": "{{name}} opgeslagen. Het is gekozen voor deze voice-over: typ een script en genereer om het te horen.",
+    "defaultFor": "Standaard voor {{language}}",
+    "languageDefaultHelp": "Spreekt {{language}} wanneer een verzoek de taal noemt en geen stem. Een stem die je kiest gaat altijd voor.",
+    "languageDefaultMenu": "Standaard voor een taal",
+    "languageDefaultMenuHelp": "Kies een taal die deze stem spreekt als er geen stem is gekozen. Elke taal heeft één standaard.",
+    "clearDefaultFor": "Niet langer standaard voor {{language}}",
+    "defaultNow": "nu: {{name}}",
+    "languageDefaultFailed": "De standaardstem kon niet worden gewijzigd."
   },
   "recorder": {
     "title": "Neem mijn Stem op",
@@ -332,6 +345,39 @@
       "denied": "De browser kreeg geen toestemming om de microfoon te gebruiken. Geef toestemming voor deze pagina en neem dan opnieuw op.",
       "no-microphone": "Er is geen microfoon gevonden.",
       "failed": "De microfoon kon niet worden gestart."
+    }
+  },
+  "sing": {
+    "button": "Zing het in mijn stem",
+    "buttonRunning": "Zingt in jouw stem…",
+    "buttonTooltip": "Experimenteel: zing de zang van een lied opnieuw in een van je opgeslagen stemmen.",
+    "title": "Zing het in mijn stem",
+    "experimental": "Experimenteel. De zang van het lied wordt gescheiden, opnieuw gezongen in jouw opgeslagen stem en weer over de muziek geplaatst. Hoe dicht het bij het origineel komt, hangt af van het lied en van het stemfragment. Een lied van drie minuten duurt een minuut of twee.",
+    "song": "Lied: {{name}}",
+    "songJustMade": "het zojuist gemaakte lied",
+    "noSong": "Nog geen lied gekozen.",
+    "choose": "Kies een lied",
+    "chooseAnother": "Kies een ander",
+    "pickerTitle": "Kies het lied om opnieuw te zingen",
+    "voice": "Stem",
+    "noVoices": "Je hebt nog geen opgeslagen stem. Neem er een op of importeer er een op het Stem-tabblad, en kom dan terug.",
+    "keepMelody": "Houd de originele melodie",
+    "keepMelodyHelp": "Aan: de nieuwe stem zingt de eigen noten van het lied. Uit: het behoudt de woorden en timing maar niet de melodie, en is eerder klaar.",
+    "start": "Start",
+    "again": "Zing het opnieuw",
+    "cancel": "Annuleren",
+    "close": "Sluiten",
+    "failed": "Het lied kon niet opnieuw worden gezongen.",
+    "resultPlayer": "Het lied in jouw stem",
+    "saved": "Opgeslagen in Bestanden, in de Audio-map.",
+    "stages": {
+      "queued": "Wachten om te starten",
+      "waiting_for_gpu": "Wachten tot een andere taak op de GPU is voltooid",
+      "separate": "Scheiden van de Stem en de muziek",
+      "convert": "De Stem aanpassen",
+      "melody": "De melodie terugplaatsen. Dit is de langste stap en toont geen percentage.",
+      "done": "Voltooid",
+      "working": "Bezig"
     }
   }
 }

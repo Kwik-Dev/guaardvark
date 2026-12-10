@@ -29,6 +29,9 @@ from __future__ import annotations
 # --- exposed ---------------------------------------------------------------
 # area -> the command group(s) that drive it
 EXPOSED: dict[str, str] = {
+    # Upstream 3.10 areas.
+    "audio_engines": "audio models|engines (engine picker per backend)",
+    "remote_access": "mcp client (remote MCP servers), guard",
     # Upstream's own command groups (3.6-3.9); they landed with the same merge.
     "media_recipe": "style recipe inspection (commands/recipes.py)",
     "update": "update",
@@ -97,6 +100,8 @@ PLANNED: dict[str, str] = {}
 # --- not exposed -----------------------------------------------------------
 # area -> the reason there is no CLI command
 NOT_EXPOSED: dict[str, str] = {
+    "clip_bridge": "the clip bridge is a Studio/API surface (POST /api/clip-bridge); "
+                   "`api request` reaches it until a `bridge` command lands",
     # Areas upstream added after this table was written (3.4-3.9) that stay Studio-side.
     "long_shot": "the long-shot builder is an Editor surface; its render is a job the CLI can watch",
     "night_shift": "scheduling is set on the page that starts the job; MCP has schedule_job",

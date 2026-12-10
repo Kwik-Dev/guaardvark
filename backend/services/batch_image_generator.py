@@ -16,6 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple, Union
 
+from backend.utils import made_with
+from backend.utils.clock import iso_local
+
 logger = logging.getLogger(__name__)
 
 BLUEPRINT_MAX_ROWS = 50000
@@ -834,7 +837,7 @@ class BatchImageGenerator:
         "Starting". Returns the message.
         """
         from backend.services.gpu_resource_policy import vram_probe_snapshot
-        from backend.services.job_operation_gate import gpu_wait_message
+        from backend.services.job_operation_gate import gpu_wait_message, ram_wait_idle_services
 
         try:
             snap = vram_probe_snapshot(reserve_mb=reserve_mb)
@@ -853,6 +856,8 @@ class BatchImageGenerator:
                     additional_data={
                         "batch_id": batch_id,
                         "gpu_wait_reason": wait_msg,
+                        # The footer offers a Stop for each (idle_services.py).
+                        "idle_services": ram_wait_idle_services(refusal),
                         "vram_free_mb": snap.get("free_mb"),
                         "vram_need_mb": need_mb,
                     },
@@ -1105,6 +1110,7 @@ class BatchImageGenerator:
                 qwen21_unet=unet if family == "qwen-image-21" else None,
                 moss_unet=unet if family == "moss-image" else None,
                 flux3_unet=unet if family == "flux3-klein" else None,
+                ideogram4_unet=unet if family == "ideogram4" else None,
                 text_encoders=picked_encoders,
                 sdxl_model=prompt.model if not family else None,
             )
@@ -1452,7 +1458,7 @@ class BatchImageGenerator:
 
             prompt_record = self._prompt_record(prompt)
             typed_prompt = prompt_record["original_prompt"]
-            self._embed_recipe(target_path, prompt, result, batch_status, typed_prompt, actual)
+            made_with.stamp(target_path)
 
             if self.progress_system:
                 completed = batch_status.completed_images + 1
@@ -1582,35 +1588,6 @@ class BatchImageGenerator:
         if prompt.metadata is None:
             prompt.metadata = {}
         prompt.metadata.setdefault("typed_prompt", (prompt.prompt or "").strip())
-
-    @staticmethod
-    def _embed_recipe(image_path: Path, prompt: BatchPrompt, result, batch_status,
-                      typed_prompt: str, dimensions: str) -> None:
-        """Write what this picture was made with into the file, so dropping it
-        back onto the page loads the settings (backend/utils/embedded_recipe.py)."""
-        from backend.utils.settings_utils import embed_recipe
-
-        meta = result.metadata or {}
-        params = (getattr(batch_status, "retry_data", None) or {}).get("params") or {}
-        width, _, height = str(dimensions).partition("x")
-        loras = [{"name": a.get("id"), "strength": a.get("strength")}
-                 for a in params.get("adapters") or [] if isinstance(a, dict) and a.get("id")]
-        embed_recipe(
-            image_path, "image",
-            mode="t2i",
-            prompt=typed_prompt,
-            negative_prompt=prompt.negative_prompt,
-            model=prompt.model if prompt.model and prompt.model != "auto" else result.model_used,
-            seed=result.seed_used,
-            steps=meta.get("steps", prompt.steps),
-            guidance=prompt.guidance if prompt.guidance is not None else meta.get("guidance"),
-            width=int(width) if width.isdigit() else prompt.width,
-            height=int(height) if height.isdigit() else prompt.height,
-            style=prompt.style,
-            sampler=meta.get("sampler"),
-            scheduler=meta.get("scheduler"),
-            loras=loras,
-        )
 
     @staticmethod
     def _prompt_record(prompt: BatchPrompt) -> Dict[str, Any]:
@@ -2093,6 +2070,7 @@ class BatchImageGenerator:
                                                     "source": "infographic" if batch_status.kind == "infographic" else "batch_generation",
                                                     "batch_id": batch_id, **img_meta,
                                                 },
+                                                scope=getattr(request, "ui_config", None) or None,
                                             )
                                     logger.info(f"Registered batch {batch_id} images into Documents system")
                                 finally:
@@ -2263,7 +2241,7 @@ class BatchImageGenerator:
                                         process_id=batch_id,
                                         progress=0,
                                         message="Starting generation",
-                                        additional_data={"batch_id": batch_id, "gpu_wait_reason": None},
+                                        additional_data={"batch_id": batch_id, "gpu_wait_reason": None, "idle_services": []},
                                     )
                                 except Exception:
                                     pass
@@ -2394,8 +2372,8 @@ class BatchImageGenerator:
                 "completed_images": status.completed_images,
                 "failed_images": status.failed_images,
                 "is_running": batch_id == running_id,
-                "start_time": status.start_time.isoformat() if status.start_time else None,
-                "end_time": status.end_time.isoformat() if status.end_time else None,
+                "start_time": iso_local(status.start_time),
+                "end_time": iso_local(status.end_time),
                 "display_name": status.display_name or batch_id,
                 "kind": status.kind,
                 "error": status.error,

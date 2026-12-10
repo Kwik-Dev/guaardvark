@@ -65,7 +65,7 @@ Before the first generation in a session, establish four facts and keep them in 
 | Tier | VRAM | What this box can do |
 |---|---|---|
 | A, no NVIDIA GPU | none | chat, retrieval, voice in and out, the coding swarm, the video editor, MCP. No image, video, music or upscaling |
-| B, entry GPU | 8–12 GB | plus vector retrieval, screen agents, SD/SDXL-class images, upscaling; music at 12 GB. Video: Wan 2.2 5B from 11 GB; every other video family needs 16 GB |
+| B, entry GPU | 8–12 GB | plus vector retrieval, screen agents, SD/SDXL-class images, upscaling; music at 12 GB. Video: Wan 2.2 5B from 6 GB, Wan 2.2 14B image-to-video from 8 GB; every other video family needs 16 GB |
 | C, design target | 16 GB | the whole studio: every image model, every video model except the two larger MiniMax H3 builds (24 GB and 48 GB), music and neural voice, LoRA training, Film Crew, music videos |
 | D, headroom | 20–24 GB+ | concurrency and quality: two resident LLMs, heavier image models by default, full-batch LoRA training |
 
@@ -115,7 +115,7 @@ the user's own words.
 | Film Crew: storyboard approved | `POST /api/production/<id>/storyboard/approve` | shot count, render cost, and any shots the curator flagged |
 | Voice clone | upload via `/api/audio-foundry/voice-clips/upload` | whose voice, and that they consented; refuse public figures |
 | LoRA of a person | `POST /api/cast-library/subjects/<id>/train` | whose face, and that they consented |
-| Model or LoRA download | `/models/download`, `/models/user` with `install` | size and licence |
+| Model or LoRA download | `/models/download`, `/models/user` with `install` | size and license |
 | Swarm launch | `POST /api/swarm/launch` | plan file, agent count, whether the tree is clean, merge mode |
 | Swarm merge | `POST /api/swarm/merge` | diffs reviewed, or the user asked for auto-merge |
 | Any restart of a plugin or the backend | `POST /api/plugins/<id>/restart` | what is running now and will die |
@@ -130,7 +130,8 @@ Outreach never posts from an agent: drafts queue, the user approves in the Studi
   (`review: true` stops at the plan; `render_varkvid(run_id)` renders it and
   `revise_varkvid(run_id, instruction)` changes it). Poll `get_generation_status(batch_id)` every few seconds; it returns
   status, counts and file URLs. Pass `wait_for_result: true` only when the user wants you to
-  block, and expect minutes.
+  block, and expect minutes. `cancel_generation(batch_id)` stops a queued or running job when
+  the user asks; it sends the Studio's own Cancel.
 - **A failed call carries the reason.** Read it and act on it. 503 is a plugin that is off;
   "out of memory" means another job holds the card or the size is too big; "not ready" names
   the model to install.
@@ -174,9 +175,9 @@ Declared next to the models in the registry; the skills repeat them. The ones th
 - **Ports:** backend 5000 (macOS 5055), Studio 5173 in development, ComfyUI 8188, Swarm 8210,
   upscaling 8202. Override the backend with `GUAARDVARK_URL`.
 - **Skills** live in `.agents/skills/<name>/SKILL.md` (bare job names). In the Claude Code
-  plugin they load as `/guaardvark:<name>`; `python -m backend.mcp install --skills` links them
+  plugin they load as `/guaardvark:<name>`; `guaardvark mcp install --skills` links them
   as `guaardvark-<name>` for the personal folder; Cursor, Codex and OpenClaw read the folder.
-- **MCP tool ids** are `mcp__guaardvark__<tool>` after `python -m backend.mcp install`, or
+- **MCP tool ids** are `mcp__guaardvark__<tool>` after `guaardvark mcp install`, or
   `mcp__plugin_guaardvark_guaardvark__<tool>` after a marketplace install.
 
 ## 9. Communication protocol
@@ -197,6 +198,8 @@ Declared next to the models in the registry; the skills repeat them. The ones th
 | a music video from a song | `music-video` | MCP `generate_music_video`; REST `/api/music-video` |
 | a short film from a script or logline | `film-crew` | MCP `start_film_crew`; REST `/api/production` |
 | a narrated explainer video from a brief or script | none | MCP `generate_varkvid`; REST `/api/varkvid` |
+| one continuous camera move of up to a minute (push-in, pull-back, pan, crane) | none | MCP `generate_long_take`, then `long_take_step`; REST `/api/long-shot` |
+| the footage between the end of one video and the start of another, and the two joined | none | MCP `bridge_clips`; REST `/api/clip-bridge` |
 | an animated GIF from a video already made | none | MCP `make_gif`; REST `/api/video-gif` |
 | narration, a line, a cloned voice | `voice` | REST `/api/audio-foundry`, `/api/voice` |
 | a song, a beat, a sound effect | `music` | REST `/api/audio-foundry` |
@@ -209,6 +212,7 @@ Declared next to the models in the registry; the skills repeat them. The ones th
 | a reply drafted for a social thread | `outreach` | MCP `outreach_draft_post` (never posts) |
 | GPU, logs, plugins, sync, autoresearch, infographic | `ops` | MCP `inspect_gpu`, `read_logs`; REST `/api/plugins`, … |
 | is it done yet | any | MCP `get_generation_status` |
+| stop a render that is queued or running | any | MCP `cancel_generation` |
 | what can this box do | `setup` | health, plugins, models, `inspect_gpu` |
 
 ## 11. What not to do

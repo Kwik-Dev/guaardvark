@@ -22,12 +22,13 @@ import threading
 
 from backend.services.job_types import batch_failure, describe_failure
 from backend.utils import network_access as na
+from backend.utils.clock import iso_local
 
 logger = logging.getLogger(__name__)
 
 
 def _license_details(refusal):
-    """error.details for a Commercial-safe models refusal: the licence the
+    """error.details for a Commercial-safe models refusal: the license the
     person can acknowledge to go ahead, when there is one."""
     from backend.services.model_license import refusal_details
     ack = refusal_details(refusal)
@@ -232,9 +233,9 @@ def _reconcile_image_download_status_on_load() -> None:
 
 model_download_status = _idle_image_download_status()
 _reconcile_image_download_status_on_load()
-# The image-editing pack whose Install this modal handed to the video
-# downloader; the status route mirrors that run under the pack's id.
-_DELEGATED_PACK: str | None = None
+# The image-editing pack or ComfyUI model whose Install this modal handed to
+# the video downloader; the status route mirrors that run under its row id.
+_DELEGATED_MODEL: str | None = None
 
 # Download sizes in GiB: the files Install fetches from each repo (gallery
 # images, PDFs and redundant root checkpoints are skipped). Curated set only —
@@ -1175,7 +1176,7 @@ def download_model():
 
 def _start_image_model_download(model_path: str):
     """Start the background download for a catalog key or HF id (the Install button)."""
-    global model_download_status, _IMAGE_DOWNLOAD_EPOCH, _DELEGATED_PACK
+    global model_download_status, _IMAGE_DOWNLOAD_EPOCH, _DELEGATED_MODEL
 
     try:
         # Image-editing packs (chat photo tools) install through the video
@@ -1189,7 +1190,7 @@ def _start_image_model_download(model_path: str):
             resp = _video_api.start_video_model_download(pack_key)
             status = resp[1] if isinstance(resp, tuple) else getattr(resp, "status_code", 200)
             if status < 400:
-                _DELEGATED_PACK = pack_key
+                _DELEGATED_MODEL = pack_key
             return resp
 
         if not service_available:
@@ -1231,7 +1232,11 @@ def _start_image_model_download(model_path: str):
                     f"'{catalog_key}' is ComfyUI-only but has no VIDEO_MODEL_REGISTRY "
                     "entry — no install path for it", 501
                 )
-            return _video_api.start_video_model_download(catalog_key)
+            resp = _video_api.start_video_model_download(catalog_key)
+            status = resp[1] if isinstance(resp, tuple) else getattr(resp, "status_code", 200)
+            if status < 400:
+                _DELEGATED_MODEL = catalog_key
+            return resp
 
         na.require(na.hugging_face_url(), "model-install")
 
@@ -1425,7 +1430,7 @@ def _start_image_model_download(model_path: str):
 @batch_image_bp.route("/models/download-status", methods=["GET"])
 def get_download_status():
     """Get the current model download status."""
-    global model_download_status, _DELEGATED_PACK
+    global model_download_status, _DELEGATED_MODEL
     try:
         with model_download_lock:
             status = dict(model_download_status)
@@ -1438,18 +1443,19 @@ def get_download_status():
             from backend.api import batch_video_generation_api as _video_api
             with _video_api._video_model_download_lock:
                 vstatus = dict(_video_api._video_model_download_status)
-            if _DELEGATED_PACK:
+            if _DELEGATED_MODEL:
                 # The video run names each companion in turn; the modal's row
-                # is the pack, so report the pack. A finished run is reported
-                # once, then forgotten, so reopening the modal stays quiet.
-                vstatus["current_model"] = _DELEGATED_PACK
+                # is the pack or model, so report that. A finished run is
+                # reported once, then forgotten, so reopening stays quiet.
+                vstatus["current_model"] = _DELEGATED_MODEL
                 # Tells a reader of both routes it is one run, not two.
                 vstatus["delegated_to"] = "video"
                 if not vstatus.get("is_downloading"):
-                    _DELEGATED_PACK = None
+                    _DELEGATED_MODEL = None
                 return success_response(vstatus)
-            # A FLUX run is this modal's only while it is newer than the last
-            # image install; afterwards its error would shadow that install.
+            # A FLUX run started elsewhere (the Video page) is this modal's only
+            # while it is newer than the last image install; afterwards its
+            # error would shadow that install.
             if (
                 str(vstatus.get("current_model") or "").startswith("flux")
                 and float(vstatus.get("updated_at") or 0) >= float(status.get("updated_at") or 0)
@@ -1628,7 +1634,7 @@ def add_user_image_model():
     if not generator.image_generator:
         return error_response("Image generator not initialized", 503)
     # Commercial-safe models: a non-commercial repo is not added. One whose
-    # licence can be acknowledged is, so its row can offer that; its Install
+    # license can be acknowledged is, so its row can offer that; its Install
     # is refused until then.
     from backend.services.model_license import card_license_fields
     card = card_license_fields((inspected or {}).get("license"), hf_repo)
@@ -2374,8 +2380,8 @@ def get_batch_generation_status(batch_id: str):
             "total_images": status.total_images,
             "completed_images": status.completed_images,
             "failed_images": status.failed_images,
-            "start_time": status.start_time.isoformat() if status.start_time else None,
-            "end_time": status.end_time.isoformat() if status.end_time else None,
+            "start_time": iso_local(status.start_time),
+            "end_time": iso_local(status.end_time),
             "output_dir": status.output_dir,
             "estimated_time_remaining": status.estimated_time_remaining,
             "error": status.error,
@@ -2492,8 +2498,8 @@ def list_batch_generations():
                     "total_images": batch.total_images,
                     "completed_images": batch.completed_images,
                     "failed_images": batch.failed_images,
-                    "start_time": batch.start_time.isoformat() if batch.start_time else None,
-                    "end_time": batch.end_time.isoformat() if batch.end_time else None,
+                    "start_time": iso_local(batch.start_time),
+                    "end_time": iso_local(batch.end_time),
                     "retry_data": getattr(batch, "retry_data", None),
                     "can_retry": bool(getattr(batch, "retry_data", None)),
                     "progress_percentage": _progress_percentage(batch),

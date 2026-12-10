@@ -54,8 +54,8 @@
       "packageFiles_other": "{{count}} files in {{folders}}",
       "copiedFolders_one": "{{count}} copied software folder",
       "copiedFolders_other": "{{count}} copied software folders",
-      "notNotes_one": "{{count}} licence, dependency or tokenizer file",
-      "notNotes_other": "{{count}} licence, dependency or tokenizer files",
+      "notNotes_one": "{{count}} license, dependency or tokenizer file",
+      "notNotes_other": "{{count}} license, dependency or tokenizer files",
       "notProse_one": "{{count}} file that are not prose",
       "notProse_other": "{{count}} files that are not prose",
       "credentialNames_one": "{{count}} file named for a credential",
@@ -564,14 +564,14 @@
     "pickerTitle": "Select Transcript Directory"
   },
   "publish": {
-    "scheduledForApproval": "Scheduled {{count}} publish(es) — review them under Approvals.",
-    "queuedForApproval": "Queued {{count}} publish(es) — review them under Approvals.",
-    "scheduled": "Scheduled {{count}} publish(es); see them under Social Posts.",
+    "scheduledForApproval": "Scheduled {{count}} publish(es) — review them on the Outreach page.",
+    "queuedForApproval": "Queued {{count}} publish(es) — review them on the Outreach page.",
+    "scheduled": "Scheduled {{count}} publish(es); see them on the Outreach page.",
     "publishing": "Publishing to {{count}} destination(s).",
     "publishItems": "Publish {{count}} items",
     "publishAsset": "Publish asset",
     "newPost": "New post",
-    "noAccounts": "No social accounts yet. Add one on the Social Accounts page first.",
+    "noAccounts": "No social accounts yet. Add one under Accounts on the Outreach page first.",
     "destinations": "Destinations",
     "noCredentials": "No credentials configured",
     "disabled": "Connection disabled",
@@ -1003,7 +1003,11 @@
     "upload": "Upload"
   },
   "voiceSettings": {
-    "title": "Voice Settings"
+    "title": "Voice Settings",
+    "tabs": {
+      "voice": "Voice and listening",
+      "status": "This machine"
+    }
   },
   "websiteAction": {
     "testFieldsRequired": "URL, username, and API key are required for testing",

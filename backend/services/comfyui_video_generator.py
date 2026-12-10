@@ -61,6 +61,7 @@ from backend.services.comfyui_video_workflows import ComfyUIVideoWorkflowMixin
 from backend.services import video_render_limits as render_limits
 from backend.services.video_render_limits import family_frame_count
 from backend.services.job_types import RenderErrorKind, RenderFailure, failure_kind, render_failed
+from backend.utils import made_with
 from backend.utils.model_file_integrity import file_complete
 
 # How long a render waits for the orchestrator to free the registry estimate
@@ -2096,50 +2097,6 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
 
 
     @staticmethod
-    def _embed_recipe(video_file: Path, request: VideoGenerationRequest, prompt: str,
-                      negative_prompt: str, model: str, seed: int) -> None:
-        """Write what this clip was made with into the file, so dropping it
-        back onto Video Gen loads the settings (backend/utils/embedded_recipe.py).
-        ``prompt`` and ``negative_prompt`` are the request's own, before the
-        enhancer rewrote them."""
-        from backend.utils.settings_utils import embed_recipe
-
-        meta = request.metadata or {}
-        start_image = request.first_frame_path or meta.get("image_path")
-        if request.ref_images or request.ref_videos:
-            mode = "ref2v"
-        elif request.last_frame_path:
-            mode = "flf2v"
-        else:
-            mode = "i2v" if start_image else "t2v"
-        loras = []
-        if request.lora_name:
-            loras.append({"name": request.lora_name, "strength": request.lora_strength})
-        loras += [{"name": a.get("id"), "strength": a.get("strength")}
-                  for a in request.adapters or [] if isinstance(a, dict) and a.get("id")]
-        embed_recipe(
-            video_file, "video",
-            mode=mode,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            model=model,
-            seed=seed,
-            steps=request.num_inference_steps,
-            steps_typed=str(meta.get("steps_explicit", "")).lower() in ("1", "true"),
-            guidance=request.guidance_scale,
-            width=request.width,
-            height=request.height,
-            frames=request.duration_frames,
-            fps=request.fps,
-            motion_strength=request.motion_strength,
-            prompt_style=request.prompt_style,
-            speed_profile=request.speed_profile,
-            start_image=str(start_image) if start_image else None,
-            end_image=str(request.last_frame_path) if request.last_frame_path else None,
-            loras=loras,
-        )
-
-    @staticmethod
     def _long_take_settings(model: str, request: VideoGenerationRequest) -> tuple:
         """(settings, error) for a request with pinned frames or a context window.
 
@@ -2315,6 +2272,13 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             seed = request.seed if request.seed is not None else int(time.time() * 1000) % (2**31)
             # The seed this clip renders with, so the Studio can reuse a take.
             result.metadata["seed"] = seed
+
+            # Before anything starts: RIFE would otherwise reach for its weights
+            # only after the whole clip had rendered.
+            from backend.services.video_model_registry import interpolation_refusal
+            interp_error = interpolation_refusal(request.interpolation_multiplier)
+            if interp_error:
+                return result.fail(RenderErrorKind.MODEL_NOT_INSTALLED, interp_error)
 
             # The running ComfyUI must carry this model's --reserve-vram (a
             # reference board with clips may declare its own).
@@ -3056,7 +3020,7 @@ class ComfyUIVideoGenerator(ComfyUIVideoWorkflowMixin):
             _fp_source = frame_files if frame_files else (video_files or downloaded_files)
             result.frame_paths = [str(Path(f).relative_to(batch_dir)) for f in _fp_source]
             result.success = True
-            self._embed_recipe(Path(primary), request, user_prompt, user_negative, model, seed)
+            made_with.stamp(primary)
 
             # Extract thumbnail from the primary video file
             video_file = Path(primary)

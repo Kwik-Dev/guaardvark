@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.10.0 — Videos you review before they render, long takes, and Video to GIF
+
+- **Before you update:**
+  - Guaardvark now runs in your machine's own time zone. Until now every install ran on US Eastern time, so outside that zone saved chats and jobs showed the wrong hours, and a phone could show some times hours off. Times recorded before the update outside US Eastern may look shifted. Docker installs take the host's zone through `start-docker.sh`; a `TZ` you set yourself still wins.
+  - The prompt boxes no longer rewrite your prompt on their own or add fixed style words. A wand beside each box (images, video, music) rewrites it when you ask, in the direction you pick.
+  - Video smoothing (2x frame interpolation, on in the Standard and Cinema tiers) needs the RIFE weights, which now come with a video model's Install, checksum-checked. If yours are missing, Manage Video Models offers them (21 MB); Draft renders without them. ComfyUI's start no longer downloads CodeFormer by itself: install it from Manage Video Models to use Fix Anatomy.
+  - New music videos render with the Lightning profiles by default; the standard profiles stay available.
+  - Outreach: approved drafts now post from a queue on their own, within the same posting limits, while outreach is on. Every draft still needs your approval, and outreach stays off until you turn it on.
+- **VarkVid runs you review first.** A VarkVid video is now a run with a plan and a contact sheet of its shots. Look it over in chat, on the VarkVid page, with `guaardvark varkvid` or from an agent over MCP, then render it, or revise it in plain words ("make it 40 seconds", "warmer light") before anything renders.
+- **Long takes.** The new Long Take page chains first and last frames into one continuous camera move of 30 seconds and more, rendered in one pass with keyframes you can place, reorder, insert and delete anywhere in the clip.
+- **Video to GIF.** Turn any clip into a GIF from its own page, from chat, over MCP or with `guaardvark gif`. Length, size, frame rate and aspect start from the source video.
+- **A music video from a photo.** Give a music video a photo and the person in it stars in the cuts; singing cuts can be one continuous take.
+- **Image Edit grows up.** Runs queue and stay on the page to cancel, retry or adjust. Paint an area to keep the edit inside it, stack LoRAs, and try takes, seeds and a backdrop.
+- **Sing it in my voice (experimental).** Turn it on in Settings → Voice and the Audio Studio's Music tab can re-sing a song's vocal in one of your saved voices. It needs the Hybrid Demucs model, installed from Manage models.
+- **Syncing your other machines.** Settings and `guaardvark family inventory` show what an Interconnector sync sends and leaves out, and warn when the other machine would miss files it needs to start. Synced scripts keep their executable bit.
+- **Fewer background connections.** The agent's Firefox no longer contacts Mozilla or Google on its own, and image face restoration (GFPGAN) gets an Install in Manage Video Models instead of files placed by hand.
+- **Also:** voice replies start speaking at the end of the first sentence; MCP clients can stop a queued or running job with `cancel_generation`, and setup covers Codex, Grok, Antigravity, opencode and Gemini; Grok Build installs the current plugin; Delete history keeps the folders and files you made yourself in ComfyUI's output and input folders; a machine without a GPU starts as CPU-only instead of "degraded" and its GPU pages say so up front; start.sh works behind HTTPS-inspecting proxies and says why an npm install failed; Swarm tasks that name Cline stay on the provider their model setting names; outreach picks what to share from a materials bin and built-in agents come with ready-made tests; the image models dialog shows ComfyUI model downloads; Audio Studio can remove installed models; and the lyrics in media details have a copy button.
+
 ## 3.9.0 — Pictures into 3D models, a singer on camera, and video chat
 
 - **Before you update:**
@@ -41,7 +59,7 @@
   or the internet), and offers a one-click way through when something asks; with web search on, chat searches in
   the same turn; the Music tab has song recipes, section tags and Write lyrics; Film Crew can start from a Trailer
   script; files an agent writes over, moves or deletes keep an undo copy; and a Commercial-safe models switch, off
-  by default, with a generated Model licences page, serves businesses that need one.
+  by default, with a generated Model licenses page, serves businesses that need one.
 
 ## 3.8.0 — VarkVid: narrated videos with no GPU, and chat that keeps answering during a render
 
@@ -71,7 +89,7 @@
   four cards: the plan reads as a storyboard of stills, each row opens into its editor, and a finished video's
   plan opens again to change and re-render.
 - **Manage Chat Models.** Settings → Models and the Ollama card open a model manager like the video and image ones:
-  curated picks with download size, the memory each needs against this machine, context and licence, plus a field
+  curated picks with download size, the memory each needs against this machine, context and license, plus a field
   for any Ollama name or ollama.com / huggingface.co link. Downloads keep going when the dialog closes.
 - **Krea 2 LoRAs.** A LoRA added from a Hugging Face link can be stacked on Krea 2 Turbo and Raw renders. Kohya and
   bare Diffusers files are converted on load, files that cannot load are named before the download, Regenerate
@@ -814,7 +832,7 @@ on a freshly installed Ubuntu and fixed where a new user would have stopped.
 - **Running tools and automation needs the Guaardvark machine or the API key.**
   `/api/tools/execute`, `/api/tools/jobs/` and `/api/automation/*` answered every device on the
   network. They now answer the Guaardvark machine itself, or a client that sends
-  `GUAARDVARK_API_KEY`. `GUAARDVARK_PROTECT_TOOL_ENDPOINTS=false` brings back the old behaviour.
+  `GUAARDVARK_API_KEY`. `GUAARDVARK_PROTECT_TOOL_ENDPOINTS=false` brings back the old behavior.
 - **API key in Settings.** Pasting this install's key into Settings → API key signs the browser in:
   the backend answers with an HttpOnly, SameSite=Strict cookie holding a token derived from the key,
   so the page never keeps the key and a script in it cannot read the sign-in. On the Guaardvark
@@ -1119,16 +1137,16 @@ on a freshly installed Ubuntu and fixed where a new user would have stopped.
   shared by the Image and Video Add dialogs: Z-Image, Krea 2, SDXL, SD 1.5 and FLUX stills for
   images (FLUX UNETs and SDXL/FLUX LoRAs install into ComfyUI), Wan, MiniMax, LTX, Hunyuan and
   CogVideoX for video. A repo the product cannot load (Qwen-Image, SD3, HiDream) is refused by
-  name instead of being filed under SDXL. Look-up reads the licence, gated state, pipeline tag
+  name instead of being filed under SDXL. Look-up reads the license, gated state, pipeline tag
   and `model_index.json` class; `hf.co` and `refs/pr/N` revisions parse; dataset and Space
   URLs are refused. Registering re-inspects the repo on the server (the client's
   `has_model_index` and file list are no longer trusted, and a file path cannot leave the
   repo), the same repo and files twice answers 409 with the existing id, and a catalog add
   succeeds even when the Install could not start. Image installs gained the video downloader's
-  behaviour: persisted status, stall detection that keeps its lock, progress from the real
+  behavior: persisted status, stall detection that keeps its lock, progress from the real
   destination folder, already-installed short-circuit. The dialogs share one look-up hook,
   clear a stale preview when the paste changes, use a radio for a single file, offer a filter
-  for long file lists, show name, family, size and licence before Install, and can add without
+  for long file lists, show name, family, size and license before Install, and can add without
   installing. Remove asks whether to delete the files on both modals; Batch Image has Manage
   models.
 - **Audio Studio has a Manage models modal, and Generate never downloads weights.** Audio
@@ -1579,7 +1597,7 @@ across a corpus growing from 0 to 703 documents and 36,000 chunks.
 #### Keyword search moved into PostgreSQL
 
 The keyword half of hybrid search now queries the full-text index PostgreSQL was already
-maintaining, instead of an in-memory index rebuilt from a JSON file. Retrieval behaviour
+maintaining, instead of an in-memory index rebuilt from a JSON file. Retrieval behavior
 is unchanged in shape — same fusion, same adaptive weighting, same reranking — but it no
 longer depends on a file that had to be rewritten constantly, and it can filter by project
 in SQL rather than after the fact.

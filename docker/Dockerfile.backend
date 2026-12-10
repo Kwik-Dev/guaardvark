@@ -54,6 +54,13 @@ RUN codec="" && case "$TORCH_CHANNEL" in \
     && if [ -n "$codec" ]; then pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu $codec; fi \
     && pip freeze | grep -E '^(torch|torchvision|torchaudio|torchcodec)==' > /tmp/torch-pins.txt
 
+# The channel this image was built with, for every venv built inside the container.
+# Plugin venvs (Audio Foundry, ACE-Step v1) get their torch from
+# scripts/install_pytorch.sh, which reads it as the ROCm wheel channel; without it
+# they fell back to rocm6.3, whose torch 2.9 is below Audio Foundry's torch floor,
+# and pip replaced it with the PyPI CUDA wheel (#460). A cu* value is ignored there.
+ENV GUAARDVARK_ROCM_WHL=${TORCH_CHANNEL}
+
 # ROCm builds only: rocm-smi is what the VRAM probe reads (load gate, hardware profile,
 # GPU coordinator). Without it the container sees no AMD card. NVIDIA and CPU builds
 # are unchanged.
@@ -112,6 +119,14 @@ RUN if [ "$SCREEN_AGENT" = "1" ]; then \
             dbus-x11 xdotool scrot lsof procps firefox-esr \
         && rm -rf /var/lib/apt/lists/*; \
     fi
+
+# ROCm: MIOpen searches for its fastest convolution kernels on the first call of
+# each shape and keeps the result in its user database, $HOME/.config/miopen by
+# default. That folder is not a volume, so every recreated container searched
+# again: the first upscale of a 1024 px picture took 260 s instead of 3 s on an
+# RX 7900 XTX. /root/.cache is the cache volume, so the result is kept. Not read
+# on NVIDIA or CPU builds.
+ENV MIOPEN_USER_DB_PATH=/root/.cache/miopen-db
 
 ENV GUAARDVARK_ROOT=/app
 ENV FLASK_APP=backend.app

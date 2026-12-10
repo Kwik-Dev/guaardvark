@@ -20,6 +20,7 @@ from urllib.parse import quote
 from flask import Blueprint, request, send_file
 
 from backend.utils import network_access as na
+from backend.utils.clock import iso_any, iso_local
 from backend.utils.response_utils import success_response, error_response
 from backend.utils.path_guard import PathEscapesRoot, contained
 from backend.utils.prompt_enhancer import video_enhance_level
@@ -65,7 +66,7 @@ logger = logging.getLogger(__name__)
 
 
 def _license_details(refusal):
-    """error.details for a Commercial-safe models refusal: the licence the
+    """error.details for a Commercial-safe models refusal: the license the
     person can acknowledge to go ahead, when there is one."""
     from backend.services.model_license import refusal_details
     ack = refusal_details(refusal)
@@ -351,7 +352,8 @@ def _saved_batch_preflight(params: dict):
     model_id = params.get("model")
     if not model_id:
         return _failure_response("This batch did not save which model it used.")
-    ready, preflight_err = prepare_video_model(model_id)
+    ready, preflight_err = prepare_video_model(
+        model_id, interpolation=params.get("interpolation_multiplier", 2))
     if not ready:
         return _failure_response(preflight_err)
     return _withheld_style_error(params)
@@ -487,7 +489,8 @@ def generate_text_to_video_batch():
         model_id, resolve_err = _resolve_request_model(data, "t2v")
         if resolve_err:
             return _failure_response(resolve_err)
-        ready, preflight_err = prepare_video_model(model_id)
+        ready, preflight_err = prepare_video_model(
+            model_id, interpolation=_int_field(data, "interpolation_multiplier", 2))
         if not ready:
             return _failure_response(preflight_err)
         # Per-prompt guides (audio or image anchors) on models that declare
@@ -539,7 +542,7 @@ def generate_image_to_video_batch():
     """
     Start an image-to-video batch generation. Expects image paths or IDs provided by client.
 
-    Same queueing behaviour as the text endpoint — returns immediately with
+    Same queueing behavior as the text endpoint — returns immediately with
     status='queued' and stacks behind any in-flight batch.
     """
     try:
@@ -562,7 +565,8 @@ def generate_image_to_video_batch():
         last_frame_paths, frame_err = _last_frames(data, model_id)
         if frame_err:
             return _failure_response(frame_err)
-        ready, preflight_err = prepare_video_model(model_id)
+        ready, preflight_err = prepare_video_model(
+            model_id, interpolation=_int_field(data, "interpolation_multiplier", 2))
         if not ready:
             return _failure_response(preflight_err)
 
@@ -744,7 +748,8 @@ def generate_reference_video_batch():
         if ref_err:
             return _failure_response(ref_err)
         inputs, spec = resolved
-        ready, preflight_err = prepare_video_model(model_id)
+        ready, preflight_err = prepare_video_model(
+            model_id, interpolation=_int_field(data, "interpolation_multiplier", 2))
         if not ready:
             return _failure_response(preflight_err)
 
@@ -1075,6 +1080,17 @@ def enhance_prompt_preview():
         return error_response(str(e), 500)
 
 
+def _review_out(review):
+    """A clip's review record with its stored local wall times given an offset."""
+    if not isinstance(review, dict):
+        return review
+    out = dict(review)
+    for key in ("approved_at", "rerendered_at"):
+        if out.get(key):
+            out[key] = iso_any(out[key])
+    return out
+
+
 @batch_video_bp.route("/status/<batch_id>", methods=["GET"])
 def get_batch_status(batch_id: str):
     try:
@@ -1094,7 +1110,7 @@ def get_batch_status(batch_id: str):
                 "error_kind": r.error_kind,
                 "failure": None if r.success else describe_failure(r.error_kind, r.error),
                 "metadata": r.metadata,
-                "review": getattr(r, "review", None),
+                "review": _review_out(getattr(r, "review", None)),
             }
             for r in status.results
         ]
@@ -1118,8 +1134,8 @@ def get_batch_status(batch_id: str):
                     1 for r in status.results
                     if (getattr(r, "review", None) or {}).get("state") == NEEDS_REVIEW
                 ),
-                "start_time": status.start_time.isoformat() if status.start_time else None,
-                "end_time": status.end_time.isoformat() if status.end_time else None,
+                "start_time": iso_local(status.start_time),
+                "end_time": iso_local(status.end_time),
                 "results": results,
                 "metadata": status.metadata,
                 "output_dir": status.output_dir,
@@ -1168,6 +1184,9 @@ def list_batches():
     try:
         generator = get_batch_video_generator()
         batches = generator.list_batches()
+        # The metadata files hold local wall time; clients get it with an offset.
+        batches = [{**b, "start_time": iso_any(b.get("start_time")), "end_time": iso_any(b.get("end_time"))}
+                   for b in batches]
         return success_response({"batches": batches})
     except Exception as e:
         logger.error(f"Failed to list video batches: {e}")
@@ -1625,7 +1644,14 @@ def _incomplete_check_files(model_id: str) -> Dict[str, str]:
 
 
 def _resolve_download_plan(model_id: str) -> List[str]:
-    """Expand a model id into [model + required companions], order-preserving
+    """Expand a model id into what its Install fetches: [model + required
+    companions + optional ones], order-preserving (video_model_registry.download_plan)."""
+    from backend.services.video_model_registry import download_plan
+    return download_plan(model_id)
+
+
+def _resolve_ready_plan(model_id: str) -> List[str]:
+    """[model + required companions]: what must be on disk for it to render
     (video_model_registry.install_plan)."""
     from backend.services.video_model_registry import install_plan
     return install_plan(model_id)
@@ -1658,6 +1684,7 @@ def list_video_models():
             if not offered(model_id, comfy_ver):
                 continue
             plan = _resolve_download_plan(model_id)
+            ready_plan = _resolve_ready_plan(model_id)
             requires = info.get("requires", [])
             caps = model_capabilities(model_id)
             models.append({
@@ -1677,7 +1704,7 @@ def list_video_models():
                 # is_downloaded = this model's own files present.
                 # is_ready = model + every required companion present (truly usable).
                 "is_downloaded": _check_model_downloaded(model_id),
-                "is_ready": all(_check_model_downloaded(e) for e in plan),
+                "is_ready": all(_check_model_downloaded(e) for e in ready_plan),
                 # The exact files still missing (model + companions) — empty when
                 # ready. Makes a partial/wrong-quant install diagnosable (issue #36).
                 "missing_files": _missing_check_files(model_id),
@@ -2068,7 +2095,7 @@ def add_user_video_model():
             400,
         )
     # Commercial-safe models: a non-commercial repo is not added. One whose
-    # licence can be acknowledged is, so its row can offer that; its Install
+    # license can be acknowledged is, so its row can offer that; its Install
     # is refused until then.
     from backend.services.model_license import card_license_fields
     card = card_license_fields((inspected or {}).get("license"), hf_repo)

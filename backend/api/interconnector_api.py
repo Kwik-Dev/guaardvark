@@ -34,10 +34,15 @@ from backend.models import (
     InterconnectorLearning, Image
 )
 from backend.utils import network_access as na
+from backend.utils.clock import iso_local, now_iso
 from backend.utils import node_auth
 from backend.services import interconnector_transition
 from backend.services.interconnector_sync_service import get_sync_service
-from backend.services.interconnector_file_sync_service import get_file_sync_service
+from backend.services.interconnector_file_sync_service import (
+    INVENTORY_DEFAULT_ON,
+    INVENTORY_SWITCH_KEY,
+    get_file_sync_service,
+)
 from backend.services.interconnector_sync_registry import (
     MasterCoreFilesRegistry,
     classify_against_master,
@@ -134,6 +139,10 @@ DEFAULT_CONFIG = {
     # UI) are not read.
     "images_on_master": False,
     "require_file_approval": True,
+    # On: a sync carries the paths named in default_sync_paths and every other
+    # file the repository tracks that passes the exclude rules. Off: the named
+    # paths only (GET /sync/inventory shows the difference).
+    INVENTORY_SWITCH_KEY: INVENTORY_DEFAULT_ON,
 }
 
 def _is_production():
@@ -779,14 +788,14 @@ def get_status():
                 InterconnectorSyncHistory.sync_timestamp.desc()
             ).first()
             if last_sync:
-                last_sync_time = last_sync.sync_timestamp.isoformat()
+                last_sync_time = iso_local(last_sync.sync_timestamp)
         else:
             # For master, get most recent sync from any node
             last_sync = db.session.query(InterconnectorSyncHistory).order_by(
                 InterconnectorSyncHistory.sync_timestamp.desc()
             ).first()
             if last_sync:
-                last_sync_time = last_sync.sync_timestamp.isoformat()
+                last_sync_time = iso_local(last_sync.sync_timestamp)
 
         # Determine connection status
         connection_status = "idle"
@@ -926,8 +935,8 @@ def debug_nodes():
                 "port": node.port,
                 "status": node.status,
                 "node_mode": node.node_mode,
-                "last_heartbeat": node.last_heartbeat.isoformat() if node.last_heartbeat else None,
-                "registered_at": node.registered_at.isoformat() if node.registered_at else None,
+                "last_heartbeat": iso_local(node.last_heartbeat),
+                "registered_at": iso_local(node.registered_at),
                 "time_since_heartbeat": None,
             }
             
@@ -1726,7 +1735,7 @@ def test_all_client_connections():
                 "nodes_tested": len(nodes),
                 "results": results,
                 "summary": summary,
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": now_iso(),
             },
             f"Tested {len(nodes)} client nodes"
         )
@@ -2542,7 +2551,10 @@ def broadcast_push():
             broadcast.status = "in_progress"
             db.session.commit()
 
-        return success_response({"broadcast_id": broadcast.id, "targets": [n.node_id for n in nodes]}, "Broadcast initiated")
+        result = {"broadcast_id": broadcast.id, "targets": [n.node_id for n in nodes]}
+        if payload["sync_files"]:
+            result["preflight"] = _sync_preflight_summary()
+        return success_response(result, "Broadcast initiated")
     except na.NetworkAccessBlocked:
         raise
     except Exception as e:
@@ -2666,6 +2678,69 @@ def test_file_scanning():
     except Exception as e:
         logger.error(f"[SYNC] Error in file scan test: {e}", exc_info=True)
         return error_response(f"File scan test failed: {str(e)}", 500)
+
+
+def _sync_preflight_summary():
+    """The preflight's verdict and warnings without its file lists, or None."""
+    try:
+        from backend.services.interconnector_sync_inventory import preflight
+
+        file_sync_service = get_file_sync_service()
+        check = preflight(file_sync_service, file_sync_service.get_project_root())
+        return {
+            "ok": check["ok"],
+            "source": check["source"],
+            "inventory_on": check["inventory_on"],
+            "will_send": check["will_send"]["count"],
+            "warnings": check["warnings"],
+        }
+    except Exception as e:
+        logger.warning(f"[SYNC] Preflight check failed: {e}")
+        return None
+
+
+@interconnector_bp.route("/sync/inventory", methods=["GET"])
+def sync_inventory_report():
+    """Dry run of what a sync from this machine carries.
+
+    ``view=preflight`` returns the check to read before starting a sync (tracked
+    files that stay behind and why, files that are not committed). ``path=<file>``
+    answers for one file. The default is the full comparison of the sync paths
+    with the repository. Reads the local checkout only; nothing is hashed, sent
+    or changed.
+    """
+    try:
+        from backend.services import interconnector_sync_inventory as inventory
+
+        full = request.args.get("full", "").lower() in ("1", "true", "yes")
+        file_sync_service = get_file_sync_service()
+        root = file_sync_service.get_project_root()
+        switch = {
+            "key": INVENTORY_SWITCH_KEY,
+            "on": _get_config().get(INVENTORY_SWITCH_KEY) is True,
+        }
+        one_path = request.args.get("path")
+        if one_path:
+            answer = inventory.explain_path(file_sync_service, root, one_path, switch["on"])
+            return success_response(answer, "Sync path check")
+
+        listing = inventory.repository_files(root)
+        walked = inventory.allowlist_files(file_sync_service, root)
+        check = inventory.preflight(
+            file_sync_service, root, switch["on"], full=full, listing=listing, walked=walked
+        )
+        check["switch"] = switch
+        if request.args.get("view") == "preflight":
+            return success_response(check, "Sync preflight")
+        report = inventory.build_report(
+            file_sync_service, root, full=full, listing=listing, walked=walked
+        )
+        report["switch"] = switch
+        report["preflight"] = check
+        return success_response(report, "Sync inventory report")
+    except Exception as e:
+        logger.error(f"[SYNC] Error building the inventory report: {e}", exc_info=True)
+        return error_response(f"Inventory report failed: {str(e)}", 500)
 
 
 @interconnector_bp.route("/sync/files/verify", methods=["POST"])
@@ -3715,7 +3790,7 @@ def trigger_manual_sync():
             "summary": summary,
             "details": details,
             "sync_duration_ms": sync_duration_ms,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": now_iso(),
         }
 
         # Client-side: after applying the sync, re-detect hardware. If it changed
@@ -4029,7 +4104,7 @@ def check_for_updates():
             "summary": summary,
             "master_version": master_timestamp,
             "local_version": local_version,
-            "last_checked": datetime.now().isoformat()
+            "last_checked": now_iso()
         }, "Update check complete")
         
     except na.NetworkAccessBlocked:

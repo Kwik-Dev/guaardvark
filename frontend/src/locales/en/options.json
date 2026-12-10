@@ -35,7 +35,7 @@
     }
   },
   "tips": {
-    "dashboardCardMenu": "Right-click any card on the Dashboard to open its page, minimize it, give it a colour or hide it.",
+    "dashboardCardMenu": "Right-click any card on the Dashboard to open its page, minimize it, give it a color or hide it.",
     "shortcuts": "Press ? anywhere outside a text box to see the keyboard shortcuts.",
     "micHandsFree": "Click the microphone to talk hands-free: each pause sends what you said to the chat. Click it again to stop.",
     "floatingChat": "Ctrl+Shift+C opens the floating chat on any page. Its chip names the page you are on, and the chat is told which page and record you have open.",
@@ -268,13 +268,13 @@
     "models": {
       "wan225b": {
         "label": "Wan 2.2 5B TI2V (Recommended)",
-        "description": "Fast 5s clips, fits 16GB — no offload. Text + image to video."
+        "description": "Fast 5s clips, runs on 6GB cards and up. Text + image to video."
       },
       "wan2214b": {
         "description": "Best quality, 5s videos (16GB VRAM)"
       },
       "wan2214bI2v": {
-        "description": "Top-tier image-to-video, 5s clips (16GB VRAM)"
+        "description": "Top-tier image-to-video, 5s clips (from 8GB VRAM)"
       },
       "cogvideox5b": {
         "description": "6s videos, in-process diffusers — no ComfyUI needed (~16GB VRAM)"
@@ -364,6 +364,11 @@
       },
       "flux3Klein": {
         "standard": "Official ComfyUI template (15 steps, cfg 1, prompt upsampler on)"
+      },
+      "ideogram4": {
+        "fast": "The official template's Turbo preset (12 steps, cfg 7)",
+        "standard": "Official ComfyUI template (20 steps, cfg 7, unconditional model on)",
+        "high": "The official template's Quality preset (48 steps), slower"
       },
       "mossImage": {
         "fast": "Fewer steps (16), lettering still exact",

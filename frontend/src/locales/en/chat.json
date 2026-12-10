@@ -231,7 +231,7 @@
     "decline": "Decline",
     "approvalPrompt": "This action needs your approval. Go ahead?",
     "approve": "Approve",
-    "alwaysApproveTooltip": "Run {{tool}} without asking from now on. Undo it on the Approvals page.",
+    "alwaysApproveTooltip": "Run {{tool}} without asking from now on. Undo it on the Agent Tools page.",
     "alwaysApprove": "Always approve",
     "reject": "Reject",
     "parameters": "Parameters",
@@ -433,6 +433,19 @@
       "unsupported": "This browser cannot open a camera.",
       "startFailed": "The camera could not start: {{reason}}",
       "ended": "The camera stopped (unplugged, or taken by another application)."
+    }
+  },
+  "contextUsed": {
+    "label": "Used:",
+    "kinds": {
+      "chat": "Chat",
+      "output": "Made",
+      "memory": "Memory",
+      "rule": "Rule",
+      "doc": "Document",
+      "project": "Project",
+      "client": "Client",
+      "other": "Item"
     }
   }
 }

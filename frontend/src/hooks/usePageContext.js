@@ -28,14 +28,15 @@ const CORE_ROUTE_MAP = {
   "/progress-test":       { page: "Progress Test", entityType: null },
   "/dev-tools":           { page: "System Dashboard", entityType: null },
   "/plugins":             { page: "Plugins", entityType: "plugin" },
+  "/remote-access":       { page: "Remote Access", entityType: null },
   "/code-editor":         { page: "Code Editor", entityType: "code" },
   "/swarm":               { page: "Swarm", entityType: null },
   "/system-map":          { page: "System Map", entityType: null },
   "/self-improvement":    { page: "Self-improvement", entityType: null },
   "/upload":              { page: "Upload", entityType: null },
   "/content-library":     { page: "Content Library", entityType: "content" },
-  "/wordpress/sites":     { page: "WordPress Sites", entityType: "wordpress" },
-  "/wordpress/pages":     { page: "WordPress Pages", entityType: "wordpress" },
+  "/websites/wordpress": { page: "WordPress Sites", entityType: "wordpress" },
+  "/websites/wordpress/pages": { page: "WordPress Pages", entityType: "wordpress" },
 };
 
 // Parameterized routes that need regex matching

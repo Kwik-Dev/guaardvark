@@ -52,6 +52,23 @@ def background_removal_dir() -> Path:
     return Path(root) / "data" / "models" / "background_removal"
 
 
+def face_restoration_dir() -> Path:
+    """Home of the image face restoration weights (dest "face_restoration"),
+    read by backend/services/face_restoration_service.py."""
+    root = os.environ.get("GUAARDVARK_ROOT") or str(Path(__file__).resolve().parents[2])
+    return Path(root) / "data" / "models" / "face_restoration"
+
+
+def _comfyui_external() -> bool:
+    """Whether ComfyUI runs outside this backend (GUAARDVARK_COMFYUI_EXTERNAL)."""
+    try:
+        from backend.plugins.plugin_manager import comfyui_is_external
+        return bool(comfyui_is_external())
+    except Exception:  # noqa: BLE001 - treat as a managed ComfyUI
+        logger.debug("ComfyUI external switch not read", exc_info=True)
+        return False
+
+
 def facexlib_weight_dirs() -> list:
     """Every facexlib weights folder a loader on this machine reads, the shared one first.
 
@@ -69,14 +86,8 @@ def facexlib_weight_dirs() -> list:
     listed: the pack does not count as incomplete when a recreated backend
     container comes back without a package-folder copy.
     """
-    try:
-        from backend.plugins.plugin_manager import comfyui_is_external
-        external = comfyui_is_external()
-    except Exception:  # noqa: BLE001 - treat as a managed ComfyUI
-        logger.debug("ComfyUI external switch not read", exc_info=True)
-        external = False
     shared = comfyui_models_dir() / "facedetection"
-    if external:
+    if _comfyui_external():
         return [shared]
     dirs: list = [shared]
     try:
@@ -100,22 +111,60 @@ def facexlib_weight_dirs() -> list:
     return unique
 
 
+def link_rife_weights() -> None:
+    """Link models/rife/rife49.pth into the Frame-Interpolation node's ckpts/rife,
+    the only folder the node reads; it downloads the file when it is missing there.
+
+    Mirrors _link_rife_weights in plugins/comfyui/scripts/install_deps.sh, which
+    also moves a real file the node fetched itself across first.
+    """
+    node = comfyui_models_dir().parent / "custom_nodes" / "ComfyUI-Frame-Interpolation"
+    home = comfyui_models_dir() / "rife" / "rife49.pth"
+    ckpt = node / "ckpts" / "rife" / "rife49.pth"
+    if not node.is_dir() or not file_complete(home) or file_complete(ckpt):
+        return
+    try:
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        if ckpt.is_symlink() or ckpt.exists():
+            ckpt.unlink()
+        ckpt.symlink_to(home)
+    except OSError as e:
+        logger.warning("Could not link %s into %s: %s", home, ckpt.parent, e)
+
+
+def rife_weight_dir() -> Path:
+    """Where the RIFE weights are read from: the Frame-Interpolation node's
+    ckpts/rife once the node is on disk, else models/rife, which ComfyUI's start
+    links into the node. A copy waiting in models/rife is linked in here, so a
+    render on a ComfyUI that is already running finds it."""
+    node = comfyui_models_dir().parent / "custom_nodes" / "ComfyUI-Frame-Interpolation"
+    if not node.is_dir():
+        return comfyui_models_dir() / "rife"
+    link_rife_weights()
+    return node / "ckpts" / "rife"
+
+
 def resolve_entry_dir(entry: dict) -> Path:
     """Directory an entry's files land in and are checked from.
 
     Default: ComfyUI/models/<local_subdir>. `dest` names another loader's home
     when the code that reads the file is not ComfyUI: "facexlib" (facexlib
     downloads into its own package folder unless the file is already there;
-    the first of facexlib_weight_dirs), "bgremove" (the backend's
-    background-removal service), "hf_cache" (the Hugging Face cache, for nodes
+    the first of facexlib_weight_dirs), "rife" (see rife_weight_dir), "bgremove"
+    (the backend's background-removal service), "face_restoration" (the
+    backend's image face restoration), "hf_cache" (the Hugging Face cache, for nodes
     that call hf_hub_download; the directory is only used for progress, the
     ready check goes through the cache probe).
     """
     dest = entry.get("dest")
     if dest == "facexlib":
         return facexlib_weight_dirs()[0]
+    if dest == "rife":
+        return rife_weight_dir()
     if dest == "bgremove":
         return background_removal_dir()
+    if dest == "face_restoration":
+        return face_restoration_dir()
     if dest == "hf_cache":
         from backend.services.local_weights import hf_repo_cache_dir
         return hf_repo_cache_dir(entry["hf_repo"])
@@ -158,11 +207,77 @@ def _entry_file_paths(entry: dict) -> list:
 
 def entry_files_present(entry: dict) -> bool:
     """True when every file the entry declares is on this machine and whole
-    (backend.utils.model_file_integrity)."""
+    (backend.utils.model_file_integrity), and so is every Python package it
+    needs in the backend (missing_backend_packages)."""
     if not entry:
         return False
     paths = _entry_file_paths(entry)
-    return bool(paths) and all(path is not None and file_complete(path) for _, path in paths)
+    return (bool(paths) and all(path is not None and file_complete(path) for _, path in paths)
+            and not missing_backend_packages(entry))
+
+
+def missing_backend_packages(entry: dict) -> list:
+    """The entry's ``backend_packages`` the backend cannot import.
+
+    Only with an external ComfyUI: a local one lends the backend its own Python
+    for the face check (face_reference._detect_in_comfyui), an external one is
+    out of reach, so the backend needs the packages itself. [] otherwise.
+    """
+    specs = (entry or {}).get("backend_packages") or []
+    if not specs or not _comfyui_external():
+        return []
+    return [spec for spec in specs if not _importable(spec["module"])]
+
+
+def _importable(module: str) -> bool:
+    """Whether the backend's Python can import ``module`` (without importing it)."""
+    import importlib
+    import importlib.util
+    import sys
+    if sys.modules.get(module) is not None:
+        return True
+    importlib.invalidate_caches()
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def install_backend_packages(entry: dict) -> None:
+    """pip-install the entry's missing ``backend_packages`` into the backend's own
+    environment: pinned, hash-checked and with --no-deps, so the resolver moves
+    nothing else (torch, opencv and numpy are settled by start.sh)."""
+    missing = missing_backend_packages(entry)
+    if not missing:
+        return
+    import subprocess
+    import sys
+    import tempfile
+
+    na.require_mode(na.INTERNET, "model-install")
+    names = ", ".join(spec["module"] for spec in missing)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="backend-packages-", delete=False) as fh:
+        fh.write("".join(spec["requirement"] + "\n" for spec in missing))
+        requirements = fh.name
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--no-deps", "--require-hashes",
+             "--disable-pip-version-check", "--no-input", "-r", requirements],
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"pip could not run to install {names} into the backend: {e}") from e
+    finally:
+        try:
+            os.unlink(requirements)
+        except OSError:
+            pass
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip()[-400:]
+        raise RuntimeError(f"pip could not install {names} into the backend: {tail}")
+    left = missing_backend_packages(entry)
+    if left:
+        raise RuntimeError(f"pip finished but {left[0]['module']} is still not importable in the backend")
 
 
 def is_model_installed(model_id: str) -> bool:
@@ -170,12 +285,7 @@ def is_model_installed(model_id: str) -> bool:
     return entry_files_present(VIDEO_MODEL_REGISTRY.get(model_id))
 
 
-def install_plan(model_id: str) -> list:
-    """model_id plus every entry its `requires` chain names, order-preserving.
-
-    A UNET is dead weight without its encoder and VAE; one Install of the plan
-    yields a render-ready set. Ids outside the registry are skipped.
-    """
+def _plan(model_ids) -> list:
     plan: list = []
 
     def _add(mid: str):
@@ -185,12 +295,61 @@ def install_plan(model_id: str) -> list:
         for dep in VIDEO_MODEL_REGISTRY[mid].get("requires", []):
             _add(dep)
 
-    _add(model_id)
+    for mid in model_ids:
+        _add(mid)
     return plan
 
 
+def install_plan(model_id: str) -> list:
+    """model_id plus every entry its `requires` chain names, order-preserving:
+    what the model needs to render, and what "installed" and "ready" check.
+
+    A UNET is dead weight without its encoder and VAE; one Install of the plan
+    yields a render-ready set. Ids outside the registry are skipped.
+    """
+    return _plan([model_id])
+
+
+def optional_companions(model_id: str) -> list:
+    """Entries whose `optional_companion_of` names model_id's type: fetched by
+    its Install, not needed for it to count as installed."""
+    kind = (VIDEO_MODEL_REGISTRY.get(model_id) or {}).get("type")
+    if not kind:
+        return []
+    return [eid for eid, entry in VIDEO_MODEL_REGISTRY.items()
+            if eid != model_id and kind in (entry.get("optional_companion_of") or ())]
+
+
+def download_plan(model_id: str) -> list:
+    """What an Install of model_id fetches: install_plan plus its optional companions."""
+    return _plan([model_id, *optional_companions(model_id)])
+
+
+RIFE_ENTRY = "rife49"
+
+
+def interpolation_refusal(multiplier) -> Optional[str]:
+    """Why a render asking for ``multiplier``x frame interpolation cannot run
+    here, or None. The RIFE node would otherwise try to fetch its weights at
+    the end of the render."""
+    try:
+        wanted = int(multiplier or 1) > 1
+    except (TypeError, ValueError):
+        wanted = False
+    if not wanted or is_model_installed(RIFE_ENTRY):
+        return None
+    size_mb = round((VIDEO_MODEL_REGISTRY[RIFE_ENTRY]["file_bytes"]["rife49.pth"]) / 1e6)
+    # Not COMPANION_MISSING: that kind's next step is to Install the model again,
+    # and a model counts as installed without RIFE.
+    return RenderFailure(RenderErrorKind.MODEL_NOT_INSTALLED, (
+        f"Smoother motion needs the RIFE weights ({size_mb} MB): Install "
+        f"'{VIDEO_MODEL_REGISTRY[RIFE_ENTRY]['name']}' in Manage Video Models, or render "
+        "without frame interpolation."
+    ))
+
+
 def license_notice(entry: dict) -> Optional[dict]:
-    """The entry's licence when it asks for something a person must see
+    """The entry's license when it asks for something a person must see
     (a credit in the product, a form); None for the rest.
 
     The pickers print this beside the model. The full record, for every
@@ -202,7 +361,7 @@ def license_notice(entry: dict) -> Optional[dict]:
 
 def license_entries():
     """``(entry, name)`` for every registry entry, user-added ones included, as the Commercial-safe models gates
-    hand them to model_license. model_license builds its index of licences
+    hand them to model_license. model_license builds its index of licenses
     that can be acknowledged from this."""
     for model_id, entry in list(VIDEO_MODEL_REGISTRY.items()):
         yield entry, entry.get("name") or model_id
@@ -224,7 +383,7 @@ def commercial_block_reason(model_id: str) -> Optional[str]:
         return own if eid == model_id else f"{name} needs {own}, which"
 
     return model_license.first_block_reason(
-        (VIDEO_MODEL_REGISTRY[eid], _label(eid)) for eid in install_plan(model_id)
+        (VIDEO_MODEL_REGISTRY[eid], _label(eid)) for eid in download_plan(model_id)
     )
 
 
@@ -259,7 +418,7 @@ def graph_block_reason(workflow: dict) -> Optional[str]:
     The last check before a graph is queued, whatever built it: every weights
     file a node names is matched to the registry entries that install it, and
     a file that only blocked entries install refuses the graph. A file no
-    entry names (a checkpoint dropped into ComfyUI by hand) has no licence
+    entry names (a checkpoint dropped into ComfyUI by hand) has no license
     record here and is let through.
     """
     if not model_license.commercial_safe_enabled() or not isinstance(workflow, dict):
@@ -289,12 +448,19 @@ def graph_block_reason(workflow: dict) -> Optional[str]:
 
 def missing_plan_files(model_id: str) -> list:
     """``"<entry>:<file>"`` for every file of the plan Install still has to
-    fetch: absent on disk, or there but not whole (see incomplete_plan_files)."""
+    fetch: absent on disk, or there but not whole (see incomplete_plan_files),
+    and every Python package it still has to add to the backend
+    (missing_backend_packages)."""
     missing: list = []
     for eid in install_plan(model_id):
-        for name, path in _entry_file_paths(VIDEO_MODEL_REGISTRY.get(eid, {})):
+        entry = VIDEO_MODEL_REGISTRY.get(eid, {})
+        for name, path in _entry_file_paths(entry):
             label = f"{eid}:{name}"
             if (path is None or not file_complete(path)) and label not in missing:
+                missing.append(label)
+        for spec in missing_backend_packages(entry):
+            label = f"{eid}:{spec['module']} (Python package in the backend)"
+            if label not in missing:
                 missing.append(label)
     return missing
 
@@ -370,7 +536,7 @@ def _require_sha256(path: Path, expected: str) -> None:
         except OSError:
             pass
         raise RuntimeError(
-            f"{path.name} does not match its published checksum "
+            f"{path.name.removesuffix('.part')} does not match its published checksum "
             f"(sha256 {got[:12]}..., expected {expected[:12]}...); the copy was removed. "
             "Try the Install again."
         )
@@ -428,6 +594,8 @@ def download_entry_files(entry: dict, local_dir: Path, *, check=None) -> None:
                     # final name: these formats carry no length to check it against.
                     part = dst.with_name(dst.name + ".part")
                     urllib.request.urlretrieve(spec["url"], str(part))
+                    if spec.get("sha256"):
+                        _require_sha256(part, spec["sha256"])
                     os.replace(str(part), str(dst))
             # One download serves every facexlib on the machine.
             for other in _entry_check_dirs(entry):
@@ -493,6 +661,8 @@ def download_entry_files(entry: dict, local_dir: Path, *, check=None) -> None:
         for check_file in entry.get("check_files", []):
             _discard_incomplete(local_dir / check_file)
         snapshot_download(repo_id=entry["hf_repo"], local_dir=str(local_dir))
+    _check()
+    install_backend_packages(entry)
 
 
 # ── MiniMax H3 shared capability data ────────────────────────────────────
@@ -515,7 +685,7 @@ H3_LICENSE = {
     # Read 2026-12-02 (agreement dated 2026-08-02).
     "commercial": "conditional",
     "condition": (
-        "it grants no licence in the EU, the UK, South Korea or the USA without MiniMax's "
+        "it grants no license in the EU, the UK, South Korea or the USA without MiniMax's "
         "application form; elsewhere commercial products must show 'MiniMax H3' and need "
         "written authorization above US$20M yearly revenue"
     ),
@@ -720,11 +890,11 @@ _PAN2_COMMON = {
     "license": PAN2_LICENSE,
 }
 
-# ── Licence records ──────────────────────────────────────────────────────
+# ── License records ──────────────────────────────────────────────────────
 # Every entry below carries a ``license`` record (backend/services/model_license.py):
 # whether the weights it downloads may be used commercially, read from the
-# licence text on the date given. A repackaged file (Comfy-Org, city96,
-# QuantStack, Kijai) is under the original model's licence; where the repo
+# license text on the date given. A repackaged file (Comfy-Org, city96,
+# QuantStack, Kijai) is under the original model's license; where the repo
 # it is fetched from is tagged with a stricter one, the stricter one is
 # recorded unless the entry says why not. Commercial-safe models (Settings)
 # installs and renders only the entries whose record says "yes".
@@ -737,7 +907,7 @@ COGVIDEOX_LICENSE = {
     "url": "https://huggingface.co/zai-org/CogVideoX-5b/blob/main/LICENSE",
     "commercial": "conditional",
     "condition": (
-        "commercial use needs the registered basic commercial licence from Zhipu AI and "
+        "commercial use needs the registered basic commercial license from Zhipu AI and "
         "is capped at 1 million visits a month"
     ),
 }
@@ -748,7 +918,7 @@ LTX2_LICENSE = {
     "commercial": "conditional",
     "condition": (
         "free only for organisations under US$10,000,000 annual revenue; at or above that "
-        "a paid licence from Lightricks is required"
+        "a paid license from Lightricks is required"
     ),
 }
 # Read 2026-12-02 (Lightricks/LTX-2 LICENSE-2_x, amended 2026-11-11).
@@ -757,7 +927,7 @@ LTX2X_LICENSE = {
     "url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x",
     "commercial": "conditional",
     "condition": (
-        "organisations with US$10,000,000 or more annual revenue need a paid licence from "
+        "organisations with US$10,000,000 or more annual revenue need a paid license from "
         "Lightricks; below that the model's watermark and provenance features must stay on"
     ),
 }
@@ -776,7 +946,7 @@ QWEN_RESEARCH_LICENSE = {
     "name": "Qwen Research License",
     "url": "https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE",
     "commercial": "no",
-    "condition": "Research and evaluation only; commercial use needs a licence from Tongyi Lab.",
+    "condition": "Research and evaluation only; commercial use needs a license from Tongyi Lab.",
 }
 # Read 2026-12-02 (black-forest-labs/flux-3-image-klein-comfy LICENSE.md). The
 # model card puts the text encoder and the prompt upsampler under Apache 2.0.
@@ -788,6 +958,14 @@ FLUX_KOMMUNITY_LICENSE = {
         "non-commercial, except that an organisation under US$5,000,000 annual revenue may "
         "run it to make pictures it uses commercially, with content filtering and AI disclosure"
     ),
+}
+# The license named on the model card (license_name
+# ideogram-non-commercial-model-agreement); its text was not read in full here.
+IDEOGRAM_NC_LICENSE = {
+    "name": "Ideogram Non-Commercial Model Agreement",
+    "url": "https://huggingface.co/ideogram-ai/ideogram-4-fp8/blob/main/LICENSE.md",
+    "commercial": "no",
+    "condition": "Non-commercial use only; Ideogram sells commercial licenses for the weights.",
 }
 # Read 2026-12-02. No territory clause, unlike H3.
 MUSIC3_LICENSE = {
@@ -802,6 +980,9 @@ MUSIC3_LICENSE = {
         "above US$20M yearly revenue"
     ),
 }
+
+# Entry types that generate video (text-, image- or reference-to-video).
+GENERATION_TYPES = ("wan", "cogvideox", "ltx", "hunyuan", "minimax", "pan2")
 
 VIDEO_MODEL_REGISTRY = {
     "cogvideox-5b": {
@@ -1048,6 +1229,80 @@ VIDEO_MODEL_REGISTRY = {
                 "note": "experts fully offloaded at this size; card at 11.3 GB while sampling; "
                         "seams after tone correction 0.78-1.31x the motion around them",
             },
+            # More timings for estimates: short takes at a small canvas keep
+            # more of the experts on the card and run faster per frame than the
+            # take above (342-367 s over four takes, 2026-12-04 to 12-09).
+            "measured_more": [
+                {"date": "2026-12-09", "card_vram_gb": 16, "width": 832, "height": 480,
+                 "frames": 161, "pinned": 5, "speed_profile": "lightx2v-4", "seconds": 367},
+                {"date": "2026-12-09", "card_vram_gb": 16, "width": 1280, "height": 736,
+                 "frames": 161, "pinned": 5, "speed_profile": "lightx2v-4", "seconds": 1172},
+                {"date": "2026-12-09", "card_vram_gb": 16, "width": 640, "height": 352,
+                 "frames": 161, "pinned": 5, "speed_profile": "lightx2v-4", "seconds": 196},
+                {"date": "2026-12-09", "card_vram_gb": 16, "width": 640, "height": 640,
+                 "frames": 481, "pinned": 13, "speed_profile": "lightx2v-4", "seconds": 1226},
+                {"date": "2026-12-09", "card_vram_gb": 16, "width": 480, "height": 832,
+                 "frames": 481, "pinned": 13, "speed_profile": "lightx2v-4", "seconds": 1188},
+            ],
+            # The sizes a long take is offered at, by aspect ratio. "draft" and
+            # "quick" are for a fast look at a plan: one 10 s crane take, the
+            # same keyframes at each size (2026-12-09, Lightning), rendered in
+            # 1172 s at full, 356 s at draft and 196 s at quick, with the same
+            # move and no flagged jump at any of them. A ratio or size is added
+            # here once a take at it has been rendered and looked at.
+            #
+            # 9:16 and 1:1 are offered at the one size each was rendered at:
+            # a 30 s push-in, 481 frames, Lightning (2026-12-09), 9:16 at
+            # 480x832 and 1:1 at 640x640, each one continuous push with no
+            # jump above 1.6x the motion around it.
+            "canvases": {
+                "16:9": {"full": [1280, 736], "draft": [832, 480], "quick": [640, 352]},
+                "9:16": {"draft": [480, 832]},
+                "1:1": {"draft": [640, 640]},
+            },
+            # The size each shape's keyframe stills are made at.
+            "stills": {"16:9": [1280, 736], "9:16": [736, 1280], "1:1": [960, 960]},
+            # How much longer the Standard profile takes than Lightning, for a
+            # time estimate only. No long take has been rendered at Standard;
+            # this is the ratio of one 81-frame clip at each speed (793 s
+            # against 155 s, 832x480, 2026-11-23, see below).
+            "standard_slowdown": 5.1,
+            # A bridge is one clip between two videos: the last lead_frames of
+            # the first are pinned at its start and the first tail_frames of the
+            # second at its end. After the first frame this model packs four
+            # frames into each latent step, so the tail run starts on a step
+            # boundary: 8 frames from frame 73 arrived at 1.68x the motion
+            # around it, 9 frames from frame 72 at 4.48x (640x352, Lightning,
+            # 2026-12-09).
+            #
+            # "canvases" lists the sizes a bridge has been rendered and looked
+            # at (2026-12-09, Lightning): one pan into a crane shot of the same
+            # harbor at each 16:9 size, and a five-second gap in one push-in at
+            # 9:16 and 1:1. Each was one continuous move; the hardest change
+            # where the bridge leaves or arrives was 1.3-2.4x the motion around
+            # it. Two shots with little in common (a close-up into a wide view)
+            # got a near cut at the start of the bridge, 3.2x, at 1280x736.
+            # "measured" is the render time of each size.
+            "bridge": {
+                "frames": 81, "fps": 16, "lead_frames": 9, "tail_frames": 8,
+                "canvases": {
+                    "16:9": {"full": [1280, 736], "draft": [832, 480], "quick": [640, 352]},
+                    "9:16": {"draft": [480, 832]},
+                    "1:1": {"draft": [640, 640]},
+                },
+                "measured": [
+                    {"date": "2026-12-09", "card_vram_gb": 16, "width": 640, "height": 352,
+                     "speed_profile": "lightx2v-4", "seconds": 124},
+                    {"date": "2026-12-09", "card_vram_gb": 16, "width": 832, "height": 480,
+                     "speed_profile": "lightx2v-4", "seconds": 149},
+                    {"date": "2026-12-09", "card_vram_gb": 16, "width": 1280, "height": 736,
+                     "speed_profile": "lightx2v-4", "seconds": 418},
+                    {"date": "2026-12-09", "card_vram_gb": 16, "width": 480, "height": 832,
+                     "speed_profile": "lightx2v-4", "seconds": 139},
+                    {"date": "2026-12-09", "card_vram_gb": 16, "width": 640, "height": 640,
+                     "speed_profile": "lightx2v-4", "seconds": 134},
+                ],
+            },
         },
         # An 8 GB card runs these experts with the weights kept in system memory.
         # Measured 2026-11-23 on ComfyUI 0.46.0 with a second process holding the
@@ -1166,7 +1421,7 @@ VIDEO_MODEL_REGISTRY = {
     # Wan 2.2 S2V: a singing (or speaking) performer from one still and a voice
     # track. Its own family ("wan_s2v", not "wan") so no text- or
     # image-to-video picker offers it; the Music Video Director calls it for
-    # the cuts it marks as singing. Licence: Apache-2.0 per the Wan-AI/Wan2.2-
+    # the cuts it marks as singing. License: Apache-2.0 per the Wan-AI/Wan2.2-
     # S2V-14B model card (re-read 2026-12-03), no territory or disclosure clause;
     # the GGUF repack inherits it.
     "wan22-s2v-14b": {
@@ -1344,6 +1599,35 @@ VIDEO_MODEL_REGISTRY = {
         "vram_mb": 0,
         "type": "encoder",
     },
+    # The Frame-Interpolation node fetches this from GitHub the first time a render
+    # interpolates when it is missing, so every video model's Install brings it.
+    # It is optional: a model counts as installed without it, and only a render
+    # that asks for frame interpolation is refused (interpolation_refusal).
+    "rife49": {
+        # Practical-RIFE weights (hzwer, MIT); the node that loads them is MIT too.
+        "license": _MIT,
+        "name": "RIFE 4.9 frame interpolation",
+        "description": "Doubles a clip's frame rate after generation (smoother motion). Comes "
+                       "with every video model's Install; renders without frame interpolation "
+                       "do not need it.",
+        "dest": "rife",
+        # Fetched with the Install of every model of these types, not needed to render.
+        "optional_companion_of": GENERATION_TYPES,
+        "local_subdir": "rife",
+        "direct_urls": [
+            {
+                "url": "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife49.pth",
+                "dst": "rife49.pth",
+                # Same bytes as the copy the node itself fetches.
+                "sha256": "e55fd00f3cc184e3c65961f4bb827a9da022e78eed36b055242c0ac30000d533",
+            }
+        ],
+        "check_files": ["rife49.pth"],
+        "file_bytes": {"rife49.pth": 21345274},
+        "size_gb": 0.02,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
     "realesrgan-x2": {
         "license": model_license.BSD_3,
         "name": "Real-ESRGAN 2x Upscaler",
@@ -1492,7 +1776,7 @@ VIDEO_MODEL_REGISTRY = {
         "type": "vae",
     },
     "qwen-image-clip": {
-        # The repo this is fetched from is tagged with the Tencent Hunyuan licence. The
+        # The repo this is fetched from is tagged with the Tencent Hunyuan license. The
         # file is Qwen2.5-VL 7B (Apache 2.0) and is byte-identical (sha256 cb5636d8...c5c0b4,
         # compared 2026-12-02) to the copy the Apache-2.0 Comfy-Org/Qwen-Image repo serves.
         "license": _APACHE,
@@ -1546,7 +1830,7 @@ VIDEO_MODEL_REGISTRY = {
     # Official Comfy-Org split files. The graph needs the TextEncodeQwenImage21
     # and QwenImage21Cache nodes (ComfyUI 0.37+); `comfy_nodes` is checked
     # against the running server's /object_info before a render is queued.
-    # Licence: Qwen Research License, non-commercial research and evaluation
+    # License: Qwen Research License, non-commercial research and evaluation
     # only (huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE).
     "qwen-image-21-vae": {
         "license": QWEN_RESEARCH_LICENSE,
@@ -1616,7 +1900,7 @@ VIDEO_MODEL_REGISTRY = {
     # OpenMOSS's 5B single-stream DiT, from the Comfy-Org split files. ComfyUI
     # 0.42.0 added the model (CLIPLoader type moss_image, EmptyFlux2LatentImage);
     # `comfy_nodes` is checked against the running server before a render is
-    # queued. Licence: Apache 2.0 (huggingface.co/OpenMOSS-Team/MOSS-Image-SFT).
+    # queued. License: Apache 2.0 (huggingface.co/OpenMOSS-Team/MOSS-Image-SFT).
     "moss-image-vae": {
         "license": _APACHE,
         "name": "FLUX.2 small VAE (MOSS-Image)",
@@ -1644,6 +1928,57 @@ VIDEO_MODEL_REGISTRY = {
             },
         ],
         "size_gb": 7.34,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
+    # What Cast character training on MOSS-Image reads besides the render files
+    # (media_model_registry "moss-image", through ai-toolkit): the int8 Qwen3.5
+    # encoder, because the trainer does not read the w4a8 file the render graph
+    # loads, and the tokenizer, which the trainer looks up in the Hugging Face
+    # cache under the model's own repo.
+    "moss-image-clip-int8": {
+        "license": _APACHE,
+        "name": "Qwen3.5 9B text encoder (int8 convrot, MOSS-Image training)",
+        "description": "The text encoder character training on MOSS-Image reads. Apache 2.0.",
+        "hf_repo": "Comfy-Org/MOSS-Image",
+        "local_subdir": "text_encoders",
+        "files": [
+            {
+                "src": "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
+                "dst": "qwen3.5_9b_int8_convrot.safetensors",
+            },
+        ],
+        "size_gb": 9.75,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
+    "moss-image-tokenizer": {
+        "license": _APACHE,
+        "name": "MOSS-Image tokenizer (training)",
+        "description": "The tokenizer character training on MOSS-Image reads. Lands in the "
+                       "Hugging Face cache, where the trainer looks for it. Apache 2.0.",
+        "hf_repo": "OpenMOSS-Team/MOSS-Image-SFT",
+        "dest": "hf_cache",
+        "local_subdir": "tokenizer",
+        "files": [
+            {"src": "tokenizer/tokenizer.json", "dst": "tokenizer.json"},
+            {"src": "tokenizer/tokenizer_config.json", "dst": "tokenizer_config.json"},
+            {"src": "tokenizer/chat_template.jinja", "dst": "chat_template.jinja"},
+        ],
+        "size_gb": 0.02,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
+    "moss-image-encoder-config": {
+        "license": _APACHE,
+        "name": "Qwen3.5 9B configuration (MOSS-Image training)",
+        "description": "The text encoder's configuration file, which the trainer reads from the "
+                       "Hugging Face cache next to the single-file encoder. Apache 2.0.",
+        "hf_repo": "Qwen/Qwen3.5-9B",
+        "dest": "hf_cache",
+        "local_subdir": "",
+        "files": [{"src": "config.json", "dst": "config.json"}],
+        "size_gb": 0.0,
         "vram_mb": 0,
         "type": "encoder",
     },
@@ -1683,11 +2018,11 @@ VIDEO_MODEL_REGISTRY = {
     },
     # ── FLUX 3 Image Klein — text-to-image through ComfyUI ───────────────────
     # BFL's 5.6B open-weights FLUX 3 model, the step-distilled checkpoint, from
-    # the gated Comfy split (accept the licence on Hugging Face and log in with
+    # the gated Comfy split (accept the license on Hugging Face and log in with
     # `hf auth login` first). ComfyUI 0.41.0 added the model (CLIPLoader type
     # flux3). The model card says to run it with a prompt upsampler; the graph
-    # runs BFL's Qwen3.5 upsampler through TextGenerate. Licence: FLUX Kommunity
-    # Licence v1.0, commercial use only under US$5M annual revenue.
+    # runs BFL's Qwen3.5 upsampler through TextGenerate. License: FLUX Kommunity
+    # License v1.0, commercial use only under US$5M annual revenue.
     "flux3-klein-vae": {
         "license": FLUX_KOMMUNITY_LICENSE,
         "name": "FLUX.2 VAE (FLUX 3 Klein)",
@@ -1727,7 +2062,7 @@ VIDEO_MODEL_REGISTRY = {
         "license": FLUX_KOMMUNITY_LICENSE,
         "name": "FLUX 3 Image Klein (distilled, int8 convrot)",
         "description": "BFL's FLUX 3 open-weights model, step-distilled: text, layouts and native 4K. "
-                       "FLUX Kommunity Licence: commercial use only under US$5M annual revenue. "
+                       "FLUX Kommunity License: commercial use only under US$5M annual revenue. "
                        "Needs ComfyUI 0.41 or newer and a Hugging Face login.",
         # The first ComfyUI release carrying the graph's nodes.
         "min_comfyui": "0.41",
@@ -1742,6 +2077,73 @@ VIDEO_MODEL_REGISTRY = {
         "vram_mb": 9500,
         "comfy_nodes": ["Flux3LayoutPrompt", "TextGenerate", "EmptyFlux2LatentImage"],
         "type": "flux3",
+    },
+    # ── Ideogram 4 — text-to-image through ComfyUI ───────────────────────────
+    # Ideogram's 9.3B single-stream DiT, from the Comfy-Org split files (the
+    # official repos are gated; this one is not). ComfyUI 0.46 carries the
+    # model (CLIPLoader type ideogram4, Ideogram4Scheduler). Two transformers:
+    # the conditional one, and an unconditional one that runs the negative pass
+    # of DualModelGuider. Prompts are plain prose or Ideogram's JSON caption.
+    "ideogram4-vae": {
+        "license": IDEOGRAM_NC_LICENSE,
+        "name": "FLUX.2 VAE (Ideogram 4)",
+        "description": "The FLUX.2 autoencoder Ideogram 4 samples in.",
+        "hf_repo": "Comfy-Org/Ideogram-4",
+        "local_subdir": "vae",
+        "files": [{"src": "vae/flux2-vae.safetensors", "dst": "flux2-vae.safetensors"}],
+        "size_gb": 0.34,
+        "vram_mb": 0,
+        "type": "vae",
+    },
+    "ideogram4-clip": {
+        "license": IDEOGRAM_NC_LICENSE,
+        "name": "Qwen3-VL 8B text encoder (fp8 scaled, Ideogram 4)",
+        "description": "CLIPLoader type=ideogram4 for Ideogram 4; the file the official templates load.",
+        "hf_repo": "Comfy-Org/Ideogram-4",
+        "local_subdir": "text_encoders",
+        "files": [{"src": "text_encoders/qwen3vl_8b_fp8_scaled.safetensors",
+                   "dst": "qwen3vl_8b_fp8_scaled.safetensors"}],
+        "size_gb": 10.59,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
+    "ideogram4-uncond": {
+        "license": IDEOGRAM_NC_LICENSE,
+        "name": "Ideogram 4 unconditional transformer (int8 convrot)",
+        "description": "Runs the negative pass of Ideogram 4's guidance; installed with the model.",
+        "hf_repo": "Comfy-Org/Ideogram-4",
+        "local_subdir": "diffusion_models",
+        "files": [{"src": "diffusion_models/ideogram4_unconditional_int8_convrot.safetensors",
+                   "dst": "ideogram4_unconditional_int8_convrot.safetensors"}],
+        "size_gb": 9.58,
+        "vram_mb": 0,
+        "type": "encoder",
+    },
+    "ideogram4": {
+        "license": IDEOGRAM_NC_LICENSE,
+        "name": "Ideogram 4 (int8 convrot)",
+        "description": "Ideogram's open-weights model: lettering, layouts and likeness; takes LoRAs. "
+                       "Non-commercial license. Needs ComfyUI 0.46 or newer.",
+        # The release this box's graph was checked against; Ideogram4Scheduler is
+        # what tells a server that can load the model.
+        "min_comfyui": "0.46",
+        "hf_repo": "Comfy-Org/Ideogram-4",
+        "local_subdir": "diffusion_models",
+        "files": [{"src": "diffusion_models/ideogram4_int8_convrot.safetensors",
+                   "dst": "ideogram4_int8_convrot.safetensors"}],
+        "requires": ["ideogram4-clip", "ideogram4-uncond", "ideogram4-vae"],
+        "size_gb": 9.58,
+        # Sampling defaults are the official Comfy-Org template's "Default"
+        # preset (image_ideogram4_t2i_int8: 20 steps, mu 0, std 1.75, euler,
+        # DualModelGuider cfg 7 with CFGOverride 3 over the last 30%).
+        "default_steps": 20,
+        "default_cfg": 7.0,
+        # Measured 2026-12-07 on a 16 GB card, ComfyUI 0.46, 1024x1024, 20 steps:
+        # the card peaked at 13.4-13.5 GB with 2.9 GB held by other processes, the
+        # encoder and the two transformers loaded in turn; 28-36 s a render.
+        "vram_mb": 10600,
+        "comfy_nodes": ["Ideogram4Scheduler", "DualModelGuider", "CFGOverride", "EmptyFlux2LatentImage"],
+        "type": "ideogram4",
     },
     # The official MOSS-Image edit LoRA on the SFT transformer: instruction edits
     # of one photo through TextEncodeMOSSImageEdit (ComfyUI 0.43.0 added edit
@@ -1864,9 +2266,52 @@ VIDEO_MODEL_REGISTRY = {
         ],
         # Published sizes in bytes (Content-Length of each file's URL, read 2026-11-23).
         "file_bytes": {"detection_Resnet50_Final.pth": 109497761, "parsing_parsenet.pth": 85331193, "parsing_bisenet.pth": 53289463},
+        # The PuLID face check (face_reference.find_faces) imports facexlib, and
+        # facexlib imports filterpy. An external ComfyUI cannot lend the backend
+        # its Python for the check, so with one Install adds both to the backend
+        # (issue #345): --no-deps, pinned, sha256 from PyPI (read 2026-12-08).
+        "backend_packages": [
+            {"module": "facexlib", "requirement": "facexlib==0.3.0"
+             " --hash=sha256:245d58861537b820c616e8b3ef618ccfad2a24724a2d74be2b0542643c01a878"
+             " --hash=sha256:7ae784a520eb52e05583e8bf9f68f77f45083239ac754d646d635017b49e7763"},
+            {"module": "filterpy", "requirement": "filterpy==1.4.5"
+             " --hash=sha256:4f2a4d39e4ea601b9ab42b2db08b5918a9538c168cff1c6895ae26646f3d73b1"},
+        ],
         "size_gb": 0.25,
         "vram_mb": 0,
         "type": "encoder",
+    },
+    # Image face restoration (the restore_faces option of image generation,
+    # backend/services/face_restoration_service.py) runs GFPGAN with Real-ESRGAN
+    # x2plus as the background upscaler and reads both from
+    # data/models/face_restoration; it never fetches them itself. GFPGAN's license
+    # is the least permissive of the two (Real-ESRGAN is BSD-3), so it is the one
+    # recorded.
+    "gfpgan-face-restore": {
+        "license": model_license.GFPGAN,
+        "name": "GFPGAN v1.4 (image face restoration)",
+        "description": "Restores faces in generated images when an image request asks for "
+                       "face restoration. GFPGAN v1.4 and the Real-ESRGAN 2x upscaler it "
+                       "pastes the faces back onto. Lands in data/models/face_restoration.",
+        "dest": "face_restoration",
+        "local_subdir": "face_restoration",
+        "direct_urls": [
+            {
+                "url": "https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
+                "dst": "GFPGANv1.4.pth",
+            },
+            {
+                "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
+                "dst": "RealESRGAN_x2plus.pth",
+            },
+        ],
+        "requires": ["facexlib-face"],
+        # Published sizes in bytes (the release assets' size, read 2026-12-06). The
+        # releases publish no checksum for either file.
+        "file_bytes": {"GFPGANv1.4.pth": 348632874, "RealESRGAN_x2plus.pth": 67061725},
+        "size_gb": 0.42,
+        "vram_mb": 0,
+        "type": "editing",
     },
     # ── Background removal (chat remove_background, Batch Image transparent
     # background). ONNX weights published by the rembg project; inference is
@@ -2434,7 +2879,7 @@ VIDEO_MODEL_REGISTRY = {
     "minimax-music3-int8": {
         "name": "MiniMax Music 3 (Int8)",
         "description": "Full songs with vocals from a caption and tagged lyrics, up to ~5 "
-                       "minutes, 32 kHz stereo. Int8 DiT plus the pruned int8 text encoder; "
+                       "minutes, 44.1 kHz stereo. Int8 DiT plus the pruned int8 text encoder; "
                        "tiled decode for long songs. Requires ComfyUI ≥ 0.33.",
         "hf_repo": "Comfy-Org/MiniMax-Music-3",
         "local_subdir": "diffusion_models",
@@ -2479,6 +2924,59 @@ VIDEO_MODEL_REGISTRY = {
         "size_gb": 0.20,
         "vram_mb": 0,
         "type": "vae",
+    },
+    # ── Stable Audio 3 through ComfyUI ────────────────────────────────────────
+    # Comfy-Org's single-file repackage (checkpoint with the audio VAE inside,
+    # plus the T5Gemma text encoder), run by ComfyUI's own nodes: no separate
+    # Python environment and no gated repo. The checkpoint is the same bytes as
+    # model.safetensors in stabilityai/stable-audio-3-medium (sha256 below).
+    # Roles and graph: backend/services/audio_engines.py.
+    "stable-audio-3-medium-comfyui": {
+        "name": "Stable Audio 3 Medium (ComfyUI)",
+        "description": "Sound effects, ambience and instrumentals from a text description, "
+                       "44.1 kHz stereo. Runs in ComfyUI; 10.4 GB with its text encoder.",
+        "hf_repo": "Comfy-Org/stable-audio-3",
+        "local_subdir": "checkpoints",
+        "files": [
+            {"src": "checkpoints/stable_audio_3_medium.safetensors",
+             "dst": "stable_audio_3_medium.safetensors",
+             "revision": "75aad8836271cb5a5123fb58304fae5d3bb4b0f9",
+             "sha256": "48d9c65e290e7bcd5194e0633bfc2424a59ee9683f5c2d58762d997b7d8ce0b5"},
+        ],
+        "requires": ["stable-audio-3-t5gemma"],
+        "size_gb": 9.22,
+        # 2026-12-07, 16 GB card, nvidia-smi sampled every 0.2 s over one render:
+        # +9.3 GB above the idle card at 120 s, +8.2 GB at 240 s (the larger is booked).
+        "vram_mb": 9400,
+        "min_vram_gb": 12,
+        "type": "audio",
+        "audio_graph": "stable_audio_3",
+        # ComfyUI's template values (8 steps, cfg 1, lcm/simple): the checkpoint is
+        # post-trained for 8 steps and ignores cfg (stable_audio3_files.json, 2026-10-04).
+        "min_steps": 8,
+        "default_steps": 8,
+        "cfg": False,
+        # 240 s is the longest single take measured on the vendor runtime
+        # (stable_audio3_files.json) and rendered here in 16 s (2026-12-07);
+        # longer needs a continuation this graph lacks.
+        "max_clip_s": 240.0,
+        "min_comfyui": "0.46",
+        "license": model_license.STABILITY_COMMUNITY,
+    },
+    "stable-audio-3-t5gemma": {
+        "name": "Stable Audio 3 text encoder (T5Gemma)",
+        "description": "Required by Stable Audio 3 (CLIPLoader, type 'stable_audio').",
+        "hf_repo": "Comfy-Org/stable-audio-3",
+        "local_subdir": "text_encoders",
+        "files": [
+            {"src": "text_encoders/t5gemma_b_b_ul2.safetensors", "dst": "t5gemma_b_b_ul2.safetensors",
+             "revision": "75aad8836271cb5a5123fb58304fae5d3bb4b0f9",
+             "sha256": "1e1eba25be8872edb0d3c6335c6658fd6388e7b14b60da6e454e404cfcd8150e"},
+        ],
+        "size_gb": 1.19,
+        "vram_mb": 0,
+        "type": "encoder",
+        "license": model_license.STABILITY_COMMUNITY,
     },
     # ── MiniMax H3 ────────────────────────────────────────────────────────────
     # "Which MiniMax": the local-weights H3 release (Comfy-Org/MiniMax-H3), not
@@ -3045,8 +3543,11 @@ def comfyui_down_failure(err, context: Optional[str] = "video", why: str = ""):
         f"{requirement} {service_down_message('comfyui', context=context, why=why)}").strip())
 
 
-def prepare_video_model(model_id: str) -> tuple[bool, str]:
+def prepare_video_model(model_id: str, interpolation: int = 1) -> tuple[bool, str]:
     """preflight_video_model, starting ComfyUI first when that is all that is missing.
+
+    ``interpolation`` is the render's frame-interpolation multiplier; above 1 it
+    is refused here when the RIFE weights are not installed.
 
     Used by every place that queues a render (Video Gen batches, the
     generate_video tool). The start goes through plugin_bridge's stage path
@@ -3057,7 +3558,13 @@ def prepare_video_model(model_id: str) -> tuple[bool, str]:
     GUAARDVARK_COMFYUI_EXTERNAL switch) is never started here either.
     """
     ready, err = preflight_video_model(model_id)
-    if ready or "ComfyUI" not in (err or ""):
+    if not ready and "ComfyUI" not in (err or ""):
+        return ready, err
+    # After the model's own check, before ComfyUI is started for nothing.
+    refused = interpolation_refusal(interpolation)
+    if refused:
+        return False, refused
+    if ready:
         return ready, err
     try:
         from backend.services import plugin_bridge
@@ -3485,7 +3992,6 @@ def register_video_model(model_id: str, entry: dict, *, replace: bool = False) -
 # testing `type == "minimax"`. Entries that predate the contract get family
 # defaults from model_capabilities(); nothing here is a second registry.
 CAPABILITY_MODES = ("t2v", "i2v", "l2v", "flf2v", "ref2v", "s2v")
-GENERATION_TYPES = ("wan", "cogvideox", "ltx", "hunyuan", "minimax", "pan2")
 # Voice-driven performers: rendered only by the callers that hand them a voice
 # track (Music Video's singing cuts), never offered as t2v/i2v.
 PERFORMER_TYPES = ("wan_s2v",)
@@ -4414,7 +4920,8 @@ def verify_registry() -> list:
                 problems.extend(_verify_capabilities(mid, entry))
             if entry.get("type") == "audio":
                 m = music_comfyui_map().get(mid, {})
-                for k in ("unet", "clip", "vae"):
+                from backend.services.comfyui_audio_workflows import graph_loaders
+                for k in graph_loaders(entry.get("audio_graph")):
                     if not m.get(k):
                         problems.append(f"{mid}: music ComfyUI map missing '{k}'")
                 problems.extend(_verify_capabilities(mid, entry))

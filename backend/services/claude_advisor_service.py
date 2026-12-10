@@ -59,10 +59,15 @@ class ClaudeAdvisorService:
             return cls._instance
 
     def __init__(self):
-        if self._initialized:
-            return
-        self._initialized = True
+        # Under the lock and marked done last: a second thread must not see a
+        # half-built instance, and a failed first build is retried.
+        with self._lock:
+            if self._initialized:
+                return
+            self._init_state()
+            self._initialized = True
 
+    def _init_state(self):
         # Escalation provider selection. Supports Anthropic natively (back-compat)
         # plus ANY OpenAI-compatible chat-completions endpoint (OpenAI, OpenRouter,
         # Groq, Together, Ollama's OpenAI compat, Google's native OpenAI-compat, ...).

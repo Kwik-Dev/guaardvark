@@ -58,7 +58,7 @@ _HELP_GROUPS: list[tuple[str, list[str]]] = [
     ("Local Coding (agentic)", ["ls", "cd", "pwd", "read", "grep", "edit", "run", "test", "todo", "diff", "apply", "undo"]),
     ("Backend Tools", ["tools", "tool"]),
     ("Context & State", ["context", "suggest", "analyze", "init", "load", "skills"]),
-    ("Multi-Modal Commands", ["imagine", "video", "music-video", "style", "film-crew", "varkvid", "gif", "voice", "ingest", "agent", "web"]),
+    ("Multi-Modal Commands", ["imagine", "video", "music-video", "style", "film-crew", "varkvid", "long-take", "gif", "voice", "ingest", "agent", "web"]),
     ("Admin Commands", ["jobs", "outreach", "logs", "backup", "family", "recipes"]),
     ("Studio Commands", ["plugins", "gpu", "audio", "swarm", "lessons", "mcp"]),
     ("Config Commands", ["config", "settings", "theme", "quality"]),
@@ -271,6 +271,7 @@ class SlashRouter:
         from llx.commands.style import style_app
         from llx.commands.film_crew import film_crew_app
         from llx.commands.varkvid import varkvid_app
+        from llx.commands.long_take import long_take_app
         from llx.commands.system import models_app
         from llx.commands.quality import quality_app
         from llx.commands.outreach import outreach_app
@@ -305,6 +306,7 @@ class SlashRouter:
             "style": style_app,
             "film-crew": film_crew_app,
             "varkvid": varkvid_app,
+            "long-take": long_take_app,
             "models": models_app,
             "quality": quality_app,
             "recipes": recipes_app,
@@ -565,11 +567,13 @@ class SlashRouter:
 
         if args:
             # Write to file
-            file_path = args[0]
+            # Relative to the /cd folder, like the other file commands.
+            from llx.local_tools import _resolve_path
+            file_path = _resolve_path(args[0], self._state.get("cwd"))
             try:
                 with open(file_path, "w") as f:
                     f.write(md_text)
-                self._console.print(f"[llx.success]Session exported to {file_path}[/llx.success]")
+                self._console.print(f"[llx.success]Session exported to {escape(str(file_path))}[/llx.success]")
             except OSError as e:
                 self._console.print(f"[llx.error]Failed to write file: {e}[/llx.error]")
         else:
@@ -1506,26 +1510,23 @@ class SlashRouter:
         self._console.print("[llx.dim]/apply is currently an alias for confirming the last /edit. Use /edit directly.[/llx.dim]")
 
     def _cmd_undo(self, args: list[str]):
-        # Very simple: restore the most recent .bak we can find next to active or arg
-        import glob
-        target = " ".join(args).strip()
+        """Restore the newest .bak-* next to the file; the current text is backed up first."""
+        from llx.local_tools import undo_edit
         from llx.working_memory import normalize_working_memory
+        target = " ".join(args).strip()
         mem = normalize_working_memory(self._state.get("working_memory"))
         p = target or mem.get("active_file") or mem.get("last_edit", {}).get("path")
         if not p:
             self._console.print("[llx.error]No target for undo. Pass a path or have an active edit.[/llx.error]")
             return
-        base = Path(p)
-        cands = sorted(glob.glob(str(base) + ".bak-*"), reverse=True)
-        if not cands:
-            self._console.print("[llx.error]No .bak-* backup found next to file.[/llx.error]")
+        res = undo_edit(p, cwd=self._state.get("cwd"))
+        if not res.get("success"):
+            self._console.print(f"[llx.error]{escape(str(res.get('error')))}[/llx.error]")
             return
-        bak = Path(cands[0])
-        try:
-            base.write_text(bak.read_text(encoding="utf-8"), encoding="utf-8")
-            self._console.print(f"[llx.success]Restored from {bak.name}[/llx.success]")
-        except Exception as ex:
-            self._console.print(f"[llx.error]Undo failed: {ex}[/llx.error]")
+        self._console.print(f"[llx.success]Restored from {Path(res['restored_from']).name}[/llx.success]")
+        if res.get("backup"):
+            self._console.print(f"[llx.dim]The text it replaced is in {Path(res['backup']).name}; "
+                                f"/undo again puts it back.[/llx.dim]")
 
     def _cmd_tools(self, args: list[str]):
         """List tools from the backend agent tool registry (the real powerful ones: read_code, edit_code, search_code, execute_python, save_memory, etc.)."""
