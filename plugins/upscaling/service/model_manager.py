@@ -204,10 +204,42 @@ def allowed_precisions(name: str, descriptor: Any = None) -> Tuple[str, ...]:
     return tuple(allowed)
 
 
-def resolve_precision(configured: str, allowed: Sequence[str], bf16_available: bool) -> str:
-    """The precision a model is loaded at: the configured one when the model
-    and the GPU can run it, else bf16 when they can, else fp32."""
+def select_device() -> str:
+    """Where the models run: CUDA, then Metal (mps), then the CPU.
+
+    The graphs spandrel loads are plain torch modules, so they run on whatever
+    torch has a backend for. This used to be spelled "cuda if available else cpu"
+    at every call site, which left an Apple Silicon box computing on the CPU while
+    its GPU sat idle -- and, because the precision was chosen without looking at
+    the device, in fp16 (see ``resolve_precision``).
+    """
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def resolve_precision(
+    configured: str,
+    allowed: Sequence[str],
+    bf16_available: bool,
+    device: str = "cuda",
+) -> str:
+    """The precision a model is loaded at: the configured one when the device and
+    the model can run it, else bf16 when they can, else fp32.
+
+    ``fp16`` is a GPU-only choice. On the CPU it is not "slightly slower": torch
+    has no vectorised half-precision convolution path, so an ESRGAN-class graph
+    runs orders of magnitude slower -- measured on an M5 Pro, a 160x160 -> 320x320
+    upscale did not finish inside the proxy's 300 s timeout in fp16 and took 3 s in
+    fp32, and 640x640 -> 1280x1280 took 39 s. So on the CPU fp16 is dropped even
+    when the model allows it.
+    """
     usable = [p for p in allowed if p != "bf16" or bf16_available]
+    if device == "cpu":
+        usable = [p for p in usable if p != "fp16"]
     if configured in usable:
         return configured
     if configured in ("fp16", "bf16") and "bf16" in usable:
@@ -439,6 +471,8 @@ class ModelManager:
         # What the loaded model runs at; differs from ``precision`` when the
         # model cannot run at the configured one. Frames are cast to this.
         self.current_precision: str = precision
+        # Where it runs: "cuda", "mps" or "cpu" (filled in on load).
+        self.current_device: str = select_device()
         os.makedirs(models_dir, exist_ok=True)
 
     def _model_path(self, name: str) -> str:
@@ -605,11 +639,13 @@ class ModelManager:
         self._model_descriptor = model_descriptor
         model = model_descriptor.model
 
-        # Precision
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # Device, then precision for that device.
+        device = torch.device(select_device())
+        self.current_device = device.type
         bf16_available = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
         precision = resolve_precision(
-            self.precision, allowed_precisions(name, model_descriptor), bf16_available
+            self.precision, allowed_precisions(name, model_descriptor), bf16_available,
+            device=device.type,
         )
         if precision != self.precision:
             logger.info(f"Model {name} does not run at {self.precision}; loading it at {precision}")

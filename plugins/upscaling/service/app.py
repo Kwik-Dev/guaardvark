@@ -26,7 +26,7 @@ from service.config import UpscalingConfig, load_config, resolve_default_model
 from service.downloads import DownloadBusy, ModelDownloads
 from service.health import get_health_status
 from service.jobs import JobManager
-from service.model_manager import FACE_ENHANCE_MODEL, ModelManager, face_enhance_status
+from service.model_manager import FACE_ENHANCE_MODEL, ModelManager, face_enhance_status, select_device
 from service.upscaler import (
     UnusableOutputError,
     face_enhance_supported,
@@ -165,7 +165,16 @@ async def lifespan(app):
         )
         _watcher.start()
 
-    logger.info(f"Upscaling service started (port={_config.port}, precision={_config.precision})")
+    _device = select_device()
+    logger.info(
+        f"Upscaling service started (port={_config.port}, device={_device}, "
+        f"precision={_config.precision})"
+    )
+    if _device == "cpu":
+        logger.info(
+            "No CUDA or Metal device: upscaling runs on the CPU at fp32. "
+            "A large picture takes minutes."
+        )
 
     yield
 
@@ -580,7 +589,7 @@ def _run_video_job(
             "model": model_name,
         })
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device()
         frame_count = [0]
         start_time = time.time()
         last_callback_time = [start_time]
@@ -703,7 +712,7 @@ def _run_image_batch_job(
             "model": model_name,
         })
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device()
         done = 0
         failures = []
 
@@ -892,7 +901,7 @@ def upscale_image_endpoint(req: ImageUpscaleRequest, request: Request):
         if _config.max_tile_size != "auto":
             tile_size = int(_config.max_tile_size)
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device()
         output = upscale_image(
             img, model, model_scale,
             outscale=req.scale, tile_size=tile_size,
@@ -941,7 +950,7 @@ async def upscale_image_upload(
         if _config.max_tile_size != "auto":
             tile_size = int(_config.max_tile_size)
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device()
         output = upscale_image(
             img, mdl, model_scale,
             outscale=scale, tile_size=tile_size,

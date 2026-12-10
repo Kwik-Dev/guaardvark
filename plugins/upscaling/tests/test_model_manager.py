@@ -261,3 +261,68 @@ def test_precision_follows_the_architecture_for_undeclared_models():
     assert resolve("fp16", allowed("dropped-transformer", _NoHalf()), True) == "bf16"
     assert resolve("fp16", allowed("realesr-general-x4v3"), True) == "fp16"
     assert resolve("bf16", allowed("realesr-general-x4v3"), False) == "fp32"
+
+
+def test_a_cpu_device_never_runs_fp16():
+    """fp16 on the CPU is not slow-but-usable: it did not finish in the proxy's
+    300 s timeout, where fp32 took 3 s (issue #10, M5 Pro)."""
+    resolve = model_manager_module.resolve_precision
+    allowed = ["fp16", "fp32"]
+    # The configured fp16 is kept on a GPU...
+    assert resolve("fp16", allowed, bf16_available=False, device="cuda") == "fp16"
+    assert resolve("fp16", allowed, bf16_available=False, device="mps") == "fp16"
+    # ...and dropped on the CPU, where the model runs at fp32 instead.
+    assert resolve("fp16", allowed, bf16_available=False, device="cpu") == "fp32"
+    # An explicit fp32 is untouched everywhere.
+    assert resolve("fp32", allowed, bf16_available=False, device="cpu") == "fp32"
+
+
+def test_the_cpu_can_still_run_bf16_when_the_gpu_reports_it():
+    """The GPU-availability flag is what rules bf16 in; the CPU rule only removes fp16."""
+    resolve = model_manager_module.resolve_precision
+    assert resolve("bf16", ["bf16", "fp32"], bf16_available=True, device="cpu") == "bf16"
+
+
+def test_the_device_is_cuda_then_metal_then_cpu(monkeypatch):
+    select_device = model_manager_module.select_device
+
+    class _Cuda:
+        @staticmethod
+        def is_available():
+            return True
+
+    class _NoCuda:
+        @staticmethod
+        def is_available():
+            return False
+
+    class _Mps:
+        def __init__(self, available):
+            self._available = available
+
+        def is_available(self):
+            return self._available
+
+    class _Backends:
+        def __init__(self, mps_available):
+            self.mps = _Mps(mps_available)
+
+    class _Torch:
+        def __init__(self, cuda, mps_available):
+            self.cuda = cuda
+            self.backends = _Backends(mps_available)
+
+    # A CUDA card wins over Metal.
+    monkeypatch.setattr(model_manager_module.torch, "cuda", _Cuda())
+    monkeypatch.setattr(model_manager_module.torch, "backends", _Backends(True))
+    assert select_device() == "cuda"
+
+    # Metal is used when there is no CUDA device -- this is the case that was
+    # spelled "cpu" before, and the one that made upscaling unusable on a Mac.
+    monkeypatch.setattr(model_manager_module.torch, "cuda", _NoCuda())
+    monkeypatch.setattr(model_manager_module.torch, "backends", _Backends(True))
+    assert select_device() == "mps"
+
+    # And the CPU is the last resort.
+    monkeypatch.setattr(model_manager_module.torch, "backends", _Backends(False))
+    assert select_device() == "cpu"

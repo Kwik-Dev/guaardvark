@@ -7,9 +7,16 @@ logger = logging.getLogger("upscaling.health")
 
 
 def get_gpu_info() -> Dict[str, Any]:
-    """Return GPU name, total VRAM, and used VRAM."""
+    """Return GPU name, total VRAM, and used VRAM.
+
+    Without a CUDA device the payload still names what the service runs on, so the
+    Studio can say "Metal (MPS)" or "CPU" instead of implying there is no GPU at
+    all: on Apple Silicon the model runs on Metal.
+    """
     if not torch.cuda.is_available():
-        return {"available": False}
+        from service.model_manager import select_device
+
+        return {"available": False, "device": select_device()}
 
     props = torch.cuda.get_device_properties(0)
     free, total = torch.cuda.mem_get_info(0)
@@ -32,10 +39,15 @@ def get_health_status(
 ) -> Dict[str, Any]:
     """Build health response dict."""
     gpu = get_gpu_info()
-    status = "healthy" if gpu.get("available") else "degraded"
+    # Metal is a real accelerator: before this, an Apple Silicon box reported
+    # "degraded" (and gpu "N/A") while it was in fact running on the GPU.
+    device = gpu.get("device") or ("cuda" if gpu.get("available") else "cpu")
+    accelerated = device in ("cuda", "mps")
+    status = "healthy" if accelerated else "degraded"
     return {
         "status": status,
-        "gpu": gpu.get("name", "N/A"),
+        "device": device,
+        "gpu": gpu.get("name") or {"mps": "Metal (MPS)", "cpu": "CPU"}.get(device, "N/A"),
         "vram_total_mb": gpu.get("vram_total_mb", 0),
         "vram_used_mb": gpu.get("vram_used_mb", 0),
         "model_loaded": model_loaded,
