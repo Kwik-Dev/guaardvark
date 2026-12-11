@@ -136,7 +136,7 @@ whether an area has a **first-class** command, not whether it is reachable. Ever
 | `--non-interactive` | do not start the REPL when no command is given |
 | `--version`, `-v` / `--help` | version / help |
 
-## 6. Shell command reference (58 commands, 236 subcommands)
+## 6. Shell command reference (65 commands, 271 subcommands)
 
 Commands with no subcommands are marked *(leaf)*.
 
@@ -378,13 +378,13 @@ classifies **every** `backend/api/*_api.py` module and is enforced by
 the module, not the URL prefix (`inbound_guard_api.py` serves `/api/settings/inbound_guard`, so
 prefix keying would collide with `settings`).
 
-At Phase 4 — the end state: **50 exposed**, **0 planned**, **47 deliberately not exposed** (97
+At Phase 4 — the end state: **57 exposed**, **0 planned**, **57 deliberately not exposed** (114
 declared). Nothing is left undecided: every backend API area is either driven by a named
 command or carries a written reason, and `cli/tests/test_spec_parity.py` fails when a new
 one appears without one.
 
 Since D5, those three buckets describe **first-class commands**, not reachability. Every
-one of the 47 unexposed areas is still reachable through `guaardvark api request` (§3.1);
+one of the 57 unexposed areas is still reachable through `guaardvark api request` (§3.1);
 the reason on each says why it has no *named* command, not that the route is out of reach.
 
 Reached by a command, including: `agent-chat`, `agent-control`, `agents`, `audio-foundry`,

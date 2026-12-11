@@ -3,7 +3,8 @@
 This is the itemized delta of the fork mainline `cloud-plus` against the upstream
 mirror `main` — everything the fork has added or changed that upstream `main` does
 not have. It is generated from the commit range `upstream/main..cloud-plus`
-(141 non-merge commits, 311 files, ~17.5k insertions), tip `73b5c4df`.
+(**222 non-merge commits, 565 files, ~39k insertions**), tip `0cb9ffb20`, which is
+**upstream 3.10.0 merged in** (`0cb9ffb20`, 2026-12-10).
 
 For the *why* behind the fork — that upstream removed the cloud chat providers and
 this fork keeps them — see the callout at the top of `README.md`. For the
@@ -13,9 +14,11 @@ Branch model: `main` is a pure upstream mirror; `cloud-plus` is the fork mainlin
 that carries this work. This file is the answer to "what does cloud-plus give me
 that main does not?"
 
-Last regenerated: the `cloud-plus` tip at the time of writing. Re-run
-`git log --no-merges --oneline upstream/main..cloud-plus` after the next upstream
-merge to refresh.
+Last regenerated after the 3.10.0 merge. Re-run
+`git log --no-merges --oneline upstream/main..cloud-plus` and
+`git diff --stat upstream/main cloud-plus` after the next upstream merge to refresh,
+and re-read §2: work described there may have gone upstream (the last two releases
+took MPS, the ComfyUI probe and the shared model home with them).
 
 ---
 
@@ -44,16 +47,24 @@ OpenAI-compatible layer with multi-provider escalation.
 - The Discord voice backend is opt-in (Guaardvark default; pi-omni router fallback),
   `9f4036bd`, pinned by `plugins/discord/tests/test_voice_backend.py`.
 
-## 2. ComfyUI and the GPU (macOS / MPS)
+## 2. ComfyUI and the GPU (macOS / MPS) — contributed upstream
 
-This is the largest block of net-new capability — ComfyUI image/video generation
+This was the largest block of net-new capability — ComfyUI image/video generation
 on Apple Silicon, with a live-serve probe instead of a bundled-directory check.
+**Most of it is upstream now:** PRs #182, #183 and #197 were merged into
+`upstream/main` (which credits them in `docs/HARDWARE.md`). Read the list below as
+"what the fork contributed", and check a bullet against `upstream/main` before
+counting it as fork-only. What is still fork-only here is marked as such.
 
-- **MPS GPU support, auto-start, and status check for ComfyUI** (`04808b4b`).
-- **Engine detection from live `/object_info`** instead of the bundled dir
+- **ComfyUI idle model unload** — *fork-only*: after a render, unload ComfyUI's
+  resident weights once its queue is empty (`GUAARDVARK_COMFYUI_MODEL_FREE_DELAY_S`,
+  default 120 s, `0` disables; `POST /free`). Unified memory keeps a 24 GB Z-Image
+  alive otherwise, and the next job is refused over memory the last one left behind.
+- **MPS GPU support, auto-start, and status check for ComfyUI** (`04808b4b`). *Upstream.*
+- **Engine detection from live `/object_info`** instead of the bundled dir *(upstream)*
   (`7f5ba1f7`) — the ComfyUI plugin health probe now proves the process on `:8188`
   is ours; a stranger's ComfyUI on the port no longer reads as "running".
-- **Z-Image generation on Apple Silicon via ComfyUI** (`3df1fae8`), with LoRA
+- **Z-Image generation on Apple Silicon via ComfyUI** (`3df1fae8`, upstream), with LoRA
   applied model-only in the ComfyUI Z-Image graph (`cbe5b353`) and trained LoRAs
   auto-linked into ComfyUI when Z-Image is routed through it (`253d953b`).
 - **`/imagemodel comfyui` chat image backend**, accepted regardless of download
@@ -68,7 +79,7 @@ on Apple Silicon, with a live-serve probe instead of a bundled-directory check.
   `/object_info` probe) instead of the diffusers `model_index.json` check that
   always read them as not installed. Regression:
   `backend/tests/services/test_comfyui_assets_present.py`.
-- **Shared ComfyUI model home** via `GUAARDVARK_COMFYUI_DIR`
+- **Shared ComfyUI model home** via `GUAARDVARK_COMFYUI_DIR` *(upstream)*
   (`~/ComfyUI-Shared`) + an `extra_model_paths` bridge, documented (`559c1e0d`).
 
 ## 3. Film Crew production
@@ -147,6 +158,16 @@ A full set of live-UI and workflow upgrades on top of the Film Crew pipeline.
   (`de4d1690`); the frontend build was repaired for the missing
   `CollapsibleAlertSnackbar` / `CollapsibleAlertTitle` (`ca5a849a`).
 
+## 7b. GPU device selection
+
+- **Upscaling runs on Metal, and never at fp16 on the CPU.** The service picked
+  `cuda` or `cpu` and chose the precision independently of it, so an Apple Silicon
+  box computed upscales on the CPU in fp16 — where torch has no vectorised path, and
+  nothing finished inside the proxy's 300 s timeout. `select_device()` now prefers
+  cuda → `mps` → cpu and `resolve_precision()` drops fp16 on the CPU: a 640×640 →
+  2560×2560 upscale went from never finishing to 11.7 s on this M5 Pro, and
+  `/health` reports the device instead of `degraded`/`gpu: N/A`.
+
 ## 8. Ops, MCP, and launch
 
 - **Optional MCP server startup and cleanup in the `start`/`stop` scripts**
@@ -165,6 +186,32 @@ A full set of live-UI and workflow upgrades on top of the Film Crew pipeline.
   runtime RAG indices and transient UI state are ignored too (`c96f7929`,
   `e8cd0327`, `ff6bbd32`).
 
+## 8b. The CLI the fork owns
+
+Upstream ships `guaardvark` (the `cli/llx` package); the fork adds a command surface
+through `cli/llx/commands/_fork/` — thirty modules, each either a new group
+(`COMMAND_NAME` + `app`) or an extension of an upstream one (`audio`, `film-crew`,
+`music-video`, `settings`). `docs/CLI_SPEC.md` is the reference; this is the delta.
+
+- **Fifteen groups upstream has no equivalent for:** `api`, `approvals`, `cast`,
+  `connections`, `content`, `guard`, `improve`, `infographic`, `llm`, `system-map`,
+  `training`, `upscale`, `video-editor`, `websearch`, `wordpress`.
+- **`--dry-run` on the generators** — `images generate`,
+  `videos generate|from-image|combine`, `audio music|sfx`, `generate image|csv`
+  print the request and send nothing.
+- **`reproduce <id>`** for `images`, `videos`, `music-video`, `film-crew`, `audio`
+  and `infographic`: rebuild the exact request a recorded render used (issue #8),
+  from the generation records the same work put in the main database.
+- **`api request <METHOD> <PATH>`** — a guarded escape hatch so every backend route
+  is reachable without a named command; every attempt lands in a local audit file
+  (`api audit` reads it back) and `--dry-run` shows the verdict and the request.
+- **Guards that keep it honest:** `api_coverage.py` requires every backend API area
+  to be named by a command or declared `NOT_EXPOSED` with a reason (the 3.9.0 and
+  3.10.0 merges each surfaced a handful); golden `--json` snapshots with a coverage
+  floor in CI; and a test that compares each `--dry-run` shim's parameters with the
+  command it forwards to, so an option upstream adds cannot silently become a
+  `typer.OptionInfo` in the request body.
+
 ## 9. Docs
 
 - **`FEATURES.md` + `KNOWN_BUGS.md`** created from the `ISSUES.md` split
@@ -177,6 +224,10 @@ A full set of live-UI and workflow upgrades on top of the Film Crew pipeline.
 - How-to guides for video editor, system map, and audio studio
   (`700e9916`); Music Video guide with render-time estimates
   (`89aead3c`); screenshot feature guide (`fd2d67fe`).
+- **The upstream sync playbook** — `.agents/skills/sync-upstream/SKILL.md`: how to
+  measure the divergence, fast-forward the `main` mirror around the harness guard,
+  replay the fork's delta instead of picking 100+ markers by hand, which failures
+  are environmental, and how to land the result on `cloud-plus` with `but merge`.
 
 ---
 
